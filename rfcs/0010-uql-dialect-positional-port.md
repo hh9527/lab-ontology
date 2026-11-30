@@ -42,7 +42,7 @@ UQL 方言面向 OneQuery 引擎。方言以纯位置 `?` 占位符加出现顺�
 | UtcBucketUnit::Year/Quarter/Week | 拒绝（OneQuery 桶矩阵仅 Hour/Day/Month） |
 | ZonedTimeBucket | 拒绝（RFC 0008：UQL 明确拒绝地区桶） |
 | EpochMillisToUtc | 拒绝（契约未定义） |
-| Expr::Parameter | 拒绝（符号参数须先绑定） |
+| Expr::Parameter | 拒绝（符号参数须先绑定）；由 [RFC 0011](0011-uql-typed-dialect.md) 修订为渲染宿主绑定记号 `:__dari_<index>` |
 | ComposedTable | 不移植（本仓库 intent 无 GraphTable 构造方） |
 
 UtcBucketEncoding 枚举名沿用本仓库现名 `DateTimeUtc/Date/EpochMillis`，语义对应 Semora 契约的 `DatetimeUtc/DateUtc/EpochMillis`。

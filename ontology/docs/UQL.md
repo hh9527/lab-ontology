@@ -18,11 +18,11 @@ def lower: Fn(Value) -> Value =
 
 ## 类型化模型协议
 
-`ontology::publication` 发布的 `ontology/model` 服务按请求信封选择方言：`input.dialect` 取 `Sqlite`、`Postgres` 或 `Uql`，缺省为 `Sqlite`。`Uql` 由 `typed_query::build_query` 路由到 `uql::build_query_not_none`，后者在 `columns` 非空时于最终结果选择之前包装非空投影过滤，不新增绑定。
+`ontology::publication` 发布的 `ontology/model` 服务按请求信封选择方言：`input.dialect` 取 `Sqlite`、`Postgres` 或 `Uql`，缺省为 `Sqlite`。协议层只读 `typed_query::profile(dialect)` 返回的能力表（渲染入口、标识符引用、原生 NULL 排序、分支常量是否 CAST、是否支持远端 pivot），不出现方言名；单叶、pair 与 `union_all` 的最终包装都经能力表引用标识符。`Uql` 由能力表路由到 `uql::build_query_not_none`，后者在 `columns` 非空时于最终结果选择之前包装非空投影过滤，不新增绑定。
 
-- `union_all` 包装在 UQL 下使用反引号引用标识符，并输出 `ASC NULLS FIRST`／`DESC NULLS LAST`
+- UQL 下协议包装的标识符与别名全部使用反引号，排序输出 `ASC NULLS FIRST`／`DESC NULLS LAST`
 - `pivot` 步骤在 UQL 下于检查期显式拒绝
-- 检查与执行必须使用同一方言；宿主按纯位置 `?` 绑定 `Query.bindings`
+- 检查与执行必须使用同一方言；宿主按纯位置 `?` 绑定 `Query.bindings`，并把符号参数记号 `:__dari_<index>` 与裸 `?` 按文本顺序一并绑定为位置参数；`total_sql` 的占位符序列是分页 SQL 的前缀
 
 ## 渲染契约
 
