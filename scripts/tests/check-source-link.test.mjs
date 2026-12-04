@@ -620,9 +620,28 @@ test('regression check on real icloud generation-contract, source_catalog, and s
   assert.equal(result.summary.nullabilityNarrowing, 0);
   assert.equal(result.summary.nullabilityWidening, 0);
   assert.equal(result.summary.nullableFkOneCardinality, 0);
-  assert.equal(result.summary.missingEnumWires, 3);
+  assert.equal(result.summary.missingEnumWires, 0);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.warnings, []);
   assert.equal(result.summary.errorsByCode.NULLABILITY_NARROWING ?? 0, 0);
   assert.equal(result.summary.errorsByCode.NULLABLE_FK_WITH_ONE_CARDINALITY ?? 0, 0);
+
+  const expectedMembers = [
+    ['network_device', 'device_class', 'ne.category.ap', 'Ap'],
+    ['network_device', 'device_class', 'ne.category.tianguan', 'Tianguan'],
+    ['server_psu', 'work_mode', 'Active', 'Active'],
+    ['server_psu', 'work_mode', 'Backup', 'Standby'],
+    ['server_psu', 'redundancy_mode', 'Sharing', 'LoadBalancing'],
+    ['server_psu', 'redundancy_mode', 'Failover', 'ActiveStandby'],
+    ['server_psu', 'redundancy_mode', 'N+1', 'NPlusOne'],
+    ['server_psu', 'redundancy_mode', 'N+N', 'NPlusN'],
+  ];
+  for (const [dataset, id, wire, member] of expectedMembers) {
+    const dimension = contractJson.model.dimensions.find(d => d.dataset === dataset && d.id === id);
+    const members = dimension.values.filter(value => value.wires.some(w => w.Text === wire));
+    assert.deepEqual(members.map(value => value.id), [member], `${dataset}.${id}: ${wire}`);
+  }
 
   const enterpriseFrameErrors = result.errors.filter(
     (e) =>
@@ -635,15 +654,16 @@ test('regression check on real icloud generation-contract, source_catalog, and s
 
 test('CLI check-source-link.mjs supports --json, --report-only, and exits 1 on errors', () => {
   const cliPath = join(WORKTREE_ROOT, 'scripts/check-source-link.mjs');
+  const contractPath = 'icloud_model/data/generation-contract.json';
+  const runCli = (...args) => spawnSync(process.execPath, [cliPath, ...args], {
+    cwd: WORKTREE_ROOT,
+    encoding: 'utf8',
+  });
 
-  const reportOnlyRun = spawnSync(
-    process.execPath,
-    [cliPath, '--contract', 'icloud_model/data/generation-contract.json', '--json', '--report-only'],
-    { cwd: WORKTREE_ROOT, encoding: 'utf8' },
-  );
-  assert.equal(reportOnlyRun.status, 0, reportOnlyRun.stderr);
-  const parsed = JSON.parse(reportOnlyRun.stdout);
-  assert.equal(parsed.ok, false);
+  const passRun = runCli('--contract', contractPath, '--json');
+  assert.equal(passRun.status, 0, passRun.stderr);
+  const parsed = JSON.parse(passRun.stdout);
+  assert.equal(parsed.ok, true);
   assert.equal(parsed.summary.tablesInCatalog, 44);
   assert.equal(parsed.summary.tablesInModel, 44);
   assert.equal(parsed.summary.nullabilityNarrowing, 0);
@@ -651,13 +671,29 @@ test('CLI check-source-link.mjs supports --json, --report-only, and exits 1 on e
   assert.equal(parsed.summary.nonNullOverridesActive, 1);
   assert.equal(parsed.summary.staleEntries, 0);
   assert.equal(parsed.summary.nullableFkOneCardinality, 0);
-  assert.equal(parsed.summary.missingEnumWires, 3);
+  assert.equal(parsed.summary.missingEnumWires, 0);
 
-  const failRun = spawnSync(
-    process.execPath,
-    [cliPath, '--contract', 'icloud_model/data/generation-contract.json'],
-    { cwd: WORKTREE_ROOT, encoding: 'utf8' },
-  );
-  assert.equal(failRun.status, 1);
-  assert.match(failRun.stdout, /Source-Link Check: FAILED/);
+  const workDir = mkdtempSync(join(tmpdir(), 'source-link-cli-'));
+  try {
+    const contract = JSON.parse(readFileSync(join(WORKTREE_ROOT, contractPath), 'utf8'));
+    const deviceClass = contract.model.dimensions.find(d => d.dataset === 'network_device' && d.id === 'device_class');
+    const ap = deviceClass.values.find(value => value.id === 'Ap');
+    ap.wires = ap.wires.filter(w => w.Text !== 'ne.category.ap');
+    const brokenContractPath = join(workDir, 'generation-contract.json');
+    writeFileSync(brokenContractPath, JSON.stringify(contract));
+
+    const reportOnlyRun = runCli('--contract', brokenContractPath, '--json', '--report-only');
+    assert.equal(reportOnlyRun.status, 0, reportOnlyRun.stderr);
+    const report = JSON.parse(reportOnlyRun.stdout);
+    assert.equal(report.ok, false);
+    assert.equal(report.summary.missingEnumWires, 1);
+    assert.equal(report.summary.errorsByCode.MISSING_ENUM_WIRE, 1);
+
+    const failRun = runCli('--contract', brokenContractPath);
+    assert.equal(failRun.status, 1);
+    assert.match(failRun.stdout, /Source-Link Check: FAILED/);
+    assert.match(failRun.stdout, /ne\.category\.ap/);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
 });
