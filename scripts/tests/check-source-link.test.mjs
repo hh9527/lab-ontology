@@ -454,6 +454,81 @@ test('checkSourceLink passes on valid aligned signature and reports all 6 rule v
   assert.equal(failResult.warnings[0].code, 'NULLABILITY_WIDENING');
 });
 
+test('checkSourceLink partitions O ∪ R into mutually exclusive and exhaustive R \\ O, R ∩ O, and O \\ R buckets', () => {
+  const importSig = {
+    datasets: [
+      {
+        id: 'ds_part',
+        table: 'T_PART',
+        grain: ['id'],
+        fields: [
+          { name: 'id', column: 'id', scalar: 'String', nullable: false },
+          { name: 'r_only', column: 'r_only', scalar: 'String', nullable: false },
+          { name: 'r_and_o', column: 'r_and_o', scalar: 'String', nullable: false },
+          { name: 'o_nonnull_src', column: 'o_nonnull_src', scalar: 'String', nullable: false },
+          { name: 'o_nullable_model', column: 'o_nullable_model', scalar: 'String', nullable: true },
+        ],
+        roles: [],
+      },
+    ],
+    dimensions: [],
+    relations: [],
+  };
+
+  const providerSig = extractProviderSignatureFromCatalog(
+    {
+      datasets: [
+        {
+          table: 'T_PART',
+          fields: [
+            { name: 'id', type: { type: 'string' }, nullable: 'N', isPK: 'Y', properties: {} },
+            { name: 'r_only', type: { type: 'string' }, nullable: 'Y', isPK: 'N', properties: {} },
+            { name: 'r_and_o', type: { type: 'string' }, nullable: 'Y', isPK: 'N', properties: {} },
+            { name: 'o_nonnull_src', type: { type: 'string' }, nullable: 'N', isPK: 'N', properties: {} },
+            { name: 'o_nullable_model', type: { type: 'string' }, nullable: 'Y', isPK: 'N', properties: {} },
+            { name: 'o_missing_model', type: { type: 'string' }, nullable: 'Y', isPK: 'N', properties: {} },
+          ],
+        },
+      ],
+    },
+    {
+      non_null_overrides: {
+        'T_PART.r_and_o': { reason: 'active override (R ∩ O)' },
+        'T_PART.o_nonnull_src': { reason: 'stale: source non-null' },
+        'T_PART.o_nullable_model': { reason: 'stale: model nullable' },
+        'T_PART.o_missing_model': { reason: 'stale: missing from model' },
+        'T_PART.o_missing_src': { reason: 'stale: missing from catalog' },
+      },
+    },
+  );
+
+  const result = checkSourceLink(importSig, providerSig);
+
+  const requiredSet = new Set(['T_PART.r_only', 'T_PART.r_and_o']);
+  const overrideSet = new Set(Object.keys(providerSig.nonNullOverrides));
+  const unionSet = new Set([...overrideSet, ...requiredSet]);
+
+  const narrowingSet = new Set(
+    result.errors.filter((e) => e.code === 'NULLABILITY_NARROWING').map((e) => `${e.table}.${e.column}`),
+  );
+  const staleSet = new Set(
+    result.errors.filter((e) => e.code === 'STALE_OVERRIDE').map((e) => e.key),
+  );
+  const activeSet = new Set([...overrideSet].filter((k) => !staleSet.has(k)));
+
+  assert.equal(activeSet.size, result.summary.nonNullOverridesActive);
+  for (const key of unionSet) {
+    const memberships = [narrowingSet.has(key), activeSet.has(key), staleSet.has(key)].filter(Boolean).length;
+    assert.equal(memberships, 1, `Expected ${key} in exactly one partition of O ∪ R`);
+  }
+  assert.deepEqual([...narrowingSet].sort(), ['T_PART.r_only']);
+  assert.deepEqual([...activeSet].sort(), ['T_PART.r_and_o']);
+  assert.deepEqual(
+    [...staleSet].sort(),
+    ['T_PART.o_missing_model', 'T_PART.o_missing_src', 'T_PART.o_nonnull_src', 'T_PART.o_nullable_model'],
+  );
+});
+
 test('verifySqliteAgainstSignature detects OVERRIDE_FALSIFIED_BY_DATA and MODEL_NON_NULL_FALSIFIED_BY_DATA including reserved column names', () => {
   const workDir = mkdtempSync(join(tmpdir(), 'source-link-sqlite-'));
   try {

@@ -419,6 +419,8 @@ export function checkSourceLink(importSig, providerSig) {
   const excludedTables = providerSig.excludedTables ?? {};
   const legacyNonNullDebt = providerSig.legacyNonNullDebt ?? {};
 
+  let staleEntries = 0;
+
   const datasetsById = new Map();
   const datasetsByTable = new Map();
   for (const ds of importSig.datasets) {
@@ -429,7 +431,7 @@ export function checkSourceLink(importSig, providerSig) {
     datasetsByTable.get(ds.table).push(ds);
   }
 
-  // 1. Table presence checks.
+  // 1. Table presence checks and U / E reconciliation.
   for (const [table, datasets] of datasetsByTable) {
     if (!providerSig.tables.has(table)) {
       errors.push({
@@ -441,12 +443,32 @@ export function checkSourceLink(importSig, providerSig) {
     }
   }
 
-  for (const table of providerSig.tables.keys()) {
-    if (!datasetsByTable.has(table) && !Object.hasOwn(excludedTables, table)) {
+  const unmodeledTables = new Set(
+    [...providerSig.tables.keys()].filter((table) => !datasetsByTable.has(table)),
+  );
+  const excludedTableSet = new Set(Object.keys(excludedTables));
+
+  for (const table of unmodeledTables) {
+    if (!excludedTableSet.has(table)) {
       errors.push({
         code: 'UNMODELED_SOURCE_TABLE',
         table,
         message: `Source catalog table "${table}" is neither modeled nor listed in excluded_tables`,
+      });
+    }
+  }
+
+  for (const table of excludedTableSet) {
+    if (!unmodeledTables.has(table)) {
+      const reason = !providerSig.tables.has(table)
+        ? 'table missing from source catalog'
+        : 'table is modeled in import signature';
+      staleEntries++;
+      errors.push({
+        code: 'STALE_EXCLUDED_TABLE',
+        table,
+        reason,
+        message: `Stale excluded_tables entry "${table}": ${reason}`,
       });
     }
   }
@@ -518,8 +540,9 @@ export function checkSourceLink(importSig, providerSig) {
     }
   }
 
-  // 4. Nullability checks (deduplicated per (table, column)) and stale exception entries.
+  // 4. Nullability checks (deduplicated per (table, column)) and R / O / D reconciliation.
   let physicalColumnsChecked = 0;
+  const requiredNonNull = new Map();
   for (const [key, modelCol] of modelColsByKey) {
     const sourceCol = providerSig.tables.get(modelCol.table)?.get(modelCol.column);
     if (!sourceCol) continue;
@@ -527,16 +550,8 @@ export function checkSourceLink(importSig, providerSig) {
     physicalColumnsChecked++;
     const modelNullable = !modelCol.anyNonNull;
 
-    if (sourceCol.nullable === true && modelNullable === false) {
-      if (!Object.hasOwn(nonNullOverrides, key) && !Object.hasOwn(legacyNonNullDebt, key)) {
-        errors.push({
-          code: 'NULLABILITY_NARROWING',
-          table: modelCol.table,
-          column: modelCol.column,
-          datasets: modelCol.datasets,
-          message: `Nullability narrowing on "${key}": source allows NULL but model declares non-null`,
-        });
-      }
+    if (sourceCol.nullable === true && modelCol.anyNonNull === true) {
+      requiredNonNull.set(key, modelCol);
     } else if (sourceCol.nullable === false && modelNullable === true) {
       warnings.push({
         code: 'NULLABILITY_WIDENING',
@@ -548,87 +563,65 @@ export function checkSourceLink(importSig, providerSig) {
     }
   }
 
-  let nonNullOverridesActive = 0;
-  let staleEntries = 0;
+  const overrideKeys = new Set(Object.keys(nonNullOverrides));
+  const debtKeys = new Set(Object.keys(legacyNonNullDebt));
 
-  for (const key of Object.keys(nonNullOverrides)) {
+  // Called only when `key` is known not to be in `requiredNonNull` (R).
+  const diagnoseNotInRequired = (key) => {
     const { table, column } = splitTableColumnKey(key);
     const sourceCol = column ? providerSig.tables.get(table)?.get(column) : undefined;
+    if (!sourceCol) return 'column missing from source catalog';
+    if (sourceCol.nullable === false) return 'source column is already non-null';
     const modelCol = modelColsByKey.get(key);
-    const modelNullable = modelCol ? !modelCol.anyNonNull : undefined;
+    if (!modelCol) return 'column no longer exists in model';
+    return 'model already marks column nullable';
+  };
 
-    let staleReason = null;
-    if (!sourceCol) {
-      staleReason = 'column missing from source catalog';
-    } else if (sourceCol.nullable === false) {
-      staleReason = 'source column is already non-null';
-    } else if (!modelCol) {
-      staleReason = 'column no longer exists in model';
-    } else if (modelNullable === true) {
-      staleReason = 'model already marks column nullable';
+  for (const [key, modelCol] of requiredNonNull) {
+    if (!overrideKeys.has(key) && !debtKeys.has(key)) {
+      errors.push({
+        code: 'NULLABILITY_NARROWING',
+        table: modelCol.table,
+        column: modelCol.column,
+        datasets: modelCol.datasets,
+        message: `Nullability narrowing on "${key}": source allows NULL but model declares non-null`,
+      });
     }
+  }
 
-    if (staleReason) {
+  let nonNullOverridesActive = 0;
+  for (const key of overrideKeys) {
+    if (requiredNonNull.has(key)) {
+      nonNullOverridesActive++;
+    } else {
+      const { table, column } = splitTableColumnKey(key);
+      const reason = diagnoseNotInRequired(key);
       staleEntries++;
       errors.push({
         code: 'STALE_OVERRIDE',
         table,
         column,
         key,
-        reason: staleReason,
-        message: `Stale non_null_override "${key}": ${staleReason}`,
-      });
-    } else {
-      nonNullOverridesActive++;
-    }
-  }
-
-  for (const table of Object.keys(excludedTables)) {
-    let staleReason = null;
-    if (!providerSig.tables.has(table)) {
-      staleReason = 'table missing from source catalog';
-    } else if (datasetsByTable.has(table)) {
-      staleReason = 'table is modeled in import signature';
-    }
-    if (staleReason) {
-      staleEntries++;
-      errors.push({
-        code: 'STALE_EXCLUDED_TABLE',
-        table,
-        reason: staleReason,
-        message: `Stale excluded_tables entry "${table}": ${staleReason}`,
+        reason,
+        message: `Stale non_null_override "${key}": ${reason}`,
       });
     }
   }
 
-  for (const key of Object.keys(legacyNonNullDebt)) {
-    const { table, column } = splitTableColumnKey(key);
-    const sourceCol = column ? providerSig.tables.get(table)?.get(column) : undefined;
-    const modelCol = modelColsByKey.get(key);
-    const modelNullable = modelCol ? !modelCol.anyNonNull : undefined;
-
-    let staleReason = null;
-    if (!sourceCol) {
-      staleReason = 'column missing from source catalog';
-    } else if (!modelCol) {
-      staleReason = 'column missing from model';
-    } else if (sourceCol.nullable === false) {
-      staleReason = 'source column is already non-null';
-    } else if (Object.hasOwn(nonNullOverrides, key)) {
-      staleReason = 'already covered by non_null_overrides';
-    } else if (modelNullable === true) {
-      staleReason = 'model already marks column nullable';
-    }
-
-    if (staleReason) {
+  for (const key of debtKeys) {
+    if (overrideKeys.has(key) || !requiredNonNull.has(key)) {
+      const { table, column } = splitTableColumnKey(key);
+      const reason = overrideKeys.has(key)
+        ? 'already covered by non_null_overrides'
+        : diagnoseNotInRequired(key);
       staleEntries++;
       errors.push({
         code: 'STALE_DEBT',
         table,
         column,
         key,
-        reason: staleReason,
-        message: `Stale legacy_non_null_debt "${key}": ${staleReason}`,
+        reason,
+        message: `Stale legacy_non_null_debt "${key}": ${reason}`,
       });
     }
   }
