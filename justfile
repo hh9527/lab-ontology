@@ -25,3 +25,11 @@ build: _check_telora
 # 清理构建产物。
 clean:
     rm -rf dist
+
+# 链接对账与可空性保持单测（零外部依赖）。
+test-link:
+    node --test scripts/tests/check-source-link.test.mjs scripts/tests/check-nullability-preservation.test.mjs
+
+# 校验构建产物与源目录契约对齐。
+check-link:
+    node scripts/check-source-link.mjs --wasm dist/ic-model.wasm --contract icloud_model/data/generation-contract.json
