@@ -314,7 +314,6 @@ test('checkSourceLink passes on valid aligned signature and reports all 6 rule v
   assert.equal(passResult.summary.enumColumnsWithValues, 1);
   assert.equal(passResult.summary.enumColumnsMatched, 1);
 
-  // Build failing import + provider covering every check and stale entry type.
   const importSig = {
     datasets: [
       {
@@ -578,7 +577,6 @@ test('verifySqliteAgainstSignature detects OVERRIDE_FALSIFIED_BY_DATA and MODEL_
       'OVERRIDE_FALSIFIED_BY_DATA:override_col',
     ]);
 
-    // Passing SQLite DB check
     const cleanDbPath = join(workDir, 'clean.sqlite');
     const cleanDb = new DatabaseSync(cleanDbPath);
     cleanDb.exec(`

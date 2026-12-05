@@ -36,9 +36,6 @@ export function normalizeScalar(typeText) {
   return match ? match[1] : trimmed;
 }
 
-/**
- * Maps a raw source catalog scalar type name to its Telora scalar type.
- */
 export function mapSourceScalar(rawType) {
   if (typeof rawType !== 'string' || !Object.hasOwn(SOURCE_SCALAR_MAP, rawType)) {
     throw new Error(`Unknown source scalar type: ${String(rawType)}`);
@@ -179,9 +176,6 @@ export function extractImportSignatureFromWasm(wasmBytes) {
   return { datasets, dimensions, relations };
 }
 
-/**
- * Extracts the isomorphic model import signature from `generation-contract.json`.
- */
 export function extractImportSignatureFromContract(contractJson) {
   const model = contractJson?.model;
   if (!model || !Array.isArray(model.datasets)) {
@@ -227,9 +221,6 @@ export function extractImportSignatureFromContract(contractJson) {
   return { datasets, dimensions, relations };
 }
 
-/**
- * Extracts the source provider signature from `source_catalog.json` and `source_exceptions.json`.
- */
 export function extractProviderSignatureFromCatalog(catalogJson, exceptionsJson = {}) {
   if (!catalogJson || !Array.isArray(catalogJson.datasets)) {
     throw new Error('Invalid source catalog: missing datasets array');
@@ -285,10 +276,6 @@ export function extractProviderSignatureFromCatalog(catalogJson, exceptionsJson 
   };
 }
 
-/**
- * Compares Wasm-extracted import signature against contract-extracted import signature
- * on dataset IDs, table names, physical columns, scalars, and nullability.
- */
 export function checkImportAgainstContract(wasmSig, contractSig) {
   const findings = [];
   const wasmById = new Map(wasmSig.datasets.map((ds) => [ds.id, ds]));
@@ -408,9 +395,6 @@ function collectTablesWithErrors(errors) {
   return [...tables].sort();
 }
 
-/**
- * Checks deterministic signature subtyping (`Σ_prov <: Σ_req`) across all 6 link rules.
- */
 export function checkSourceLink(importSig, providerSig) {
   const errors = [];
   const warnings = [];
@@ -431,7 +415,6 @@ export function checkSourceLink(importSig, providerSig) {
     datasetsByTable.get(ds.table).push(ds);
   }
 
-  // 1. Table presence checks and U / E reconciliation.
   for (const [table, datasets] of datasetsByTable) {
     if (!providerSig.tables.has(table)) {
       errors.push({
@@ -504,7 +487,6 @@ export function checkSourceLink(importSig, providerSig) {
       if (!sourceTable) continue;
 
       const sourceCol = sourceTable.get(field.column);
-      // 2. Column existence check.
       if (!sourceCol) {
         if (!seenMissingCol.has(key)) {
           seenMissingCol.add(key);
@@ -520,7 +502,6 @@ export function checkSourceLink(importSig, providerSig) {
         continue;
       }
 
-      // 3. Scalar type check.
       if (field.scalar !== sourceCol.scalar) {
         const mismatchKey = `${key}:${field.scalar}`;
         if (!seenScalarMismatch.has(mismatchKey)) {
@@ -540,7 +521,6 @@ export function checkSourceLink(importSig, providerSig) {
     }
   }
 
-  // 4. Nullability checks (deduplicated per (table, column)) and R / O / D reconciliation.
   let physicalColumnsChecked = 0;
   const requiredNonNull = new Map();
   for (const [key, modelCol] of modelColsByKey) {
@@ -626,7 +606,6 @@ export function checkSourceLink(importSig, providerSig) {
     }
   }
 
-  // 5. Enum wire coverage check.
   const dimsWithWiresByKey = new Map();
   for (const dim of importSig.dimensions ?? []) {
     if (!dim.wires || dim.wires.length === 0) continue;
@@ -684,7 +663,6 @@ export function checkSourceLink(importSig, providerSig) {
     }
   }
 
-  // 6. Relation FK nullability vs One cardinality check.
   const fieldNullableByDataset = new Map();
   for (const ds of importSig.datasets) {
     fieldNullableByDataset.set(
@@ -761,9 +739,6 @@ function quoteSqliteIdent(ident) {
   return `"${String(ident).replace(/"/g, '""')}"`;
 }
 
-/**
- * Verifies a SQLite database against the import signature and provider non-null overrides.
- */
 export function verifySqliteAgainstSignature(sqlitePath, importSig, providerSig = {}) {
   const errors = [];
   let checkedColumns = 0;

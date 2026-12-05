@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// Verifies deterministic source-link subtyping between a Telora model (Wasm and/or contract)
-// and the source catalog (+ exceptions + optional SQLite database).
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

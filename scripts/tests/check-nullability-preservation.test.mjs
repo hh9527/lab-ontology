@@ -441,7 +441,6 @@ test('runPreservationSuite gracefully handles hosts without relation FK metadata
     countReturnsZeroOnEmpty: true,
     useInnerJoin: false,
   });
-  // 移除 FK 列元数据与 connect 支持
   host.contract = {
     relations: [
       {

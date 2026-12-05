@@ -125,9 +125,6 @@ function registerSqliteRegexp(db) {
   });
 }
 
-/**
- * 仅依据上游 source_catalog.json 与 source_exceptions.json 构造对抗性内存 SQLite 数据集。
- */
 export function buildAdversarialSqlite(db, catalogJson, exceptionsJson = {}, options = {}) {
   const { scenario = 'mixed', seed = 42, rowsPerTable = 8 } = options;
   if (!VALID_SCENARIOS.has(scenario)) {
@@ -192,9 +189,6 @@ export function buildAdversarialSqlite(db, catalogJson, exceptionsJson = {}, opt
   return { tablesCreated, rowsInserted };
 }
 
-/**
- * 校验单行查询结果与字段类型声明及解码器（codec.decode）契约是否一致。
- */
 export function assertRowMatchesTypeAndCodec(row, fieldTypes, context = {}) {
   const violations = [];
   for (const [field, typeDesc] of Object.entries(fieldTypes ?? {})) {
@@ -444,9 +438,6 @@ function pickTargetDimension(dataset, contractMembersByDataset) {
   return nonOption[0] ?? members[0] ?? null;
 }
 
-/**
- * 针对模型全量可投影维度（P1）、度量与计数（P2）及可空外键关系保行（P3）运行可空性保留验证套件。
- */
 export function runPreservationSuite({
   host,
   catalogJson,
@@ -530,7 +521,6 @@ export function runPreservationSuite({
     const datasetsById = buildDatasetLookup(host.model?.datasets);
     const contractMembersByDataset = buildContractMemberLookup(host.contract);
 
-    // P1: 全量可投影维度在 all-null 与 mixed 场景下的类型及 codec 一致性
     const p1Scenarios = ['all-null', 'mixed'].filter((s) => scenarioDbs.has(s));
     for (const dataset of datasets) {
       for (const member of toValues(dataset.members)) {
@@ -583,7 +573,6 @@ export function runPreservationSuite({
       }
     }
 
-    // P2: 度量与计数在 empty 与 all-null 场景下的空表返回与空值语义
     const p2Scenarios = ['empty', 'all-null'].filter((s) => scenarioDbs.has(s));
     for (const dataset of datasets) {
       for (const member of toValues(dataset.members)) {
@@ -674,7 +663,6 @@ export function runPreservationSuite({
       }
     }
 
-    // P3: 可空外键关系在 all-null 场景下的左连接保行与目标列 Option 包装
     if (scenarioDbs.has('all-null')) {
       const allNullDb = scenarioDbs.get('all-null');
       const catalogLookup = buildCatalogLookup(catalogJson, exceptionsJson);
