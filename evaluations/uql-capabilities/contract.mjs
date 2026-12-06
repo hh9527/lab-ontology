@@ -8,16 +8,16 @@ export const SEMANTICS_KINDS = ['executable_model', 'differential_only'];
 const scalar = value => value === null || ['string', 'boolean'].includes(typeof value)
     || (Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)));
 
-function validateResultShape(result, label) {
+function validateResultShape(result, label, allowAnonymous = false) {
     assert.ok(result && Array.isArray(result.columns) && Array.isArray(result.rows), label);
     const { columns, rows } = result;
-    assert.ok(columns.length && columns.every(col => typeof col === 'string'), label);
+    assert.ok(columns.length && columns.every(col => typeof col === 'string' || (allowAnonymous && col === null)), label);
     assert.ok(rows.every(row => Array.isArray(row) && row.length === columns.length && row.every(scalar)), label);
 }
 
 export function validatePack(pack) {
     assert.ok(pack && typeof pack === 'object', 'Invalid pack');
-    assert.ok([1, 2, 3].includes(pack.version), 'Unknown pack version');
+    assert.ok([1, 2, 3, 4].includes(pack.version), 'Unknown pack version');
     const { fixture, cases, rules } = pack;
     assert.ok(fixture && fixture.create && fixture.insert && Array.isArray(fixture.rows), 'Invalid fixture');
     assert.ok(fixture.rows.every(row => Array.isArray(row) && row.every(scalar)), 'Invalid fixture row');
@@ -34,7 +34,7 @@ export function validatePack(pack) {
             c.uql && typeof c.uql.sql === 'string' && c.uql.sql.length && Array.isArray(c.uql.bindings) && c.uql.bindings.every(scalar),
             c.name
         );
-        validateResultShape(c.expected, c.name);
+        validateResultShape(c.expected, c.name, pack.version >= 4);
         if (c.sqliteObserved !== undefined) {
             validateResultShape(c.sqliteObserved, `${c.name}.sqliteObserved`);
         }
@@ -82,9 +82,10 @@ export function summarizeMatrix(pack) {
 }
 
 export function matches(expected, actual, comparison) {
-    if (!actual || !isDeepStrictEqual(expected.columns, actual.columns)) return false;
+    if (!Array.isArray(actual?.columns) || actual.columns.length !== expected.columns.length) return false;
+    if (!actual.columns.every((name, i) => typeof name === 'string' &&
+        (expected.columns[i] === null || expected.columns[i] === name))) return false;
     if (comparison !== 'bag') return isDeepStrictEqual(expected.rows, actual.rows);
-    // 使用行的 JSON 表示排序，保留重复次数。只接受包契约内的标量。
     if (!Array.isArray(actual.rows) || !actual.rows.every(row => Array.isArray(row) && row.every(scalar))) return false;
     const keys = rows => rows.map(row => JSON.stringify(row)).sort();
     return isDeepStrictEqual(keys(expected.rows), keys(actual.rows));

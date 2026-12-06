@@ -1,7 +1,5 @@
-// 本地 UQL 扩展适配器：显式注册 SQLite 缺失的 UQL 时间/文本函数，并归一化 UQL 语法以便本地执行。
-// 该适配器仅用于本地参考回放，不替代真实 OneQuery 引擎执行等价性验证。
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
+import { open as openSqlite } from './sqlite.mjs';
 
 export const DAY_MS = 86400000;
 
@@ -72,21 +70,7 @@ export function normalizeUqlForSqlite(sql) {
 }
 
 export function open(fixture) {
-    const db = new DatabaseSync(':memory:');
-    registerUqlShims(db);
-    db.exec(fixture.create);
-    const insert = db.prepare(fixture.insert);
-    for (const row of fixture.rows) insert.run(...row);
-    return {
-        query(sql, bindings, numbered = false) {
-            const preparedSql = numbered ? sql : normalizeUqlForSqlite(sql);
-            const stmt = db.prepare(preparedSql);
-            stmt.setReturnArrays(true);
-            const rows = numbered
-                ? stmt.all(Object.fromEntries(bindings.map((v, i) => [String(i + 1), v])))
-                : stmt.all(...bindings);
-            return { columns: stmt.columns().map(c => c.name), rows };
-        },
-        close() { db.close(); }
-    };
+    return openSqlite(fixture, { configure: registerUqlShims, normalize: normalizeUqlForSqlite });
 }
+
+export const engine = 'sqlite-uql-shim';

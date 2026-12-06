@@ -16,7 +16,8 @@
 测试生成与校验采用 Telora 与 JS 对称的域模块结构：
 
 - Telora 探针定义按语义域拆分在 `ontology/tests/capability_probes/*.telora`（共享构造在 `common.telora`，由 `capability_probes.telora` 统一聚合导出）
-- JS 语义真值、规则依赖与声明式反例断言按同一域结构拆分在 `evaluations/uql-capabilities/suites/*.mjs`，由 `registry.mjs` 合并并校验无重名冲突
+- JS 语义真值、规则依赖与声明式反例断言按同一域结构拆分在 `evaluations/uql-capabilities/suites/*.mjs`，组合探针在同一处声明前置探针、方言行为和求值函数，由 `registry.mjs` 校验名称与模型
+- 两个记录命令共用 `record-pack.mjs` 执行 SQLite 并写包。能力包记录通过源语义校验的参考结果，反例包分别记录契约预期和 SQLite 实测值
 - `audit-matrix.mjs` 汇总各域的覆盖规则数、独立语义覆盖与已捕获缺陷，可通过 `just uql-audit-matrix` 输出
 - `capabilities.json`、`counterexamples.json`、`replay.mjs`、`runner.mjs`、`contract.mjs` 与 `invariants.mjs` 保持扁平零外部依赖，可直接复制到目标引擎环境执行
 
@@ -47,18 +48,20 @@ node replay.mjs counterexamples.json ./sqlite-uql-shim.mjs
 
 ## 交付真实 OneQuery 引擎
 
-目标环境复制 `capabilities.json`、`counterexamples.json`、`replay.mjs`、`runner.mjs`、`contract.mjs` 与 `invariants.mjs`，并提供自定义适配器。适配器导出 `open(fixture)`，在隔离数据集中执行 `fixture.create` 并按 `fixture.insert` 与 `fixture.rows` 装载数据；返回的 `query(sql, bindings)` 原样执行 UQL 并返回 `{ columns, rows }`，`close()` 释放资源。三个接口均支持异步。执行 `node replay.mjs capabilities.json ./onequery-adapter.mjs` 可在目标引擎验证全部 8 个域的 12 条规则与 19 个探针；执行 `node replay.mjs counterexamples.json ./onequery-adapter.mjs` 可直接复核已知反例在目标端的真实表现。
+目标环境复制 `capabilities.json`、`counterexamples.json`、`replay.mjs`、`runner.mjs`、`contract.mjs` 与 `invariants.mjs`，并提供自定义适配器。适配器导出 `open(fixture)`，在隔离数据集中执行 `fixture.create` 并按 `fixture.insert` 与 `fixture.rows` 装载数据；返回的 `query(sql, bindings)` 原样执行 UQL 并返回 `{ columns, rows }`，`close()` 释放资源。三个接口均支持异步。执行 `node replay.mjs capabilities.json ./onequery-adapter.mjs` 可在目标引擎验证全部 8 个域的 13 条规则与 20 个探针；执行 `node replay.mjs counterexamples.json ./onequery-adapter.mjs` 可直接复核已知反例在目标端的真实表现。
 
 ## 已捕获的当前问题与反例
 
-`counterexamples.json`（标准 v3 可回放包）分别保存契约预期 `expected` 与 SQLite 实测 `sqliteObserved`，与生成端 `check-rejection-parity.mjs` 共同固定记录当前在 8 个语义域中捕获的 7 类真实问题：
+`counterexamples.json`（标准 v4 可回放包）分别保存契约预期 `expected` 与 SQLite 实测 `sqliteObserved`，与生成端 `check-rejection-parity.mjs` 共同固定记录当前在 8 个语义域中捕获的 7 项反例与静态约束：
 
 | 缺陷编号 | 所属方言／端 | 问题现象 | 定位位置 | 捕获方式 |
 |---|---|---|---|---|
+| `nested_comparison_grouping` | SQLite、UQL | 两边将 (2 = 2) = (3 = 3) 渲染为连续等号，本地执行时过滤掉所有行 | 两端的标量比较渲染 | L1 独立源语义与 L3 反例回放 |
 | `count_plan_missing_alias` | UQL | `GroupCount`、`SetCount`、`JoinedGroupCount` 均输出裸 `count(1)` 而缺失 `AS \`count\``，导致外层 `selection` 与 `output_columns: ["count"]` 报错 | `ontology/src/uql.telora`（`count_over`、`emit_joined_groups`） | L3 反例回放（列名不匹配与 `no such column`） |
-| `peer_exchange_disjunctive_correlation` | UQL | `PeerCorr`（`exchange: True`）在 `EXISTS` 子查询内部直接输出跨外层键的 `OR`，违背 OneQuery 合取等值限制 | `ontology/src/uql.telora`（`render_peer`） | L2 作用域感知不变量（`conjunctive_exists_correlation`） |
+| `peer_exchange_disjunctive_correlation` | UQL | `PeerCorr`（`exchange: True`）在 `EXISTS` 子查询内部直接输出跨外层键的 `OR`，命中合取关联静态规则；本地行值通过，OneQuery 执行待验证 | `ontology/src/uql.telora`（`render_peer`） | L2 作用域感知不变量（`conjunctive_exists_correlation`） |
 | `empty_order_selection` | UQL | `ResultSelection` 传入空 `order_by` 时，SQLite 与 Postgres 按契约拒绝，而 UQL 静默省略 `ORDER BY` 并输出无序 `LIMIT` | `ontology/src/uql.telora`（`render_selection`） | 生成端拒绝一致性脚本（`check-rejection-parity.mjs`） |
-| `partition_unaliased_expr_alias_mismatch` | UQL vs SQLite | `PartitionedTopN` 混用 `NamedExpr` 与未命名 `SelectItem::Expr` 时，SQLite 按列位置命名为 `__q_1`，UQL 按独立计数器命名为 `__q_0` | `ontology/src/uql.telora`（`partition_item`）与 `sqlite.telora` | L1 独立源语义与 L3 反例回放 |
 | `partition_internal_alias_collision` | 双端共错（UQL + SQLite） | `PartitionedTopN` 允许用户投影列命名为 `__q_rn`，与窗口行号列冲突导致外层 `WHERE __q_rn <= 1` 错筛用户列并仅返回 `[[1]]` | `ontology/src/query.telora`（`partition_structure_ok`）及两套渲染器 | L1 独立源语义拦截双端共错 |
 | `typed_projection_without_selection_dropped` | 双端共错（UQL + SQLite） | `build_query_projected` 在 `selection` 为 `None` 时静默丢弃 `typed_projection` 列重命名，返回源列名而非目标别名 | `ontology/src/uql.telora`（`finish_query`）与 `query.telora`（`select_result`） | L1 独立源语义拦截双端共错 |
 | `utc_days_ago_null_days_divergence` | SQLite 参考端 | `UtcDaysAgo(ts, NULL)` 在 SQLite 因 `printf('-%d days', NULL)` 退化为原时间戳，而契约预期 `expected` 与 UQL 均返回 `NULL` | `ontology/src/sqlite.telora`（`render_scalar_sql::UtcDaysAgo`） | L1 独立源语义与 `expected` / `sqliteObserved` 对账 |
+
+第 4 版包以 expected.columns 中的 null 表示匿名列，回放按位置比较列数、显式列名与行值，并记录 observedColumns。GroupCount 的 count 列名来自 intent::result_columns 公布的结果元数据。回放报告的 executor 来自适配器导出的 engine 名称；目标端适配器可设置 engine 为 onequery。

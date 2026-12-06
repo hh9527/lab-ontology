@@ -1,5 +1,3 @@
-// 编译不变量检查（对应 Q*cert 编译 pass 的结构守恒性质，独立于执行结果）。
-
 const TOKEN_PATTERN = /'(?:''|[^'])*'|`(?:``|[^`])*`|"(?:""|[^"])*"|[A-Za-z_][A-Za-z0-9_]*|\s+|[().,?]|./gs;
 
 const SQL_KEYWORDS = new Set([
@@ -195,8 +193,6 @@ function analyzeExistsBody(bodyTokens) {
     return { violated: false, freeRefs };
 }
 
-// 检查 EXISTS / NOT EXISTS 子查询内部是否存在作用域包含外层关联引用的 OR 条件。
-// 允许外层 `(EXISTS (...) OR EXISTS (...))`、纯内表局部 OR 过滤以及内表 JOIN ON 中的 OR。
 export function hasDisjunctiveExistsCorrelation(sql) {
     const tokens = tokenizeSql(sql).filter(token => !/^\s+$/.test(token));
     for (let i = 0; i < tokens.length; i++) {

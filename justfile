@@ -47,7 +47,7 @@ test-uql-capabilities: _check_telora
     node "$suite/record-counterexamples.mjs" "{{telora}}" "$temp_dir/counterexamples.json"
     cmp "$suite/counterexamples.json" "$temp_dir/counterexamples.json"
     node "$suite/check-rejection-parity.mjs" "{{telora}}"
-    node --test "$suite/suite.test.mjs"
+    node --test "$suite/suite.test.mjs" "$suite/check-rejection-parity.test.mjs"
 
 # L3 本地参考：基于共享 UQL shim 在 SQLite 中回放生成的 UQL 集成用例。
 test-uql-reference: _check_telora

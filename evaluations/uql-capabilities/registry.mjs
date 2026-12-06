@@ -17,67 +17,48 @@ function* baseWitnesses() {
     yield { name: 'repeated contribution', rows: [[1, 1, 7], [2, 1, 7]] };
 }
 
-function compileRegistry() {
+function registerProbes(catalog, kind, probes) {
+    for (const [name, { comparison = 'ordered', profile = 'portable', evaluate, assertion, rule }] of Object.entries(probes)) {
+        assert.ok(!(name in catalog.comparisons), `Duplicate ${kind} probe: ${name}`);
+        catalog.comparisons[name] = comparison;
+        catalog.profiles[name] = profile;
+
+        const semantics = rule?.semantics ?? 'executable_model';
+        if (kind === 'counterexample' || (rule && semantics === 'executable_model')) {
+            assert.equal(typeof evaluate, 'function', `Missing model for ${kind} probe: ${name}`);
+        }
+        if (evaluate) catalog.models.set(name, evaluate);
+        if (catalog.assertions) catalog.assertions.set(name, assertion);
+        if (!rule) continue;
+
+        const { name: ruleName = name, stage, sqlite, uql, prerequisites = [] } = rule;
+        assert.ok(!catalog.rules.some(rule => rule.name === ruleName), `Duplicate ${kind} rule: ${ruleName}`);
+        catalog.rules.push({ name: ruleName, stage, profile, semantics, sqlite, uql, prerequisites, composition: name });
+    }
+}
+
+export function compileRegistry(suites) {
     const suiteIds = new Set();
-    const capabilityComparisons = {};
-    const capabilityProfiles = {};
-    const capabilityRules = [];
-    const capabilityRuleNames = new Set();
-    const capabilityModels = new Map();
-
-    const counterexampleComparisons = {};
-    const counterexampleProfiles = {};
-    const counterexampleRules = [];
-    const counterexampleRuleNames = new Set();
-    const counterexampleDefects = [];
+    const capabilityCatalog = { comparisons: {}, profiles: {}, rules: [], models: new Map() };
+    const counterexampleCatalog = {
+        comparisons: {}, profiles: {}, rules: [], defects: [], models: new Map(), assertions: new Map()
+    };
     const defectIds = new Set();
-    const counterexampleModels = new Map();
-    const counterexampleAssertions = new Map();
-
     const rejectionParityChecks = [];
     const rejectionIds = new Set();
-    const extraWitnesses = [];
+    const allWitnesses = [...baseWitnesses()];
 
     for (const suite of suites) {
         assert.ok(suite.id && !suiteIds.has(suite.id), `Duplicate or missing suite id: ${suite.id}`);
         suiteIds.add(suite.id);
+        allWitnesses.push(...(suite.witnesses ?? []));
+        registerProbes(capabilityCatalog, 'capability', suite.capabilities ?? {});
 
-        for (const witness of suite.witnesses ?? []) {
-            extraWitnesses.push(witness);
-        }
-
-        if (suite.capabilities) {
-            for (const [name, spec] of Object.entries(suite.capabilities.probes ?? {})) {
-                assert.ok(!(name in capabilityComparisons), `Duplicate capability probe: ${name}`);
-                capabilityComparisons[name] = spec.comparison;
-                capabilityProfiles[name] = spec.profile;
-                if (spec.evaluate) capabilityModels.set(name, spec.evaluate);
-            }
-            for (const rule of suite.capabilities.rules ?? []) {
-                assert.ok(!capabilityRuleNames.has(rule.name), `Duplicate capability rule: ${rule.name}`);
-                capabilityRuleNames.add(rule.name);
-                capabilityRules.push(rule);
-            }
-        }
-
-        if (suite.counterexamples) {
-            for (const defect of suite.counterexamples.defects ?? []) {
-                assert.ok(!defectIds.has(defect.id), `Duplicate defect id: ${defect.id}`);
-                defectIds.add(defect.id);
-                counterexampleDefects.push(defect);
-            }
-            for (const [name, spec] of Object.entries(suite.counterexamples.probes ?? {})) {
-                assert.ok(!(name in counterexampleComparisons), `Duplicate counterexample probe: ${name}`);
-                counterexampleComparisons[name] = spec.comparison;
-                counterexampleProfiles[name] = spec.profile;
-                counterexampleModels.set(name, spec.evaluate);
-                counterexampleAssertions.set(name, spec.assertion);
-            }
-            for (const rule of suite.counterexamples.rules ?? []) {
-                assert.ok(!counterexampleRuleNames.has(rule.name), `Duplicate counterexample rule: ${rule.name}`);
-                counterexampleRuleNames.add(rule.name);
-                counterexampleRules.push(rule);
-            }
+        for (const { probes, ...defect } of suite.counterexamples ?? []) {
+            assert.ok(!defectIds.has(defect.id), `Duplicate defect id: ${defect.id}`);
+            defectIds.add(defect.id);
+            counterexampleCatalog.defects.push({ ...defect, probes: Object.keys(probes) });
+            registerProbes(counterexampleCatalog, 'counterexample', probes);
         }
 
         for (const check of suite.rejectionParity ?? []) {
@@ -87,27 +68,10 @@ function compileRegistry() {
         }
     }
 
-    return {
-        capabilityCatalog: {
-            comparisons: capabilityComparisons,
-            profiles: capabilityProfiles,
-            rules: capabilityRules,
-            models: capabilityModels
-        },
-        counterexampleCatalog: {
-            comparisons: counterexampleComparisons,
-            profiles: counterexampleProfiles,
-            rules: counterexampleRules,
-            defects: counterexampleDefects,
-            models: counterexampleModels,
-            assertions: counterexampleAssertions
-        },
-        rejectionParityChecks,
-        allWitnesses: [...baseWitnesses(), ...extraWitnesses]
-    };
+    return { capabilityCatalog, counterexampleCatalog, rejectionParityChecks, allWitnesses };
 }
 
-const compiled = compileRegistry();
+const compiled = compileRegistry(suites);
 
 export const capabilityCatalog = compiled.capabilityCatalog;
 export const counterexampleCatalog = compiled.counterexampleCatalog;
@@ -116,16 +80,16 @@ export const allWitnesses = compiled.allWitnesses;
 
 export function buildAuditMatrix() {
     const domains = suites.map(suite => {
-        const capProbes = Object.keys(suite.capabilities?.probes ?? {});
-        const capRules = suite.capabilities?.rules ?? [];
-        const defects = suite.counterexamples?.defects ?? [];
+        const capProbes = Object.values(suite.capabilities ?? {});
+        const capRules = capProbes.flatMap(probe => probe.rule ? [probe.rule] : []);
+        const defects = suite.counterexamples ?? [];
         const rejections = suite.rejectionParity ?? [];
         return {
             id: suite.id,
             surface: suite.surface,
             capabilityProbes: capProbes.length,
             capabilityRules: capRules.length,
-            executableSemanticRules: capRules.filter(r => r.semantics === 'executable_model').length,
+            executableSemanticRules: capRules.filter(rule => (rule.semantics ?? 'executable_model') === 'executable_model').length,
             counterexampleDefects: defects.length,
             rejectionParityChecks: rejections.length,
             totalDefects: defects.length + rejections.length,

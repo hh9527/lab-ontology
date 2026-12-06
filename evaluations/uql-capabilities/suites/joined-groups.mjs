@@ -22,57 +22,44 @@ export default {
         }
     ],
     capabilities: {
-        probes: {
-            joined_groups_null_key: {
-                comparison: 'bag',
-                profile: 'onequery_native',
-                evaluate(rows) {
-                    return { columns: ['left_total', 'right_nonnull'], rows: [...groupMetrics(rows).values()] };
-                }
+        joined_groups_null_key: {
+            comparison: 'bag',
+            profile: 'onequery_native',
+            evaluate(rows) {
+                return { columns: ['left_total', 'right_nonnull'], rows: [...groupMetrics(rows).values()] };
             },
-            joined_groups_ranked_ratio: {
-                comparison: 'ordered',
-                profile: 'onequery_native',
-                evaluate(rows) {
-                    const ranked = [...groupMetrics(rows).entries()]
-                        .filter(([, [left, right]]) => left !== null && right !== null && right !== 0)
-                        .map(([flag, [left, right]]) => ({ flag, left, right, ratio: left / right }))
-                        .sort((a, b) => {
-                            if (b.ratio !== a.ratio) return b.ratio - a.ratio;
-                            if (a.flag === b.flag) return 0;
-                            if (a.flag === null) return -1;
-                            if (b.flag === null) return 1;
-                            return a.flag - b.flag;
-                        })
-                        .slice(0, 2);
-                    return {
-                        columns: ['left_total', 'right_nonnull', 'comparison_value'],
-                        rows: ranked.map(item => [item.left, item.right, item.ratio])
-                    };
-                }
-            }
-        },
-        rules: [
-            {
+            rule: {
                 name: 'null_safe_group_alignment',
                 stage: 'engine_primitive',
-                profile: 'onequery_native',
-                semantics: 'executable_model',
                 sqlite: 'IS NULL pair equality alignment',
-                uql: 'NULL-safe <=> group key alignment',
-                prerequisites: [],
-                composition: 'joined_groups_null_key'
+                uql: 'NULL-safe <=> group key alignment'
+            }
+        },
+        joined_groups_ranked_ratio: {
+            profile: 'onequery_native',
+            evaluate(rows) {
+                const ranked = [...groupMetrics(rows).entries()]
+                    .filter(([, [, right]]) => right !== 0)
+                    .map(([flag, [left, right]]) => ({ flag, left, right, ratio: left / right }))
+                    .sort((a, b) => {
+                        if (b.ratio !== a.ratio) return b.ratio - a.ratio;
+                        if (a.flag === b.flag) return 0;
+                        if (a.flag === null) return -1;
+                        if (b.flag === null) return 1;
+                        return a.flag - b.flag;
+                    })
+                    .slice(0, 2);
+                return {
+                    columns: ['left_total', 'right_nonnull', 'comparison_value'],
+                    rows: ranked.map(item => [item.left, item.right, item.ratio])
+                };
             },
-            {
-                name: 'joined_groups_ranked_ratio',
+            rule: {
                 stage: 'engine_primitive',
-                profile: 'onequery_native',
-                semantics: 'executable_model',
                 sqlite: 'CAST(AS REAL) / NULLIF ratio with null-safe ties',
                 uql: 'CAST(AS DOUBLE) / NULLIF ratio with <=> alignment and NULLS FIRST ties',
-                prerequisites: ['joined_groups_null_key'],
-                composition: 'joined_groups_ranked_ratio'
+                prerequisites: ['joined_groups_null_key']
             }
-        ]
+        }
     }
 };

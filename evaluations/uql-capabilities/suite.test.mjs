@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { matches, summarizeMatrix, validatePack } from './contract.mjs';
 import { checkInvariants, hasDisjunctiveExistsCorrelation } from './invariants.mjs';
-import { buildAuditMatrix, counterexampleCatalog } from './registry.mjs';
+import { buildAuditMatrix, compileRegistry, counterexampleCatalog } from './registry.mjs';
 import { replay } from './runner.mjs';
 import { checkSemantics } from './semantics.mjs';
 import * as sqlite from './sqlite.mjs';
@@ -31,26 +31,41 @@ test('full capability pack replays on explicit sqlite-uql-shim adapter without T
     assert.equal(report.invariants.ok, true);
 });
 
-test('verification matrix and audit registry summarize 8 domains and 12 executable rules', () => {
+test('verification matrix and audit registry summarize 8 domains and 13 executable rules', () => {
     assert.deepEqual(summarizeMatrix(pack), {
-        version: 3,
-        totalProbes: 19,
-        totalRules: 12,
-        byProfile: { portable: 9, onequery_native: 3 },
-        byStage: { dialect_rewrite: 6, ast_lowering: 2, engine_primitive: 4 },
-        bySemantics: { executable_model: 12 }
+        version: 4,
+        totalProbes: 20,
+        totalRules: 13,
+        byProfile: { portable: 10, onequery_native: 3 },
+        byStage: { dialect_rewrite: 6, ast_lowering: 3, engine_primitive: 4 },
+        bySemantics: { executable_model: 13 }
     });
 
     const audit = buildAuditMatrix();
     assert.deepEqual(audit.totals, {
         domains: 8,
-        capabilityProbes: 19,
-        capabilityRules: 12,
-        executableSemanticRules: 12,
+        capabilityProbes: 20,
+        capabilityRules: 13,
+        executableSemanticRules: 13,
         counterexampleDefects: 6,
         rejectionParityChecks: 1,
         totalDefects: 7
     });
+});
+
+test('registry requires a model for executable rules', () => {
+    const rule = { stage: 'ast_lowering', sqlite: 'reference', uql: 'candidate' };
+    const suite = {
+        id: 'missing_model',
+        capabilities: { prerequisite: {}, composition: { rule } }
+    };
+    assert.throws(() => compileRegistry([suite]), /Missing model for capability probe: composition/);
+
+    const counterexampleSuite = {
+        id: 'missing_counterexample_model',
+        counterexamples: [{ id: 'defect', probes: { composition: { rule } } }]
+    };
+    assert.throws(() => compileRegistry([counterexampleSuite]), /Missing model for counterexample probe: composition/);
 });
 
 test('bag comparison preserves multiplicity, column order and value types', () => {
@@ -181,6 +196,7 @@ test('counterexamples replay on sqlite-uql-shim matches declarative suite assert
     assert.deepEqual(report.skippedRules, []);
     assert.equal(report.invariants.ok, false);
 
+    assert.equal(report.executor, 'sqlite-uql-shim');
     const casesByName = new Map(counterexamples.cases.map(c => [c.name, c]));
     assert.equal(casesByName.size, counterexampleCatalog.assertions.size);
 
@@ -237,4 +253,17 @@ test('onequery_native profile executes portable prerequisites of selected rules 
     );
     assert.ok(report.skippedRules.includes('filtered_count'));
     assert.equal(report.skippedRules.includes('null_safe_group_alignment'), false);
+});
+
+test('anonymous projection preserves arity, named column and row values', async () => {
+    const result = await replay(pack, sqlite);
+    const probe = result.results.partition_unaliased_expr_alias;
+    assert.equal(probe.status, 'passed');
+    assert.equal(probe.observedColumns.length, 2);
+    const expected = { columns: ['flag', null], rows: [[1, 2]] };
+    assert.ok(matches(expected, { columns: ['flag', 'engine_label'], rows: [[1, 2]] }, 'ordered'));
+    for (const columns of [['wrong', 'flag'], ['flag'], ['flag', 'x', 'y']]) {
+        assert.equal(matches(expected, { columns, rows: [[1, 2]] }, 'ordered'), false);
+    }
+    assert.equal(matches(expected, { columns: ['flag', 'x'], rows: [[2, 1]] }, 'ordered'), false);
 });
