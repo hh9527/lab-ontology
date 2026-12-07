@@ -8,6 +8,7 @@ use ontology::typed_query_protocol as protocol;
 use ontology::groups as g;
 use ontology::enum_values as ev;
 use ontology::scalars;
+use ontology::quantity;
 use ontology::values as v;
 use std::test;
 use std::array;
@@ -362,4 +363,165 @@ pub def plain_union_rejects_ipv4_ordering: test::Test = test::should_fail_with(
         p::dispatch(plain_program, request("transform", plain_union_query(plain_member("ip"), "ip")))
     },
     "union_all ordering requires a projected scalar with declared ordering"
+);
+
+@quantity::calculations([quantity::Calculation::Sum])
+type SumOnlyMetric = struct(Int);
+
+@s::dataset("metric_item", "metric_items", ["id"])
+type MetricItem = struct {
+    @g::exact("id")
+    id: PlainItemId,
+    @g::exact("count_val")
+    count_val: Int,
+    @g::exact("bytes_val")
+    bytes_val: quantity::Bytes,
+    @g::exact("pct_val")
+    pct_val: quantity::Percent,
+    @g::exact("sum_only")
+    sum_only: SumOnlyMetric
+};
+
+def agg_profile: q::PlanProfile = {
+    allowed_operators: [
+        q::Operator::Source,
+        q::Operator::Column,
+        q::Operator::Project,
+        q::Operator::Group,
+        q::Operator::Aggregate,
+        q::Operator::Order,
+        q::Operator::Limit,
+        q::Operator::Bind,
+        q::Operator::Scalar,
+        q::Operator::Filter
+    ],
+    allowed_join_kinds: [],
+    allowed_aggregates: [q::AggregateFunction::Count, q::AggregateFunction::Sum],
+    allowed_scalars: [
+        q::ScalarFunction::Eq,
+        q::ScalarFunction::IsNotNull,
+        q::ScalarFunction::And,
+        q::ScalarFunction::Or
+    ],
+    allow_distinct: False
+};
+def metric_payload: edsl::PreparedPayload = s::payload(
+    "union-order-identity-metric",
+    [MetricItem.type],
+    agg_profile
+);
+def metric_aliases: Array((String, typed_query::TypeRef)) = [
+    ("lab::PlainItemId", typed_query::type_ref(PlainItemId.type, intent::ResultType::String)),
+    ("lab::Bytes", typed_query::type_ref(quantity::Bytes.type, intent::ResultType::Float)),
+    ("lab::Percent", typed_query::type_ref(quantity::Percent.type, intent::ResultType::Float)),
+    ("lab::SumOnlyMetric", typed_query::type_ref(SumOnlyMetric.type, intent::ResultType::Int))
+];
+def metric_program: p::Program = p::prepare(metric_payload, "lab", metric_aliases);
+
+def metric_member: Fn(String) -> String = fn(id) {
+    let contract = codec::decode@[p::Contract](metric_program.contract).unwrap!();
+    match array::find(contract.datasets[0].members, fn(m) { m.id == id }) {
+        Some(m) => m.symbol,
+        None => fail!("missing metric member", id),
+    }
+};
+def metric_union_sum_query: Fn(String, String) -> Value = fn(member, dialect) {
+    let branch = `{"root":"m","nodes":[{"id":"m","dataset":"lab::metric_item"}],"steps":[{"id":"project","kind":"project","body":{"kind":"record","fields":[{"name":"val","value":{"kind":"member","node":"m","member":"\{member}"}}]}}]}`;
+    parse(
+        `{"dialect":"\{dialect}","intent":{"root":"m","nodes":[],"branches":[\{branch},\{branch}],"steps":[{"id":"g","kind":"group_by","body":{"kind":"record","fields":[]}},{"id":"p","kind":"project","body":{"kind":"record","fields":[{"name":"total","value":{"kind":"call","name":"sum","args":[{"kind":"output","name":"val"}]}}]}}]}}`
+    )
+};
+def first_column_nullable: Fn(Value) -> Bool = fn(checked) {
+    match checked {
+        Value::Object(fields) => match dict::get(fields, "columns") {
+            Some(Value::Array(cols)) => match cols[0] {
+                Value::Object(col) => dict::get(col, "nullable") == Some(codec::encode(True)),
+                _ => fail!("expected column object"),
+            },
+            _ => fail!("expected columns array"),
+        },
+        _ => fail!("expected object"),
+    }
+};
+
+# union_all 分组 sum 对非空 Int 列标记 nullable: true，并在 Postgres 下强转为 BIGINT。
+pub def union_sum_nonnull_int_is_nullable_and_casts_in_postgres: test::Test = verify(
+    fn() {
+        let sqlite = p::dispatch(
+            metric_program,
+            request("transform", metric_union_sum_query(metric_member("count_val"), "Sqlite"))
+        );
+        let pg = p::dispatch(
+            metric_program,
+            request("transform", metric_union_sum_query(metric_member("count_val"), "Postgres"))
+        );
+        first_column_nullable(sqlite) && first_column_nullable(pg) && string::contains(
+            sql_text(sqlite),
+            "SUM(\"val\") AS \"total\""
+        ) && string::contains(sql_text(pg), "CAST(SUM(\"val\") AS BIGINT) AS \"total\"")
+    }
+);
+
+# union_all 分组 sum 放行带 Calculation::Sum 的数量类型并标记 nullable: true。
+pub def union_sum_allows_quantity_with_sum_capability: test::Test = verify(
+    fn() {
+        let sqlite = p::dispatch(
+            metric_program,
+            request("transform", metric_union_sum_query(metric_member("bytes_val"), "Sqlite"))
+        );
+        let pg = p::dispatch(
+            metric_program,
+            request("transform", metric_union_sum_query(metric_member("bytes_val"), "Postgres"))
+        );
+        first_column_nullable(sqlite) && first_column_nullable(pg) && string::contains(
+            sql_text(pg),
+            "CAST(SUM(\"val\") AS DOUBLE PRECISION) AS \"total\""
+        )
+    }
+);
+
+# union_all 分组 sum 拒绝未声明 Calculation::Sum 的数量类型。
+pub def union_sum_rejects_quantity_without_sum_capability: test::Test = test::should_fail_with(
+    fn() {
+        p::dispatch(
+            metric_program,
+            request("transform", metric_union_sum_query(metric_member("pct_val"), "Sqlite"))
+        )
+    },
+    "union_all sum requires Sum"
+);
+
+# 未声明 Calculation::Compare 的数量类型在单表契约、单表排序与 union_all 排序中均被拒绝。
+def sum_only_symbol: String = metric_member("sum_only");
+pub def quantity_without_compare_publishes_unorderable: test::Test = verify(
+    fn() {
+        let contract = codec::decode@[p::Contract](metric_program.contract).unwrap!();
+        let sum_only_contract = match array::find(
+            contract.datasets[0].members,
+            fn(m) { m.id == "sum_only" }
+        ) {
+            Some(m) => m,
+            None => fail!("missing sum_only contract member"),
+        };
+        !sum_only_contract.orderable
+    }
+);
+pub def quantity_without_compare_rejects_single_table_order: test::Test = test::should_fail_with(
+    fn() {
+        let single_intent = parse(
+            `{"intent":{"root":"m","nodes":[{"id":"m","dataset":"lab::metric_item"}],"steps":[{"id":"p","kind":"project","body":{"kind":"record","fields":[{"name":"v","value":{"kind":"member","node":"m","member":"\{sum_only_symbol}"}}]}},{"id":"o","kind":"order_by","body":{"terms":[{"direction":"Asc","value":{"kind":"output","name":"v"}}]}},{"id":"t","kind":"take","body":{"count":5}}]}}`
+        );
+        p::dispatch(metric_program, request("transform", single_intent))
+    },
+    "has no declared business ordering"
+);
+pub def quantity_without_compare_rejects_union_order: test::Test = test::should_fail_with(
+    fn() {
+        let branch = `{"root":"m","nodes":[{"id":"m","dataset":"lab::metric_item"}],"steps":[{"id":"p","kind":"project","body":{"kind":"record","fields":[{"name":"v","value":{"kind":"member","node":"m","member":"\{sum_only_symbol}"}}]}}]}`;
+        let union_intent = parse(
+            `{"intent":{"root":"m","nodes":[],"branches":[\{branch},\{branch}],"steps":[{"id":"o","kind":"order_by","body":{"terms":[{"direction":"Asc","value":{"kind":"output","name":"v"}}]}},{"id":"t","kind":"take","body":{"count":5}}]}}`
+        );
+        p::dispatch(metric_program, request("transform", union_intent))
+    },
+    "union_all ordering requires Compare"
 );

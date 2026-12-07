@@ -1729,15 +1729,6 @@ def project_cast: Fn(UnionLeaf, Intent, typed::Dialect) -> UnionLeaf = fn(result
     }
 };
 
-def union_column_type: Fn(UnionColumn) -> intent::ResultType = fn(column) {
-    match codec::encode(column) {
-        Value::Object(fields) => match dict::get(fields, "type") {
-            Some(value) => codec::decode@[intent::ResultType](value).unwrap!(),
-            None => fail!("union column missing result type"),
-        },
-        _ => fail!("union column must encode to object"),
-    }
-};
 def union_enum_order_key: Fn(Type, intent::ResultType, String, Value) -> String = fn(ty, storage, name, context) {
     let ranks = ev::itag_order(ty);
     if ranks == [] {
@@ -1752,7 +1743,7 @@ def union_enum_order_key: Fn(Type, intent::ResultType, String, Value) -> String 
         `(CASE \{name} \{cases} END)`
     }
 };
-pub def check_with_casts: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), String, Array(DeviceCast), Value) -> Value = fn(payload, catalog, relations, contract_id, casts, input) {
+pub def check_with_casts: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), String, Array(DeviceCast), Array(typed::TypeRef), Value) -> Value = fn(payload, catalog, relations, contract_id, casts, published_types, input) {
     let envelope = codec::decode@[Envelope](input).unwrap!();
     let request = codec::decode@[Intent](envelope.intent).unwrap!();
     let dialect = match envelope.dialect { Some(d) => d, None => typed::Dialect::Sqlite };
@@ -1993,7 +1984,6 @@ pub def check_with_casts: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array
                 let groups = codec::decode@[Record](request.steps[0].body).unwrap!().fields;
                 let fields = codec::decode@[Record](request.steps[1].body).unwrap!().fields;
                 if fields == [] { fail!("grouped union_all requires output columns") } else { () };
-                let published = typed::collect(payload, "").types;
                 let keys = array::map(groups, fn(field) { quote(source(field.value).name) });
                 let output = array::map(fields, fn(field: Field) {
                     if !qb::is_sql_identifier(field.name) ||
@@ -2019,15 +2009,38 @@ pub def check_with_casts: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array
                             (`COUNT(*) AS \{target}`, result)
                         } else if sum && array::any(payload.profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Sum }) {
                             let column = source(agg.args[0]);
-                            if column.logical != "Int" && column.logical != "Float" {
-                                fail!("union_all sum requires Int or Float", field.value)
-                            } else { () };
-                            (`SUM(\{quote(column.name)}) AS \{target}`, column <~ {name: field.name})
+                            let storage = if column.logical == "Int" {
+                                intent::ResultType::Int
+                            } else if column.logical == "Float" {
+                                intent::ResultType::Float
+                            } else {
+                                let declared = match array::find(published_types, fn(t) { t.logical == column.logical }) {
+                                    Some(t) => t,
+                                    None => fail!("union_all sum requires a published numeric type", field.value)
+                                };
+                                match quantity::calculation_policy(declared.ty) {
+                                    Some(ops) => if array::any(ops, fn(op) { op == quantity::Calculation::Sum }) { () }
+                                        else { fail!("union_all sum requires Sum", field.value) },
+                                    None => fail!("union_all sum requires Sum", field.value)
+                                };
+                                if !(declared.storage == intent::ResultType::Int) && !(declared.storage == intent::ResultType::Float) {
+                                    fail!("union_all sum requires numeric storage", field.value)
+                                } else { () };
+                                declared.storage
+                            };
+                            let total = `SUM(\{quote(column.name)})`;
+                            let expression = if postgres {
+                                match storage {
+                                    intent::ResultType::Int => `CAST(\{total} AS BIGINT)`,
+                                    _ => `CAST(\{total} AS DOUBLE PRECISION)`,
+                                }
+                            } else { total };
+                            (`\{expression} AS \{target}`, column <~ {name: field.name, nullable: True})
                         } else if agg.kind == "call" && agg.name == "avg" && array::length(agg.args) == 1 &&
                             array::any(payload.profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Avg }) {
                             let column = source(agg.args[0]);
                             let logical = if column.logical == "Int" || column.logical == "Float" { "Float" } else {
-                                let declared = match array::find(published, fn(t) { t.logical == column.logical }) {
+                                let declared = match array::find(published_types, fn(t) { t.logical == column.logical }) {
                                     Some(t) => t,
                                     None => fail!("union_all avg requires a published numeric type", field.value)
                                 };
@@ -2095,7 +2108,6 @@ pub def check_with_casts: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array
             } else {
                 let order = codec::decode@[Ordering](request.steps[order_index].body).unwrap!();
                 if order.terms == [] { fail!("union_all requires a global ordering", request.steps[0].body) } else { () };
-                let published = typed::collect(payload, "").types;
                 let order_sql = string::join(array::map(order.terms, fn(term) {
                     let key = codec::decode@[Output](term.value).unwrap!();
                     let column = match array::find(columns, fn(c) { key.kind == "output" && c.name == key.name }) {
@@ -2105,27 +2117,22 @@ pub def check_with_casts: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array
                     let name = quote(key.name);
                     let order_key = if typed::primary(column.logical) && column.logical != "Bool" {
                         name
-                    } else if array::any(casts, fn(c) { c.identity_type == column.logical }) {
-                        name
                     } else {
-                        match array::find(casts, fn(c) { c.variant_type == column.logical }) {
-                            Some(cast) => union_enum_order_key(cast.variant_enum, union_column_type(column), name, term.value),
-                            None => match array::find(published, fn(t) { t.logical == column.logical }) {
-                                None => fail!("union_all ordering requires a projected scalar with declared ordering", term.value),
-                                Some(t) => if scalars::time_role(t.ty) != None {
-                                    name
-                                } else if types::describe(t.ty).variants != [] {
-                                    union_enum_order_key(t.ty, t.storage, name, term.value)
-                                } else {
-                                    match quantity::calculation_policy(t.ty) {
-                                        Some(ops) => if array::any(ops, fn(op) { op == quantity::Calculation::Compare }) {
-                                            name
-                                        } else { fail!("union_all ordering requires Compare", term.value) },
-                                        None => if t.ty != scalars::Ipv4.type && t.storage != intent::ResultType::Bool {
-                                            name
-                                        } else {
-                                            fail!("union_all ordering requires a projected scalar with declared ordering", term.value)
-                                        }
+                        match array::find(published_types, fn(t) { t.logical == column.logical }) {
+                            None => fail!("union_all ordering requires a projected scalar with declared ordering", term.value),
+                            Some(t) => if scalars::time_role(t.ty) != None {
+                                name
+                            } else if types::describe(t.ty).variants != [] {
+                                union_enum_order_key(t.ty, t.storage, name, term.value)
+                            } else {
+                                match quantity::calculation_policy(t.ty) {
+                                    Some(ops) => if array::any(ops, fn(op) { op == quantity::Calculation::Compare }) {
+                                        name
+                                    } else { fail!("union_all ordering requires Compare", term.value) },
+                                    None => if t.ty != scalars::Ipv4.type && t.storage != intent::ResultType::Bool {
+                                        name
+                                    } else {
+                                        fail!("union_all ordering requires a projected scalar with declared ordering", term.value)
                                     }
                                 }
                             }
@@ -2147,5 +2154,6 @@ pub def check_with_casts: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array
 };
 pub def check_type: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), String, Value) -> Value =
     fn(payload, catalog, relations, contract_id, input) {
-        check_with_casts(payload, catalog, relations, contract_id, [], input)
+        let published_types = typed::collect(payload, "").types;
+        check_with_casts(payload, catalog, relations, contract_id, [], published_types, input)
     };
