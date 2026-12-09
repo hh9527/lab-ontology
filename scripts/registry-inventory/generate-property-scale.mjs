@@ -40,8 +40,8 @@ for (let k = 0; k < 27; k++) source += `def sample${k}: samples::Group(Percent) 
 for (let i = 1; i <= count; i++) {
     source += `type Text${i}A = struct(String);
 type Text${i}B = struct(String);
-def group${i}A: g::DimensionGroup(Text${i}A) = g::dimension_group("text_${i}_a", Text${i}A.type, True, g::equality_filters);
-def group${i}B: g::DimensionGroup(Text${i}B) = g::dimension_group("text_${i}_b", Text${i}B.type, True, g::equality_filters);
+def group${i}A: g::DimensionGroup(Text${i}A) = g::dimension_group("text_${i}_a", Text${i}A.type, True, g::FilterCapability::Equality);
+def group${i}B: g::DimensionGroup(Text${i}B) = g::dimension_group("text_${i}_b", Text${i}B.type, True, g::FilterCapability::Equality);
 @registry::entity("entity_${i}")
 type Identity${i} = struct {local: ItemId, tenant: TenantId};
 @registry::dataset("dataset_${i}", "table_${i}", ["id", "tenant_id"])
@@ -55,7 +55,7 @@ type Row${i} = struct {
     tenant_id: TenantId,
     at: scalars::DateTimeUtc,
     reading: Percent,
-${Array.from({length: 9}, (_, k) => `    @g::field_view(group${i}${k % 2 ? 'B' : 'A'}, "name_${k + 1}", True, g::equality_filters) name_${k + 1}: Text${i}${k % 2 ? 'B' : 'A'}`).join(',\n')}
+${Array.from({length: 9}, (_, k) => `    @g::field_view(group${i}${k % 2 ? 'B' : 'A'}, "name_${k + 1}", True, g::FilterCapability::Equality) name_${k + 1}: Text${i}${k % 2 ? 'B' : 'A'}`).join(',\n')}
 };
 `;
     for (const [role, identity] of [['subject', `Identity${i}`], ['peer', 'PeerIdentity']]) source += `def ${role}${i}: m::Role(Row${i}) = m::role(registry::dataset_of(Row${i}.type), registry::entity_of(${identity}.type), "${role}", False, [m::identity_part(m::field(Row${i}.type, ItemId.type, "id"), m::field(${identity}.type, ItemId.type, "local")), m::identity_part(m::field(Row${i}.type, TenantId.type, "tenant_id"), m::field(${identity}.type, TenantId.type, "tenant"))]);\n`;

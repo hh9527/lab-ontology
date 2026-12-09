@@ -70,10 +70,10 @@ def subject${n}: m::Role(Row${n}) = m::role(dataset${n}, entity${n}, "subject", 
     m::identity_part(m::field(Row${n}.type, ItemId.type, "id"), m::field(Identity${n}.type, ItemId.type, "local")),
 ]);
 def declaration${n}: t::Declaration = t::declare(dataset${n}, [subject${n}], [
-    g::dimension(dataset${n}, g::dimension_group("identity_value", ItemId.type, True, [g::Filter::Eq]),
-        g::input(m::field(Row${n}.type, ItemId.type, "id")), "dataset_${n}_id", True, [g::Filter::Eq]),
-${Array.from({ length: dimensionCount - 1 }, (_, j) => `    g::dimension(dataset${n}, g::dimension_group("name_value", ${fieldType(n, fieldIndex(j))}.type, True, [g::Filter::Eq]),
-        g::input(m::field(Row${n}.type, ${fieldType(n, fieldIndex(j))}.type, "name_${fieldIndex(j)}")), "dataset_${n}_name_${j + 1}", True, [g::Filter::Eq]),`).join('\n')}
+    g::dimension(dataset${n}, g::dimension_group("identity_value", ItemId.type, True, g::FilterCapability::Equality),
+        g::input(m::field(Row${n}.type, ItemId.type, "id")), "dataset_${n}_id", True, g::FilterCapability::Equality),
+${Array.from({ length: dimensionCount - 1 }, (_, j) => `    g::dimension(dataset${n}, g::dimension_group("name_value", ${fieldType(n, fieldIndex(j))}.type, True, g::FilterCapability::Equality),
+        g::input(m::field(Row${n}.type, ${fieldType(n, fieldIndex(j))}.type, "name_${fieldIndex(j)}")), "dataset_${n}_name_${j + 1}", True, g::FilterCapability::Equality),`).join('\n')}
 ], ["dataset_${n}_count"]);
 `;
   }).join('\n');
@@ -98,7 +98,7 @@ def profile: qb::PlanProfile = {
         qb::Operator::Filter, qb::Operator::Exists, qb::Operator::Join, qb::Operator::Group],
     allowed_join_kinds: [qb::JoinKind::Inner, qb::JoinKind::Left],
     allowed_aggregates: [qb::AggregateFunction::Count],
-    allowed_scalars: [qb::ScalarFunction::Eq, qb::ScalarFunction::And, qb::ScalarFunction::IsNotNull],
+    allowed_scalars: [qb::ScalarFunction::Eq, qb::ScalarFunction::Ne, qb::ScalarFunction::And, qb::ScalarFunction::IsNotNull],
     allow_distinct: True,
 };
 def prepared: t::Prepared = t::build("dataset-scale-v1", declarations, [], [], [], profile);

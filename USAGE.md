@@ -56,6 +56,18 @@ HTTP 则直接把相同 input POST 到对应路径。当前使用 `<domain>/tran
 同一 ontology 版本共用固定 JS，模型标注只派生 JSON。宿主用 `new Function("data", program)` 物化构图函数，
 传入 JSON.parse 后的 data，得到 v5 图及 vocabulary；词表供消费方词汇发现使用。
 Entity 描述业务身份，Dataset 描述物理行及粒度，Role 显式连接二者；DimensionGroup／MeasureGroup 可复用并通过绑定发布成员。
+
+未标注视图属性的字段默认采用 `None`（仅投影、不自动开放筛选）；显式声明筛选能力时通过 `g::FilterCapability` 按能力类授权，不可按单算子拆分。
+DimensionGroup 通过 `g::FilterCapability` 声明筛选能力上限。绑定可以选用同一能力，或收紧为 `Equality`（组允许筛选时）或 `None`。投影权限单独声明。
+
+| 能力 | 筛选操作 | 值类型 |
+| --- | --- | --- |
+| `None` | 无 | 任意 |
+| `Equality` | `Eq`、`Ne` | 支持相等比较的值 |
+| `Comparable` | `Eq`、`Ne`、`Gt`、`Ge`、`Lt`、`Le` | 数值或时间，有计算策略时须授权 `Compare` |
+| `TextSearch` | `Eq`、`Ne`、`Contains`、`NotContains`、`StartsWith`、`EndsWith` | 文本 |
+| `Ipv4Subnet` | `Eq`、`Ne`、`InSubnet`、`NotInSubnet` | IPv4 |
+
 插件校验引用闭合，并派生导航和反向链接。Int／Float／Bool／String 及 Option／Array／Dict 内联表达，不生成类型节点；具名业务类型保留节点。
 可选展示 sidecar 仅补充名称和文档。模型事实、引用、协议及独立库接口见[知识契约](ontology/docs/KNOWLEDGE.md)。
 
@@ -194,7 +206,7 @@ select 包含 `{"node":"...","dimension":"..."}`。count 是被计数节点实�
 exists 限定外层实体而不扩增其行；关联一对多实体只需证明存在时使用它。
 请求可含多条图边和多个存在性对象，语法不固定跳数。
 
-筛选操作符为 Eq、Ne、Gt、Ge、Lt、Le、Contains、NotContains、StartsWith、EndsWith。
+筛选操作符为 Eq、Ne、Gt、Ge、Lt、Le、Contains、NotContains、StartsWith、EndsWith、InSubnet、NotInSubnet。
 模型限制每个维度允许的操作和逻辑值类型。不要发送 kind，目标维度或度量决定 JSON 值逻辑类型。
 带类型谓词输入和规范编码是模型事实，JSON Intent 使用本文定义的值语法。
 当前实验通过模型声明和请求诊断确定允许的 ID 与操作。业务值筛选使用稳定值 ID，不使用物理编码或本地化标签。

@@ -31,7 +31,7 @@ cases = {
     "group_row_owner": """pub def bad: g::Binding(gf::SecondsRow) = g::transfer_binding(gf::secs, g::transfer,
         gf::ms_amount, gf::ms_duration, gf::names("rx"));""",
     "group_category_type": """pub def bad: g::Binding(gf::MillisRow) = g::dimension(gf::millis, gf::category,
-        g::input(model::optional_field(gf::MillisRow.type, String.type, "name")), "category", True, []);""",
+        g::input(model::optional_field(gf::MillisRow.type, String.type, "name")), "category", True, g::FilterCapability::None);""",
     "relation_role_owner": """pub def bad: r::Relation = r::relation("wrong", f::samples, f::device_role,
         f::inventory, f::device_role, {from: edsl::Cardinality::Many0, to: edsl::Cardinality::Optional});""",
 }

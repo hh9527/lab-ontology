@@ -34,15 +34,15 @@ type Item = struct {
 
 称谓、指代、分类、指标描述字段的业务用途。称谓通过 `@edsl::field_role(edsl::FieldRole::Appellation)` 显式声明；完整身份和 Reference 的 Role 映射派生指代，enum 值域绑定派生分类，上报样本声明派生指标。角色可以重叠，详细规则见[字段角色](FIELD-ROLES.md)。
 
-角色不授予查询能力。查询操作在字段上分别声明：
+角色不授予查询能力。未标注视图属性的字段默认采用 `g::FilterCapability::None`（仅投影、不自动开放筛选）。显式查询操作在字段上分别声明，筛选能力通过 `g::FilterCapability` 按 `None`、`Equality`、`Comparable`、`TextSearch`、`Ipv4Subnet` 五类能力授权：
 
-- `@g::search(id)`：文本搜索与投影
-- `@g::exact(id)`：等值筛选与投影，保留名义类型
-- `@g::numeric(id)`：数值比较与投影
-- `@g::epoch_millis(id)`：EpochMillis 比较与投影
+- `@g::search(id)`：文本搜索（`TextSearch`）与投影
+- `@g::exact(id)`：等值筛选（`Equality`）与投影，保留名义类型
+- `@g::numeric(id)`：数值比较（`Comparable`）与投影
+- `@g::epoch_millis(id)`：EpochMillis 比较（`Comparable`）与投影
 - `@g::view(id, projectable, filters)`：从字段推导逻辑类型、可空性，显式指定直接视图能力
 
-共享视图模板用 `g::dimension_group` 定义上限，`g::field_view` 绑定到具体字段；绑定可以收紧投影和筛选能力。自定义表达式在已发布维度之上组合，不能扩大类型或模板授权。模型自检拒绝重复名称、非法列映射及能力冲突。
+声明 `Comparable` 时，若字段类型具有计算策略，必须包含 `quantity::Calculation::Compare`。共享视图模板用 `g::dimension_group` 定义上限，`g::field_view` 绑定到具体字段；绑定可以保留原能力，或按 `group -> Equality -> None` 收紧筛选权限（组允许筛选时才可收紧为 `Equality`），也可以收紧投影能力。自定义表达式在已发布维度之上组合，不能扩大类型或模板授权。模型自检拒绝重复名称、非法列映射及能力冲突。
 
 字段上的 `@groups::null_if_view(id, Int.type, -1)` 可以发布将来源缺失标记转换为 NULL 的可空数值视图；原始字段另行发布，保留编码筛选。该 property 也支持 String，标记类型必须与字段一致，值通过参数绑定进入 SQL。
 

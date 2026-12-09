@@ -23,7 +23,7 @@ const cases = [
   ['column-collision', '"DISPLAY_NAME"', '"PEER"', 'typed column mappings collide on a physical column'],
   ['count-cycle', 't::count_ref(field_count1), t::count_ref(on_count1)', 't::count_ref(field_count1) <~ {id: "off_count_1"}, t::count_ref(on_count1)', 'computed measure dependency cycle'],
   ['duplicate-relation', 'relation_a1, relation_z1, relation_reading1', 'relation_a1, relation_z1 <~ {id: "hub_a_1"}, relation_reading1', 'typed relation ids must be unique'],
-  ['dimension-witness', 'g::dimension_group("text", String.type, True, g::equality_filters)', 'g::dimension_group("text", String.type, True, g::equality_filters) <~ {value: Int.type}', 'dimension group witness does not match its binding'],
+  ['dimension-witness', 'g::dimension_group("text", String.type, True, g::FilterCapability::Equality)', 'g::dimension_group("text", String.type, True, g::FilterCapability::Equality) <~ {value: Int.type}', 'dimension group witness does not match its binding'],
   ['sample-witness', 'sample_group1, m::optional_field', 'sample_group1 <~ {value: Int.type}, m::optional_field', 'group input field has incompatible type'],
   ['relation-guard', 'edsl::FilterOp::Ne, "hidden"', 'edsl::FilterOp::Gt, "hidden"', 'relation guard supports only Eq or Ne'],
 ];
