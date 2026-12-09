@@ -57,14 +57,14 @@ HTTP 则直接把相同 input POST 到对应路径。当前使用 `<domain>/tran
 传入 JSON.parse 后的 data，得到 v5 图及 vocabulary；词表供消费方词汇发现使用。
 Entity 描述业务身份，Dataset 描述物理行及粒度，Role 显式连接二者；DimensionGroup／MeasureGroup 可复用并通过绑定发布成员。
 
-未标注视图属性的字段默认采用 `None`（仅投影、不自动开放筛选）；显式声明筛选能力时通过 `g::FilterCapability` 按能力类授权，不可按单算子拆分。
-DimensionGroup 通过 `g::FilterCapability` 声明筛选能力上限。绑定可以选用同一能力，或收紧为 `Equality`（组允许筛选时）或 `None`。投影权限单独声明。
+未标注视图属性的字段默认采用 `None`（不开放筛选与投影）。类型的内在筛选能力由 `quantity::filter_capability` 与 `quantity::filter_capability_of` 统一声明和推导，并与 `quantity::Calculations` 保持一致（`Comparable` 在存在计算策略时要求授权 `Compare`）。
+字段侧通过 `g::FilterExposure`（`Inherit`、`Equality`、`None`）声明筛选暴露策略，可继承类型能力、收紧为 `Equality`（类型允许筛选时）或关闭为 `None`。DimensionGroup（`g::dimension_group_from`）及绑定同样遵循类型能力上限，可继承或收紧为 `Equality`／`None`；投影权限单独声明。
 
 | 能力 | 筛选操作 | 值类型 |
 | --- | --- | --- |
 | `None` | 无 | 任意 |
 | `Equality` | `Eq`、`Ne` | 支持相等比较的值 |
-| `Comparable` | `Eq`、`Ne`、`Gt`、`Ge`、`Lt`、`Le` | 数值或时间，有计算策略时须授权 `Compare` |
+| `Comparable` | `Eq`、`Ne`、`Gt`、`Ge`、`Lt`、`Le` | 数值或时间（有计算策略时须授权 `Compare`） |
 | `TextSearch` | `Eq`、`Ne`、`Contains`、`NotContains`、`StartsWith`、`EndsWith` | 文本 |
 | `Ipv4Subnet` | `Eq`、`Ne`、`InSubnet`、`NotInSubnet` | IPv4 |
 

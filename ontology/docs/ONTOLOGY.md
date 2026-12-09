@@ -34,15 +34,17 @@ type Item = struct {
 
 称谓、指代、分类、指标描述字段的业务用途。称谓通过 `@edsl::field_role(edsl::FieldRole::Appellation)` 显式声明；完整身份和 Reference 的 Role 映射派生指代，enum 值域绑定派生分类，上报样本声明派生指标。角色可以重叠，详细规则见[字段角色](FIELD-ROLES.md)。
 
-角色不授予查询能力。未标注视图属性的字段默认采用 `g::FilterCapability::None`（仅投影、不自动开放筛选）。显式查询操作在字段上分别声明，筛选能力通过 `g::FilterCapability` 按 `None`、`Equality`、`Comparable`、`TextSearch`、`Ipv4Subnet` 五类能力授权：
+角色不授予查询能力。未标注视图属性的字段默认采用 `FilterCapability::None`（不自动开放筛选与投影）。类型的内在筛选能力由 `quantity::filter_capability_of` 按 `None`、`Equality`、`Comparable`、`TextSearch`、`Ipv4Subnet` 五类推导，并可通过 `@quantity::filter_capability` 显式收紧；当类型存在计算策略时，声明 `Comparable` 必须包含 `quantity::Calculation::Compare`。
 
-- `@g::search(id)`：文本搜索（`TextSearch`）与投影
-- `@g::exact(id)`：等值筛选（`Equality`）与投影，保留名义类型
-- `@g::numeric(id)`：数值比较（`Comparable`）与投影
-- `@g::epoch_millis(id)`：EpochMillis 比较（`Comparable`）与投影
-- `@g::view(id, projectable, filters)`：从字段推导逻辑类型、可空性，显式指定直接视图能力
+字段在类型能力上限内通过 `g::FilterExposure`（`None`、`Inherit`、`Equality`）声明暴露策略与投影权限：
 
-声明 `Comparable` 时，若字段类型具有计算策略，必须包含 `quantity::Calculation::Compare`。共享视图模板用 `g::dimension_group` 定义上限，`g::field_view` 绑定到具体字段；绑定可以保留原能力，或按 `group -> Equality -> None` 收紧筛选权限（组允许筛选时才可收紧为 `Equality`），也可以收紧投影能力。自定义表达式在已发布维度之上组合，不能扩大类型或模板授权。模型自检拒绝重复名称、非法列映射及能力冲突。
+- `@g::expose(id, projectable, exposure)`：按类型能力与 `FilterExposure` 从字段推导逻辑类型与可空性，显式指定视图 ID 与投影权限
+- `@g::filterable(id)`：发布可投影且继承类型筛选能力的视图，等价于 `@g::expose(id, True, g::FilterExposure::Inherit)`
+- `@g::filterable_field`：沿用字段名发布可投影且继承类型筛选能力的视图
+- `@g::project_only(id)`：仅开放投影（`FilterExposure::None`）
+- `@g::filter_only(id)`：仅开放筛选（`projectable: False`、`FilterExposure::Inherit`）
+
+共享视图模板由 `g::dimension_group_from` 从类型能力与 `FilterExposure` 构造，`@g::group_view` 将具体字段绑定到模板；绑定可保持模板暴露策略（`Inherit`），或按 `group -> Equality -> None` 收紧筛选权限（组允许筛选时才可收紧为 `Equality`），也可以收紧投影能力。`@g::search`、`@g::exact`、`@g::numeric`、`@g::epoch_millis`、`@g::view` 与 `@g::field_view`（以及 `g::dimension_group` 与 `g::dimension`）均受类型级筛选能力上限约束。自定义表达式在已发布维度之上组合，不能扩大类型或模板授权。模型自检拒绝重复名称、非法列映射及能力冲突。
 
 字段上的 `@groups::null_if_view(id, Int.type, -1)` 可以发布将来源缺失标记转换为 NULL 的可空数值视图；原始字段另行发布，保留编码筛选。该 property 也支持 String，标记类型必须与字段一致，值通过参数绑定进入 SQL。
 
@@ -84,7 +86,7 @@ Optional 关联保留根行，并使对端字段可空；原始字段是否可�
 
 ## 数量与统计契约
 
-`ontology::quantity` 提供单位、显示尺度及计算能力。业务 newtype 继承这些约束而保留独立身份；具体字段统计只能在类型能力内选择聚合。允许 Sum 的类型由 `calculations` 授权，不依赖某几个内置类型的名称白名单。原始数值类型遵循其数值能力，业务 newtype 可以显式收紧。
+`ontology::quantity` 提供单位、显示尺度、计算能力与类型级筛选能力。`quantity::filter_capability_of` 将内在筛选能力与 `calculations` 统一在类型层：存在 `calculation_policy` 且缺少 `Calculation::Compare` 时收紧为 `Equality`，`Text*` 文本量纲类型声明为 `Equality`，业务 newtype 继承内层约束并通过 `@quantity::filter_capability` 只紧不松地收紧，同时保留独立身份。具体字段统计只能在类型计算能力内选择聚合；允许 Sum 的类型由 `calculations` 授权，不依赖某几个内置类型的名称白名单。原始数值类型遵循其数值能力，业务 newtype 可以显式收紧。
 
 Percent 与 Ratio 分别保留百分数和归一比例的存储尺度，显示规则与计算解耦。整数数量通过 `mean_result` 指定浮点业务均值类型，极值保持原类型。单位由类型继承；字段单位与统计模板中的显式单位必须一致，不能通过重复声明偷偷换算。共享类型见[量纲类型](QUANTITIES.md)。
 
