@@ -10,7 +10,6 @@ assert(artifact && adapter, 'Usage: node scripts/check-icloud-kpi-contracts.mjs 
 const url=pathToFileURL(pathResolve(adapter)), req=createRequire(url);
 const core=Object.keys(req('../package.json').dependencies).find(name=>name.endsWith('/dari-core'));
 const {check,resolve}=await import(pathToFileURL(req.resolve(core)));
-const {sqlite}=await import(new URL('../../dari/src/adapters/sqlite.ts',url));
 const {openModel}=await import(url);
 const host=await openModel(artifact),db=new DatabaseSync(':memory:');
 const base=t=>t.kind==='option'?t.inner:t;
@@ -84,7 +83,7 @@ try {
   const stocks=check(`data ports=query_remote! {let a=from(ic::device_kpi);
     a |> project({total:a.port_count_sample_avg,used:a.used_port_sample_avg,running:a.running_port_sample_avg,peak:a.port_count_peak}) |> take_opt()};
     answer tree! {Answer [if let Some(p)=ports [UseValue(ref=p.total)] else []]};`,host.model);
-  const stocksResult=resolve(stocks,sqlite(db),{},{model:{contractId:host.model.contractId,implementationId:host.model.implementationId,
+  const stocksResult=resolve(stocks,{},{model:{contractId:host.model.contractId,implementationId:host.model.implementationId,
     execute(plan,parameters){const query=host.bind(plan,parameters);return {...query,rows:db.prepare(query.sql).all(...query.bindings)};}}});
   assert.deepEqual(stocksResult.values.ports,{tag:'Some',value:{total:48,used:24,running:20,peak:48}},'Repeated samples must not inflate port stocks');
   const program=check(`
@@ -96,30 +95,25 @@ try {
       rows |> order_by(asc(rows.id)) |> take(110)
     };
     data pooled=query_remote! {let k=from(ic::device_kpi); k |> project({cpu:k.cpu_usage}) |> take_opt()};
-    data equal_devices=query_local! {let r=from(devices);r |> project({cpu:avg(r.cpu)}) |> take_opt()};
-    answer tree! {Answer [Table(data=devices),if let Some(p)=pooled [UseValue(ref=p.cpu)] else [],if let Some(e)=equal_devices [UseValue(ref=e.cpu)] else []]};`,host.model);
-  const result=resolve(program,sqlite(db),{},{model:{contractId:host.model.contractId,implementationId:host.model.implementationId,
+
+    answer tree! {Answer [Table(data=devices),if let Some(p)=pooled [UseValue(ref=p.cpu)] else []]};`,host.model);
+  const result=resolve(program,{},{model:{contractId:host.model.contractId,implementationId:host.model.implementationId,
     execute(plan,parameters){const query=host.bind(plan,parameters);return {...query,rows:db.prepare(query.sql).all(...query.bindings)};}}});
   assert.deepEqual(result.values.devices,[{id:'a',cpu:10,observations:1,samples:2},{id:'b',cpu:100,observations:3,samples:3}]);
   assert.deepEqual(result.values.pooled,{tag:"Some",value:{cpu:77.5}});
-  assert.deepEqual(result.values.equal_devices,{tag:"Some",value:{cpu:55}});
+  assert.equal(result.values.devices.reduce((sum,row)=>sum+row.cpu,0)/result.values.devices.length,55);
   const deviceMean=base(program.bindings.get('devices').type.inner.fields.cpu);
   assert.match(deviceMean.name,/CpuUtilization/);
-  const meanType=base(program.bindings.get('equal_devices').type.inner.fields.cpu);
-  assert.equal(meanType.name,deviceMean.name,'Two-stage aggregation preserves the business type');
-  assert.throws(()=>check(`data devices=query_remote! {let k=from(ic::device_kpi);k |> project({cpu:k.cpu_usage,mem:k.memory_usage}) |> take(1)};
-    data invalid=query_local! {let r=from(devices);r |> project({value:r.cpu+r.mem})};answer tree! {Answer []};`,host.model),/type|same|Add/i);
+  assert.throws(()=>check(`data metrics=query_remote! {let k=from(ic::device_kpi);k |> project({cpu:k.cpu_usage,mem:k.memory_usage}) |> top(1) |> into_opt()};
+    data cpu=map_opt(metrics, $.cpu);data mem=map_opt(metrics, $.mem);
+    data invalid=cpu+mem;answer tree! {Answer []};`,host.model),/type|same|Add/i);
   db.exec(`CREATE TABLE NetworkDeviceInterfaceKPI(resId TEXT,tenantId TEXT,ts TEXT,ifInErrors INTEGER);
     INSERT INTO NetworkDeviceInterfaceKPI VALUES ('p','t','2026-11-01T00:00:00.000Z',1),('p','t','2026-11-01T01:00:00.000Z',2);`);
-  const errors=check(`data raw=query_remote! {let p=from(ic::interface_kpi);let r=p |> project({n:p.interface_kpi__ifInErrors});r |> order_by(asc(r.n)) |> take(10)};
-    data local_mean=query_local! {let r=from(raw);r |> project({n:avg(r.n)}) |> take_opt()};
-    data remote_mean=query_remote! {let p=from(ic::interface_kpi);p |> project({n:p.interface_in_errors}) |> take_opt()};
-    answer tree! {Answer [if let Some(x)=local_mean [UseValue(ref=x.n)] else [],if let Some(y)=remote_mean [UseValue(ref=y.n)] else []]};`,host.model);
-  const errorMeans=resolve(errors,sqlite(db),{},{model:{contractId:host.model.contractId,implementationId:host.model.implementationId,
+  const errors=check(`    data remote_mean=query_remote! {let p=from(ic::interface_kpi);p |> project({n:p.interface_in_errors}) |> take_opt()};
+    answer tree! {Answer [if let Some(y)=remote_mean [UseValue(ref=y.n)] else []]};`,host.model);
+  const errorMeans=resolve(errors,{},{model:{contractId:host.model.contractId,implementationId:host.model.implementationId,
     execute(plan,parameters){const query=host.bind(plan,parameters);return {...query,rows:db.prepare(query.sql).all(...query.bindings)};}}});
-  assert.deepEqual(errorMeans.values.local_mean,{tag:'Some',value:{n:1.5}});
-  assert.deepEqual(errorMeans.values.remote_mean,errorMeans.values.local_mean);
-  assert.equal(base(errors.bindings.get('local_mean').type.inner.fields.n).name,base(errors.bindings.get('remote_mean').type.inner.fields.n).name);
+  assert.deepEqual(errorMeans.values.remote_mean,{tag:'Some',value:{n:1.5}});
   const errorType=base(host.model.datasets['ic::interface_kpi'].members.interface_in_errors.type);
   assert.match(errorType.name,/MeanReceivedErrorPackets/);
   assert.match(facts.get('datasets/interface_kpi').measures.interface_in_errors.type,/MeanReceivedErrorPackets/);

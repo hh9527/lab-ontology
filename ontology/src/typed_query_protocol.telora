@@ -2399,6 +2399,74 @@ fn(body, columns, quote) {
     }
 };
 
+def project_rows: Fn(CheckedTemplate, Step, qb::PlanProfile, Fn(String) -> String) -> CheckedTemplate =
+fn(input, step, profile, quote) {
+    let fields = codec::decode@[Record](step.body).unwrap!().fields;
+    if fields == [] || !array::any(profile.allowed_operators, fn(op) { op == qb::Operator::Project }) {
+        fail!("row projection requires projected fields and model project capability", step.body)
+    } else { () };
+    let source = fn(value: Value) {
+        let output = codec::decode@[Output](value).unwrap!();
+        match array::find(input.summary.columns, fn(column) { column.name == output.name }) {
+            Some(column) => column,
+            None => fail!("projected expression references an unknown column", value)
+        }
+    };
+    let projected = array::map(fields, fn(field) {
+        if !qb::is_sql_identifier(field.name) || array::length(array::filter(fields, fn(other) { other.name == field.name })) != 1 {
+            fail!("row projection names must be unique identifiers", field.value)
+        } else { () };
+        if wire_kind(field.value) == "output" {
+            let column = source(field.value);
+            (quote(column.name), column <~ {name: field.name}, Some(column.name))
+        } else {
+            let call = match operator_expression(field.value) {
+                Some(expression) => if expression.operator == ExpressionOperator::Default { expression }
+                    else { fail!("row projection requires a column or column |> unwrap_or(default)", field.value) },
+                None => fail!("row projection requires a column or column |> unwrap_or(default)", field.value),
+            };
+            if wire_kind(call.operands[0]) != "output" || wire_kind(call.operands[1]) != "parameter" {
+                fail!("row projection unwrap_or requires a projected column and a scalar parameter", field.value)
+            } else { () };
+            let column = source(call.operands[0]);
+            let fallback = projected_atom(call.operands[1], input.summary.columns, quote);
+            if !column.nullable || fallback.nullable || column.logical != fallback.logical ||
+                column.storage != fallback.storage || column.wire_encoding != None {
+                fail!("row projection unwrap_or requires an optional column and a nonnullable default of the same business type and storage", field.value)
+            } else { () };
+            (`COALESCE(\{quote(column.name)}, \{fallback.plan})`, column <~ {
+                name: field.name, nullable: False, domain: ps::ValueDomain::Infinite, origin: ps::ColumnOrigin::None
+            }, None)
+        }
+    });
+    let columns = array::map(projected, fn(item) { item.1 });
+    let key_proof = match input.summary.key_proof {
+        ps::KeyProof::Unknown => ps::KeyProof::Unknown,
+        ps::KeyProof::Unique(key) => {
+            let renamed = array::flat_map(key.keys, fn(name) {
+                match array::find(projected, fn(item) { item.2 == Some(name) }) {
+                    Some(item) => [item.1.name],
+                    None => []
+                }
+            });
+            if array::length(renamed) == array::length(key.keys) {
+                ps::KeyProof::Unique(key <~ {keys: renamed})
+            } else { ps::KeyProof::Unknown }
+        }
+    };
+    let select = string::join(array::map(projected, fn(item) { `\{item.0} AS \{quote(item.1.name)}` }), ", ");
+    input <~ {
+        summary: input.summary <~ {columns, key_proof, ordered: False, branch_domains: None},
+        template: input.template <~ {
+            sql: `SELECT \{select} FROM (\{input.template.sql}) AS __dari_projected`,
+            columns: array::map(columns, to_wire_column),
+            key_columns: ps::key_proof_columns(key_proof),
+            order_clause: None,
+            total_sql: None
+        }
+    }
+};
+
 def projected_filter_sql: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String) -> String =
 fn(body, columns, published_types, quote) {
     let expression = check_expression(body, False, published_types,
@@ -3069,17 +3137,16 @@ def finish_projected: Fn(
         let result = stage.result;
         let op = parse_projected_op(step);
         match op {
-            ProjectedOp::Project(proj_step) => {
-                let group = match stage.pending_group {
-                    Some(group) => group,
-                    None => fail!("project requires a pending group_by", proj_step.body)
-                };
-                stage <~ {
+            ProjectedOp::Project(proj_step) => match stage.pending_group {
+                Some(group) => stage <~ {
                     result: project_group(result, group, proj_step, regroup, profile, dialect, published_types, quote),
                     pending_group: None,
                     last_group: Some((group, proj_step)),
                     has_grouped: True
-                }
+                },
+                None => if stage.has_partition_counts {
+                    fail!("truncate_per counts describe the selected rows. Use top_per before project", proj_step.body)
+                } else { stage <~ {result: project_rows(result, proj_step, profile, quote)} }
             },
             _ => {
                 if stage.pending_group != None {
@@ -3217,8 +3284,8 @@ def finish_projected: Fn(
         None => ()
     };
     match state.partition {
-        Some(step) => if !state.terminal {
-            fail!("partition ranking requires a final order_by and top or truncate", step.body)
+        Some(step) => if state.has_partition_counts && !state.terminal {
+            fail!("truncate_per requires a final order_by and top or truncate", step.body)
         } else { state },
         None => state
     }
@@ -3251,12 +3318,15 @@ fn(left, right, step, receipt, quote) {
     }), " AND ");
     let left_join = spec.mode == "left_join";
     if left_join {
+        let right_keys = array::map(spec.keys, fn(key) { key.right });
         let unique = ps::key_proof_covers(
             right.summary.key_proof,
             right.summary.row_bound,
-            array::map(spec.keys, fn(key) { key.right })
+            right_keys
         );
-        if !unique { fail!("left_join requires a proven unique right key", step.body) } else { () };
+        if !unique {
+            fail!(`left_join requires a proven unique right key on [\{string::join(right_keys, ", ")}]. Group the right input by these keys and project them with the aggregate.`, step.body)
+        } else { () };
         if array::any(right.summary.columns, fn(column) {
             array::any(left.summary.columns, fn(other) { other.name == column.name })
         }) { fail!("left_join requires distinct left and right projection names", step.body) } else { () }

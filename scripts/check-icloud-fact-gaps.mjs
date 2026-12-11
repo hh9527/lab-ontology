@@ -9,12 +9,11 @@ assert(artifact&&adapter,'Usage: node scripts/check-icloud-fact-gaps.mjs <model.
 const url=pathToFileURL(pathResolve(adapter)),req=createRequire(url);
 const core=Object.keys(req('../package.json').dependencies).find(n=>n.endsWith('/dari-core'));
 const {check,resolve}=await import(pathToFileURL(req.resolve(core)));
-const {sqlite}=await import(new URL('../../dari/src/adapters/sqlite.ts',url));
 const {openModel}=await import(url),host=await openModel(artifact),db=new DatabaseSync(':memory:');
 const base=t=>t.kind==='option'?t.inner:t;
 function evaluate(query,more=''){
  const program=check(`data rows=query_remote! {${query}};${more}answer tree! {Answer [Table(data=rows)]};`,host.model);
- const result=resolve(program,sqlite(db),{},{model:{contractId:host.model.contractId,implementationId:host.model.implementationId,
+ const result=resolve(program,{},{model:{contractId:host.model.contractId,implementationId:host.model.implementationId,
   execute(plan,parameters){const q=host.bind(plan,parameters);return {...q,rows:db.prepare(q.sql).all(...q.bindings)};}}});
  return {program,result,rows:result.values.rows};
 }
