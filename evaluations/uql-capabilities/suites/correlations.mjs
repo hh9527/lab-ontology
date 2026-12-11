@@ -3,17 +3,65 @@ function matchesEitherKey(rows) {
     return ([id, flag]) => hitIds.has(id) || (flag !== null && hitIds.has(flag));
 }
 
+function qualifyingGroups(rows) {
+    const counts = new Map();
+    for (const [, flag] of rows) counts.set(flag, (counts.get(flag) ?? 0) + 1);
+    return [...counts].filter(([, count]) => count >= 2);
+}
+
 export default {
     id: 'correlations',
-    surface: 'EXISTS / NOT EXISTS correlation splitting, JOIN ON disjunctions and PeerCorr',
+    surface: 'EXISTS, NOT EXISTS, HAVING, derived semi-joins and PeerCorr',
     witnesses: [
         {
             name: 'alternative correlation branches',
             rows: [[1, 1, 7], [2, 0, 8], [3, null, 9], [4, 1, null], [5, 4, 8]]
+        },
+        {
+            name: 'qualified groups and null correlation',
+            rows: [[1, 1, 7], [2, 1, 8], [3, 2, 9], [4, null, null], [5, null, 8], [6, 99, 9], [7, 99, 9]]
         }
     ],
     capabilities: {
         exists_one_key: { comparison: 'bag' },
+        not_exists_one_key: {
+            comparison: 'bag',
+            evaluate(rows) {
+                const matched = new Set(rows.filter(([, flag]) => flag === 1).map(([id]) => id));
+                return { columns: ['id'], rows: rows.filter(([id]) => !matched.has(id)).map(([id]) => [id]) };
+            },
+            rule: {
+                stage: 'engine_primitive',
+                sqlite: 'Correlated NOT EXISTS',
+                uql: 'Correlated NOT EXISTS',
+                prerequisites: ['exists_one_key']
+            }
+        },
+        grouped_having: {
+            comparison: 'bag',
+            evaluate(rows) {
+                return { columns: ['group_id', 'hits'], rows: qualifyingGroups(rows) };
+            },
+            rule: {
+                stage: 'engine_primitive',
+                sqlite: 'GROUP BY flag HAVING COUNT(id) >= bound',
+                uql: 'GROUP BY flag HAVING COUNT(id) >= bound',
+                prerequisites: ['count_nonnull']
+            }
+        },
+        derived_semijoin: {
+            comparison: 'bag',
+            evaluate(rows) {
+                const keys = new Set(qualifyingGroups(rows).map(([key]) => key));
+                return { columns: ['id'], rows: rows.filter(([id]) => keys.has(id)).map(([id]) => [id]) };
+            },
+            rule: {
+                stage: 'engine_primitive',
+                sqlite: 'EXISTS against a derived grouped source',
+                uql: 'EXISTS against a derived grouped source',
+                prerequisites: ['exists_one_key', 'grouped_having']
+            }
+        },
         not_exists_alternatives: {
             comparison: 'bag',
             evaluate(rows) {

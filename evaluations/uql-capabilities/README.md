@@ -48,7 +48,7 @@ node replay.mjs counterexamples.json ./sqlite-uql-shim.mjs
 
 ## 交付真实 OneQuery 引擎
 
-目标环境复制 `capabilities.json`、`counterexamples.json`、`replay.mjs`、`runner.mjs`、`contract.mjs` 与 `invariants.mjs`，并提供自定义适配器。适配器导出 `open(fixture)`，在隔离数据集中执行 `fixture.create` 并按 `fixture.insert` 与 `fixture.rows` 装载数据；返回的 `query(sql, bindings)` 原样执行 UQL 并返回 `{ columns, rows }`，`close()` 释放资源。三个接口均支持异步。执行 `node replay.mjs capabilities.json ./onequery-adapter.mjs` 可在目标引擎验证全部 8 个域的 13 条规则与 20 个探针；执行 `node replay.mjs counterexamples.json ./onequery-adapter.mjs` 可直接复核已知反例在目标端的真实表现。
+目标环境复制 `capabilities.json`、`counterexamples.json`、`replay.mjs`、`runner.mjs`、`contract.mjs` 与 `invariants.mjs`，并提供自定义适配器。适配器导出 `open(fixture)`，在隔离数据集中执行 `fixture.create` 并按 `fixture.insert` 与 `fixture.rows` 装载数据；返回的 `query(sql, bindings)` 原样执行 UQL 并返回 `{ columns, rows }`，`close()` 释放资源。三个接口均支持异步。执行 `node replay.mjs capabilities.json ./onequery-adapter.mjs` 可在目标引擎验证全部 8 个域的 16 条规则与 23 个探针；执行 `node replay.mjs counterexamples.json ./onequery-adapter.mjs` 可直接复核已知反例在目标端的真实表现。
 
 ## 已捕获的当前问题与反例
 

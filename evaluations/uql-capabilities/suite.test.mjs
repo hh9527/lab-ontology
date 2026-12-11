@@ -31,22 +31,22 @@ test('full capability pack replays on explicit sqlite-uql-shim adapter without T
     assert.equal(report.invariants.ok, true);
 });
 
-test('verification matrix and audit registry summarize 8 domains and 13 executable rules', () => {
+test('verification matrix and audit registry summarize 8 domains and 16 executable rules', () => {
     assert.deepEqual(summarizeMatrix(pack), {
         version: 4,
-        totalProbes: 20,
-        totalRules: 13,
-        byProfile: { portable: 10, onequery_native: 3 },
-        byStage: { dialect_rewrite: 6, ast_lowering: 3, engine_primitive: 4 },
-        bySemantics: { executable_model: 13 }
+        totalProbes: 23,
+        totalRules: 16,
+        byProfile: { portable: 13, onequery_native: 3 },
+        byStage: { dialect_rewrite: 6, ast_lowering: 3, engine_primitive: 7 },
+        bySemantics: { executable_model: 16 }
     });
 
     const audit = buildAuditMatrix();
     assert.deepEqual(audit.totals, {
         domains: 8,
-        capabilityProbes: 20,
-        capabilityRules: 13,
-        executableSemanticRules: 13,
+        capabilityProbes: 23,
+        capabilityRules: 16,
+        executableSemanticRules: 16,
         counterexampleDefects: 6,
         rejectionParityChecks: 1,
         totalDefects: 7
