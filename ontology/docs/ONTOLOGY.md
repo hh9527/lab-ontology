@@ -34,8 +34,9 @@ type Item = struct {
 
 称谓、指代、分类、指标描述字段的业务用途。称谓通过 `@edsl::field_role(edsl::FieldRole::Appellation)` 显式声明；完整身份和 Reference 的 Role 映射派生指代，enum 值域绑定派生分类，上报样本声明派生指标。角色可以重叠，详细规则见[字段角色](FIELD-ROLES.md)。
 
-角色不授予查询能力。查询操作在字段上分别声明：
+角色不授予查询能力。字段通过视图显式发布查询能力。使用 `@g::filterable(id)` 时，视图开放投影，并继承字段逻辑类型的筛选操作。IPv4 支持等值与网段筛选，时间类型支持比较，数值类型按其 `Compare` 策略确定是否开放序比较，裸 `String` 支持文本搜索，字符串 NewType 只开放等值筛选。
 
+- `@g::filterable(id)` 由字段类型和可空性推导直接视图
 - `@g::search(id)`：文本搜索与投影
 - `@g::exact(id)`：等值筛选与投影，保留名义类型
 - `@g::numeric(id)`：数值比较与投影
