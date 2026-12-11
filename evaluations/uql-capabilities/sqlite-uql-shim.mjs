@@ -16,6 +16,41 @@ export const utcMonthStart = value => {
     return start;
 };
 
+const zoneOffsetMs = (zone, instant) => {
+    if (/^[+-]\d{2}:\d{2}$/.test(zone)) {
+        const sign = zone[0] === '-' ? -1 : 1;
+        return sign * (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(4))) * 60000;
+    }
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+        timeZone: zone, hourCycle: 'h23',
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit'
+    }).formatToParts(instant).map(part => [part.type, part.value]));
+    return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second) - instant.getTime();
+};
+
+// The zoned bucket start is the absolute instant of the truncated zone wall
+// clock. Resolving the wall clock back to an instant follows the shared
+// calendar bucket convention (dari-core calendar.ts, matching PostgreSQL):
+// when local midnight repeats, pick the later instant; when it is skipped,
+// use the pre-transition offset. Candidate offsets are sampled around the
+// wall clock and each candidate is validated against the exact wall clock.
+const resolveWallClock = (wallMs, zone) => {
+    const offsets = new Set();
+    for (let delta = -48; delta <= 48; delta += 12) {
+        offsets.add(zoneOffsetMs(zone, new Date(wallMs + delta * 3600000)));
+    }
+    const candidates = [...offsets].map(offset => wallMs - offset);
+    const exact = candidates.filter(ms => ms + zoneOffsetMs(zone, new Date(ms)) === wallMs);
+    return Math.max(...(exact.length ? exact : candidates));
+};
+
+const zonedBucketStart = (instant, unit, zone) => {
+    const wall = instant.getTime() + zoneOffsetMs(zone, instant);
+    const truncated = unit === 'month' ? utcMonthStart(wall).getTime() : Math.floor(wall / DAY_MS) * DAY_MS;
+    return new Date(resolveWallClock(truncated, zone));
+};
+
 export function registerUqlShims(db) {
     const register = (name, implementation) => {
         db.function(name, { varargs: true }, (...args) => args.includes(null) ? null : implementation(...args));
@@ -24,8 +59,12 @@ export function registerUqlShims(db) {
     register('concat', (...values) => values.join(''));
     register('char_length', value => Array.from(value).length);
     register('regexp', (pattern, value) => Number(new RegExp(pattern).test(value)));
-    register('date_trunc', (unit, value) => {
+    register('date_trunc', (unit, value, zone) => {
         assert.ok(unit === 'day' || unit === 'month');
+        if (zone !== undefined) {
+            const instant = typeof value === 'number' ? new Date(value) : parseUtcDate(value);
+            return formatUtcTimestamp(zonedBucketStart(instant, unit, zone));
+        }
         const start = unit === 'month' ? utcMonthStart(parseUtcDate(value)) : parseUtcDate(value);
         start.setUTCHours(0, 0, 0, 0);
         return formatUtcTimestamp(start).slice(0, value.length === 10 ? 10 : 19);
