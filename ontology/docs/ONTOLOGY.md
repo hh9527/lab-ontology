@@ -43,7 +43,7 @@ type Item = struct {
 - `@g::epoch_millis(id)`：EpochMillis 比较与投影
 - `@g::view(id, projectable, filters)`：从字段推导逻辑类型、可空性，显式指定直接视图能力
 
-共享视图模板用 `g::dimension_group` 定义上限，`g::field_view` 绑定到具体字段；绑定可以收紧投影和筛选能力。自定义表达式在已发布维度之上组合，不能扩大类型或模板授权。模型自检拒绝重复名称、非法列映射及能力冲突。
+共享视图可用 `@g::filterable_field_view(group, type, id)` 保留组名，并从逻辑类型推导筛选能力。需要单独声明组与成员能力时，用 `g::dimension_group` 定义上限，再用 `g::field_view` 绑定到字段。自定义表达式在已发布维度之上组合。模型自检拒绝重复名称、非法列映射及能力冲突。
 
 字段上的 `@groups::null_if_view(id, Int.type, -1)` 可以发布将来源缺失标记转换为 NULL 的可空数值视图；原始字段另行发布，保留编码筛选。该 property 也支持 String，标记类型必须与字段一致，值通过参数绑定进入 SQL。
 

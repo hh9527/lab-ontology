@@ -5,6 +5,7 @@ use crate::ontology as edsl;
 use crate::intent as intent;
 use crate::query as qb;
 use crate::quantity as quantity;
+use crate::groups as groups;
 use crate::scalars as scalars;
 use crate::enum_values as ev;
 use crate::type_catalog as types;
@@ -379,13 +380,18 @@ def boolean_expression: for(Plan) Fn(Plan, Bool) -> CheckedExpression(Plan) = fn
 
 def check_ordered_comparison: Fn(edsl::FilterOp, String, intent::ResultType, Array(typed::TypeRef), Value) -> () =
 fn(op, logical, storage, published_types, subject) {
-    let equality = op == edsl::FilterOp::Eq || op == edsl::FilterOp::Ne;
-    let clock = storage == intent::ResultType::EpochMillis || storage == intent::ResultType::DateTimeUtc ||
-        storage == intent::ResultType::DateTime;
-    if equality || primitive_number(logical, storage) || clock || array::any(published_types, fn(t) {
-        t.logical == logical && has_calculation(t.ty, quantity::Calculation::Compare)
-    }) { () } else {
-        fail!("ordered comparison requires Compare", subject)
+    if op == edsl::FilterOp::Eq || op == edsl::FilterOp::Ne {
+        ()
+    } else {
+        let ordered = match array::find(published_types, fn(t) {
+            t.logical == logical && t.storage == storage
+        }) {
+            Some(t) => array::any(groups::type_filters(t.ty), fn(filter) { filter == groups::Filter::Gt }),
+            None => primitive_number(logical, storage) ||
+                storage == intent::ResultType::EpochMillis || storage == intent::ResultType::DateTimeUtc ||
+                storage == intent::ResultType::DateTime
+        };
+        if !ordered { fail!("ordered comparison requires Compare", subject) } else { () }
     }
 };
 
@@ -1800,6 +1806,12 @@ def cast_projection: Fn(Intent) -> Option(Step) = fn(plan) {
     }
 };
 
+# Project connected members through a cast using private column aliases.
+def cast_projection_key: Fn(Field, Int) -> String = fn(field, index) {
+    if wire_kind(field.value) == "member" { `dari_cast_peer_\{index}` }
+    else { codec::decode@[Output](field.value).unwrap!().name }
+};
+
 def lower_cast: Fn(Intent, Array(DeviceCast)) -> (Intent, Option(DeviceCast)) = fn(plan, casts) {
     match array::find(plan.steps, fn(step) { step.kind == "cast_as" }) {
         None => (plan, None),
@@ -1835,9 +1847,29 @@ def lower_cast: Fn(Intent, Array(DeviceCast)) -> (Intent, Option(DeviceCast)) = 
                     None => [],
                 }
             });
-            let record = {kind: "record", fields: array::concat([[
-                field("device_id", mapping.identity), field("name", mapping.label), field("ip", mapping.ip)
-            ], attributes])}.ty!(Record);
+            let base_fields = [field("device_id", mapping.identity), field("name", mapping.label), field("ip", mapping.ip)];
+            let peers = match projection {
+                None => [],
+                Some(p) => array::flat_map(array::enumerate(codec::decode@[Record](p.body).unwrap!().fields), fn(entry) {
+                    let output = entry.1;
+                    if wire_kind(output.value) != "member" { [] } else {
+                        let member = codec::decode@[Member](output.value).unwrap!();
+                        let name = cast_projection_key(output, entry.0);
+                        if member.node == plan.root || !array::any(plan.steps, fn(edge) {
+                            if edge.kind != "connect" { False } else {
+                                let connection = codec::decode@[Connect](edge.body).unwrap!();
+                                connection.from == member.node || connection.to == member.node
+                            }
+                        }) {
+                            fail!("cast peer projection requires a connected member", output.value)
+                        } else if array::any(mapping.attributes, fn(attribute) { attribute.name == name }) ||
+                            name == mapping.variant_name {
+                            fail!("cast peer column conflicts with a cast attribute", output.value)
+                        } else { [{name, value: output.value}.ty!(Field)] }
+                    }
+                }),
+            };
+            let record = {kind: "record", fields: array::concat([base_fields, attributes, peers])}.ty!(Record);
             (plan <~ {steps: array::map(array::filter(plan.steps, fn(s) { Some(s) != projection }), fn(s) {
                 if s.id == step.id { s <~ {kind: "project", body: codec::encode(record)} }
                 else if s.kind == "order_by" {
@@ -1848,8 +1880,10 @@ def lower_cast: Fn(Intent, Array(DeviceCast)) -> (Intent, Option(DeviceCast)) = 
                             let order = codec::decode@[Ordering](s.body).unwrap!();
                             let terms = array::map(order.terms, fn(term) {
                                 let key = codec::decode@[Output](term.value).unwrap!();
-                                match array::find(fields, fn(field) { field.name == key.name }) {
-                                    Some(field) => term <~ {value: field.value},
+                                match array::find(array::enumerate(fields), fn(entry) { entry.1.name == key.name }) {
+                                    Some(entry) => if wire_kind(entry.1.value) == "member" {
+                                        term <~ {value: codec::encode({kind: "output", name: cast_projection_key(entry.1, entry.0)}.ty!(Output))}
+                                    } else { term <~ {value: entry.1.value} },
                                     None => fail!("order must reference a projected cast column", term.value),
                                 }
                             });
@@ -1877,7 +1911,11 @@ def cast_result: Fn(UnionLeaf, Option(DeviceCast), typed::Dialect, Bool) -> Unio
         None => leaf,
         Some(cast) => {
             let base = array::filter(leaf.columns, fn(column) {
-                !array::any(cast.attributes, fn(attribute) { attribute.name == column.name })
+                column.name == "device_id" || column.name == "name" || column.name == "ip"
+            });
+            let peers = array::filter(leaf.columns, fn(column) {
+                string::starts_with(column.name, "dari_cast_peer_") &&
+                    !array::any(cast.attributes, fn(attribute) { attribute.name == column.name })
             });
             if base[0].nullable || !array::all(base, fn(column) { column_storage(column) == intent::ResultType::String })
                 || !qb::is_sql_identifier(cast.variant) || !array::any(types::describe(cast.variant_enum).variants, fn(v) { v.name == cast.variant }) {
@@ -1927,35 +1965,62 @@ def cast_result: Fn(UnionLeaf, Option(DeviceCast), typed::Dialect, Bool) -> Unio
                 }
             });
             let kind = {name: cast.variant_name, type: intent::ResultType::String, logical: cast.variant_type, nullable: False, wire_encoding: None}.ty!(UnionColumn);
-            let columns = array::concat([base_columns, [kind], array::map(attributes, fn(item) { item.0 })]);
+            let columns = array::concat([base_columns, [kind], array::map(attributes, fn(item) { item.0 }), peers]);
             let select = string::join(array::concat([
                 array::map(base_columns, fn(column) { typed::quote(dialect, column.name) }),
                 [`'\{cast.variant}' AS \{typed::quote(dialect, cast.variant_name)}`],
-                array::map(attributes, fn(item) { item.1 })
+                array::map(attributes, fn(item) { item.1 }),
+                array::map(peers, fn(column) { typed::quote(dialect, column.name) })
             ]), ", ");
             leaf <~ {columns, sql: `SELECT \{select} FROM (\{leaf.sql}) AS __device_cast`}
         },
     }
 };
 
-def project_cast: Fn(UnionLeaf, Intent, typed::Dialect) -> UnionLeaf = fn(result, plan, dialect) {
+type CastNull = struct { kind: String, dataset: String, member: String };
+def project_cast: Fn(UnionLeaf, Intent, typed::Dialect, Array(typed::Dataset)) -> UnionLeaf = fn(result, plan, dialect, catalog) {
     match cast_projection(plan) {
         None => result,
         Some(step) => {
             let fields = codec::decode@[Record](step.body).unwrap!().fields;
             if fields == [] { fail!("cast projection requires fields", step.body) } else { () };
-            let selected = array::map(fields, fn(field) {
+            let selected = array::map(array::enumerate(fields), fn(entry) {
+                let field = entry.1;
                 if !qb::is_sql_identifier(field.name) ||
                     array::length(array::filter(fields, fn(other) { other.name == field.name })) != 1 {
                     fail!("cast projection requires unique output names", field.value)
                 } else { () };
-                let key = codec::decode@[Output](field.value).unwrap!();
-                let column = match array::find(result.columns, fn(c) { c.name == key.name }) {
-                    Some(c) => c,
-                    None => fail!("unknown cast attribute", field.value),
-                };
-                (`\{typed::quote(dialect, key.name)} AS \{typed::quote(dialect, field.name)}`,
-                    column <~ {name: field.name})
+                let alias = typed::quote(dialect, field.name);
+                if wire_kind(field.value) == "cast_null" {
+                    let missing = codec::decode@[CastNull](field.value).unwrap!();
+                    let members = array::flat_map(catalog, fn(dataset) {
+                        if dataset.symbol == missing.dataset { dataset.members } else { [] }
+                    });
+                    let member = match array::find(members, fn(m) {
+                        m.symbol == missing.member && m.kind == "dimension" && m.projectable
+                    }) {
+                        Some(m) => m,
+                        None => fail!("cast null requires a published dimension", field.value),
+                    };
+                    let sql_type = match member.storage {
+                        intent::ResultType::Int => "BIGINT",
+                        intent::ResultType::EpochMillis => "BIGINT",
+                        intent::ResultType::Float => "DOUBLE PRECISION",
+                        intent::ResultType::Bool => "BOOLEAN",
+                        _ => if dialect == typed::Dialect::Uql { "varchar" } else { "TEXT" },
+                    };
+                    (`CAST(NULL AS \{sql_type}) AS \{alias}`, {
+                        name: field.name, type: member.storage, logical: member.logical,
+                        nullable: True, wire_encoding: None
+                    }.ty!(UnionColumn))
+                } else {
+                    let key = cast_projection_key(field, entry.0);
+                    let column = match array::find(result.columns, fn(c) { c.name == key }) {
+                        Some(c) => c,
+                        None => fail!("unknown cast attribute", field.value),
+                    };
+                    (`\{typed::quote(dialect, key)} AS \{alias}`, column <~ {name: field.name})
+                }
             });
             let projection = string::join(array::map(selected, fn(item) { item.0 }), ", ");
             result <~ {columns: array::map(selected, fn(item) { item.1 }),
@@ -2957,7 +3022,7 @@ def check_plan: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Re
                 let leaf = codec::decode@[UnionLeaf](lowered).unwrap!();
                 let projected = match mapping {
                     None => leaf,
-                    Some(cast) => project_cast(cast_result(leaf, mapping, dialect, cast_projection(source) != None), source, dialect)
+                    Some(cast) => project_cast(cast_result(leaf, mapping, dialect, cast_projection(source) != None), source, dialect, catalog)
                         <~ {key_columns: cast_identity_key(catalog, source, cast)},
                 };
                 let receipt = {contractId: contract_id, inputDigest: hash::sha256(json::stringify(envelope.intent)),
@@ -3218,7 +3283,7 @@ def check_plan: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Re
                         `\{sql} AS \{quote(field.name)}`
                     } else { quote(field.name) }
                 }), ", ");
-                project_cast(cast_result(leaf <~ {columns, sql: `SELECT \{select} FROM (\{leaf.sql}) AS \{quote("union_branch")}`}, cast.1, dialect, cast_projection(original) != None), original, dialect)
+                project_cast(cast_result(leaf <~ {columns, sql: `SELECT \{select} FROM (\{leaf.sql}) AS \{quote("union_branch")}`}, cast.1, dialect, cast_projection(original) != None), original, dialect, catalog)
                 }
             });
             let columns = array::map(array::enumerate(checked[0].columns), fn(entry) {
