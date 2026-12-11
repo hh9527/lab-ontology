@@ -26,6 +26,13 @@ try {
     INSERT INTO events VALUES (1,'A','active',10,100,'10.4.0.1'), (2,'A','active',NULL,200,'10.40.0.1'),
         (3,'A','idle',30,200,'192.0.2.5'), (4,'B','active',20,100,'10.4.1.7'),
         (5,'B','active',50,200,NULL), (6,'C','ÉACTIVE',0,NULL,'10.4.0.9'), (7,NULL,'active',0,300,'9.1.1.1')`);
+    db.exec('CREATE TABLE capacity_cases(id INTEGER, capacity TEXT)');
+    const capacityValues = ['1536', '0001536', '0', '45MB', '-1', '', null, '9223372036854775807',
+        '9223372036854775808', '9999999999999999999', '00000000000000000000', ' 1536', '1536 ',
+        '+1536', '1.0', '１', '9223372036854775806', '0000000000000000001'];
+    for (const [index, value] of capacityValues.entries()) {
+        db.prepare('INSERT INTO capacity_cases VALUES (?, ?)').run(index + 1, value);
+    }
     const ids = Array.from({length: 7}, (_, index) => [index + 1]);
     const expected = {
         'rows': ids, 'desc': [[5], [3], [4], [1], [6], [7], [2]],
@@ -45,6 +52,10 @@ try {
         'days_ago': Array(7).fill(['2026-03-03T07:25:00Z']), 'days_ago_null': Array(7).fill([null]),
         'bucket_hour': Array(7).fill(['2026-03-05 07:00:00']),
         // 10.4.0.0/16: binary prefix range ["10.4.", "10.4/") keeps 10.40.x.x out.
+        'capacity_equal': [[1], [2]],
+        'capacity_less': [[3], [18]],
+        'capacity_projection': [1536n, 1536n, 0n, null, null, null, null, 9223372036854775807n,
+            null, null, null, null, null, null, null, null, 9223372036854775806n, 1n].map(value => [value]),
         'subnet': [[1], [4], [6]],
     };
     expected.joined_ratio_count = [[3]];
@@ -84,6 +95,7 @@ try {
             .replace(/:__dari_\d+/, zoned ? `'${zones[name]}'` : match => match);
         const statement = db.prepare(sql);
         statement.setReturnArrays(true);
+        if (name === 'capacity_projection') statement.setReadBigInts(true);
         const actual = statement.all(...query.bindings);
         let wanted;
         if (name === 'epoch_utc') {
