@@ -151,7 +151,7 @@ try {
   assert.equal(unionFields.kind.displayName, 'ic::ResourceKind');
   assert.equal(unionFields.class.kind, 'option');
   assert.equal(unionFields.class.inner.displayName, 'ic::ResourceClass');
-  assert.equal(alarm.members.mecategory.type.inner.displayName, 'ic::ResourceKind');
+  assert.equal(alarm.members.resource_kind.type.inner.displayName, 'ic::ResourceKind');
   plans++;
   const requests = host.stats.requests;
   await host.close(); closed = true;

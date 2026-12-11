@@ -154,7 +154,7 @@ for (const field of ['if_in_band_rate', 'if_out_band_rate']) {
   assert.deepEqual(unitOf('pon_port_kpi', field), {symbol: '%', quantity: 'ratio', scale: 0.01});
 }
 assert.deepEqual(unitOf('source_PhysicalServerProcessor', 'frequency'), {symbol: 'Hz', quantity: 'frequency', scale: 1});
-for (const field of ['avgreadiosize', 'avgwriteiosize']) {
+for (const field of ['avg_read_io_size', 'avg_write_io_size']) {
   assert.deepEqual(unitOf('source_StorageHardDriveKPI', field), {symbol: 'KB', quantity: 'data_size', scale: 1000});
 }
 
