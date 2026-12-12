@@ -124,7 +124,7 @@ type Connect = struct {
     from: String,
     to: String
 };
-type ExistsStep = struct { relation: String, from: String, to: String, predicate: Value, min_count: Option(Int), negated: Option(Bool) };
+type ExistsStep = struct { relation: String, from: String, to: String, predicate: Value, min_count: Option(Int), negated: Option(Bool), any_group: Option(String) };
 type State = struct {
     required_edges: Array(edsl::GraphEdge),
     optional_edges: Array(edsl::GraphEdge),
@@ -1484,7 +1484,7 @@ def check_leaf: Fn(
                     peer: peer_node,
                     edge: {relation: relation.id, from: spec.from, to: spec.to}.ty!(edsl::GraphEdge),
                     predicate: row_expression(spec.predicate, member, published_types), min_count: spec.min_count,
-                    negated: spec.negated == Some(True)
+                    negated: spec.negated == Some(True), any_group: spec.any_group
                 }.ty!(typed::Existence))}
             } else if step.kind == "group_by_identity" {
                 let group = codec::decode@[Group](step.body).unwrap!();
@@ -2401,8 +2401,8 @@ fn(body, columns, quote) {
 
 def coalesce_sql: Fn(String, String) -> String = fn(left, right) { `COALESCE(\{left}, \{right})` };
 
-def project_rows: Fn(CheckedTemplate, Step, qb::PlanProfile, Fn(String) -> String) -> CheckedTemplate =
-fn(input, step, profile, quote) {
+def project_rows: Fn(CheckedTemplate, Step, qb::PlanProfile, Array(typed::TypeRef), Fn(String) -> String) -> CheckedTemplate =
+fn(input, step, profile, published_types, quote) {
     let fields = codec::decode@[Record](step.body).unwrap!().fields;
     if fields == [] || !array::any(profile.allowed_operators, fn(op) { op == qb::Operator::Project }) {
         fail!("row projection requires projected fields and model project capability", step.body)
@@ -2414,15 +2414,49 @@ fn(input, step, profile, quote) {
             None => fail!("projected expression references an unknown column", value)
         }
     };
-    def option_expression: Fn(Value) -> (String, ps::ColumnSummary) = fn(value) {
+    def row_value: Fn(Value) -> (String, ps::ColumnSummary) = fn(value) {
         if wire_kind(value) == "output" {
             let column = source(value);
             (quote(column.name), column)
+        } else if wire_kind(value) == "binary" {
+            let binary = codec::decode@[Binary](value).unwrap!();
+            let calculation = match binary.op {
+                "+" => quantity::Calculation::Add,
+                "-" => quantity::Calculation::Subtract,
+                "*" => quantity::Calculation::Multiply,
+                _ => fail!("row arithmetic supports +, - and *", value)
+            };
+            let (left, a) = row_value(binary.left);
+            let (right, b) = row_value(binary.right);
+            if a.nullable || b.nullable {
+                fail!("row arithmetic requires nonnullable operands", if a.nullable { binary.left } else { binary.right })
+            } else if a.logical != b.logical || a.storage != b.storage {
+                fail!("row arithmetic requires the same business type and storage", value)
+            } else if !primitive_number(a.logical, a.storage) && !array::any(published_types, fn(t) {
+                t.logical == a.logical && t.storage == a.storage &&
+                (t.storage == intent::ResultType::Int || t.storage == intent::ResultType::Float) &&
+                has_calculation(t.ty, calculation)
+            }) {
+                fail!(`\{a.logical} does not support \{binary.op} in row arithmetic`, value)
+            } else { () };
+            (`(\{left} \{binary.op} \{right})`, a <~ {
+                domain: ps::ValueDomain::Infinite, origin: ps::ColumnOrigin::None, wire_encoding: None
+            })
+        } else if wire_kind(value) == "parameter" {
+            let param = projected_atom(value, input.summary.columns, quote);
+            (param.plan, {
+                name: "operand", logical: param.logical, storage: param.storage,
+                nullable: param.nullable, wire_encoding: None, domain: ps::ValueDomain::Infinite,
+                origin: ps::ColumnOrigin::None,
+                order_strategy: ps::order_strategy_for(param.logical, param.storage, published_types)
+            }.ty!(ps::ColumnSummary))
+        } else if wire_kind(value) != "call" {
+            fail!("expected a projected column or a scalar operand", value)
         } else {
             let call = codec::decode@[Call](value).unwrap!();
             if call.name == "or" && array::length(call.args) == 2 {
-                let (left, a) = option_expression(call.args[0]);
-                let (right, b) = option_expression(call.args[1]);
+                let (left, a) = row_value(call.args[0]);
+                let (right, b) = row_value(call.args[1]);
                 if !a.nullable { fail!("or requires a nullable left column", call.args[0]) } else { () };
                 if !b.nullable || a.logical != b.logical || a.storage != b.storage ||
                     a.wire_encoding != b.wire_encoding {
@@ -2430,7 +2464,7 @@ fn(input, step, profile, quote) {
                 } else { () };
                 (coalesce_sql(left, right), a <~ {domain: ps::ValueDomain::Infinite, origin: ps::ColumnOrigin::None})
             } else if call.name == "unwrap_or" && array::length(call.args) == 2 {
-                let (left, column) = option_expression(call.args[0]);
+                let (left, column) = row_value(call.args[0]);
                 if wire_kind(call.args[1]) != "parameter" {
                     fail!("row projection unwrap_or requires a scalar parameter fallback", call.args[1])
                 } else { () };
@@ -2455,10 +2489,10 @@ fn(input, step, profile, quote) {
             let column = source(field.value);
             (quote(column.name), column <~ {name: field.name}, Some(column.name))
         } else {
-            if wire_kind(field.value) != "call" {
-                fail!("row projection requires a column or optional fallback expression", field.value)
+            if wire_kind(field.value) != "call" && wire_kind(field.value) != "binary" {
+                fail!("row projection requires a column, optional fallback or arithmetic", field.value)
             } else { () };
-            let (sql, column) = option_expression(field.value);
+            let (sql, column) = row_value(field.value);
             (sql, column <~ {name: field.name}, None)
         }
     });
@@ -3169,7 +3203,7 @@ def finish_projected: Fn(
                 },
                 None => if stage.has_partition_counts {
                     fail!("truncate_per counts describe the selected rows. Use top_per before project", proj_step.body)
-                } else { stage <~ {result: project_rows(result, proj_step, profile, quote)} }
+                } else { stage <~ {result: project_rows(result, proj_step, profile, published_types, quote)} }
             },
             _ => {
                 if stage.pending_group != None {
