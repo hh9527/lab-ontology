@@ -422,6 +422,25 @@ try {
     r |> order_by(asc(r.id)) |> truncate(20)
   `);
   assert.deepEqual(faults.rows, [{id:'link-a'}, {id:'link-z'}]);
+  db.exec(`
+    ALTER TABLE V_SITE ADD COLUMN SITE_TYPE TEXT;
+    INSERT INTO V_SITE VALUES ('s2','Campus','2'), ('s3','Cloud','1'), ('s4','Local','2048');
+  `);
+  for (const [source, key, expected] of [
+    ['PhysicalLink', 'physical_link_status_raw', [[2, 1], [3, 1], [0, 1]]],
+    ['PhysicalLink', 'physical_link_status', [['Fault', 2], ['Normal', 1]]],
+    ['Site', 'site_source', [['OcCloudCampus', 1], ['OcImasterCloud', 1], ['OpNeosight', 1], [null, 1]]],
+    ['Site', 'site_type', [['Online', 2], ['Offline', 1], [null, 1]]],
+  ]) {
+    const {rows} = evaluate(`
+      let s = from(ic::${source}::SOURCE);
+      let g = s |> group_by({k: allow_none(s.${key})});
+      let result = g |> project({k: g.k, n: count()});
+      ${key.endsWith('_raw') ? 'result |> order_by(asc(result.k)) |> truncate(20)' : 'result'}
+    `);
+    assert.equal(rows.length, expected.length, key);
+    assert.deepEqual(new Map(rows.map(row => [row.k?.tag ?? row.k, row.n])), new Map(expected), key);
+  }
   for (const [key, expected] of [
     ['function_type', new Map([['Fan',2], ['Pwr',1], ['Other',1], [null,1]])],
     ['slot_is_daughter_card', new Map([['DaughterCard',2], ['MainBoard',2], [null,1]])],
@@ -431,7 +450,7 @@ try {
       let g = s |> group_by({k: allow_none(s.${key})});
       g |> project({k: g.k, n: count()})
     `);
-    assert.deepEqual(new Map(slots.rows.map(row => [row.k?.tag ?? null, row.n])), expected);
+    assert.deepEqual(new Map(slots.rows.map(row => [row.k?.tag ?? row.k, row.n])), expected);
   }
 
   const fcAlarms = evaluate(`
