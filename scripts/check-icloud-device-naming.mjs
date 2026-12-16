@@ -381,6 +381,15 @@ try {
     /Cannot compare ic::CollaborationById and String/,
   );
 
+  const serialKeys = (value) => evaluate(`
+    let c = from(ic::CollaborationDevice::SOURCE);
+    let p = c |> project({serial: ${value}});
+    let r = p |> project({code: p.serial});
+    r |> order_by(asc(r.code)) |> truncate(20)
+  `).program.bindings.get('rows').result.keyColumns;
+  assert.deepEqual(serialKeys('deny_none(c.sn)'), ['code']);
+  assert.equal(serialKeys('c.sn'), undefined);
+
   const colAlarms = evaluate(`
     let a = from(ic::CurrentAlarm::SOURCE);
     let c = from(ic::CollaborationDevice::SOURCE);
@@ -389,6 +398,41 @@ try {
     r |> order_by(asc(r.csn)) |> truncate(20)
   `);
   assert.deepEqual(colAlarms.rows, [{ csn: 103 }]);
+
+  const colCounts = evaluate(`
+    let a = from(ic::CurrentAlarm::SOURCE);
+    let c = from(ic::CollaborationDevice::SOURCE);
+    let j = a |> connect(deny_none(ic::ALARM_MAIN_COLLABORATION_DEVICE), a, c);
+    let g = j |> group_by({id: c.id});
+    let r = g |> project({id: g.id, n: count()});
+    r |> order_by(asc(r.id)) |> truncate(20)
+  `);
+  assert.deepEqual(colCounts.rows, [{ id: 'dev-1', n: 1 }]);
+
+  db.exec(`
+    UPDATE EnterprisePhysicalLink SET linkStatus=2 WHERE id='link-a';
+    UPDATE EnterprisePhysicalLink SET linkStatus=3 WHERE id='link-z';
+    CREATE TABLE EnterpriseSlot (id TEXT, functionType TEXT, isDaughterCard INTEGER);
+    INSERT INTO EnterpriseSlot VALUES ('a','FAN',1),('b','PWR',0),('c','OTHER',0),('d','FAN',NULL),('e',NULL,1);
+  `);
+  const faults = evaluate(`
+    let l = from(ic::PhysicalLink::SOURCE);
+    let r = l |> filter(deny_none(l.physical_link_status == ic::PhysicalLinkStatus::Fault))
+              |> project({id: l.physical_link_id});
+    r |> order_by(asc(r.id)) |> truncate(20)
+  `);
+  assert.deepEqual(faults.rows, [{id:'link-a'}, {id:'link-z'}]);
+  for (const [key, expected] of [
+    ['function_type', new Map([['Fan',2], ['Pwr',1], ['Other',1], [null,1]])],
+    ['slot_is_daughter_card', new Map([['DaughterCard',2], ['MainBoard',2], [null,1]])],
+  ]) {
+    const slots = evaluate(`
+      let s = from(ic::NetworkSlot::SOURCE);
+      let g = s |> group_by({k: allow_none(s.${key})});
+      g |> project({k: g.k, n: count()})
+    `);
+    assert.deepEqual(new Map(slots.rows.map(row => [row.k?.tag ?? null, row.n])), expected);
+  }
 
   const fcAlarms = evaluate(`
     let a = from(ic::CurrentAlarm::SOURCE);
@@ -430,7 +474,6 @@ try {
   const managedPonRoles = evaluate(`
     let d = from_union!(ic::DeviceBase, ic::DeviceBase::MANAGED);
     let r = d |> filter(d.resource_kind == ic::ResourceKind::PonElement)
-              |> filter(contains(d.mac, "33:01:") |> unwrap_or(False))
               |> project({name: d.name, class: d.resource_class, ip: d.ip, mac: d.mac});
     r |> order_by(asc(r.name)) |> truncate(20)
   `);
@@ -438,6 +481,7 @@ try {
     managedPonRoles.rows.map((row) => ({ name: row.name, class: row.class?.tag, ip: row.ip, mac: row.mac })),
     [
       { name: 'OLT 1', class: 'PonOlt', ip: '10.0.1.1', mac: '00:11:22:33:01:01' },
+      { name: 'OLT 3', class: 'PonOlt', ip: '10.0.1.3', mac: null },
       { name: 'ONU 2', class: 'PonOnu', ip: '10.0.1.2', mac: '00:11:22:33:01:02' },
     ],
   );
@@ -453,19 +497,18 @@ try {
     [{ kind: 'Storage', name: 'Sto 1', mac: '00:11:22:33:04:01' }],
   );
 
-  const unionByMacContains = evaluate(`
+  const byMac = `
     let d = from_union!(ic::DeviceBase, ic::DeviceBase::ALL);
-    let r = d |> filter(contains(d.mac, "33:03:") |> unwrap_or(False))
-              |> project({kind: d.resource_kind, name: d.name, mac: d.mac});
+    let r = d |> filter(contains(d.mac, "33:00:") |> unwrap_or(False))
+              |> project({name: d.name, mac: d.mac});
     r |> order_by(asc(r.name)) |> truncate(20)
-  `);
-  assert.deepEqual(
-    unionByMacContains.rows.map((row) => ({ kind: row.kind?.tag, name: row.name, mac: row.mac })),
-    [
-      { kind: 'FcSwitch', name: 'FC 1', mac: '00:11:22:33:03:01' },
-      { kind: 'FcSwitch', name: 'FC 2', mac: '00:11:22:33:03:02' },
-    ],
-  );
+  `;
+  assert.throws(() => evaluate(byMac), /mac .*does not support filter contains/);
+  const searchable = byMac.replace('ic::DeviceBase::ALL', '[ic::NetworkDevice::SOURCE, ic::ServerDevice::SOURCE]');
+  assert.deepEqual(evaluate(searchable).rows, [
+    { name: 'Net 1', mac: '00:11:22:33:00:01' },
+    { name: 'Net 2', mac: '00:11:22:33:00:02' },
+  ]);
 
   const unionAttachedLinks = evaluate(`
     let d = from_union!(ic::DeviceBase, ic::DeviceBase::ALL);

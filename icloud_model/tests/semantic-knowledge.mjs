@@ -13,7 +13,7 @@ const generation = JSON.parse(readFileSync(new URL('../data/generation-contract.
 const catalog = JSON.parse(readFileSync(new URL('../data/source_catalog.json', import.meta.url)));
 const tables = new Set(datasets.map(([, dataset]) => dataset.source));
 assert.deepEqual(new Set(datasets.map(([key]) => key)),
-  new Set(generation.datasets.map(({id}) => 'datasets/' + encodeURIComponent(id))));
+  new Set([...generation.datasets.map(({id}) => 'datasets/' + encodeURIComponent(id)), 'datasets/network_fan', 'datasets/network_power']));
 assert.deepEqual(tables, new Set(catalog.datasets.map(d => d.table)));
 for (const table of ['TBL_TERMINAL_INFO', 'PonDeviceOnlineKPI', 'LinkOnlineKPI']) {
   assert(!tables.has(table), `Retired physical source is still published: ${table}`);
@@ -98,7 +98,7 @@ assert.deepEqual(new Set(relationValues.map(({relation}) => relation)),
   ]));
 for (const target of ['network_device','server_device','storage_device','pon_device','fc_switch','collaboration_device']) {
   const relation = facts.get('relations/alarm_main_'+target);
-  assert.deepEqual(relation.cardinality, {from:'Many0', to:target==='collaboration_device'?'Many0':'Optional'},target);
+  assert.deepEqual(relation.cardinality, {from:'Many0', to:'Optional'},target);
 }
 for(const domain of ['network', 'server', 'storage']){
   const key=facts.get('relations/alarm_main_'+domain+'_device').key;
