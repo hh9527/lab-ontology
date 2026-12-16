@@ -95,6 +95,7 @@ try {
   for (const target of deviceCastTargets) {
     const dimTypes = Object.fromEntries(target.dimensions.map(d => [d.name, d.type_name]));
     assert.equal(dimTypes.ip, 'Option(String)');
+    assert.equal(dimTypes.mac, 'Option(String)');
     assert.equal(dimTypes.name, 'String');
     assert.equal(dimTypes.device_id, 'ic::DeviceById');
     assert.equal(dimTypes.resource_kind, 'ic::ResourceKind');
@@ -117,6 +118,7 @@ try {
             id: { kind: 'output', name: 'device_id' },
             name: { kind: 'output', name: 'name' },
             ip: { kind: 'output', name: 'ip' },
+            mac: { kind: 'output', name: 'mac' },
             kind: { kind: 'output', name: 'resource_kind' },
             class: { kind: 'output', name: 'resource_class' },
           },
@@ -139,7 +141,7 @@ try {
   verifyReceipt(unionResult.receipt, proofTarget(unionIntent, host.model.contractId, unionEncoded));
   assert.ok(unionResult.maxRows <= 10);
   const unionFields = unionResult.element.fields;
-  assert.deepEqual(Object.keys(unionFields), ['id', 'name', 'ip', 'kind', 'class']);
+  assert.deepEqual(Object.keys(unionFields), ['id', 'name', 'ip', 'mac', 'kind', 'class']);
   assert.equal(unionFields.id.kind, 'nominal');
   assert.equal(unionFields.id.displayName, 'ic::DeviceById');
   assert.equal(unionFields.name.kind, 'scalar');
@@ -147,6 +149,9 @@ try {
   assert.equal(unionFields.ip.kind, 'option');
   assert.equal(unionFields.ip.inner.kind, 'scalar');
   assert.equal(unionFields.ip.inner.name, 'String');
+  assert.equal(unionFields.mac.kind, 'option');
+  assert.equal(unionFields.mac.inner.kind, 'scalar');
+  assert.equal(unionFields.mac.inner.name, 'String');
   assert.equal(unionFields.kind.kind, 'nominal');
   assert.equal(unionFields.kind.displayName, 'ic::ResourceKind');
   assert.equal(unionFields.class.kind, 'option');
@@ -156,7 +161,7 @@ try {
   const requests = host.stats.requests;
   await host.close(); closed = true;
   // 模型通道关闭后，同一计划仍可绑定不同值并执行。
-  database.exec('CREATE TABLE EntNetworkElementView (id TEXT, classification TEXT, name TEXT, ipAddress TEXT); INSERT INTO EntNetworkElementView VALUES (\'d1\',\'LSW\',\'Core-SW-01\',\'10.0.0.1\'), (\'d2\',\'future-device\',\'Access-SW-02\',NULL); CREATE TABLE PhysicalServerView (id TEXT, name TEXT, ipAddress TEXT); INSERT INTO PhysicalServerView VALUES (\'s1\',\'Host-01\',NULL), (\'s2\',\'Host-02\',\'10.0.1.2\'); ALTER TABLE EntNetworkElementView ADD COLUMN sn TEXT; ALTER TABLE EntNetworkElementView ADD COLUMN productName TEXT; ALTER TABLE EntNetworkElementView ADD COLUMN unifiedStatus TEXT; ALTER TABLE EntNetworkElementView ADD COLUMN manufacturer TEXT; ALTER TABLE PhysicalServerView ADD COLUMN sn TEXT; ALTER TABLE PhysicalServerView ADD COLUMN productName TEXT; ALTER TABLE PhysicalServerView ADD COLUMN unifiedStatus TEXT; ALTER TABLE PhysicalServerView ADD COLUMN manufacturer TEXT; ALTER TABLE PhysicalServerView ADD COLUMN classification TEXT; UPDATE PhysicalServerView SET classification=\'ne.category.server.rack\' WHERE id=\'s1\'; CREATE TABLE T_CURRENT_ALARM(CSN INTEGER, SEVERITY INTEGER); INSERT INTO T_CURRENT_ALARM VALUES (1,4),(2,2),(3,1),(4,3)');
+  database.exec('CREATE TABLE EntNetworkElementView (id TEXT, classification TEXT, name TEXT, ipAddress TEXT, mac TEXT); INSERT INTO EntNetworkElementView VALUES (\'d1\',\'LSW\',\'Core-SW-01\',\'10.0.0.1\',\'00:11:22:33:44:01\'), (\'d2\',\'future-device\',\'Access-SW-02\',NULL,NULL); CREATE TABLE PhysicalServerView (id TEXT, name TEXT, ipAddress TEXT, mac TEXT); INSERT INTO PhysicalServerView VALUES (\'s1\',\'Host-01\',NULL,NULL), (\'s2\',\'Host-02\',\'10.0.1.2\',\'00:11:22:33:44:02\'); ALTER TABLE EntNetworkElementView ADD COLUMN sn TEXT; ALTER TABLE EntNetworkElementView ADD COLUMN productName TEXT; ALTER TABLE EntNetworkElementView ADD COLUMN unifiedStatus TEXT; ALTER TABLE EntNetworkElementView ADD COLUMN manufacturer TEXT; ALTER TABLE PhysicalServerView ADD COLUMN sn TEXT; ALTER TABLE PhysicalServerView ADD COLUMN productName TEXT; ALTER TABLE PhysicalServerView ADD COLUMN unifiedStatus TEXT; ALTER TABLE PhysicalServerView ADD COLUMN manufacturer TEXT; ALTER TABLE PhysicalServerView ADD COLUMN classification TEXT; UPDATE PhysicalServerView SET classification=\'ne.category.server.rack\' WHERE id=\'s1\'; CREATE TABLE T_CURRENT_ALARM(CSN INTEGER, SEVERITY INTEGER); INSERT INTO T_CURRENT_ALARM VALUES (1,4),(2,2),(3,1),(4,3)');
   const run = (plan, parameters) => {
     const query = host.bind(plan, parameters);
     return database.prepare(query.sql).all(...query.bindings).map(row => ({ ...row }));
@@ -169,10 +174,10 @@ try {
   assert.deepEqual(run(classificationPlan,[]),[{value:'Lsw'},{value:'Unknown'}]);
   assert.deepEqual(run(rawClassPlan,[]),[{value:'LSW'},{value:'future-device'}]);
   assert.deepEqual(run(unionResult.plan, []), [
-    { id: 'd2', name: 'Access-SW-02', ip: null, kind: 'NetworkDevice', class: null },
-    { id: 'd1', name: 'Core-SW-01', ip: '10.0.0.1', kind: 'NetworkDevice', class: 'NetworkSwitch' },
-    { id: 's1', name: 'Host-01', ip: null, kind: 'Server', class: 'ServerRack' },
-    { id: 's2', name: 'Host-02', ip: '10.0.1.2', kind: 'Server', class: null },
+    { id: 'd2', name: 'Access-SW-02', ip: null, mac: null, kind: 'NetworkDevice', class: null },
+    { id: 'd1', name: 'Core-SW-01', ip: '10.0.0.1', mac: '00:11:22:33:44:01', kind: 'NetworkDevice', class: 'NetworkSwitch' },
+    { id: 's1', name: 'Host-01', ip: null, mac: null, kind: 'Server', class: 'ServerRack' },
+    { id: 's2', name: 'Host-02', ip: '10.0.1.2', mac: '00:11:22:33:44:02', kind: 'Server', class: null },
   ]);
   assert.equal(host.stats.requests, requests, 'execution must not call the model');
   console.log(`Passed: one artifact, ${datasets.size} knowledge datasets, ${graph.relations.length} canonical relations, codecs, ${plans} typed plans, receipts and execution after closing model`);
