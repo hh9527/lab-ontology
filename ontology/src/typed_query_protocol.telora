@@ -15,6 +15,7 @@ use crate::query as qb;
 use crate::quantity as quantity;
 use crate::type_capabilities as capabilities;
 use crate::typed_expression::{
+    instant_millis,
     Parameter, read_parameter, Binary, Call, Unary, wire_kind, comparison_filter_op, filter_sql_operator, CheckedExpression,
     ExpressionOperator, Phase, check_expression, check_filter, boolean_expression, operator_expression, scalar_sql
 };
@@ -447,6 +448,8 @@ type BucketFields = struct {
     catalog: Array(typed::Dataset),
     fields: Array(Field)
 };
+type CalendarPart = enum { HourOfDay, DayOfWeek, MonthOfYear };
+type PartKey = struct {kind:String, value:Value, unit:CalendarPart, timeZone:Option(Value)};
 type UtcBucket = struct {
     kind: String,
     value: Value,
@@ -552,11 +555,6 @@ def prepare_time_projection: Fn(BucketFields, Array(Node), Field) -> BucketField
         let source = codec::decode@[Member](original).unwrap!();
         let spec = match bucket {
             Some(b) => {
-                if b.unit == qb::UtcBucketUnit::Hour {
-                    fail!("utc_bucket accepts Year/Quarter/Month/Week/Day")
-                } else {
-                    ()
-                };
                 Some(
                     {unit: b.unit, encoding: qb::UtcBucketEncoding::DateTimeUtc}.ty!(
                         qb::UtcBucketSpec
@@ -1768,9 +1766,19 @@ def check_leaf: Fn(
     let part = ps::factor(col_summaries, bound, keys,
         if fresh { [] } else { array::concat([dependencies, bindings]) },
         if fresh { None } else { Some(request.root) }, if fresh { [] } else { scope_tags });
+    # Scalar lowering can materialize one native member under several aliases.
+    let aliases = if fresh { [] } else { array::flat_map(col_summaries, fn(c) {
+        match c.origin {
+            ps::ColumnOrigin::Member(m) => if c.nullable && m.direct_member {
+                let original = array::find(col_summaries, fn(other) { other.origin == c.origin });
+                match original { Some(source) => [(source.name,c.name)], None => [] }
+            } else { [] },
+            _ => []
+        }
+    }) };
     let summary: ps::PlanSummary = {
         shared_bounds: [],
-        factors: [part <~ {contract:ps::Contract::Native(root_req_node.dataset)}],
+        factors: [part <~ {contract:ps::Contract::Native(root_req_node.dataset), null_pairs:ps::project_masks(part,aliases)}],
         columns: col_summaries,
         row_bound: bound,
         ordered: state.ordered
@@ -2475,21 +2483,28 @@ fn(body, columns, quote) {
     }
 };
 
+def instant_utc: Fn(CheckedExpression(String), Value, typed::Dialect) -> CheckedExpression(String) = fn(input, body, dialect) {
+    if input.storage == intent::ResultType::DateTimeUtc { input }
+    else if input.storage == intent::ResultType::EpochMillis || input.logical == "DateTimeTz" {
+        let millis = instant_millis(dialect, input, body);
+        let plan = match dialect {
+            typed::Dialect::Sqlite => sqlite::render_scalar_sql(qb::ScalarFunction::EpochMillisToUtc, [millis]),
+            typed::Dialect::Postgres => postgres::scalar_sql(qb::ScalarFunction::EpochMillisToUtc, [millis]),
+            typed::Dialect::Uql => uql::epoch_millis_sql([millis,millis,millis,millis,millis])
+        };
+        input <~ {plan, storage:intent::ResultType::DateTimeUtc, logical:"DateTimeUtc", encoding:None}
+    } else { fail!("time operation requires an Instant (EpochMillis, DateTimeUtc or DateTimeTz)", body) }
+};
+
 def projected_expression: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, typed::Dialect) -> CheckedExpression(String) =
 fn(body, columns, published_types, quote, dialect) {
-    if wire_kind(body) == "call" && codec::decode@[Call](body).unwrap!().name == "to_datetime_utc" {
+    if wire_kind(body) == "utc_bucket" || wire_kind(body) == "calendar_bucket" {
+        calendar_key(body, columns, quote, dialect)
+    } else if wire_kind(body) == "call" && codec::decode@[Call](body).unwrap!().name == "to_datetime_utc" {
         let call = codec::decode@[Call](body).unwrap!();
         if array::length(call.args) != 1 { fail!("to_datetime_utc requires one column", body) } else { () };
         let input = projected_atom(call.args[0], columns, quote);
-        if input.storage == intent::ResultType::DateTimeUtc { input }
-        else if input.storage == intent::ResultType::EpochMillis {
-            let plan = match dialect {
-                typed::Dialect::Sqlite => sqlite::render_scalar_sql(qb::ScalarFunction::EpochMillisToUtc, [input.plan]),
-                typed::Dialect::Postgres => postgres::scalar_sql(qb::ScalarFunction::EpochMillisToUtc, [input.plan]),
-                typed::Dialect::Uql => uql::epoch_millis_sql([input.plan,input.plan,input.plan,input.plan,input.plan])
-            };
-            input <~ {plan, storage:intent::ResultType::DateTimeUtc, logical:"DateTimeUtc", encoding:None}
-        } else { fail!("to_datetime_utc requires an EpochMillis or DateTimeUtc column", body) }
+        instant_utc(input, body, dialect)
     } else {
         check_expression(Phase::Row, body, False, published_types, fn(value) { projected_atom(value, columns, quote) }, scalar_sql(dialect))
     }
@@ -2539,6 +2554,10 @@ def expression_inputs: Fn(Value) -> Option(Array(String)) = fn(value) {
     match wire_kind(value) {
         "output" => Some([codec::decode@[Output](value).unwrap!().name]),
         "parameter" => Some([]),
+        "calendar_part" => expression_inputs(codec::decode@[PartKey](value).unwrap!().value),
+        "utc_bucket" => expression_inputs(codec::decode@[UtcBucket](value).unwrap!().value),
+        "calendar_bucket" => expression_inputs(codec::decode@[ZonedUtcBucket](value).unwrap!().value),
+        "fixed_bucket" => expression_inputs(codec::decode@[FixedBucket](value).unwrap!().value),
         "unary" => expression_inputs(codec::decode@[Unary](value).unwrap!().value),
         "binary" => {
             let b = codec::decode@[Binary](value).unwrap!();
@@ -2547,6 +2566,40 @@ def expression_inputs: Fn(Value) -> Option(Array(String)) = fn(value) {
         "call" => combine(codec::decode@[Call](value).unwrap!().args),
         _ => None
     }
+};
+
+# Only total, strictly null-preserving transformations share a mask.
+# Fixed windows can independently produce NULL outside their interval.
+def mask_source: Fn(Value) -> Option(String) = fn(value) {
+    match wire_kind(value) {
+        "output" => Some(codec::decode@[Output](value).unwrap!().name),
+        "calendar_part" => mask_source(codec::decode@[PartKey](value).unwrap!().value),
+        "utc_bucket" => mask_source(codec::decode@[UtcBucket](value).unwrap!().value),
+        "calendar_bucket" => mask_source(codec::decode@[ZonedUtcBucket](value).unwrap!().value),
+        "call" => {
+            let call = codec::decode@[Call](value).unwrap!();
+            if call.name == "to_datetime_utc" && array::length(call.args) == 1 { mask_source(call.args[0]) } else { None }
+        },
+        _ => None
+    }
+};
+
+# A grouping expression is an extension of the input relation. Use the same
+# scalar, nullability and value domain as an explicitly named projection.
+def computed_column: Fn(String, Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, typed::Dialect) -> (String, ps::ColumnSummary) =
+fn(name, value, columns, published_types, quote, dialect) {
+    let (checked, bound) = if wire_kind(value) == "calendar_part" {
+        let (result, size) = calendar_part(value, columns, quote, dialect);
+        (result, Some(size))
+    } else if wire_kind(value) == "fixed_bucket" {
+        let (result, size) = fixed_bucket_key(value, columns, quote, dialect);
+        (result, Some(size))
+    } else { (projected_expression(value, columns, published_types, quote, dialect), None) };
+    let column = expression_column(name, checked, published_types);
+    (checked.plan, match bound {
+        Some(size) => column <~ {domain:ps::ValueDomain::Bounded(size)},
+        None => column
+    })
 };
 
 def project_rows: Fn(CheckedTemplate, Step, qb::PlanProfile, Array(typed::TypeRef), Fn(String) -> String, typed::Dialect) -> CheckedTemplate =
@@ -2570,8 +2623,8 @@ fn(input, step, profile, published_types, quote, dialect) {
             let column = source(field.value);
             (quote(column.name), column <~ {name: field.name}, Some(column.name))
         } else {
-            let checked = projected_expression(field.value, input.summary.columns, published_types, quote, dialect);
-            (checked.plan, expression_column(field.name, checked, published_types), None)
+            let (sql, column) = computed_column(field.name, field.value, input.summary.columns, published_types, quote, dialect);
+            (sql, column, None)
         }
     });
     let computed = array::flat_map(fields, fn(field) {
@@ -2579,7 +2632,12 @@ fn(input, step, profile, published_types, quote, dialect) {
             match expression_inputs(field.value) { Some(names) => [(field.name, names)], None => [] }
         }
     });
-    let summary = ps::project_expressions(input.summary, array::map(projected, fn(item) { (item.1, item.2) }), computed);
+    let masks = array::flat_map(fields, fn(field) {
+        if wire_kind(field.value) == "output" { [] } else {
+            match mask_source(field.value) { Some(source) => [(source,field.name)], None => [] }
+        }
+    });
+    let summary = ps::project_with_masks(input.summary, array::map(projected, fn(item) { (item.1, item.2) }), computed, masks);
     let columns = summary.columns;
     let select = string::join(array::map(projected, fn(item) { `\{item.0} AS \{quote(item.1.name)}` }), ", ");
     input <~ {
@@ -3257,7 +3315,7 @@ fn(value, columns, quote, dialect) {
     if spec.width <= 0 || spec.count <= 0 || spec.width > 9007199254740991 / spec.count {
         fail!("fixed_bucket requires a positive exact window", value)
     } else { () };
-    let time = projected_atom(spec.value, columns, quote);
+    let time = instant_utc(projected_expression(spec.value, columns, [], quote, dialect), spec.value, dialect);
     let start = projected_atom(spec.origin, columns, quote);
     if time.storage != intent::ResultType::DateTimeUtc || start.storage != intent::ResultType::DateTimeUtc ||
         start.nullable || wire_kind(spec.origin) != "parameter" {
@@ -3289,22 +3347,50 @@ fn(value, columns, quote, dialect) {
     (time <~ {plan, encoding, nullable:True}, spec.count)
 };
 
+def bucket_zone: Fn(Value, Array(ps::ColumnSummary), Fn(String) -> String) -> String = fn(value, columns, quote) {
+    let parameter = projected_atom(value, columns, quote);
+    if wire_kind(value) != "parameter" || parameter.logical != "TimeZone" ||
+        parameter.storage != intent::ResultType::String || parameter.nullable {
+        fail!("time_bucket requires a nonnullable TimeZone parameter", value)
+    } else { parameter.plan }
+};
+
+def calendar_part: Fn(Value, Array(ps::ColumnSummary), Fn(String) -> String, typed::Dialect) -> (CheckedExpression(String), Int) =
+fn(value, columns, quote, dialect) {
+    let key = codec::decode@[PartKey](value).unwrap!();
+    let input = projected_expression(key.value, columns, [], quote, dialect);
+    let source = instant_utc(input, key.value, dialect);
+    let zone = match key.timeZone { Some(tz) => bucket_zone(tz, columns, quote), None => "'UTC'" };
+    let (part, name, size) = match key.unit {
+        CalendarPart::HourOfDay => ("HourOfDay", "hour", 24),
+        CalendarPart::DayOfWeek => ("DayOfWeek", "isodow", 7),
+        CalendarPart::MonthOfYear => ("MonthOfYear", "month", 12)
+    };
+    let t = source.plan;
+    let plan = match dialect {
+        typed::Dialect::Sqlite => `dari_calendar_bucket(\{t}, '\{part}', \{zone})`,
+        typed::Dialect::Postgres => `CAST(EXTRACT(\{name} FROM (CAST(\{t} AS timestamptz) AT TIME ZONE \{zone})) AS INTEGER)`,
+        typed::Dialect::Uql => {
+            let stamp = if source.encoding == Some("epoch_millis") { uql::epoch_millis_sql([t,t,t,t,t]) } else { t };
+            let local = `convert_tz(CAST(\{stamp} AS TIMESTAMP), 'UTC', \{zone})`;
+            if key.unit == CalendarPart::DayOfWeek { `(mod(dayofweek(\{local}) + 5, 7) + 1)` }
+            else { `\{name}(\{local})` }
+        }
+    };
+    (source <~ {plan, encoding:None, storage:intent::ResultType::Int, logical:"Int"}, size)
+};
+
 def calendar_key: Fn(Value, Array(ps::ColumnSummary), Fn(String) -> String, typed::Dialect) -> CheckedExpression(String) =
 fn(value, columns, quote, dialect) {
     let (time, unit, zone) = if wire_kind(value) == "calendar_bucket" {
         let bucket = codec::decode@[ZonedUtcBucket](value).unwrap!();
-        let parameter = projected_atom(bucket.timeZone, columns, quote);
-        if wire_kind(bucket.timeZone) != "parameter" || parameter.logical != "TimeZone" ||
-            parameter.storage != intent::ResultType::String || parameter.nullable {
-            fail!("calendar_bucket requires a nonnullable TimeZone parameter", value)
-        } else { () };
-        (bucket.value, bucket.unit, Some(parameter.plan))
+        (bucket.value, bucket.unit, Some(bucket_zone(bucket.timeZone, columns, quote)))
     } else {
         let bucket = codec::decode@[UtcBucket](value).unwrap!();
         (bucket.value, bucket.unit, None)
     };
-    let source = projected_atom(time, columns, quote);
-    if source.storage != intent::ResultType::DateTimeUtc || unit == qb::UtcBucketUnit::Hour {
+    let source = instant_utc(projected_expression(time, columns, [], quote, dialect), time, dialect);
+    if source.storage != intent::ResultType::DateTimeUtc {
         fail!("calendar grouping requires a DateTimeUtc column and a calendar unit", value)
     } else { () };
     let (operation, args) = match zone {
@@ -3314,9 +3400,16 @@ fn(value, columns, quote, dialect) {
     let plan = match dialect {
         typed::Dialect::Sqlite => sqlite::render_scalar_sql(operation, args),
         typed::Dialect::Postgres => postgres::scalar_sql(operation, args),
-        typed::Dialect::Uql => fail!("projected calendar grouping is unavailable in UQL", value)
+        typed::Dialect::Uql => {
+            let t = source.plan;
+            let epoch = source.encoding == Some("epoch_millis");
+            match zone {
+                Some(tz) => uql::zoned_bucket(unit, if epoch { t } else { `CAST(\{t} AS TIMESTAMP)` }, tz),
+                None => uql::timestamp_bucket(unit, if epoch { uql::epoch_millis_sql([t,t,t,t,t]) } else { t })
+            }
+        }
     };
-    source <~ {plan}
+    source <~ {plan, encoding:None}
 };
 
 def prepare_keys: Fn(CheckedTemplate, Step, Array(typed::TypeRef), Fn(String) -> String, typed::Dialect) -> (CheckedTemplate, Step) =
@@ -3330,12 +3423,10 @@ fn(input, step, published_types, quote, dialect) {
             if call.name == "deny_none" && array::length(call.args) == 1 { Some(call) } else { None }
         } else { None };
         let value = match policy { Some(call) => call.args[0], None => field.value };
-        let fixed = wire_kind(value) == "fixed_bucket";
-        let calendar = wire_kind(value) == "calendar_bucket" || wire_kind(value) == "utc_bucket";
-        if !fixed && !calendar && operator_expression(value) == None { [] } else {
-            let (checked, size) = if fixed { fixed_bucket_key(value, columns, quote, dialect) }
-                else if calendar { (calendar_key(value, columns, quote, dialect), 0) }
-                else { (projected_expression(value, columns, published_types, quote, dialect), 0) };
+        let kind = wire_kind(value);
+        let conversion = kind == "call" && codec::decode@[Call](value).unwrap!().name == "to_datetime_utc";
+        if !conversion && kind != "calendar_part" && kind != "fixed_bucket" && kind != "utc_bucket" && kind != "calendar_bucket" &&
+            operator_expression(value) == None { [] } else {
             def available: Fn(Int) -> String = fn(n) {
                 let alias = `__dari_key_\{entry.0}_\{n}`;
                 if array::any(columns, fn(c) { c.name == alias }) { available(n + 1) } else { alias }
@@ -3346,9 +3437,8 @@ fn(input, step, published_types, quote, dialect) {
                 Some(call) => codec::encode(call <~ {args: [key]}),
                 None => key
             };
-            let column = expression_column(alias, checked, published_types);
-            let column = if fixed { column <~ {domain:ps::ValueDomain::Bounded(size)} } else { column };
-            [(entry.0, column, `\{checked.plan} AS \{quote(alias)}`, body)]
+            let (sql, column) = computed_column(alias, value, columns, published_types, quote, dialect);
+            [(entry.0, column, `\{sql} AS \{quote(alias)}`, body, expression_inputs(value), mask_source(value))]
         }
     });
     if computed == [] { (input, step) } else {
@@ -3357,10 +3447,14 @@ fn(input, step, published_types, quote, dialect) {
                 Some(item) => entry.1 <~ {value: item.3}, None => entry.1
             }
         });
-        let extended = array::concat([columns, array::map(computed, fn(item) { item.1 })]);
         let additions = string::join(array::map(computed, fn(item) { item.2 }), ", ");
         let result = input <~ {
-            summary: array::fold(computed, input.summary, fn(acc, item) { ps::add_column(acc, item.1) }),
+            summary: array::fold(computed, input.summary, fn(acc, item) {
+                match item.4 {
+                    Some(names) => ps::extend_with_mask(acc, item.1, array::map(names, fd::Attribute::Column), item.5),
+                    None => ps::add_column(acc, item.1)
+                }
+            }),
             template: input.template <~ {
                 sql: rel::project(input.template.sql, `*, \{additions}`, "__dari_keys")
             }
