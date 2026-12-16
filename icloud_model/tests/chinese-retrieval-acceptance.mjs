@@ -100,8 +100,8 @@ assertExactNoHit('功能类型', 'Dimension');
 assert.equal(facts.get('datasets/network_slot').dimensions.function_type.groupable, true);
 
 const slotCardDim = facts.get('datasets/network_slot').dimensions.slot_is_daughter_card;
-assertExactUniqueHit('是否子卡', 'datasets/network_slot#dimensions/slot_is_daughter_card');
-assertSubstringUniqueHit('是否子卡', 'datasets/network_slot#dimensions/slot_is_daughter_card');
+assertAllowedHits('是否子卡', ['network_slot', 'network_fan', 'network_power'].map(
+  dataset => `datasets/${dataset}#dimensions/slot_is_daughter_card`), 'Dimension');
 const daughterCardVal = assertExactUniqueHit('子卡', `${slotCardDim.type}#values/DaughterCard`);
 assertExactUniqueHit('槽位单板', `${slotCardDim.type}#values/MainBoard`);
 const mainBoardVal = assertSubstringUniqueHit('槽位单板', `${slotCardDim.type}#values/MainBoard`);

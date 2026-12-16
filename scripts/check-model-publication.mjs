@@ -90,8 +90,8 @@ try {
   const severityPlan=transform(alarm,alarm.members.alarm_severity);
   const classificationPlan=transform(device,device.members.device_class,undefined,id);
   const rawClassPlan=transform(device,device.members.device_class_raw,undefined,id);
-  const deviceCastTargets = (host.contract.cast_targets ?? []).filter(c => c.target === 'ic::DeviceBase');
-  assert.ok(deviceCastTargets.length > 0, 'contract must declare ic::DeviceBase cast targets');
+  const deviceCastTargets = (host.contract.cast_targets ?? []).filter(c => c.target === 'ic::AbstractDevice');
+  assert.ok(deviceCastTargets.length > 0, 'contract must declare ic::AbstractDevice cast targets');
   for (const target of deviceCastTargets) {
     const dimTypes = Object.fromEntries(target.dimensions.map(d => [d.name, d.type_name]));
     assert.equal(dimTypes.ip, 'Option(String)');
@@ -108,7 +108,7 @@ try {
     root: 0,
     nodes: [{ kind: 'node', index: 0, id: 'a', dataset }],
     steps: [
-      { id: 'cast', kind: 'cast_as', target: 'ic::DeviceBase' },
+      { id: 'cast', kind: 'cast_as', target: 'ic::AbstractDevice' },
       {
         id: 'project',
         kind: 'project',
