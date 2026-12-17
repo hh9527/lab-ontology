@@ -921,11 +921,6 @@ type CheckedTemplate = struct {
     pivot_rank: Option(Value),
     summary: ps::PlanSummary
 };
-type CheckedPlan = enum {
-    Leaf(CheckedLeaf),
-    Composed(CheckedTemplate)
-};
-
 def to_wire_column: Fn(ps::ColumnSummary) -> UnionColumn = fn(column) {
     {
         name: column.name,
@@ -936,40 +931,34 @@ def to_wire_column: Fn(ps::ColumnSummary) -> UnionColumn = fn(column) {
     }.ty!(UnionColumn)
 };
 
-def to_union_leaf: Fn(CheckedPlan) -> CheckedLeaf = fn(plan) {
-    match plan {
-        CheckedPlan::Leaf(checked) => checked,
-        CheckedPlan::Composed(checked) => {
-            let t = checked.template;
-            let leaf: UnionLeaf = {
-                container: "table",
-                receipt: t.receipt,
-                pivot: checked.pivot,
-                max_rows: ps::row_bound_to_option(checked.summary.row_bound),
-                total_sql: t.total_sql,
-                total_bindings: None,
-                sql: t.sql,
-                bindings: None,
-                columns: array::map(checked.summary.columns, to_wire_column),
-                key_columns: ps::keys(checked.summary),
-                prefix: Some(t.prefix),
-                order_clause: t.order_clause
-            };
-            {leaf, pivot_rank: checked.pivot_rank, summary: checked.summary}
-        }
-    }
+def finish_template: Fn(CheckedTemplate) -> CheckedLeaf = fn(checked) {
+    let t = checked.template;
+    let leaf: UnionLeaf = {
+        container: "table",
+        receipt: t.receipt,
+        pivot: checked.pivot,
+        max_rows: ps::row_bound_to_option(checked.summary.row_bound),
+        total_sql: t.total_sql,
+        total_bindings: None,
+        sql: t.sql,
+        bindings: None,
+        columns: array::map(checked.summary.columns, to_wire_column),
+        key_columns: ps::keys(checked.summary),
+        prefix: Some(t.prefix),
+        order_clause: t.order_clause
+    };
+    {leaf, pivot_rank: checked.pivot_rank, summary: checked.summary}
 };
 
-def encode_checked_plan: Fn(CheckedPlan) -> Value = fn(plan) {
-    let checked = to_union_leaf(plan);
+def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
     let pivot_rank = checked.pivot_rank;
     let result_keys = match checked.leaf.key_columns {
         Some(names) => Some(names),
         None => ps::keys(checked.summary)
     };
     let base = codec::encode(checked.leaf <~ {key_columns:result_keys});
-    let encoded = match (plan, checked.leaf.pivot, base) {
-        (CheckedPlan::Composed(_), Some(p), Value::Object(fields)) => {
+    let encoded = match (checked.leaf.pivot, base) {
+        (Some(p), Value::Object(fields)) => {
             let bound = match array::find(checked.summary.columns, fn(c) { c.name == p.columns }) {
                 Some(c) => ps::value_domain_cardinality(c.domain, c.nullable),
                 None => None
@@ -1744,11 +1733,13 @@ def check_leaf: Fn(
     # Bind every visible member to its occurrence. A projected grain determines
     # that occurrence only when the node is present in every contributing row.
     let fresh = aggregated || request.pair != None;
-    let bindings = if fresh { [] } else { array::flat_map(request.nodes, fn(node) {
+    let bindings = array::flat_map(request.nodes, fn(node) {
         let record = fd::Attribute::Record(node.id);
         let members = array::flat_map(col_summaries, fn(column) {
             match column.origin {
-                ps::ColumnOrigin::Member(m) => if m.node == node.id {
+                ps::ColumnOrigin::Member(m) => if m.node == node.id && (!fresh || array::any(state.projections, fn(p) {
+                    p.node == node.id && p.name == column.name && p.kind == "dimension"
+                })) {
                     [(m, fd::Attribute::Column(column.name))]
                 } else { [] },
                 _ => []
@@ -1767,7 +1758,7 @@ def check_leaf: Fn(
         if grain != [] && array::length(mapped) == array::length(grain) {
             [forward, fd::rule(mapped, [record])]
         } else { [forward] }
-    }) };
+    });
     let candidates = if fresh { [] } else { array::flat_map(request.nodes, fn(node) {
         let keys = match array::find(catalog, fn(ds) { ds.symbol == node.dataset }) {
             Some(ds) => ds.candidate_keys, None => []
@@ -1796,7 +1787,7 @@ def check_leaf: Fn(
         Some(names) => [{keys:names,tags:scope_tags}.ty!(ps::UniqueKey)], None => []
     };
     let part = ps::factor(col_summaries, bound, keys,
-        if fresh { [] } else { array::concat([dependencies, bindings]) },
+        if fresh { bindings } else { array::concat([dependencies, bindings]) },
         if fresh { None } else { Some(request.root) }, if fresh { [] } else { scope_tags });
     # Scalar lowering can materialize one native member under several aliases.
     let aliases = if fresh { [] } else { array::flat_map(col_summaries, fn(c) {
@@ -1840,6 +1831,12 @@ def check_leaf: Fn(
             check_partition_limit(bound, state.take, partition.body)
         } else { () },
         None => ()
+    };
+    let summary = match state.partition {
+        Some(spec) => ps::infer_summary(ps::SummaryOp::TopPer({
+            partition_keys:spec.keys, count:spec.count, extra_columns:[]
+        }.ty!(ps::TopPerSummary)), [summary]) <~ {ordered:summary.ordered},
+        None => summary
     };
     {leaf:leaf <~ {max_rows:ps::row_bound_to_option(summary.row_bound)}, pivot_rank, summary}
 };
@@ -2185,12 +2182,22 @@ fn(checked, cast, dialect, published_types) {
     let guard = string::join(array::map(paths, fn(item) { `(\{matched(item.0)})` }), " OR ");
     let rows = if optional_owner { checked.leaf.sql } else { rel::render(checked.leaf.sql, RelPlan::Filter(guard)) };
     let sql = rel::project(rows, select, "__observations");
+    let projected = array::map(columns, fn(c) {
+        let direct = array::any(peers, fn(peer) { peer.0.name == c.name }) ||
+            array::any(cast.attributes, fn(attr) { attr.name == c.name && attr.member != None && attr.mapping == [] });
+        (c, if direct { Some(c.name) } else { None })
+    });
+    let owners = array::map(paths, fn(item) { `cast_owner_\{item.0}_\{cast.identity_name}` });
+    let derived = array::flat_map(projected, fn(item) {
+        let name = item.0.name;
+        if item.1 != None { [] }
+        else if name == cast.variant_name { [(name, if optional_owner { [] } else { owners })] }
+        else if array::any(cast.attributes, fn(attr) { attr.name == name && attr.member != None }) { [(name,[name])] }
+        else { [(name,array::concat([owners,array::map(paths, fn(path) { `cast_owner_\{path.0}_\{name}` })]))] }
+    });
     checked <~ {
         leaf:checked.leaf <~ {sql,columns:array::map(columns,to_wire_column)},
-        summary:aligned_summary(ps::project_rows(checked.summary, array::map(columns, fn(c) {
-            let alias = array::any(peers, fn(peer) { peer.0.name == c.name });
-            (c, if alias { Some(c.name) } else { None })
-        })), cast)
+        summary:aligned_summary(ps::project_expressions(checked.summary, projected, derived), cast)
     }
 };
 
@@ -2444,7 +2451,14 @@ def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlign
             });
             let projection = string::join(array::map(selected, fn(item) { item.0 }), ", ");
             let next_cols = array::map(selected, fn(item) { item.1 });
-            let summary = ps::project_rows(checked.summary, array::map(array::enumerate(fields), fn(entry) {
+            let derived = array::flat_map(fields, fn(field) {
+                match (wire_kind(field.value), cast) {
+                    ("collection_count", Some(owner)) => [(field.name, owner.identity_keys)],
+                    ("cast_null", _) => [(field.name, [])],
+                    _ => []
+                }
+            });
+            let summary = ps::project_expressions(checked.summary, array::map(array::enumerate(fields), fn(entry) {
                 let field = entry.1;
                 let source = match wire_kind(field.value) {
                     "member" => Some(cast_projection_key(field, entry.0)),
@@ -2452,7 +2466,7 @@ def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlign
                     _ => None
                 };
                 (next_cols[entry.0], source)
-            }));
+            }), derived);
             {
                 leaf: result <~ {
                     columns: array::map(next_cols, to_wire_column),
@@ -3188,16 +3202,21 @@ def project_group: Fn(
 ) -> CheckedTemplate = fn(input, group_step, project_step, profile, dialect, published_types, quote, catalog) {
     let columns = input.summary.columns;
     let input_sql = input.template.sql;
+    let groups = codec::decode@[Record](group_step.body).unwrap!().fields;
+    let missing = fn(name: String) {
+        let inputs = string::join(array::map(columns, fn(c) { c.name }), ", ");
+        let aliases = string::join(array::map(groups, fn(g) { g.name }), ", ");
+        `Unknown grouped column \{name}. Group aliases [\{aliases}]. Input columns [\{inputs}].`
+    };
     let source = fn(value: Value) {
         let key = codec::decode@[Output](value).unwrap!();
         match array::find(columns, fn(c) { key.kind == "output" && c.name == key.name }) {
             Some(c) => c,
-            None => fail!("union_all grouping requires a projected member", value)
+            None => fail!(missing(key.name), value)
         }
     };
-    let groups = codec::decode@[Record](group_step.body).unwrap!().fields;
     let fields = codec::decode@[Record](project_step.body).unwrap!().fields;
-    if fields == [] { fail!("grouped union_all requires output columns", project_step.body) } else { () };
+    if fields == [] { fail!("Grouped projection requires output columns", project_step.body) } else { () };
     let grouping = ps::dedup_strings(array::flat_map(groups, fn(g) {
         if wire_kind(g.value) == "output" { [source(g.value).name] } else { [] }
     }));
@@ -3240,6 +3259,19 @@ def project_group: Fn(
                 {column: column.name, normalized: True}.ty!(ps::GroupKeyRef))
         }
     };
+    # SQL needs the dependent attributes in GROUP BY too. They do not
+    # change the logical grouping basis, its bound or its uniqueness proof.
+    let carried = ps::dedup_strings(array::flat_map(fields, fn(field) {
+        if wire_kind(field.value) != "output" { [] } else {
+            let key = codec::decode@[Output](field.value).unwrap!();
+            if array::any(groups, fn(g) { g.name == key.name }) { [] }
+            else if ps::determines_column(input.summary, grouping, key.name, catalog) { [key.name] }
+            else { [] }
+        }
+    }));
+    let groups = array::concat([groups, array::map(carried, fn(name) {
+        {name, value:codec::encode({kind:"output",name}.ty!(Output))}.ty!(Field)
+    })]);
     let resolved_groups = array::map(groups, fn(field) { group_key(field.value) });
     let keys = array::map(resolved_groups, fn(entry) { entry.0 });
     let key_refs = array::flat_map(array::enumerate(resolved_groups), fn(entry) {
@@ -3249,8 +3281,7 @@ def project_group: Fn(
     # proof that each contributing source record occurs once per group.
     let measure_column = fn(agg: Call, value: Value) {
         let column = source(agg.args[0]);
-        let contributors = ps::refine(input.summary, [ps::Constraint::NotNull(column.name)]);
-        if !ps::aggregate_safe(contributors, grouping, Some(column.name), False) {
+        if !ps::aggregate_safe(input.summary, grouping, column.name) {
             fail!(`关联可能展开记录，无法证明 \{agg.name} 的输入粒度。`, value)
         } else { column }
     };
@@ -3272,7 +3303,9 @@ def project_group: Fn(
             let key = codec::decode@[Output](value).unwrap!();
             let binding = match array::find(groups, fn(g) { g.name == key.name }) {
                 Some(g) => g,
-                None => fail!(`Grouped projection requires a declared group key, got \{key.name}`, value)
+                None => if array::any(columns, fn(c) { c.name == key.name }) {
+                    fail!(`Grouped projection requires a declared group key or a dependent column, got \{key.name}`, value)
+                } else { fail!(missing(key.name),value) }
             };
             let resolved = group_key(binding.value);
             (resolved.0, resolved.1 <~ {name})
@@ -4450,12 +4483,26 @@ def compose_tables: Fn(String, Array(Value), Array(CheckedLeaf), Array(RowAlignm
     }
 };
 
-def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Envelope, RelExpr) -> CheckedPlan = fn(scope, payload, catalog, relations, contract_id, casts, alignments, published_types, envelope, authored) {
+def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Envelope, RelExpr) -> CheckedLeaf = fn(scope, payload, catalog, relations, contract_id, casts, alignments, published_types, envelope, authored) {
     array::fold(authored.steps, [].ty!(Array(String)), fn(ids, step) {
         if step.id == "" || array::any(ids, fn(id) { id == step.id }) {
             fail!("query step identities must be nonempty and unique", step.body)
         } else { array::push(ids, step.id) }
     });
+    let authored_ids = array::map(authored.steps, fn(step) { step.id });
+    # A bare sort orders the projected relation without selecting a prefix.
+    # Keep the authored receipt while compiling its input in a child scope.
+    let authored = match authored.source {
+        RelSource::Scan(scan) => match array::get(authored.steps, array::length(authored.steps) - 1) {
+            Some(last) => if last.kind == "order_by" && scan.pair == None {
+                let steps = array::filter(authored.steps, fn(s) { s.id != last.id });
+                let input = codec::encode({source:codec::encode(scan), steps}.ty!(PlanNode));
+                {source:RelSource::Derived(input), steps:[last]}.ty!(RelExpr)
+            } else { authored },
+            None => authored
+        },
+        _ => authored
+    };
     # Select the requested one-based position on the ordered relation. The
     # physical limit is one, independent of how many earlier rows are skipped.
     let ordinal = array::find(authored.steps, fn(s) { s.kind == "nth" });
@@ -4481,9 +4528,8 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
         fn(name) { `"\{name}"` }
     };
     let child = fn(index: Int, branch: Value) {
-        let checked = check_plan_internal(rel::input_name(scope, index), payload, catalog, relations, contract_id,
+        let input = check_plan_internal(rel::input_name(scope, index), payload, catalog, relations, contract_id,
             casts, alignments, published_types, envelope <~ {intent:branch}, decode_plan(branch));
-        let input = to_union_leaf(checked);
         if input.leaf.pivot != None {
             fail!("continued query requires a table input", branch)
         } else { input }
@@ -4517,20 +4563,20 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                 else { envelope <~ {intent: codec::encode(lowered_source)} };
             let checked = scan_projection(payload, catalog, relations, contract_id, published_types, leaf_envelope, lowered_source, count_step == None, counted_column, dialect);
             if mapping == None && count_step == None {
-                CheckedPlan::Leaf(checked)
+                checked
             } else {
                 let projected = match mapping {
                     None => checked,
                     Some(_) => project_cast(payload, casts, mapping, cast_result(checked, mapping, dialect, cast_projection(source) != None, published_types), source, dialect, catalog, published_types),
                 };
                 let receipt = {contractId: contract_id, inputDigest: hash::sha256(json::stringify(envelope.intent)),
-                    consumedStepIds: array::map(request.steps, fn(step) { step.id })}.ty!(Receipt);
+                    consumedStepIds: authored_ids}.ty!(Receipt);
                 match count_step {
-                    None => CheckedPlan::Leaf(projected <~ {leaf: projected.leaf <~ {receipt}}),
+                    None => projected <~ {leaf: projected.leaf <~ {receipt}},
                     Some(step) => {
                         let (sql, output_col) = count_projected_distinct(projected.leaf.sql, projected.summary.columns, step, payload.profile, quote);
                         let summary = ps::infer_summary(ps::SummaryOp::CountDistinct(output_col), [projected.summary]);
-                        CheckedPlan::Leaf(projected <~ {
+                        projected <~ {
                             leaf: projected.leaf <~ {
                                 sql,
                                 columns: array::map(summary.columns, to_wire_column),
@@ -4542,7 +4588,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                                 receipt
                             },
                             summary
-                        })
+                        }
                     },
                 }
             }
@@ -4555,18 +4601,31 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                 match planned.pivot {
                 Some(step) => {
                     let pivot = codec::decode@[Pivot](step.body).unwrap!();
-                    if pivot.index == pivot.columns ||
-                        pivot.max_rows < 1 || pivot.max_rows > 500 ||
-                        pivot.max_columns < 1 || pivot.max_columns > 500 ||
-                        array::length(columns) != 3 ||
-                        !array::any(columns, fn(c) { c.name == pivot.index && !c.nullable }) ||
-                        !array::any(columns, fn(c) { c.name == pivot.columns && !c.nullable }) ||
-                        !array::any(columns, fn(c) { c.name == pivot.values }) ||
-                        !array::any([None, Some("SumDescKeyAsc"), Some("WindowMeasureDescKeyAsc"), Some("FirstLastDeclineDescKeyAsc")], fn(mode) { mode == pivot.rank_columns }) {
-                        fail!("grouped pivot requires three projected columns and valid axis budgets", step.body)
+                    if pivot.index == pivot.columns || pivot.index == pivot.values || pivot.columns == pivot.values {
+                        fail!("pivot index, columns and values must be distinct", step.body)
                     } else { () };
-                    if !ps::is_unique(result.summary, [pivot.index, pivot.columns]) {
-                        fail!("grouped pivot axes must determine the complete projected group key", step.body)
+                    if pivot.max_rows < 1 || pivot.max_rows > 500 || pivot.max_columns < 1 || pivot.max_columns > 500 {
+                        fail!("pivot max_rows and max_columns must each be in 1..500", step.body)
+                    } else { () };
+                    if !array::any([None, Some("SumDescKeyAsc"), Some("WindowMeasureDescKeyAsc"), Some("FirstLastDeclineDescKeyAsc")], fn(mode) { mode == pivot.rank_columns }) {
+                        fail!("unsupported pivot rank_columns", step.body)
+                    } else { () };
+                    let axes = [pivot.index, pivot.columns];
+                    let names = array::map(columns, fn(c) { c.name });
+                    if array::length(names) != 3 || !array::all([pivot.index, pivot.columns, pivot.values], fn(key) {
+                        array::any(names, fn(name) { name == key })
+                    }) {
+                        fail!(`grouped pivot requires three projected columns (\{pivot.index}, \{pivot.columns}, \{pivot.values}), got \{string::join(names, ", ")}`, step.body)
+                    } else { () };
+                    let nullable_axes = array::filter(axes, fn(key) {
+                        array::any(columns, fn(c) { c.name == key && c.nullable })
+                    });
+                    if nullable_axes != [] {
+                        fail!(`pivot requires nonnullable axes. Nullable: \{string::join(nullable_axes, ", ")}`, step.body)
+                    } else { () };
+                    if !ps::is_unique(result.summary, axes) {
+                        let keys = match ps::keys(result.summary) { Some(keys) => string::join(keys, ", "), None => "unknown" };
+                        fail!(`grouped pivot axes must determine the complete projected group key. Axes: \{pivot.index}, \{pivot.columns}. Key: \{keys}`, step.body)
                     } else { () };
                     let (original_group, original_project) = match planned.last_group {
                         Some(steps) => steps,
@@ -4606,18 +4665,18 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                             envelope <~ {intent: codec::encode(rank)}, rank);
                         Some(encode_checked_plan(checked_rank))
                     } else { None };
-                    CheckedPlan::Composed({
+                    finish_template({
                         template: result.template,
                         pivot: Some(pivot),
                         pivot_rank,
                         summary: next_summary
                     })
                 },
-                None => CheckedPlan::Composed(result),
+                None => finish_template(result),
                 }
             };
             let receipt = {contractId: contract_id, inputDigest: hash::sha256(json::stringify(envelope.intent)),
-                consumedStepIds: array::map(request.steps, fn(step) { step.id })}.ty!(Receipt);
+                consumedStepIds: authored_ids}.ty!(Receipt);
             let remaining = fn() { array::flat_map(array::enumerate(request.steps), fn(entry) {
                 if entry.0 == 0 { [] } else { [entry.1] }
             }) };
@@ -4654,10 +4713,8 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             let position = codec::decode@[Take](op.body).unwrap!().count;
             if position < 1 { fail!("nth requires a positive position", op.body) } else { () };
             let skip = position - 1;
-            match checked_plan {
-                CheckedPlan::Leaf(c) => CheckedPlan::Leaf(c <~ {leaf: c.leaf <~ {sql: rel::render(c.leaf.sql, RelPlan::Skip(skip))}}),
-                CheckedPlan::Composed(c) => CheckedPlan::Composed(c <~ {template: c.template <~ {sql: rel::render(c.template.sql, RelPlan::Skip(skip))}})
-            }
+            let leaf = checked_plan.leaf;
+            checked_plan <~ {leaf: leaf <~ {sql: rel::render(leaf.sql, RelPlan::Skip(skip))}}
         }
     }
 };
@@ -4667,11 +4724,7 @@ pub def check_with_casts: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array
         let envelope = codec::decode@[Envelope](input).unwrap!();
         let authored = decode_plan(envelope.intent);
         let checked = check_plan_internal(rel::root_scope, payload, catalog, relations, contract_id, casts, alignments, published_types, envelope, authored);
-        let summary = match checked {
-            CheckedPlan::Leaf(leaf) => leaf.summary,
-            CheckedPlan::Composed(composed) => composed.summary
-        };
-        match summary.row_bound {
+        match checked.summary.row_bound {
             ps::RowBound::Zero => encode_checked_plan(checked),
             ps::RowBound::AtMost(rows) => if rows >= 0 && rows <= 500 {
                 encode_checked_plan(checked)
