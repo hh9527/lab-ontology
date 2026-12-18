@@ -17,7 +17,7 @@ use crate::quantity as quantity;
 use crate::type_capabilities as capabilities;
 use crate::typed_expression::{
     instant_millis,
-    Parameter, read_parameter, Binary, Call, Unary, wire_kind, comparison_filter_op, filter_sql_operator, CheckedExpression,
+    Parameter, read_parameter, Binary, Call, Unary, Conversion, wire_kind, comparison_filter_op, filter_sql_operator, CheckedExpression,
     ExpressionOperator, Phase, check_expression, check_filter, boolean_expression, operator_expression, scalar_sql
 };
 use crate::scalars as scalars;
@@ -244,6 +244,7 @@ def check_operation: Fn(BoundMember, edsl::FilterOp, String, Value) -> () = fn(f
 type RowOperand = enum {
     Parameter(Parameter),
     Dimension(BoundMember),
+    ConvertedQuantity(typed::QuantityOperand),
     Measure(BoundMember),
     Having(typed::Threshold),
     Predicate(typed::RowPredicate)
@@ -340,6 +341,15 @@ def row_atom: Fn(Value, Fn(Value) -> BoundMember) -> CheckedExpression(RowOperan
     } else { fail!("unsupported row filter expression", value) }
 };
 
+def quantity_operand: Fn(RowOperand, Value) -> typed::QuantityOperand = fn(operand, subject) {
+    match operand {
+        RowOperand::ConvertedQuantity(quantity) => quantity,
+        RowOperand::Dimension(field) => {scalar:typed::QuantityScalar::Dimension((field.node, field.id)), scales:[]},
+        RowOperand::Parameter(parameter) => {scalar:typed::QuantityScalar::Parameter(parameter.index), scales:[]},
+        _ => fail!("convert! requires a scalar dimension or parameter", subject)
+    }
+};
+
 def row_predicate: Fn(RowOperand, Value) -> typed::RowPredicate = fn(operand, subject) {
     match operand {
         RowOperand::Predicate(predicate) => predicate,
@@ -347,6 +357,7 @@ def row_predicate: Fn(RowOperand, Value) -> typed::RowPredicate = fn(operand, su
         RowOperand::Measure(_) => fail!("aggregate threshold requires a comparison", subject),
         RowOperand::Parameter(parameter) => typed::RowPredicate::BoolParameter(parameter.index),
         RowOperand::Dimension(_) => fail!("a Boolean dimension requires a comparison in a row filter", subject),
+        RowOperand::ConvertedQuantity(_) => fail!("a converted quantity requires a comparison in a row filter", subject),
     }
 };
 
@@ -369,6 +380,10 @@ def source_filter: Fn(Value, Fn(Value) -> BoundMember, Array(typed::TypeRef), Ar
         fn(operator, operands, subject) {
             let predicate = fn(operand: Int) { row_predicate(operands[operand].plan, subject) };
             match (operator, operands[0].plan) {
+                (ExpressionOperator::QuantityScale(factor), input) => {
+                    let quantity = quantity_operand(input, subject);
+                    RowOperand::ConvertedQuantity(quantity <~ {scales:array::push(quantity.scales, factor)})
+                },
                 (ExpressionOperator::Compare(op), RowOperand::Measure(field)) => {
                     let expr = codec::decode@[Binary](subject).unwrap!();
                     let parameter = match operands[1].plan {
@@ -394,9 +409,24 @@ def source_filter: Fn(Value, Fn(Value) -> BoundMember, Array(typed::TypeRef), Ar
                         RowOperand::Dimension(field) => typed::RowPredicate::Null({
                             node: field.node, dimension: field.id, present
                         }),
+                        RowOperand::ConvertedQuantity(quantity) => match quantity.scalar {
+                            typed::QuantityScalar::Dimension((node, dimension)) => typed::RowPredicate::Null({node, dimension, present}),
+                            _ => fail!("row filter null test requires a dimension", subject)
+                        },
                         _ => fail!("row filter null test requires a dimension", subject)
                     },
-                    ExpressionOperator::Compare(op) => match (operands[0].plan, operands[1].plan) {
+                    ExpressionOperator::Compare(op) => if array::any(operands, fn(operand) {
+                        match operand.plan { RowOperand::ConvertedQuantity(_) => True, _ => False }
+                    }) {
+                        let left = operands[0];
+                        let right = operands[1];
+                        if !typed::comparable_logical(catalog, op, left.logical, right.logical) ||
+                            left.storage != right.storage || left.encoding != right.encoding {
+                            fail!("quantity comparison requires operands of the same business type and encoding", subject)
+                        } else { () };
+                        typed::RowPredicate::CompareQuantities({left:quantity_operand(left.plan, subject),
+                            right:quantity_operand(right.plan, subject), op})
+                    } else { match (operands[0].plan, operands[1].plan) {
                         (RowOperand::Dimension(field), RowOperand::Parameter(parameter)) => {
                             let expr = codec::decode@[Binary](subject).unwrap!();
                             check_operation(field, op, expr.op, expr.left);
@@ -416,7 +446,7 @@ def source_filter: Fn(Value, Fn(Value) -> BoundMember, Array(typed::TypeRef), Ar
                             })
                         },
                         _ => fail!("row comparison requires a dimension and a dimension or parameter", subject)
-                    },
+                    } },
                     _ => fail!("row scalar expression requires projected columns", subject),
                 })
             }
@@ -1548,6 +1578,7 @@ def check_leaf: Fn(
         take,
         identity: state.identity
     }.ty!(typed::Request);
+    let payload = typed::with_quantity_scales(payload, lowered_request);
     let (lowered, dependencies) = match request.pair {
         None => typed::check_type_with_result_encoding(payload, catalog, lowered_request, dialect, encode_result, distinct_column),
         Some(roots) => (pair::check_type(
@@ -2651,6 +2682,7 @@ def expression_features: Fn(Value) -> ExpressionFeatures = fn(value) {
         "utc_bucket" => combine([codec::decode@[UtcBucket](value).unwrap!().value], True),
         "calendar_bucket" => combine([codec::decode@[ZonedUtcBucket](value).unwrap!().value], True),
         "fixed_bucket" => combine([codec::decode@[FixedBucket](value).unwrap!().value], False),
+        "convert" => combine([codec::decode@[Conversion](value).unwrap!().value], True),
         _ => match operator_expression(value) {
             Some(expression) => combine(expression.operands, expression.operator == ExpressionOperator::Not),
             None => if wire_kind(value) == "call" {
@@ -3384,7 +3416,7 @@ def project_group: Fn(
         }
     };
     let render = fn(value: Value, name: String) {
-        if operator_expression(value) == None { aggregate_atom(value, name) } else {
+        if wire_kind(value) != "convert" && operator_expression(value) == None { aggregate_atom(value, name) } else {
             let checked = check_expression(Phase::Group, value, published_types,
                 fn(operand) {
                     let (sql, column) = aggregate_atom(operand, name);

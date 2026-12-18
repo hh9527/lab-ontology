@@ -3,6 +3,7 @@ use crate::typed_query as typed;
 use crate::intent as intent;
 use crate::functional_dependencies as fd;
 use std::array as array;
+use std::dict as dict;
 use std::value::{Value};
 
 pub type RowBound = enum {
@@ -590,7 +591,17 @@ pub def result_key: Fn(PlanSummary) -> Option(Array(String)) = fn(summary) {
             Some(rule) => Some(array::flat_map(rule.determinants, fn(attribute) {
                 match attribute { fd::Attribute::Column(name) => [name], _ => [] }
             })),
-            None => keys(summary),
+            None => {
+                # A visible entity identity can nominate a key. It still has
+                # to identify the result row across every alternative.
+                let candidate = array::find(summary.columns, fn(column) {
+                    match column.entity { Some(entity) => entity.primary, None => False }
+                });
+                match candidate {
+                    Some(column) => if is_unique(summary, [column.name]) { Some([column.name]) } else { keys(summary) },
+                    None => keys(summary),
+                }
+            },
         }
     }
 };
@@ -635,22 +646,54 @@ def cardinality: Fn(Array(fd::Attribute), RowBound, Array(fd::Attribute)) -> Car
     {attributes, bound, guards}.ty!(CardinalityBound)
 };
 
-def map_evidence: Fn(Factor, Fn(fd::Attribute) -> fd::Attribute) -> Factor = fn(part, rename) {
-    let map_rules = fn(edges: Array(fd::Dependency)) {
-        array::map(edges, fn(edge) { fd::rule(array::map(edge.determinants, rename), array::map(edge.determined, rename)) })
-    };
+def map_rules: Fn(Array(fd::Dependency), Fn(fd::Attribute) -> fd::Attribute) -> Array(fd::Dependency) = fn(edges, rename) {
+    array::map(edges, fn(edge) { fd::rule(array::map(edge.determinants, rename), array::map(edge.determined, rename)) })
+};
+
+type RuleMapper = Fn(Array(fd::Dependency)) -> Array(fd::Dependency);
+type ScopedRuleMapper = Fn((String, Array(fd::Dependency))) -> Array(fd::Dependency);
+
+def map_evidence_with: Fn(Factor, Fn(fd::Attribute) -> fd::Attribute, RuleMapper, ScopedRuleMapper) -> Factor =
+fn(part, rename, remap_rules, scoped_rules) {
     part <~ {
         contributions: array::map(part.contributions, fn(item) { item <~ {records:array::map(item.records,rename)} }),
-        equalities: map_rules(part.equalities),
-        dependencies: map_rules(part.dependencies),
-        guarded: array::map(part.guarded, fn(e) { e <~ {guards: array::map(e.guards, rename), dependencies: map_rules(e.dependencies)} }),
-        global: map_rules(part.global),
-        scoped: array::map(part.scoped, fn(entry) { (entry.0, map_rules(entry.1)) }),
+        equalities: remap_rules(part.equalities),
+        dependencies: remap_rules(part.dependencies),
+        guarded: array::map(part.guarded, fn(e) { e <~ {guards: array::map(e.guards, rename), dependencies: remap_rules(e.dependencies)} }),
+        global: remap_rules(part.global),
+        scoped: array::map(part.scoped, fn(entry) { (entry.0, scoped_rules(entry)) }),
         published: array::map(part.published, fn(entry) {
-            (entry.0, entry.1 <~ {guards: array::map(entry.1.guards, rename), dependencies: map_rules(entry.1.dependencies)})
+            (entry.0, entry.1 <~ {guards: array::map(entry.1.guards, rename), dependencies: remap_rules(entry.1.dependencies)})
         }),
         bounds: array::map(part.bounds, fn(b) { b <~ {attributes: array::map(b.attributes, rename), guards: array::map(b.guards, rename)} }),
         scope_keys: array::map(part.scope_keys, fn(key) { key <~ {attributes:array::map(key.attributes,rename)} }),
+    }
+};
+
+def map_evidence: Fn(Factor, Fn(fd::Attribute) -> fd::Attribute) -> Factor = fn(part, rename) {
+    let remap: RuleMapper = fn(edges) { map_rules(edges, rename) };
+    map_evidence_with(part, rename, remap, fn(entry) { remap(entry.1) })
+};
+
+def projection_rule_mapper: Fn(Array(Factor), Fn(fd::Attribute) -> fd::Attribute) -> RuleMapper = fn(parts, rename) {
+    # Bound equality lookups when a join produces many distinct rule lists.
+    let capacity = 8;
+    let cached = array::fold(parts, [].ty!(Array((Array(fd::Dependency), Array(fd::Dependency)))), fn(known, part) {
+        if array::length(known) == capacity { known } else {
+            let lists = array::concat([[part.dependencies, part.equalities, part.global],
+                array::map(part.guarded, fn(e) { e.dependencies }),
+                array::map(part.published, fn(e) { e.1.dependencies })]);
+            array::fold(lists, known, fn(acc, edges) {
+                if edges == [] || array::length(acc) == capacity || array::any(acc, fn(item) { item.0 == edges }) { acc }
+                else { array::push(acc, (edges, map_rules(edges, rename))) }
+            })
+        }
+    });
+    fn(edges) {
+        match array::find(cached, fn(item) { item.0 == edges }) {
+            Some(item) => item.1,
+            None => map_rules(edges, rename),
+        }
     }
 };
 
@@ -819,8 +862,24 @@ def project_grain: Fn(PlanSummary, Array((ColumnSummary, Option(String))), Array
             _ => rename(attribute)
         }
     };
+    # A join repeats each input scope over the alternatives of its peer.
+    # Projection applies the same attribute map to every occurrence of that scope.
+    let scopes = array::fold(input.factors, [].ty!(Array((String, Array(fd::Dependency)))), fn(known, part) {
+        array::fold(part.scoped, known, fn(acc, entry) {
+            if array::any(acc, fn(other) { other.0 == entry.0 }) { acc } else { array::push(acc, entry) }
+        })
+    });
+    let scoped_cache = dict::map_values(dict::from_pairs(scopes), fn(edges) { (edges, map_rules(edges, rename)) });
+    let scoped_rules: Fn((String, Array(fd::Dependency))) -> Array(fd::Dependency) = fn(entry) {
+        match dict::get(scoped_cache, entry.0) {
+            Some((original, mapped)) => if original == entry.1 { mapped } else { map_rules(entry.1, rename) },
+            None => map_rules(entry.1, rename),
+        }
+    };
+    let remap = if array::length(input.factors) > 1 { projection_rule_mapper(input.factors, rename) }
+        else { fn(edges: Array(fd::Dependency)) { map_rules(edges, rename) } };
     let parts = array::map(input.factors, fn(part) {
-        let evidence = map_evidence(part, rename);
+        let evidence = map_evidence_with(part, rename, remap, scoped_rules);
         let projected = array::map(outputs, fn(item) {
             match item.1 {
                 Some(name) => match find_col(part, name) {
