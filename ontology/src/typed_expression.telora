@@ -78,6 +78,11 @@ def primitive_number: Fn(String, intent::ResultType) -> Bool = fn(logical, stora
 };
 
 
+type ConvertUnit = struct {
+    kind: String,
+    value: Value,
+    unit: String
+};
 type Unary = struct { kind: String, op: String, value: Value };
 
 type CheckedExpression(Plan) = struct {
@@ -85,10 +90,11 @@ type CheckedExpression(Plan) = struct {
     encoding: Option(String),
     logical: String,
     storage: intent::ResultType,
-    nullable: Bool
+    nullable: Bool,
+    measure: Option(quantity::MetricMeasure)
 };
 type ExpressionOperator = enum {
-    Not, And, Or, Default, Alternative, Conditional, NullTest(Bool), Compare(edsl::FilterOp), Arithmetic(String)
+    Not, And, Or, Default, Alternative, Conditional, NullTest(Bool), Compare(edsl::FilterOp), Arithmetic(String), ConvertUnit(String)
 };
 type OperatorExpression = struct {
     operator: ExpressionOperator,
@@ -97,6 +103,10 @@ type OperatorExpression = struct {
 
 def operator_expression: Fn(Value) -> Option(OperatorExpression) = fn(value) {
     match wire_kind(value) {
+        "convert_unit" => {
+            let expr = codec::decode@[ConvertUnit](value).unwrap!();
+            Some({operator: ExpressionOperator::ConvertUnit(expr.unit), operands: [expr.value]})
+        },
         "unary" => {
             let expr = codec::decode@[Unary](value).unwrap!();
             if expr.op != "!" { fail!("unsupported unary operator", value) } else { () };
@@ -143,15 +153,15 @@ def operator_expression: Fn(Value) -> Option(OperatorExpression) = fn(value) {
 };
 
 def boolean_expression: for(Plan) Fn(Plan, Bool) -> CheckedExpression(Plan) = fn(plan, nullable) {
-    {plan, encoding: None, logical: "Bool", storage: intent::ResultType::Bool, nullable}
+    {plan, encoding: None, logical: "Bool", storage: intent::ResultType::Bool, nullable, measure: None}
 };
 
-def check_ordered_comparison: Fn(edsl::FilterOp, String, intent::ResultType, Array(typed::TypeRef), Value) -> () =
-fn(op, logical, storage, published_types, subject) {
+def check_ordered_comparison: Fn(edsl::FilterOp, Option(quantity::MetricMeasure), String, intent::ResultType, Array(typed::TypeRef), Value) -> () =
+fn(op, measure, logical, storage, published_types, subject) {
     if op == edsl::FilterOp::Eq || op == edsl::FilterOp::Ne {
         ()
     } else {
-        let ordered = capabilities::infer(logical, storage, published_types).ordered;
+        let ordered = capabilities::infer_for_measure(measure, logical, storage, published_types).ordered;
         if !ordered { fail!("ordered comparison requires Compare", subject) } else { () }
     }
 };
@@ -193,9 +203,39 @@ def check_operand: for(Plan) Fn(
             });
             let nullable = array::any(operands, fn(operand) { operand.nullable });
             match operator {
+                ExpressionOperator::ConvertUnit(target_unit) => {
+                    let operand = operands[0];
+                    let numeric = operand.storage == intent::ResultType::Int || operand.storage == intent::ResultType::Float;
+                    let m = match operand.measure {
+                        Some(m) => if numeric { m } else { fail!("convert_unit requires a numeric column with metric and unit", expression.operands[0]) },
+                        None => fail!("convert_unit requires a numeric column with metric and unit", expression.operands[0])
+                    };
+                    let target_q = match quantity::parse_quant(target_unit) {
+                        Some(q) => q,
+                        None => fail!(`unknown target unit '\{target_unit}'`, value)
+                    };
+                    let factor = match quantity::conversion_factor(m.quant, target_q) {
+                        Some(f) => f,
+                        None => fail!(`cannot convert unit \{quantity::quant_name(m.quant)} to \{target_unit}: incompatible dimensional families`, value)
+                    };
+                    let plan = lower(operator, operands, value);
+                    let next_measure = Some(m <~ {quant: target_q});
+                    if factor == 1.0 {
+                        operand <~ {plan, measure: next_measure}
+                    } else {
+                        {plan, encoding: None, logical: "Float", storage: intent::ResultType::Float, nullable: operand.nullable, measure: next_measure}
+                    }
+                },
                 ExpressionOperator::Compare(op) => {
                     let left = operands[0];
-                    check_ordered_comparison(op, left.logical, left.storage, published_types, value);
+                    let right = operands[1];
+                    check_ordered_comparison(op, left.measure, left.logical, left.storage, published_types, value);
+                    match (left.measure, right.measure) {
+                        (Some(lm), Some(rm)) => if lm.metric != rm.metric || lm.quant != rm.quant {
+                            fail!(quantity::mismatch_reason(lm, rm), expression.operands[1])
+                        } else { () },
+                        _ => (),
+                    };
                     boolean_expression(lower(operator, operands, value), nullable)
                 },
                 ExpressionOperator::Conditional => {
@@ -206,6 +246,11 @@ def check_operand: for(Plan) Fn(
                     let no = operands[2];
                     if yes.logical != no.logical || yes.storage != no.storage || yes.encoding != no.encoding {
                         fail!(`case_when branches require the same business type and encoding, got \{yes.logical} and \{no.logical}`, expression.operands[2])
+                    } else if !quantity::same_measure(yes.measure, no.measure) {
+                        match (yes.measure, no.measure) {
+                            (Some(lm), Some(rm)) => fail!(quantity::mismatch_reason(lm, rm), expression.operands[2]),
+                            _ => fail!("case_when branches require matching metric and unit", expression.operands[2])
+                        }
                     } else { () };
                     yes <~ {plan: lower(operator, operands, value), nullable: yes.nullable || no.nullable}
                 },
@@ -214,7 +259,7 @@ def check_operand: for(Plan) Fn(
                     let right = operands[1];
                     if op == "-" && instant(left) && instant(right) {
                         {plan:lower(operator, operands, value), nullable, logical:"Int",
-                            storage:intent::ResultType::Int, encoding:None}
+                            storage:intent::ResultType::Int, encoding:None, measure:None}
                     } else {
                         let metric = op == "ratio" || op == "growth_rate" || op == "difference";
                         if phase == Phase::Row && nullable && !metric {
@@ -228,19 +273,50 @@ def check_operand: for(Plan) Fn(
                             "-" => quantity::Calculation::Subtract,
                             _ => quantity::Calculation::Multiply
                         };
-                        if !capabilities::permits(capabilities::infer(left.logical, left.storage, published_types), policy) {
-                            fail!(`\{left.logical} does not support \{op} in arithmetic`, expression.operands[0])
+                        let active_measure = match (left.measure, right.measure) {
+                            (Some(lm), Some(rm)) => if lm.metric == rm.metric && lm.quant == rm.quant {
+                                Some(lm)
+                            } else {
+                                fail!(quantity::mismatch_reason(lm, rm), expression.operands[1])
+                            },
+                            (Some(lm), None) => if op == "*" && primitive_number(right.logical, right.storage) {
+                                Some(lm)
+                            } else {
+                                fail!("arithmetic requires matching metric and unit", expression.operands[1])
+                            },
+                            (None, Some(rm)) => if op == "*" && primitive_number(left.logical, left.storage) {
+                                Some(rm)
+                            } else {
+                                fail!("arithmetic requires matching metric and unit", expression.operands[0])
+                            },
+                            (None, None) => None,
+                        };
+                        let capability_subject = match left.measure {
+                            Some(lm) => lm.metric,
+                            None => left.logical
+                        };
+                        if !capabilities::permits(capabilities::infer_for_measure(left.measure, left.logical, left.storage, published_types), policy) {
+                            fail!(`\{capability_subject} does not support \{op} in arithmetic`, expression.operands[0])
                         } else { () };
                         let primitives = primitive_number(left.logical, left.storage) && primitive_number(right.logical, right.storage);
-                        if !primitives && (left.logical != right.logical || left.storage != right.storage || left.encoding != right.encoding) {
+                        if active_measure == None && !primitives && (left.logical != right.logical || left.storage != right.storage || left.encoding != right.encoding) {
                             fail!("arithmetic requires the same business type and storage", expression.operands[1])
                         } else { () };
                         let result = if primitives && right.storage == intent::ResultType::Float { right } else { left };
                         let plan = lower(operator, operands, value);
                         if op == "ratio" || op == "growth_rate" {
-                            {plan, nullable: True, storage: intent::ResultType::Float, encoding: None,
-                                logical: "Ratio"}
-                        } else { result <~ {plan, nullable} }
+                            match active_measure {
+                                Some(m) => {
+                                    plan, nullable: True, storage: intent::ResultType::Float, encoding: None,
+                                    logical: "Float",
+                                    measure: Some({metric: m.metric, quant: quantity::Quant::Ratio, calculations: None})
+                                },
+                                None => {
+                                    plan, nullable: True, storage: intent::ResultType::Float, encoding: None,
+                                    logical: "Ratio", measure: None
+                                }
+                            }
+                        } else { result <~ {plan, nullable, measure: active_measure} }
                     }
                 },
                 ExpressionOperator::NullTest(_) => {
@@ -257,6 +333,11 @@ def check_operand: for(Plan) Fn(
                         left.encoding != right.encoding {
                         fail!(if optional { "or fallback requires a nullable value of the same business type and encoding" }
                             else { "unwrap_or fallback requires a nonnullable value of the same business type and encoding" }, expression.operands[1])
+                    } else if !quantity::same_measure(left.measure, right.measure) {
+                        match (left.measure, right.measure) {
+                            (Some(lm), Some(rm)) => fail!(quantity::mismatch_reason(lm, rm), expression.operands[1]),
+                            _ => fail!("fallback requires matching metric and unit", expression.operands[1])
+                        }
                     } else { () };
                     # Only the SQL plan may retain UNKNOWN. The checked expression still returns Bool.
                     let plan = if positive { left.plan } else { lower(operator, operands, value) };
@@ -353,6 +434,30 @@ fn(dialect, catalog) { fn(operator, operands, subject) {
                 `(\{left.plan} \{symbol} \{right})`
             }
         },
+        ExpressionOperator::ConvertUnit(target_unit) => {
+            let m = match left.measure {
+                Some(m) => m,
+                None => fail!("convert_unit requires a numeric column with metric and unit", subject)
+            };
+            let target_q = match quantity::parse_quant(target_unit) {
+                Some(q) => q,
+                None => fail!(`unknown target unit '\{target_unit}'`, subject)
+            };
+            let factor = match quantity::conversion_factor(m.quant, target_q) {
+                Some(f) => f,
+                None => fail!(`cannot convert unit \{quantity::quant_name(m.quant)} to \{target_unit}`, subject)
+            };
+            if factor == 1.0 {
+                left.plan
+            } else {
+                let target = match dialect {
+                    typed::Dialect::Sqlite => "REAL",
+                    typed::Dialect::Postgres => "DOUBLE PRECISION",
+                    typed::Dialect::Uql => "DOUBLE"
+                };
+                `(CAST(\{left.plan} AS \{target}) * \{factor})`
+            }
+        },
         ExpressionOperator::Compare(op) => {
             let right = operands[1];
             let primitives = primitive_number(left.logical, left.storage) && primitive_number(right.logical, right.storage);
@@ -361,6 +466,11 @@ fn(dialect, catalog) { fn(operator, operands, subject) {
             if instants { instant_pair(symbol) }
             else if !primitives && (!compatible || left.encoding != right.encoding) {
                 fail!(`projected comparison requires matching business types and encodings, got \{left.logical} and \{right.logical}`, subject)
+            } else if match (left.measure, right.measure) {
+                (Some(lm), Some(rm)) => lm.metric != rm.metric || lm.quant != rm.quant,
+                _ => False,
+            } {
+                fail!("projected comparison requires matching metric and unit", subject)
             } else { `(\{left.plan} \{symbol} \{right.plan})` }
         }
     }
