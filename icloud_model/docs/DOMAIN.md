@@ -16,6 +16,8 @@
 
 `ic::AbstractDevice` 是抽象设备类型，每台设备一行，`device_id` 全局唯一，`resource_kind` 表示设备大类。`ic::WithFan` 和 `ic::WithPower` 为设备提供附加能力，保留设备粒度。
 
+`ic::CurrentAlarm::SOURCE` 的 `reported_resource_kind` 表示告警登记的资源域，`resource_kind_raw` 保存登记原值。按设备台账口径统计时，关联设备并使用设备侧的 `resource_kind`。两处分类共用 `ic::ResourceKind`。
+
 `ic::AbstractDevice::ALL` 覆盖网络、服务器、存储、光接入和协作五个域。存储设备包含 FC 交换机，单独查询时使用 `ic::StorageDevice::FC_SWITCH`。光接入全集包含无源分光器，`ic::AbstractDevice::MANAGED` 将光接入范围限定为 OLT 和 ONU。接入终端独立计数。
 
 终端的 `access_device_id` 可指向网络和 PON 台账。模型用公开关系匹配各自的完整主键。只有唯一命中时，`access_target_id` 才能确定接入设备。用 `access_resolution` 核对原始引用为空、无命中、跨域歧义和唯一命中的数量。先按设备键确定排名，再按同一设备 ID获取指标，能保留缺采设备的入选资格。
