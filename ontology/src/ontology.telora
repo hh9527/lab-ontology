@@ -667,9 +667,47 @@ type ComputedMeasureEntry = struct {
     right: String,
 };
 
+pub type CheckedParseExpr = struct {
+    input: ExprNode,
+    kind: qb::CheckedParseKind,
+};
+pub type UtcBucketExpr = struct {
+    input: ExprNode,
+    unit: qb::UtcBucketUnit,
+    encoding: qb::UtcBucketEncoding,
+};
+pub type ZonedTimeBucketExpr = struct {
+    input: ExprNode,
+    unit: qb::UtcBucketUnit,
+    zone_param: Int,
+};
+pub type RateExpr = struct {
+    amount: ExprNode,
+    duration: ExprNode,
+};
+pub type IdentityExpr = struct {
+    column: String,
+    parts: Array(String),
+};
+pub type ExprNode = enum {
+    Column(String),
+    Ipv4(ExprNode),
+    CheckedParse(CheckedParseExpr),
+    NullIf((ExprNode, qb::Val)),
+    UtcBucket(UtcBucketExpr),
+    EpochMillisToUtc(ExprNode),
+    ZonedTimeBucket(ZonedTimeBucketExpr),
+    Seconds(ExprNode),
+    Rate(RateExpr),
+    Identity(IdentityExpr),
+};
+pub def column_expr: Fn(String) -> ExprNode = fn(column) {
+    ExprNode::Column(column)
+};
+
 # 聚合前的逐行表达式，与聚合后依赖其他度量的 computed 分开。
 type MeasureExpression = struct {
-    build: Fn(qb::BuildCtx, qb::Source) -> (qb::BuildCtx, qb::Expr),
+    expr: ExprNode,
 };
 
 type PreparedMeasurePredicate = struct {
@@ -705,7 +743,7 @@ type DimensionEntry = struct {
     computed: Bool,
     nullable: Bool,
     comparable: Bool,
-    build: Fn(qb::BuildCtx, qb::Source) -> (qb::BuildCtx, qb::Expr),
+    expr: ExprNode,
     authorized: Bool,
     projectable: Bool,
     filterable: Bool,
@@ -1010,7 +1048,7 @@ def measure_row_expr: Fn(
     qb::Source
 ) -> (qb::BuildCtx, qb::Expr) = fn(ctx, payload, entry, source) {
     match entry.row_expression {
-        Some(expression) => expression.build(ctx, source),
+        Some(expression) => lower_expr(ctx, source, expression.expr),
         None => {
             let entity = payload.entities[entry.entity];
             let field = entity.fields[entry.field];
@@ -1025,7 +1063,7 @@ def dimension_expr: Fn(qb::BuildCtx, PreparedPayload, DimensionEntry) -> (qb::Bu
     entry
 ) {
     let entity = payload.entities[entry.entity];
-    entry.build(ctx, entity.source)
+    lower_expr(ctx, entity.source, entry.expr)
 };
 
 def time_logical_type: Fn(TimeField) -> TimeLogicalType = fn(role) {
@@ -1201,10 +1239,112 @@ def canonical_ipv4_view: Fn(qb::BuildCtx, qb::Expr) -> (qb::BuildCtx, qb::Expr) 
                     ]
                 ),
                 base,
-                missing.1,
+        missing.1,
             ]
         )
     )
+};
+
+pub def lower_expr: Fn(qb::BuildCtx, qb::Source, ExprNode) -> (qb::BuildCtx, qb::Expr) = fn(
+    ctx,
+    source,
+    node
+) {
+    match node {
+        ExprNode::Column(column) => (ctx, qb::Expr::Column({source: source.alias, column})),
+        ExprNode::Ipv4(input) => {
+            let lowered = lower_expr(ctx, source, input);
+            canonical_ipv4_view(lowered.0, lowered.1)
+        },
+        ExprNode::CheckedParse(p) => {
+            let lowered = lower_expr(ctx, source, p.input);
+            (lowered.0, qb::scalar(qb::ScalarFunction::CheckedParse(p.kind), [lowered.1]))
+        },
+        ExprNode::NullIf((input, sentinel)) => {
+            let lowered = lower_expr(ctx, source, input);
+            let code = qb::bind(lowered.0, sentinel);
+            let missing = qb::bind(code.0, qb::Val::None);
+            let matches = qb::scalar(qb::ScalarFunction::Eq, [lowered.1, code.1]);
+            (missing.0, qb::scalar_if(matches, missing.1, lowered.1))
+        },
+        ExprNode::UtcBucket(b) => {
+            let lowered = lower_expr(ctx, source, b.input);
+            (
+                lowered.0,
+                qb::scalar(
+                    qb::ScalarFunction::UtcTimeBucket({unit: b.unit, encoding: b.encoding}),
+                    [lowered.1]
+                )
+            )
+        },
+        ExprNode::EpochMillisToUtc(input) => {
+            let lowered = lower_expr(ctx, source, input);
+            (lowered.0, qb::scalar(qb::ScalarFunction::EpochMillisToUtc, [lowered.1]))
+        },
+        ExprNode::ZonedTimeBucket(z) => {
+            let lowered = lower_expr(ctx, source, z.input);
+            (
+                lowered.0,
+                qb::scalar(
+                    qb::ScalarFunction::ZonedTimeBucket(z.unit),
+                    [lowered.1, qb::Expr::Parameter(z.zone_param)]
+                )
+            )
+        },
+        ExprNode::Seconds(input) => {
+            let lowered = lower_expr(ctx, source, input);
+            let divisor = qb::bind(lowered.0, qb::Val::Float(1000.0));
+            (divisor.0, qb::scalar(qb::ScalarFunction::Div, [lowered.1, divisor.1]))
+        },
+        ExprNode::Rate(r) => {
+            let amount = lower_expr(ctx, source, r.amount);
+            let duration = lower_expr(amount.0, source, r.duration);
+            let zero = qb::bind(duration.0, qb::Val::Float(0.0));
+            let one = qb::bind(zero.0, qb::Val::Float(1.0));
+            let missing = qb::bind(one.0, qb::Val::None);
+            let real_amount = qb::scalar(qb::ScalarFunction::Div, [amount.1, one.1]);
+            let positive = qb::scalar(qb::ScalarFunction::Gt, [duration.1, zero.1]);
+            (
+                missing.0,
+                qb::scalar_if(
+                    positive,
+                    qb::scalar(qb::ScalarFunction::Div, [real_amount, duration.1]),
+                    missing.1
+                )
+            )
+        },
+        ExprNode::Identity(id) => {
+            if array::length(id.parts) == 0 {
+                (ctx, qb::Expr::Column({source: source.alias, column: id.column}))
+            } else {
+                let present = array::map(
+                    id.parts,
+                    fn(part) {
+                        qb::scalar(
+                            qb::ScalarFunction::IsNotNull,
+                            [qb::Expr::Column({source: source.alias, column: part})]
+                        )
+                    }
+                );
+                let condition = array::fold(
+                    present,
+                    present[0],
+                    fn(all, part) {
+                        qb::scalar(qb::ScalarFunction::And, [all, part])
+                    }
+                );
+                let missing = qb::bind(ctx, qb::Val::None);
+                (
+                    missing.0,
+                    qb::scalar_if(
+                        condition,
+                        qb::Expr::Column({source: source.alias, column: id.column}),
+                        missing.1
+                    )
+                )
+            }
+        },
+    }
 };
 
 def is_subnet_op: Fn(FilterOp) -> Bool = fn(op) {
@@ -6234,8 +6374,11 @@ pub use self::{
     DimensionEntry,
     RelationEntry,
     PreparedGuard,
+    PreparedRelationPredicate,
     PreparedRelationGuard,
     guard_information,
+    ResolvedIdentity,
+    UniqueReference,
     NativePairEntry,
     PreparedPayload,
     MeasureDescriptions,
