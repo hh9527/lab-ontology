@@ -3818,7 +3818,8 @@ type ProjectedStage = struct {
     aggregation: Option(Aggregation),
     pivot: Option(Step),
     order_input: Option(String),
-    tail: Option(rel::Tail)
+    tail: Option(rel::Tail),
+    union_rows: Bool
 };
 
 def project_aggregation: Fn(Option(Aggregation), Array(Field)) -> Option(Aggregation) = fn(evidence, fields) {
@@ -3853,7 +3854,48 @@ def limit_projected: Fn(UnionTemplate, Option(String), Int) -> String = fn(templ
 };
 
 def start_projected: Fn(CheckedTemplate) -> ProjectedStage = fn(result) {
-    {result, counted_partition:None, ranked_order:None, order_input:None, tail:None, aggregation:None, pivot:None}
+    {result, counted_partition:None, ranked_order:None, order_input:None, tail:None, aggregation:None, pivot:None, union_rows:False}
+};
+
+# A second ordering key avoids the single-text-key TopN rewrite over UQL unions.
+def union_page_tiebreaker: Fn(ps::PlanSummary, Ordering) -> Option(Term) = fn(summary, order) {
+    let primary = codec::decode@[Output](order.terms[0].value).unwrap!().name;
+    let column = fn(name: String) { array::find(summary.columns, fn(c) { c.name == name }) };
+    match column(primary) {
+        Some(first) => if first.storage == intent::ResultType::String &&
+            first.order_strategy == ps::OrderStrategy::Direct && !ps::is_unique(summary, [primary]) {
+            match ps::result_key(summary) {
+                Some(keys) => if array::length(keys) == 1 {
+                    match column(keys[0]) {
+                        Some(key) => if !key.nullable && key.order_strategy == ps::OrderStrategy::Direct {
+                            Some({direction:qb::Ordering::Asc, value:codec::encode(
+                                {kind:"output", name:key.name}.ty!(Output))}.ty!(Term))
+                        } else { None },
+                        None => None,
+                    }
+                } else { None },
+                None => None,
+            }
+        } else { None },
+        None => None,
+    }
+};
+
+def union_page_order: Fn(ProjectedStage, Fn(String) -> String) -> UnionTemplate = fn(stage, quote) {
+    let template = stage.result.template;
+    match (stage.ranked_order, template.order_clause) {
+        (Some(order), Some(clause)) => if stage.order_input != None && array::length(order.terms) == 1 {
+            match union_page_tiebreaker(stage.result.summary, order) {
+                Some(term) => {
+                    let suffix = render_projected_order(projected_order_terms(
+                        order <~ {terms:[term]}, stage.result.summary.columns, quote, True, False));
+                    template <~ {sql:`\{template.sql}, \{suffix}`, order_clause:Some(`\{clause}, \{suffix}`)}
+                },
+                None => template,
+            }
+        } else { template },
+        _ => template,
+    }
 };
 
 def finish_projected: Fn(
@@ -3948,7 +3990,8 @@ def finish_projected: Fn(
                     Some(proof) => if required == [] { Some(proof) } else { Some(proof <~ {source:None}) },
                     None => None
                 };
-                stage <~ {result:require_present(selected, required, quote), ranked_order:order, aggregation, order_input}
+                stage <~ {result:require_present(selected, required, quote), ranked_order:order, aggregation, order_input,
+                    union_rows:previous.union_rows}
             },
             ProjectedOp::IncludeEmpty(step) => match previous.aggregation {
                 Some(proof) => stage <~ {result:complete_groups(result,proof.group,proof.projection,published_types,quote)},
@@ -3963,7 +4006,8 @@ def finish_projected: Fn(
                     aggregation: previous.aggregation,
                     ranked_order: Some(order),
                     order_input,
-                    result: ordered
+                    result: ordered,
+                    union_rows:previous.union_rows
                 }
             },
             ProjectedOp::Take(take_step) => {
@@ -3974,7 +4018,10 @@ def finish_projected: Fn(
                 let ordinal = take_step.kind == "nth";
                 if ordinal && count < 1 { fail!("nth requires a positive position", take_step.body) } else { () };
                 let limit = if ordinal { 1 } else { qb::public_take(count) };
-                let selected = limit_projected(result.template, previous.order_input, limit);
+                let template = if !ordinal && previous.union_rows && dialect == typed::Dialect::Uql {
+                    union_page_order(previous, quote)
+                } else { result.template };
+                let selected = limit_projected(template, previous.order_input, limit);
                 match stage.counted_partition {
                     Some(partition) => check_partition_limit(result.summary.row_bound,Some(limit),partition.body),
                     None => ()
@@ -3985,7 +4032,7 @@ def finish_projected: Fn(
                     None => result.template.sql,
                 };
                 stage <~ {counted_partition:None, ranked_order:previous.ranked_order, result: result <~ {
-                    template: result.template <~ {
+                    template: template <~ {
                         sql: if ordinal { rel::render(selected, RelPlan::Skip(count - 1)) } else { selected },
                         total_sql: Some(rel::render(count_input, RelPlan::Count))
                     },
@@ -3995,14 +4042,14 @@ def finish_projected: Fn(
             ProjectedOp::Filter(filter_step) => {
                 if relative_predicate(filter_step.body) {
                     let filtered = filter_relative(`\{scope}_relative_\{entry.0}`, result, filter_step.body, profile, dialect, published_types, quote, catalog);
-                    stage <~ {result:filtered}
+                    stage <~ {result:filtered, union_rows:previous.union_rows}
                 } else {
                     let predicate = projected_filter_sql(filter_step.body, result.summary.columns, published_types, quote, dialect, catalog);
                     let next_summary = ps::refine(result.summary, predicate_facts(filter_step.body));
                     let input = rel::tail(result.template.sql, previous.tail);
                     let tail = input <~ {predicates:array::concat([input.predicates, [`(\{predicate})`]])};
                     let template = result.template <~ {sql:rel::select_tail(tail, None), order_clause:None, total_sql:None};
-                    stage <~ {tail:Some(tail), result:result <~ {template, summary:next_summary}}
+                    stage <~ {tail:Some(tail), result:result <~ {template, summary:next_summary}, union_rows:previous.union_rows}
                 }
             },
             ProjectedOp::CountDistinct(distinct_step) => {
@@ -4739,7 +4786,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                 },
                 RelSource::UnionAll(branches) => {
                     let inputs = array::map(array::enumerate(branches), fn(entry) { child(entry.0,entry.1) });
-                    (tables(branches, inputs), request.steps)
+                    (tables(branches, inputs) <~ {union_rows:True}, request.steps)
                 }
             };
             finish(finish_projected(scope, initial, steps, payload.profile, dialect, published_types, quote, catalog, casts))
