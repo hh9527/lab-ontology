@@ -21,6 +21,7 @@ def lower: Fn(Value) -> Value =
 `ontology::publication` 发布的 `ontology/model` 服务按请求信封选择方言：`input.dialect` 取 `Sqlite`、`Postgres` 或 `Uql`，缺省为 `Sqlite`。`Uql` 由 `typed_query::build_query` 路由到 `uql::build_query_projected`，后者在 `columns` 非空时于最终结果选择之前包装非空投影过滤，不新增绑定；`typed_projection` 非空时把类型化投影并入结果选择层，最终 SQL 不再出现 `__dari_result` 包装。
 
 - `union_all` 包装在 UQL 下使用反引号引用标识符，并输出 `ASC NULLS FIRST`／`DESC NULLS LAST`
+- 组合查询的正向身份半连接在 UQL 下将完整匹配键去重后与左侧等值连接，并且只投影左侧列。桥接关系先匹配右侧查询，再去重桥接表的左端键
 - `pivot` 检查坐标唯一性和行列上界，Dari 通过 `DENSE_RANK` 分配全局列序号，以条件聚合输出键值对。排名在列序号分配前完成。
 - 检查与执行必须使用同一方言；宿主按纯位置 `?` 绑定 `Query.bindings`
 
