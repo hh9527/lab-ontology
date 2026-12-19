@@ -36,10 +36,11 @@ def lower: Fn(Value) -> Value =
 - 排序使用 `ASC NULLS FIRST`／`DESC NULLS LAST` 表达升序 NULL 在前、降序 NULL 在后
 - 大小写折叠直接使用 `lower()`（引擎 `lower` 只折叠 A-Z）
 - `BinaryText` 渲染为 `(expr COLLATE binary)`：collation 用裸标识符，整个被修饰表达式加括号，满足谓词上下文的解析要求；仅作用于字符串类型，IPv4 子网筛选的二进制前缀范围比较据此保持字节序
-- `UtcDaysAgo` 将日期与时间两半各自 `date_format` 后用 `concat` 连接，`concat` 从任一参数传播 NULL
-- `EpochMillisToUtc` 按出现顺序重述值五次（日期半两次、时间半两次、毫段一次），毫段为负安全余数 `mod(mod(v, 1000) + 1000, 1000)`，秒段 `CAST((v - rem) / 1000 AS BIGINT)` 整除无小数且防 `/` 产生小数类型；墙钟为纪元锚点日历算术 `date_format(timestampadd('SECOND', 秒段, TIMESTAMP '1970-01-01 00:00:00'), '%Y-%m-%d'／'%H:%i:%s')`，不依赖会话时区（DST 会话下 `from_unixtime` 类渲染会在跨偏移期输入上偏移一个 DST 量）；毫段经 `right(concat('000', CAST(rem AS varchar)), 3)` 左补零取三位；`concat` 从任一参数传播 NULL
-- UTC 时间桶仅支持时／日／月三个单位与三种编码：`DateTimeUtc` 的时／日桶在毫秒输出模式下按 UTC 纪元对齐。普通时桶用 `time_floor`，日／月桶用 `date_trunc`；`Date` 桶直接取 `date_trunc` 的日期结果；`EpochMillis` 桶在日历范围守卫 `CASE` 内按出现顺序重述值，纪元锚点为 `TIMESTAMP '1970-01-01 00:00:00'`，月桶用整日 `timestampadd` 加月截断 `timestampdiff`
-- 地区时间桶渲染为三参 `date_trunc('day'/'month', ts, zone)`，单位开放 Day／Month：`DateTimeUtc` 成员外包 `CAST(... AS TIMESTAMP)`（naive 值按 UTC 解释）；`EpochMillisToUtc` 组合传入时直接渲染原始整型毫秒值（引擎按纪元毫秒解释）；时区符号参数渲染为宿主绑定记号 `:__dari_<index>`，不进入出现序绑定，返回值为桶起点的绝对时刻
+- `UtcDaysAgo` 用 `timestampadd('DAY', …)` 计算 UTC 时间，再将时间戳转换为精确到秒的 ISO 文本并添加 `Z`
+- `EpochMillisToUtc` 在已声明 epoch 毫秒编码的结果列保留数值。文本路径从 UTC 纪元锚点分别加整天和日内整秒，随后拼接时间戳的日期和时钟、三位毫秒及 `Z`。日内余数和毫秒余数使用非负取模，支持负纪元值
+- UTC 时间桶支持时／日／月三个单位。epoch 毫秒的时／日桶按 UTC 纪元对齐，月桶用整日 `timestampadd`、月截断与 `timestampdiff`。原生时间戳的时桶用 `time_floor`，日／月桶用 `date_trunc`。`Date` 桶取 `date_trunc` 的日期结果
+- UTC 时间桶作为 `DateTimeUtc` 结果列时可通过 `wire_encoding: "epoch_millis"` 返回桶起点的整数毫秒，组合查询的 UTC 时间分组键也采用该编码
+- 地区时间桶渲染为三参 `date_trunc(unit, ts, zone)`，支持 Hour／Day／Month。`DateTimeUtc` 成员外包 `CAST(... AS TIMESTAMP)`（naive 值按 UTC 解释）；`EpochMillisToUtc` 组合传入时直接渲染原始整型毫秒值（引擎按纪元毫秒解释）；时区符号参数渲染为宿主绑定记号 `:__dari_<index>`，不进入出现序绑定，返回值为桶起点的绝对时刻
 - 联结组对齐使用固定语义别名 `__q_left`／`__q_right` 与 NULL 安全等值算子 `<=>`；计数包装、分区 Top-N、结果选择分别使用 `__q_count`、`__q_partitioned`（含 `__q_pk_<i>`／`__q_ok_<j>`／`__q_rn`）、`__q_result`
 - 排名键比较渲染为直接标量子查询，键在 SELECT 与 GROUP BY 中各自重述
 - 无 GROUP BY 的 HAVING 原生渲染；OFFSET 要求同层显式 LIMIT，外层结果选择独立应用
@@ -51,7 +52,7 @@ def lower: Fn(Value) -> Value =
 - 时间桶单位 `Year`／`Quarter`／`Week` 均显式失败；符号参数 `Expr::Parameter` 与 SQL 方言一样渲染为宿主绑定记号 `:__dari_<index>`（负索引失败），不进入出现序绑定
 - 渲染失败通过现有带索引的批量诊断返回
 
-执行适配器必须支持所生成的 UQL 函数（含 `EpochMillisToUtc` 用到的 `timestampadd`、`date_format`、`right` 与 `CAST … AS BIGINT`／`AS varchar`，以及地区时间桶的三参 `date_trunc(unit, ts, timezone)`）、窗口函数、位置绑定和 `COLLATE binary` 文本排序规则。
+执行适配器必须支持所生成的 UQL 函数（包括 `timestampadd`、`timestampdiff`、`right`、`replace`、`CAST … AS BIGINT`／`AS varchar` 和三参 `date_trunc(unit, ts, timezone)`）、窗口函数、位置绑定和 `COLLATE binary` 文本排序规则。
 能完成渲染并不证明不同 UQL 引擎或底层数据源的执行等价性。
 
 ## 验证
