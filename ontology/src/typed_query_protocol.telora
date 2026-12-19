@@ -230,14 +230,18 @@ def check_parameter: Fn(Array(typed::Dataset), BoundMember, Parameter, Value, ed
         } else {
             if parameter.input_type != field.storage && !widened {
                 fail!(`filter parameter type does not match member \{field.symbol}: expected \{field.logical}, got \{actual}`, subject)
-            } else if !typed::comparable_logical(catalog, op, field.logical, actual) && !(widened && parameter.logical == None && field.logical == "Float") {
+            } else if !typed::comparable_logical(catalog, op, field.logical, actual) &&
+                !(widened && parameter.logical == None && field.logical == "Float") &&
+                !(edsl::is_text_op(op) && field.storage == intent::ResultType::String && parameter.input_type == intent::ResultType::String && actual == "String") {
                 fail!(`filter parameter business type does not match member \{field.symbol}: expected \{field.logical}, got \{actual}`, subject)
             } else { () }
         },
         None => {
             if parameter.input_type != field.storage && !widened {
                 fail!(`filter parameter type does not match member \{field.symbol}: expected \{field.logical}, got \{actual}`, subject)
-            } else if !typed::comparable_logical(catalog, op, field.logical, actual) && !(widened && parameter.logical == None && field.logical == "Float") {
+            } else if !typed::comparable_logical(catalog, op, field.logical, actual) &&
+                !(widened && parameter.logical == None && field.logical == "Float") &&
+                !(edsl::is_text_op(op) && field.storage == intent::ResultType::String && parameter.input_type == intent::ResultType::String && actual == "String") {
                 fail!(`filter parameter business type does not match member \{field.symbol}: expected \{field.logical}, got \{actual}`, subject)
             } else { () }
         }
@@ -342,6 +346,9 @@ def row_atom: Fn(Value, Fn(Value) -> BoundMember) -> CheckedExpression(RowOperan
             "not_contains" => edsl::FilterOp::NotContains,
             "starts_with" => edsl::FilterOp::StartsWith,
             "ends_with" => edsl::FilterOp::EndsWith,
+            "contains_exact" => edsl::FilterOp::ContainsExact,
+            "starts_with_exact" => edsl::FilterOp::StartsWithExact,
+            "ends_with_exact" => edsl::FilterOp::EndsWithExact,
             _ => fail!("unsupported row filter function", value)
         };
         check_operation(field, op, call.name, call.args[0]);
@@ -478,7 +485,9 @@ def source_filter: Fn(Value, Fn(Value) -> BoundMember, Array(typed::TypeRef), Ar
                             let expr = codec::decode@[Binary](subject).unwrap!();
                             check_operation(left, op, expr.op, expr.left);
                             check_operation(right, op, expr.op, expr.right);
-                            if !typed::comparable_logical(catalog, op, left.logical, right.logical) || left.storage != right.storage {
+                            if !typed::comparable_logical(catalog, op, left.logical, right.logical) || (
+                                left.storage != right.storage && !typed::quant_numeric_match(left.measure, left.storage, right.storage)
+                            ) {
                                 fail!("dimension comparison requires operands of the same business type", subject)
                             } else { () };
                             typed::RowPredicate::CompareDimensions({
@@ -1971,7 +1980,7 @@ pub def cast_contract: Fn(RowAlignment, Array(typed::PublishedType)) -> CastCont
     {target: cast.target, source: cast.symbol, dimensions,
         measures: []}.ty!(CastContract)
 };
-type CastTarget = struct { target: String, node: Option(String), traits: Option(Array(String)), optional_traits: Option(Array(String)) };
+type CastTarget = struct { target: String, node: Option(String), traits: Option(Array(String)), optional_traits: Option(Array(String)), keep_keys: Option(Array(Field)) };
 type CollectionCount = struct { kind: String, member: String };
 
 def trait_names: Fn(Option(Array(String))) -> Array(String) = fn(names) {
@@ -2105,6 +2114,30 @@ def lower_cast: Fn(Intent, Array(RowAlignment)) -> (Intent, Option(RowAlignment)
                     }
                 }),
             };
+            let kept_peers = match target.keep_keys {
+                None => [],
+                Some(kept) => array::flat_map(kept, fn(output) {
+                    if wire_kind(output.value) != "member" {
+                        fail!("cast keep_keys requires a model member", output.value)
+                    } else {
+                        let member = codec::decode@[Member](output.value).unwrap!();
+                        let connected = member.node == node.id || array::any(plan.steps, fn(edge) {
+                            if edge.kind != "connect" { False } else {
+                                let connection = codec::decode@[Connect](edge.body).unwrap!();
+                                connection.from == member.node || connection.to == member.node
+                            }
+                        });
+                        if !connected {
+                            fail!("cast keep_keys requires a bound model member", output.value)
+                        } else if !string::starts_with(output.name, "dari_cast_peer_") ||
+                            array::any(mapping.attributes, fn(attribute) { attribute.name == output.name }) ||
+                            output.name == mapping.variant_name {
+                            fail!("cast keep_keys column conflicts with cast schema", output.value)
+                        } else { [{name: output.name, value: output.value}.ty!(Field)] }
+                    }
+                }),
+            };
+            let peers = array::concat([peers, kept_peers]);
             let record = {kind: "record", fields: array::concat([base_fields, attributes, peers])}.ty!(Record);
             let input = plan <~ {nodes: array::concat([plan.nodes, paths.0]), steps: array::concat([paths.1, plan.steps])};
             (input <~ {steps: array::map(array::filter(input.steps, fn(s) { Some(s) != projection }), fn(s) {
@@ -3365,11 +3398,58 @@ def project_group: Fn(
     });
     # Counts observe joined rows. Only source-weighted aggregates need a
     # proof that each contributing source record occurs once per group.
-    let measure_column = fn(agg: Call, value: Value) {
-        let column = source(agg.args[0]);
-        if !ps::aggregate_safe(input.summary, grouping, column.name) {
-            fail!(`关联可能展开记录，无法证明 \{agg.name} 的输入粒度。`, value)
-        } else { column }
+    let float_sql_type = match dialect {
+        typed::Dialect::Sqlite => "REAL",
+        typed::Dialect::Postgres => "DOUBLE PRECISION",
+        typed::Dialect::Uql => "DOUBLE",
+    };
+    let measure_column = fn(agg: Call, arg: Value, check_grain: Bool) {
+        let base = fn(node_val: Value) {
+            let column = source(node_val);
+            if check_grain && !ps::aggregate_safe(input.summary, grouping, column.name) {
+                fail!(`关联可能展开记录，无法证明 \{agg.name} 的输入粒度。`, arg)
+            } else { column }
+        };
+        match decode_conversion(arg) {
+            None => {
+                let col = base(arg);
+                (quote(col.name), col)
+            },
+            Some((inner, target_unit)) => {
+                let col = base(inner);
+                if col.wire_encoding != None {
+                    fail!("convert! requires a directly numeric encoding", inner)
+                } else { () };
+                let src_q = match source_quant(col.measure, col.logical, col.storage) {
+                    Some(q) => q,
+                    None => fail!("convert! requires a numeric column or quantity with unit", inner)
+                };
+                let target_q = match quantity::parse_quant(target_unit) {
+                    Some(q) => q,
+                    None => fail!(`unknown target unit '\{target_unit}'`, arg)
+                };
+                let factor = match quantity::conversion_factor(src_q, target_q) {
+                    Some(f) => if f > 0.0 && f <= 1.7976931348623157e308 { f } else {
+                        fail!("convert! requires a positive finite conversion factor", arg)
+                    },
+                    None => fail!(`cannot convert unit \{quantity::quant_name(src_q)} to \{target_unit}: incompatible dimensional families`, arg)
+                };
+                let expr = if factor == 1.0 { quote(col.name) } else { qb::quantity_scale_sql(quote(col.name), factor, float_sql_type) };
+                let next_measure = match col.measure { Some(m) => Some(m <~ {quant: target_q}), None => None };
+                let next_logical = match next_measure { Some(_) => quantity::quant_name(target_q), None => target_unit };
+                let next_col = if factor == 1.0 && col.measure != None {
+                    col <~ {logical: next_logical, measure: next_measure}
+                } else {
+                    col <~ {
+                        storage: intent::ResultType::Float,
+                        logical: next_logical,
+                        measure: next_measure,
+                        order_strategy: ps::order_strategy_for_measure(next_measure, next_logical, intent::ResultType::Float, published_types)
+                    }
+                };
+                (expr, next_col)
+            }
+        }
     };
     let aggregate_atom = fn(value: Value, name: String) {
         if wire_kind(value) == "parameter" {
@@ -3425,13 +3505,13 @@ def project_group: Fn(
                 let column = source(agg.args[0]);
                 (`COUNT(DISTINCT \{quote(column.name)})`, result)
             } else if sum && array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Sum }) {
-                let column = measure_column(agg, value);
+                let (operand_sql, column) = measure_column(agg, agg.args[0], True);
                 let storage = column.storage;
                 if !capabilities::permits(capabilities::infer_for_measure(column.measure, column.logical, storage, published_types), quantity::Calculation::Sum) {
                     let subj = match column.measure { Some(m) => `\{m.metric} (\{quantity::quant_name(m.quant)})`, None => column.logical };
                     fail!(`sum requires Sum, got \{subj}`, agg.args[0])
                 } else { () };
-                let total = `SUM(\{quote(column.name)})`;
+                let total = `SUM(\{operand_sql})`;
                 let expression = if dialect == typed::Dialect::Postgres {
                     match storage {
                         intent::ResultType::Int => `CAST(\{total} AS BIGINT)`,
@@ -3441,12 +3521,12 @@ def project_group: Fn(
                 (`\{expression}`, column <~ {name, nullable: True, domain: ps::ValueDomain::Infinite, entity:None, origin: ps::ColumnOrigin::None})
             } else if agg.kind == "call" && agg.name == "avg" && array::length(agg.args) == 1 &&
                 array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Avg }) {
-                let column = measure_column(agg, value);
+                let (operand_sql, column) = measure_column(agg, agg.args[0], True);
                 let logical = match capabilities::infer_for_measure(column.measure, column.logical, column.storage, published_types).mean {
                     Some(result) => result,
                     None => fail!(`avg requires Mean and a declared result type, got \{column.logical}`, agg.args[0])
                 };
-                let average = `AVG(\{quote(column.name)})`;
+                let average = `AVG(\{operand_sql})`;
                 let expression = if dialect == typed::Dialect::Postgres { `CAST(\{average} AS DOUBLE PRECISION)` } else { average };
                 (`\{expression}`, {
                     name,
@@ -3460,7 +3540,7 @@ def project_group: Fn(
                     entity:None, origin: ps::ColumnOrigin::None
                 }.ty!(ps::ColumnSummary))
             } else if (agg.name == "min" || agg.name == "max") && array::length(agg.args) == 1 {
-                let column = source(agg.args[0]);
+                let (operand_sql, column) = measure_column(agg, agg.args[0], False);
                 let policy = if agg.name == "min" { quantity::Calculation::Min } else { quantity::Calculation::Max };
                 let capability = if agg.name == "min" { qb::AggregateFunction::Min } else { qb::AggregateFunction::Max };
                 if !capabilities::permits(capabilities::infer_for_measure(column.measure, column.logical, column.storage, published_types), policy) {
@@ -3469,7 +3549,7 @@ def project_group: Fn(
                     fail!(`the model query profile does not allow \{agg.name}`, value)
                 } else { () };
                 let operator = if agg.name == "min" { "MIN" } else { "MAX" };
-                (`\{operator}(\{quote(column.name)})`, column <~ {name, nullable: True, domain: ps::ValueDomain::Infinite, entity:None, origin: ps::ColumnOrigin::None})
+                (`\{operator}(\{operand_sql})`, column <~ {name, nullable: True, domain: ps::ValueDomain::Infinite, entity:None, origin: ps::ColumnOrigin::None})
             } else {
                 fail!("unsupported grouped aggregate", value)
             }
@@ -4109,7 +4189,7 @@ def finish_projected: Fn(
 };
 
 type IdentityKey = struct {left: String, right: String};
-type IdentityJoin = struct {keys: Array(IdentityKey), mode: String, relation: Option(String), marker: Option(String), min_count: Option(Int)};
+type IdentityJoin = struct {keys: Array(IdentityKey), mode: String, relation: Option(String), marker: Option(String), min_count: Option(Int), strip_peers: Option(Bool)};
 def same_key: Fn(Array(typed::Dataset), ps::ColumnSummary, ps::ColumnSummary) -> Bool = fn(catalog, a, b) {
     a.storage == b.storage && a.wire_encoding == b.wire_encoding &&
         quantity::same_measure(a.measure, b.measure) &&
@@ -4230,7 +4310,10 @@ fn(scope, left, right, step, receipt, dialect, quote, catalog, casts, payload, r
     let field = fn(columns: Array(ps::ColumnSummary), name: String) {
         match array::find(columns, fn(column) { column.name == name }) {
             Some(column) => column,
-            None => fail!("identity join references an unknown key column", step.body)
+            None => fail!(
+                `identity join references an unknown key column \{name} (available: \{string::join(array::map(columns, fn(c) { c.name }), ", ")})`,
+                step.body
+            )
         }
     };
     let predicate = match bridge { Some(b) => `EXISTS (SELECT 1 FROM \{bridge_name} AS bridge WHERE \{b.predicate})`, None => string::join(array::map(spec.keys, fn(key) {
@@ -4351,6 +4434,17 @@ fn(scope, left, right, step, receipt, dialect, quote, catalog, casts, payload, r
         }.ty!(ps::IdentityJoinSummary)),
         [left.summary <~ {columns:left_columns}, right.summary]
         )
+    };
+    let strip = spec.strip_peers == Some(True) && !taking_columns && marker == None;
+    let kept_columns = if strip {
+        array::filter(left_columns, fn(c) { !string::starts_with(c.name, "dari_cast_peer_") })
+    } else { [] };
+    let sql = if !strip { sql } else {
+        let cols = string::join(array::map(kept_columns, fn(c) { quote(c.name) }), ", ");
+        rel::project(sql, cols, "__strip_peers")
+    };
+    let summary = if !strip { summary } else {
+        ps::project_expressions(summary, array::map(kept_columns, fn(c) { (c, Some(c.name)) }), [])
     };
     {
         template: {
