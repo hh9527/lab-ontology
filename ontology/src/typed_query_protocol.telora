@@ -1132,11 +1132,17 @@ def compose_inputs: Fn(String, Array(UnionLeaf), Bool) -> Array(rel::Fragment) =
 type WindowContract = struct { default_limit: Int, max_limit: Int };
 def WINDOW_DEFAULT_LIMIT: Int = 20;
 def WINDOW_MAX_LIMIT: Int = 100;
+type SampleWindowSpec = struct { x: String, value: String, series: Option(String) };
+type SampleWindowContract = struct { x: String, value: String, series: Option(String), default_buckets: Int, max_buckets: Int, max_series: Int };
+def SAMPLE_WINDOW_MAX_SERIES: Int = 12;
+def SAMPLE_WINDOW_MAX_BUCKETS_CAP: Int = 120;
+def SAMPLE_WINDOW_DEFAULT_BUCKETS_CAP: Int = 40;
 type CheckedLeaf = struct {
     continuation: Option(ProjectedStage),
     leaf: UnionLeaf,
     pivot_rank: Option(Value),
     window: Option(WindowContract),
+    sample_window: Option(SampleWindowContract),
     summary: ps::PlanSummary
 };
 type CheckedTemplate = struct {
@@ -1173,7 +1179,7 @@ def finish_template: Fn(CheckedTemplate) -> CheckedLeaf = fn(checked) {
         prefix: Some(t.prefix),
         order_clause: t.order_clause
     };
-    {continuation:None, leaf, pivot_rank: checked.pivot_rank, window: None, summary: checked.summary}
+    {continuation:None, leaf, pivot_rank: checked.pivot_rank, window: None, sample_window: None, summary: checked.summary}
 };
 
 def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
@@ -1201,6 +1207,16 @@ def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
             Value::Object(fields) => Value::Object(dict::merge(fields, {
                 container: Value::String("window"),
                 window: codec::encode(w)
+            })),
+            _ => fail!("invalid plan result")
+        },
+        None => encoded
+    };
+    let encoded = match checked.sample_window {
+        Some(sw) => match encoded {
+            Value::Object(fields) => Value::Object(dict::merge(fields, {
+                container: Value::String("sample_window"),
+                sample_window: codec::encode(sw)
             })),
             _ => fail!("invalid plan result")
         },
@@ -2065,7 +2081,7 @@ def check_leaf: Fn(
         if step.kind == "filter" { predicates::infer(step.body, resolve) } else { [] }
     }) };
     let summary = if facts == [] { summary } else { ps::refine(summary, facts) <~ {ordered:state.ordered} };
-    {continuation:None, leaf:leaf <~ {max_rows:ps::row_bound_to_option(summary.row_bound)}, pivot_rank, window:None, summary}
+    {continuation:None, leaf:leaf <~ {max_rows:ps::row_bound_to_option(summary.row_bound)}, pivot_rank, window:None, sample_window:None, summary}
 };
 
 pub type CastAttribute = struct {
@@ -2572,6 +2588,7 @@ def cast_result: Fn(CheckedLeaf, Option(RowAlignment), typed::Dialect, Bool, Arr
                 continuation:None,
                 pivot_rank: checked.pivot_rank,
                 window: None,
+                sample_window: None,
                 summary: aligned_summary(aligned, cast)
             }
         },
@@ -2735,6 +2752,7 @@ def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlign
                 continuation:None,
                 pivot_rank: checked.pivot_rank,
                 window: None,
+                sample_window: None,
                 summary
             }
         },
@@ -4136,6 +4154,7 @@ type ProjectedOp = enum {
     CountDistinct(Step),
     Take(Step),
     Window(Step),
+    SampleWindow(Step),
     Pivot(Step)
 };
 
@@ -4152,6 +4171,7 @@ def parse_projected_op: Fn(Step) -> ProjectedOp = fn(step) {
         "take" => ProjectedOp::Take(step),
         "nth" => ProjectedOp::Take(step),
         "window" => ProjectedOp::Window(step),
+        "sample_window" => ProjectedOp::SampleWindow(step),
         "pivot" => ProjectedOp::Pivot(step),
         _ => fail!("unsupported projected operator", step.body)
     }
@@ -4185,6 +4205,7 @@ type ProjectedStage = struct {
     aggregation: Option(Aggregation),
     pivot: Option(Step),
     window: Option(WindowContract),
+    sample_window: Option(SampleWindowContract),
     order_input: Option(String),
     tail: Option(rel::Tail),
     union_rows: Bool
@@ -4222,7 +4243,7 @@ def limit_projected: Fn(UnionTemplate, Option(String), Int) -> String = fn(templ
 };
 
 def start_projected: Fn(CheckedTemplate) -> ProjectedStage = fn(result) {
-    {result, counted_partition:None, ranked_order:None, order_input:None, tail:None, aggregation:None, pivot:None, window:None, union_rows:False}
+    {result, counted_partition:None, ranked_order:None, order_input:None, tail:None, aggregation:None, pivot:None, window:None, sample_window:None, union_rows:False}
 };
 
 # A second ordering key avoids the single-text-key TopN rewrite over UQL unions.
@@ -4276,6 +4297,7 @@ def finish_projected: Fn(
         let op = entry.1;
         if previous.pivot != None { fail!("pivot is terminal") } else { () };
         if previous.window != None { fail!("into_window() is terminal") } else { () };
+        if previous.sample_window != None { fail!("into_sample_window() is terminal") } else { () };
         # Counts belong to exactly the selected rows. Only row-preserving
         # transforms and a proved complete final selection retain them.
         match previous.counted_partition {
@@ -4479,6 +4501,244 @@ def finish_projected: Fn(
                             sql,
                             order_clause: next_clause,
                             total_sql: Some(rel::render(count_input, RelPlan::Count))
+                        },
+                        summary: next_summary
+                    }
+                }
+            },
+            ProjectedOp::SampleWindow(sw_step) => {
+                if dialect == typed::Dialect::Uql {
+                    fail!(
+                        diag::format(
+                            "sample-window-dialect",
+                            "into_sample_window() is not supported on the UQL dialect",
+                            "当前 UQL 方言不支持 into_sample_window() 的箱线分桶下推",
+                            "在 UQL 方言上请改用 time_bucket(...) 聚合降频"
+                        ),
+                        sw_step.body
+                    )
+                } else { () };
+                let spec = codec::decode@[SampleWindowSpec](sw_step.body).unwrap!();
+                let find_col = fn(name: String, role: String) {
+                    match array::find(result.summary.columns, fn(col) { col.name == name }) {
+                        Some(col) => col,
+                        None => fail!(`into_sample_window() \{role} column \{name} is not projected`, sw_step.body)
+                    }
+                };
+                let x_col = find_col(spec.x, "x");
+                let v_col = find_col(spec.value, "value");
+                let s_col = match spec.series {
+                    Some(name) => {
+                        if name == spec.x || name == spec.value {
+                            fail!("into_sample_window() series column must differ from x and value", sw_step.body)
+                        } else { () };
+                        Some(find_col(name, "series"))
+                    },
+                    None => None
+                };
+                if x_col.nullable {
+                    fail!(`into_sample_window() x column \{spec.x} must be nonnullable`, sw_step.body)
+                } else { () };
+                let x_is_instant = x_col.storage == intent::ResultType::DateTimeUtc ||
+                    x_col.storage == intent::ResultType::EpochMillis ||
+                    x_col.logical == "DateTimeTz";
+                let x_is_num = x_col.storage == intent::ResultType::Int || x_col.storage == intent::ResultType::Float;
+                if !x_is_instant && !x_is_num {
+                    fail!(`into_sample_window() x column \{spec.x} must be Instant or numeric (Int/Float)`, sw_step.body)
+                } else { () };
+                if v_col.storage != intent::ResultType::Int && v_col.storage != intent::ResultType::Float {
+                    fail!(`into_sample_window() value column \{spec.value} must be numeric (Int/Float)`, sw_step.body)
+                } else { () };
+                let max_series = match s_col {
+                    None => 1,
+                    Some(col) => {
+                        if col.nullable {
+                            fail!(`into_sample_window() series column \{col.name} must be nonnullable`, sw_step.body)
+                        } else { () };
+                        let dom_bound = ps::value_domain_cardinality(col.domain, False);
+                        let row_bound = match result.summary.row_bound {
+                            ps::RowBound::Zero => Some(0),
+                            ps::RowBound::AtMost(n) => Some(n),
+                            ps::RowBound::Unbounded => None
+                        };
+                        let proven = match (dom_bound, row_bound) {
+                            (Some(d), Some(r)) => if d < r { Some(d) } else { Some(r) },
+                            (Some(d), None) => Some(d),
+                            (None, Some(r)) => Some(r),
+                            (None, None) => None
+                        };
+                        match proven {
+                            Some(n) => if n >= 1 && n <= SAMPLE_WINDOW_MAX_SERIES { n } else if n == 0 { 1 } else {
+                                fail!(
+                                    diag::format(
+                                        "sample-window-series-bound",
+                                        `into_sample_window() series cardinality bound (\{n}) exceeds \{SAMPLE_WINDOW_MAX_SERIES}`,
+                                        `into_sample_window() 的系列列 \{col.name} 最多可能产生 \{n} 条曲线，超过上限 \{SAMPLE_WINDOW_MAX_SERIES}`,
+                                        "先按业务口径筛选或聚合收敛系列数量，再调用 into_sample_window()"
+                                    ),
+                                    sw_step.body
+                                )
+                            },
+                            None => fail!(
+                                diag::format(
+                                    "sample-window-series-bound",
+                                    `into_sample_window() series column \{col.name} requires a proven cardinality bound <= \{SAMPLE_WINDOW_MAX_SERIES}`,
+                                    `into_sample_window() 未能证明系列列 \{col.name} 的基数 <= \{SAMPLE_WINDOW_MAX_SERIES}`,
+                                    "使用封闭枚举作为 series，或先按业务口径筛选有限系列后再调用 into_sample_window()"
+                                ),
+                                sw_step.body
+                            )
+                        }
+                    }
+                };
+                let max_buckets_raw = 500 / max_series;
+                let max_buckets = if max_buckets_raw < SAMPLE_WINDOW_MAX_BUCKETS_CAP { max_buckets_raw } else { SAMPLE_WINDOW_MAX_BUCKETS_CAP };
+                let default_buckets = if max_buckets < SAMPLE_WINDOW_DEFAULT_BUCKETS_CAP { max_buckets } else { SAMPLE_WINDOW_DEFAULT_BUCKETS_CAP };
+                let is_pg = dialect == typed::Dialect::Postgres;
+                let real_ty = if is_pg { "DOUBLE PRECISION" } else { "REAL" };
+                let int_ty = if is_pg { "BIGINT" } else { "INTEGER" };
+                let x_expr: CheckedExpression(String) = {
+                    plan: quote(x_col.name),
+                    encoding: x_col.wire_encoding,
+                    logical: x_col.logical,
+                    storage: x_col.storage,
+                    nullable: False,
+                    measure: None
+                };
+                let ax_sql = if x_is_instant {
+                    instant_millis(dialect, x_expr, sw_step.body)
+                } else {
+                    `CAST(\{quote(x_col.name)} AS \{real_ty})`
+                };
+                let bucket_expr = if is_pg {
+                    `LEAST(:__dari_sample_buckets - 1, FLOOR(((__ax - __lo) * 1.0 / (__hi - __lo)) * :__dari_sample_buckets)::INTEGER)`
+                } else {
+                    `MIN(:__dari_sample_buckets - 1, CAST(((__ax - __lo) * 1.0 / (__hi - __lo)) * :__dari_sample_buckets AS INTEGER))`
+                };
+                let edge_ms = fn(k: String) {
+                    if is_pg {
+                        `(__lo + CAST(ROUND(((__hi - __lo) * 1.0 * \{k}) / :__dari_sample_buckets) AS \{int_ty}))`
+                    } else {
+                        `(__lo + CAST(round(((__hi - __lo) * 1.0 * \{k}) / :__dari_sample_buckets) AS \{int_ty}))`
+                    }
+                };
+                let (b_start_sql, b_end_sql, b_storage, b_logical, b_encoding) = if x_is_instant {
+                    let s_ms = edge_ms("__bucket");
+                    let e_ms = edge_ms("(__bucket + 1)");
+                    if x_col.storage == intent::ResultType::DateTimeUtc {
+                        let render_utc = fn(ms: String) {
+                            if is_pg { postgres::scalar_sql(qb::ScalarFunction::EpochMillisToUtc, [ms]) }
+                            else { sqlite::render_scalar_sql(qb::ScalarFunction::EpochMillisToUtc, [ms]) }
+                        };
+                        (render_utc(s_ms), render_utc(e_ms), intent::ResultType::DateTimeUtc, "DateTimeUtc", None)
+                    } else {
+                        (s_ms, e_ms, intent::ResultType::EpochMillis, "EpochMillis", Some("epoch_millis"))
+                    }
+                } else {
+                    (
+                        `(__lo + ((__hi - __lo) * 1.0 * __bucket) / :__dari_sample_buckets)`,
+                        `(__lo + ((__hi - __lo) * 1.0 * (__bucket + 1)) / :__dari_sample_buckets)`,
+                        intent::ResultType::Float, "Float", None
+                    )
+                };
+                let (s_sel_base, s_sel_mid, s_sel_out, s_part, s_grp, s_ord) = match s_col {
+                    Some(col) => (
+                        `\{quote(col.name)} AS __series, `,
+                        "__series, ",
+                        `__series AS \{quote(col.name)}, `,
+                        "PARTITION BY __series, __bucket",
+                        "__series, __bucket, __lo, __hi",
+                        "__series ASC, __bucket ASC"
+                    ),
+                    None => (
+                        "",
+                        "",
+                        "",
+                        "PARTITION BY __bucket",
+                        "__bucket, __lo, __hi",
+                        "__bucket ASC"
+                    )
+                };
+                let sql = `SELECT \{s_sel_out}__bucket AS \{quote("bucket")}, \{b_start_sql} AS \{quote("bucket_start")}, \{b_end_sql} AS \{quote("bucket_end")}, MIN(__val) AS \{quote("min")}, MAX(CASE WHEN __rn = ((__cnt + 3) / 4) THEN __val END) AS \{quote("q1")}, AVG(CASE WHEN __rn IN ((__cnt + 1) / 2, (__cnt + 2) / 2) THEN __val END) AS \{quote("median")}, MAX(CASE WHEN __rn = ((__cnt * 3 + 2) / 4) THEN __val END) AS \{quote("q3")}, MAX(__val) AS \{quote("max")}, AVG(__val) AS \{quote("avg")}, COUNT(*) AS \{quote("sample_count")} FROM (SELECT \{s_sel_mid}__bucket, __lo, __hi, __val, ROW_NUMBER() OVER (\{s_part} ORDER BY __val ASC) AS __rn, COUNT(*) OVER (\{s_part}) AS __cnt FROM (SELECT \{s_sel_mid}__lo, __hi, __val, CASE WHEN __hi = __lo THEN 0 WHEN __ax >= __hi THEN :__dari_sample_buckets - 1 ELSE \{bucket_expr} END AS __bucket FROM (SELECT \{s_sel_mid}__ax, __val, MIN(__ax) OVER () AS __lo, MAX(__ax) OVER () AS __hi FROM (SELECT \{s_sel_base}\{ax_sql} AS __ax, CAST(\{quote(v_col.name)} AS \{real_ty}) AS __val FROM (\{result.template.sql}) AS __dari_sw_src WHERE \{quote(v_col.name)} IS NOT NULL) AS __dari_sw_base) AS __dari_sw_bounds) AS __dari_sw_bucketed) AS __dari_sw_ranked GROUP BY \{s_grp} ORDER BY \{s_ord}`;
+                let total_sql = `SELECT COUNT(*) AS total FROM (\{result.template.sql}) AS __dari_sw_total WHERE \{quote(v_col.name)} IS NOT NULL`;
+                let stat_col = fn(name: String) {
+                    {
+                        entity: None,
+                        name,
+                        storage: intent::ResultType::Float,
+                        logical: "Float",
+                        wire_encoding: None,
+                        nullable: False,
+                        measure: v_col.measure,
+                        domain: ps::ValueDomain::Infinite,
+                        order_strategy: ps::OrderStrategy::Direct,
+                        origin: ps::ColumnOrigin::None
+                    }.ty!(ps::ColumnSummary)
+                };
+                let int_col = fn(name: String) {
+                    {
+                        entity: None,
+                        name,
+                        storage: intent::ResultType::Int,
+                        logical: "Int",
+                        wire_encoding: None,
+                        nullable: False,
+                        measure: None,
+                        domain: ps::ValueDomain::Infinite,
+                        order_strategy: ps::OrderStrategy::Direct,
+                        origin: ps::ColumnOrigin::None
+                    }.ty!(ps::ColumnSummary)
+                };
+                let axis_col = fn(name: String) {
+                    {
+                        entity: None,
+                        name,
+                        storage: b_storage,
+                        logical: b_logical,
+                        wire_encoding: b_encoding,
+                        nullable: False,
+                        measure: None,
+                        domain: ps::ValueDomain::Infinite,
+                        order_strategy: ps::OrderStrategy::Direct,
+                        origin: ps::ColumnOrigin::None
+                    }.ty!(ps::ColumnSummary)
+                };
+                let core_cols = [
+                    int_col("bucket"),
+                    axis_col("bucket_start"),
+                    axis_col("bucket_end"),
+                    stat_col("min"),
+                    stat_col("q1"),
+                    stat_col("median"),
+                    stat_col("q3"),
+                    stat_col("max"),
+                    stat_col("avg"),
+                    int_col("sample_count")
+                ];
+                let out_cols = match s_col {
+                    Some(col) => array::concat([[col], core_cols]),
+                    None => core_cols
+                };
+                let key_cols = match s_col {
+                    Some(col) => [col.name, "bucket"],
+                    None => ["bucket"]
+                };
+                let next_summary = ps::new_grain(result.summary, out_cols, 0, ps::RowBound::AtMost(max_buckets * max_series), Some(key_cols)) <~ { ordered: True };
+                let contract: SampleWindowContract = {
+                    x: spec.x,
+                    value: spec.value,
+                    series: spec.series,
+                    default_buckets,
+                    max_buckets,
+                    max_series
+                };
+                stage <~ {
+                    sample_window: Some(contract),
+                    result: result <~ {
+                        template: result.template <~ {
+                            sql,
+                            order_clause: Some(s_ord),
+                            total_sql: Some(total_sql)
                         },
                         summary: next_summary
                     }
@@ -4990,6 +5250,7 @@ def scan_projection: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(type
             continuation:None,
             pivot_rank: leaf_checked.pivot_rank,
             window: None,
+            sample_window: None,
             summary: ps::project_expressions(leaf_checked.summary, array::map(columns, fn(c) {
                 (c, if array::any(fields, fn(f) { f.name == c.name }) { Some(c.name) } else { None })
             }), array::flat_map(record.fields, fn(field) {
@@ -5119,7 +5380,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     # selection and bare sorting consume the same relation as a derived input.
     let request = match authored.source {
         RelSource::Scan(scan) => {
-            let derived = fn(step: Step) { step.kind == "nth" || step.kind == "top_per" || step.kind == "wide_per" || step.kind == "window" };
+            let derived = fn(step: Step) { step.kind == "nth" || step.kind == "top_per" || step.kind == "wide_per" || step.kind == "window" || step.kind == "sample_window" };
             let sorted = match array::get(authored.steps, array::length(authored.steps) - 1) {
                 Some(last) => last.kind == "order_by", None => False
             };
@@ -5148,7 +5409,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     let child = fn(index: Int, branch: Value) {
         let input = check_plan_internal(rel::input_name(scope, index), payload, catalog, relations, contract_id,
             casts, alignments, published_types, envelope <~ {intent:branch}, decode_plan(branch));
-        if input.leaf.pivot != None || input.leaf.container == "window" {
+        if input.leaf.pivot != None || input.leaf.container == "window" || input.leaf.container == "sample_window" {
             fail!("continued query requires a table input", branch)
         } else { input }
     };
@@ -5295,12 +5556,16 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                 },
                 None => {
                     let finished = finish_template(result);
-                    match planned.window {
-                        Some(w) => finished <~ {
+                    match (planned.window, planned.sample_window) {
+                        (Some(w), _) => finished <~ {
                             leaf: finished.leaf <~ { container: "window" },
                             window: Some(w)
                         },
-                        None => finished <~ {continuation:Some(planned)},
+                        (_, Some(sw)) => finished <~ {
+                            leaf: finished.leaf <~ { container: "sample_window" },
+                            sample_window: Some(sw)
+                        },
+                        _ => finished <~ {continuation:Some(planned)},
                     }
                 },
                 }
