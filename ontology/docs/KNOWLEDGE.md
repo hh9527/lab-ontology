@@ -3,25 +3,27 @@
 模型发布领域知识事实：稳定身份、描述、关系、逻辑类型、值和已声明业务约束。
 工具用法、请求语法、检索方法和 Agent 工作流由消费方负责。宿主收集完整图，并可向 Agent 暴露紧凑投影。
 
-## 构建期发布与静态程序
+## WasmGC RPC 发布与静态程序
 
-IC 通过 `ontology::publication::stage` 从同一准备结果导出模型知识、类型与查询契约。
-Wasm custom section `telora.build.information` 使用 `{version:1,entries:{...}}` envelope。
-`entries["ontology.knowledge"]` 为 `{knowledge_contract:"ontology-knowledge-javascript-v1",program,data}`。
+IC 通过 `ontology::publication` 从同一准备结果发布模型知识、类型与查询契约。
+WasmGC 制品通过模型 RPC 方法提供元数据：
+
+- `knowledge`：返回 `{knowledge, polymorphic_references, abstract_dataset_unions, virtual_subdatasets, relation_paths}`，其中 `knowledge` 为 `{knowledge_contract:"ontology-knowledge-javascript-v1",program,data}`
+- `contract`：返回公开符号、数据集/成员/关系/类型契约、codec 模块与行证据目标，供宿主一次性装配本地只读索引与查询检查器
 
 program 是 ontology 的固定 JS 函数体，同一版本对所有模型完全一致。模型标注只派生 JSON，不生成 JS 源码。
 data 为 `{revision,instructions}`，instructions 的每项为 `[operation,...args]`。当前顺序为完整类型表 types、Entity、Dataset、能力和关系；领域操作由静态程序解释，插件无需理解其含义。
 
-插件 JSON.parse 构建信息后执行：
+宿主调用 `knowledge` RPC 后执行：
 
 ```js
 const buildKnowledge = new Function("data", publication.program);
 const { graph, vocabulary } = buildKnowledge(publication.data);
 ```
 
-插件信任模型代码，直接同步执行。静态程序使用 Map／Set 和原地更新，负责规范地址、SHA256 Group 哈希、类型内联、节点展开与事实合并；输入 JSON 保持不变。构图状态只在一次调用中使用，不经跨调用序列化。
+宿主信任模型代码，直接同步执行。静态程序使用 Map／Set 和原地更新，负责规范地址、SHA256 Group 哈希、类型内联、节点展开与事实合并；输入 JSON 保持不变。构图状态只在一次调用中使用，不经跨调用序列化。
 
-最终 graph 使用 `ontology-knowledge-v5` 图结构，含 facts 和 items。vocabulary 每项为 `{key,kind,name,doc,aliases,owner,ownerValue}`，供消费方词汇发现使用。插件验证词条身份及唯一性，外部展示文件可补充说明和别名。编译、执行或验证错误直接拒绝加载，成功结果按模型及外部展示身份缓存。
+最终 graph 使用 `ontology-knowledge-v5` 图结构，含 facts 和 items。vocabulary 每项为 `{key,kind,name,doc,aliases,owner,ownerValue}`，供消费方词汇发现使用。宿主验证词条身份及唯一性，外部展示文件可补充说明和别名。编译、执行或验证错误直接拒绝加载，成功结果按模型及外部展示身份缓存。
 
 库的 `knowledge::export` 保留完整图等价验收参考实现；默认构建使用 `knowledge::publication`。
 
@@ -38,9 +40,7 @@ Int、Float、Bool、String 及内置 Option、Array、Dict 不生成类型节�
 仅当领域类型显式允许反向导航，且拥有封闭或半封闭的已知成员时，才生成从类型到使用位置的反向连接。
 源编码取值清单保存在对应维度的 `canonical_values` 中，不产生具名 Type。领域 enum 的成员编码来自 variant property，同一份声明支撑 transform 与知识发布。
 
-P1 支撑运行期程序，P2 支撑上述外部知识；运行期不重跑准备或发现。
-宿主直接读取 custom section，并可从 `<model>.knowledge-items.json` 补充名称和文档。
-插件只读取 `telora.build.information`；重复或损坏的新段均拒绝，旧 `telora.service.metadata` 不作为知识来源。
+运行期不重跑准备或发现。宿主直接通过 WasmGC `knowledge` / `contract` RPC 获取发布事实，并可从 `<model>.knowledge-items.json` 补充名称和文档。
 
 ## 字段与关系的一致性
 
