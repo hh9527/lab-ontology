@@ -1,29 +1,38 @@
-use crate::dimensions as dims;
-use crate::semantic_model as semantic;
 use crate::functional_dependencies as fd;
 # Structural Graph lowering and Plan validation are
 # shared with the value-based transform. Runtime thresholds remain symbols.
 use crate::ontology as edsl;
-use crate::samples as samples;
-use std::type_property as property;
-use std::type_desc as td;
+use crate::scalars as scalars;
+use crate::spec as spec;
 use crate::intent as intent;
 use crate::query as qb;
 use crate::sqlite as sqlite;
 use crate::postgres as postgres;
 use crate::uql as uql;
-use crate::field_type_info as info;
-use crate::groups as groups;
 use crate::quantity as quantity;
-use crate::type_catalog as type_catalog;
-use crate::js_codec as js_codec;
+use crate::diagnostics as diag;
 use std::array as array;
-use std::pipeline as pipeline;
 use std::string as string;
 use std::codec as codec;
 use std::value::{Value};
 use std::dict as dict;
 use std::hash as hash;
+
+def distinct_by: for(A) Fn(Array(A), Fn(A) -> String) -> Array(A) = fn(items, key) {
+    let acc: (Array(String), Array(A)) = array::fold(
+        items,
+        ([].ty!(Array(String)), [].ty!(Array(A))),
+        fn(state, item) {
+            let k = key(item);
+            if array::any(state.0, fn(seen) { seen == k }) {
+                state
+            } else {
+                (array::push(state.0, k), array::push(state.1, item))
+            }
+        }
+    );
+    acc.1
+};
 
 type Member = struct {
     id: String,
@@ -32,6 +41,7 @@ type Member = struct {
     logical: String,
     storage: intent::ResultType,
     nullable: Bool,
+    measure: Option(quantity::MetricMeasure),
     sum_source: Option(String),
     observation: Bool,
     projectable: Bool,
@@ -69,6 +79,8 @@ type Relation = struct {
     symbol: String,
     from: String,
     to: String,
+    from_role: Option(String),
+    to_role: Option(String),
     inherited_from: Option(String),
     fromIdentityDeterminesJoin: Bool,
     toIdentityDeterminesJoin: Bool,
@@ -84,6 +96,8 @@ def relation_symbols: Fn(edsl::PreparedPayload, String) -> Array(Relation) = fn(
                 symbol: `\{namespace}::relations::\{r.id}`,
                 from: payload.entities[r.from].id,
                 to: payload.entities[r.to].id,
+                from_role: None,
+                to_role: None,
                 inherited_from: None,
                 fromIdentityDeterminesJoin: edsl::identity_determines_join(payload.entities[r.from], r, True),
                 toIdentityDeterminesJoin: edsl::identity_determines_join(payload.entities[r.to], r, False),
@@ -226,6 +240,7 @@ type Column = struct {
     nullable: Bool,
     logical: String,
     wire_encoding: Option(String),
+    measure: Option(quantity::MetricMeasure),
 };
 type Template = struct {
     sql: String,
@@ -237,32 +252,32 @@ type Template = struct {
 };
 
 # Prepared SQL fields store physical types; retain the declaration's business type.
-def declared_type: Fn(edsl::EntityEntry, Int) -> Type = fn(entity, index) {
-    let ty = entity.fields[index].declared_type;
-    if entity.fields[index].nullable {
-        let variants = type_catalog::describe(ty).variants;
-        match array::find(
-            variants,
-            fn(v) {
-                v.name == "Some"
-            }
-        ) {
-            Some(variant) => match variant.payload {
-                Some(value) => value,
-                None => ty,
-            },
-            None => ty,
-        }
-    } else {
-        ty
-    }
+def declared_type: Fn(edsl::EntityEntry, Int) -> String = fn(entity, index) {
+    entity.fields[index].declared_type
 };
 
-# 成员只引用类型；自定义类型先收集去重，再由发布层初始化。
+type EnumVariantTag = struct {
+    name: String,
+    wire: String,
+    itag: Option(Int),
+    has_payload: Bool,
+};
+
+# 成员只引用类型；自定义类型与能力契约由 Spec/Policy 收集去重后传给证明引擎。
 type TypeRef = struct {
     logical: String,
     storage: intent::ResultType,
-    ty: Type
+    ordered: Bool,
+    calculations: Array(quantity::Calculation),
+    mean_result: Option(String),
+    is_ipv4: Bool,
+    time_role: Option(edsl::TimeField),
+    enum_variants: Array(EnumVariantTag),
+    order_by_itag: Bool,
+    identity_domain: Option(String),
+    reference_target: Option(String),
+    display_scale: Option(spec::DisplayScaleSpec),
+    display_precision: Option(Int),
 };
 type Collected = struct {
     datasets: Array(Dataset),
@@ -271,7 +286,7 @@ type Collected = struct {
 type MemberRef = struct {
     owner: Int,
     member: Member,
-    ty: Type
+    logical_type: TypeRef
 };
 def storage_name: Fn(intent::ResultType) -> String = fn(storage) {
     match storage {
@@ -292,13 +307,88 @@ def primary: Fn(String) -> Bool = fn(logical) {
         }
     )
 };
-def type_ref: Fn(Type, intent::ResultType) -> TypeRef = fn(ty, storage) {
-    {logical: info::generate_field_type_info(info::memorizer, ty).1.text, storage, ty}
+def type_ref: Fn(String, intent::ResultType) -> TypeRef = fn(logical, storage) {
+    let policy = quantity::builtin_policy(logical);
+    let calculations = match policy {
+        Some(p) => p.calculations,
+        None => [],
+    };
+    let mean_result = match policy {
+        Some(p) => p.mean_result,
+        None => None,
+    };
+    let display_scale = match policy {
+        Some(p) => match p.display_scale {
+            Some(sc) => Some({multiplier: sc.multiplier, suffix: sc.suffix}.ty!(spec::DisplayScaleSpec)),
+            None => None,
+        },
+        None => None,
+    };
+    let display_precision = match policy {
+        Some(p) => p.display_precision,
+        None => None,
+    };
+    let time_role = scalars::time_role_by_name(logical);
+    let ordered = time_role != None || array::any(calculations, fn(c) { c == quantity::Calculation::Compare });
+    {
+        logical,
+        storage,
+        ordered,
+        calculations,
+        mean_result,
+        is_ipv4: logical == "Ipv4",
+        time_role,
+        enum_variants: [],
+        order_by_itag: False,
+        identity_domain: scalars::shared_identity_by_name(logical),
+        reference_target: None,
+        display_scale,
+        display_precision,
+    }
+};
+def type_ref_from_quantity: Fn(spec::QuantitySpec, intent::ResultType) -> TypeRef = fn(s, storage) {
+    let policy = quantity::policy_from_spec(s);
+    let base = type_ref(s.name, storage);
+    base <~ {
+        calculations: policy.calculations,
+        ordered: base.time_role != None || array::any(policy.calculations, fn(c) { c == quantity::Calculation::Compare }),
+        mean_result: policy.mean_result,
+        identity_domain: match s.shared_identity {
+            Some(id) => Some(id),
+            None => base.identity_domain,
+        },
+        display_scale: s.scale,
+        display_precision: s.precision,
+    }
+};
+def type_ref_from_enum: Fn(spec::EnumDomainSpec, intent::ResultType) -> TypeRef = fn(s, storage) {
+    let variants = array::map(s.members, fn(m) {
+        {name: m.id, wire: m.wire, itag: m.itag, has_payload: m.has_payload}.ty!(EnumVariantTag)
+    });
+    (type_ref(s.name, storage)) <~ {
+        enum_variants: variants,
+        order_by_itag: s.order_by_itag,
+    }
+};
+def type_ref_from_entity: Fn(spec::EntitySpec, intent::ResultType) -> TypeRef = fn(s, storage) {
+    (type_ref(s.name, storage)) <~ {
+        identity_domain: Some(s.entity),
+        reference_target: Some(s.name),
+    }
+};
+def resolve_type_ref: Fn(String, intent::ResultType, Array(TypeRef)) -> TypeRef = fn(logical, storage, extra) {
+    match array::find(extra, fn(t) { t.logical == logical && t.storage == storage }) {
+        Some(t) => t,
+        None => match array::find(extra, fn(t) { t.logical == logical }) {
+            Some(t) => t <~ {storage},
+            None => type_ref(logical, storage),
+        },
+    }
 };
 def type_key: Fn(TypeRef) -> String = fn(ref) {
     string::join([ref.logical, "@", storage_name(ref.storage)], "")
 };
-def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namespace) {
+def collect_with_types: Fn(edsl::PreparedPayload, String, Array(TypeRef)) -> Collected = fn(payload, namespace, extra_types) {
     let references = array::concat(
         [
             array::map(
@@ -308,32 +398,42 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
                         Some(value) => value,
                         None => declared_type(payload.entities[d.entity], d.field)
                     };
-                    let ty = match js_codec::optional_value(declared) {
-                        Some(inner) => inner,
-                        None => declared
-                    };
                     let storage = intent::dimension_result_type(d);
+                    let logical = if (d.computed && d.value_type == None) || d.utc_bucket != None {
+                        storage_name(storage)
+                    } else {
+                        declared
+                    };
+                    let numeric_storage = storage == intent::ResultType::Int || storage == intent::ResultType::Float;
+                    let field_measure = if d.utc_bucket != None || d.value_type != None || !numeric_storage {
+                        None
+                    } else if d.computed {
+                        match d.expr {
+                            edsl::ExprNode::CheckedParse(_) => payload.entities[d.entity].fields[d.field].measure,
+                            _ => None,
+                        }
+                    } else {
+                        payload.entities[d.entity].fields[d.field].measure
+                    };
+                    let logical_type = resolve_type_ref(logical, storage, extra_types);
                     {
                         owner: d.entity,
-                        ty,
+                        logical_type,
                         member: {
                             id: d.id,
                             symbol: d.id,
                             kind: "dimension",
                             sum_source: None,
                             observation: !d.computed && d.utc_bucket == None &&
-                                property::get_field_prop(payload.entities[d.entity].entity_type, d.field, samples::FieldSamples.type) != None,
+                                payload.entities[d.entity].fields[d.field].has_samples,
                             projectable: d.projectable,
                             groupable: d.groupable,
                             filters: if d.filterable { d.ops } else { [] },
                             orderable: intent::dimension_orderable(d),
-                            logical: if (d.computed && d.value_type == None) || d.utc_bucket != None {
-                                storage_name(storage)
-                            } else {
-                                info::generate_field_type_info(info::memorizer, ty).1.text
-                            },
+                            logical,
                             storage,
-                            nullable: d.nullable
+                            nullable: d.nullable && edsl::resolved_type(payload.entities[d.entity], d.id) != Some("ReferenceResolution"),
+                            measure: field_measure
                         }.ty!(Member)
                     }.ty!(MemberRef)
                 }
@@ -342,18 +442,34 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
                 payload.measures,
                 fn(m) {
                     let declared = declared_type(payload.entities[m.entity], m.field);
-                    let ty = if m.aggregate == qb::AggregateFunction::Avg {
-                        match quantity::mean_result_type(declared) {
+                    let storage = intent::measure_entry_result_type(payload, m);
+                    let resolved_declared = resolve_type_ref(declared, storage, extra_types);
+                    let ty_name = if m.aggregate == qb::AggregateFunction::Avg {
+                        match resolved_declared.mean_result {
                             Some(value) => value,
                             None => declared
                         }
                     } else {
                         declared
                     };
-                    let storage = intent::measure_entry_result_type(payload, m);
+                    let logical = if m.computed != None || m.row_expression != None || m.aggregate == qb::AggregateFunction::Count || (
+                        m.output_type == edsl::OutputType::Number && storage != intent::ResultType::Float
+                    ) || (
+                        m.output_type == edsl::OutputType::Integer && storage != intent::ResultType::Int
+                    ) {
+                        storage_name(storage)
+                    } else {
+                        ty_name
+                    };
+                    let measure = if m.computed != None || m.row_expression != None || m.aggregate == qb::AggregateFunction::Count {
+                        None
+                    } else {
+                        payload.entities[m.entity].fields[m.field].measure
+                    };
+                    let logical_type = resolve_type_ref(logical, storage, extra_types);
                     {
                         owner: m.entity,
-                        ty,
+                        logical_type,
                         member: {
                             id: m.id,
                             symbol: m.id,
@@ -377,21 +493,10 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
                             groupable: False,
                             filters: [],
                             orderable: True,
-                            logical: if m.computed != None || m.row_expression != None || m.aggregate == qb::AggregateFunction::Count || (
-                                m.output_type == edsl::OutputType::Number && groups::representation(
-                                    ty
-                                ) != Float.type
-                            ) || (
-                                m.output_type == edsl::OutputType::Integer && groups::representation(
-                                    ty
-                                ) != Int.type
-                            ) {
-                                storage_name(storage)
-                            } else {
-                                info::generate_field_type_info(info::memorizer, ty).1.text
-                            },
+                            logical,
                             storage,
-                            nullable: intent::measure_entry_nullable(payload, m)
+                            nullable: intent::measure_entry_nullable(payload, m),
+                            measure
                         }.ty!(Member)
                     }.ty!(MemberRef)
                 }
@@ -410,16 +515,29 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
             dict::merge(groups, dict::from_pairs([(owner, array::push(before, ref.member))]))
         }
     );
-    let types = pipeline::run(
-        pipeline::from_array(references) |> pipeline::filter(
-            fn(ref) {
-                !primary(ref.member.logical)
-            }
-        ) |> pipeline::map(
-            fn(ref) {
-                {logical: ref.member.logical, storage: ref.member.storage, ty: ref.ty}.ty!(TypeRef)
-            }
-        ) |> pipeline::distinct_by(type_key) |> pipeline::collect()
+    let types = distinct_by(
+        array::concat(
+            [
+                array::map(
+                    array::filter(
+                        references,
+                        fn(ref) {
+                            !primary(ref.member.logical)
+                        }
+                    ),
+                    fn(ref) {
+                        ref.logical_type
+                    }
+                ),
+                array::filter(
+                    extra_types,
+                    fn(t) {
+                        !primary(t.logical)
+                    }
+                ),
+            ]
+        ),
+        type_key
     );
     {
         datasets: array::map(
@@ -464,7 +582,7 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
                         fail!("dataset dimension requires projectable keys", entity.id, name, keys)
                     } else { () };
                     let identity = array::find(keys, fn(key) {
-                        match edsl::lookup_identity_of(entity.entity_type, key) {
+                        match edsl::lookup_identity_of(entity, key) {
                             Some(spec) => array::any(keys, fn(other) { other == spec.0.discriminator }),
                             None => False
                         }
@@ -476,7 +594,7 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
                         }),
                         lookup_identity: identity,
                         lookup_domain: match identity {
-                            Some(key) => match edsl::lookup_identity_of(entity.entity_type, key) {
+                            Some(key) => match edsl::lookup_identity_of(entity, key) {
                                 Some(spec) => Some(spec.0.discriminator),
                                 None => None
                             },
@@ -494,16 +612,16 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
                             None => None
                         };
                         let target = match (subject, declared) {
-                            (Some(ty), _) => Some(ty),
-                            (_, Some(t)) => match property::get_type_prop(t.ty, semantic::ReferenceInfo.type) {
-                                Some(reference) => Some(reference.identity),
-                                None => if own && property::get_type_prop(t.ty, semantic::IdentityInfo.type) != None { Some(t.ty) } else { None }
+                            (Some(logical), _) => Some(logical),
+                            (_, Some(t)) => match t.reference_target {
+                                Some(ref_id) => Some(ref_id),
+                                None => if own && t.identity_domain != None { Some(t.logical) } else { None }
                             },
                             _ => None
                         };
                         match target {
-                            Some(ty) => if ty == String.type || ty == Int.type { [] } else {
-                                let logical = type_ref(ty, member.storage).logical;
+                            Some(target_logical) => if target_logical == "String" || target_logical == "Int" { [] } else {
+                                let logical = type_ref(target_logical, member.storage).logical;
                                 let role = if subject != None { "subject" } else if own { "record" } else { "reference" };
                                 [{member:member.id, logical, role}.ty!(IdentityTarget)]
                             },
@@ -516,7 +634,7 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
                     identity_targets: targets, identity_lifts: [],
                     identity_keys: keys,
                     grain_keys: published_keys(entity.grain_fields),
-                    candidate_keys: array::flat_map(edsl::candidate_columns(entity.entity_type), fn(key) {
+                    candidate_keys: array::flat_map(edsl::candidate_columns(entity), fn(key) {
                         # Each physical key component can have several direct public names.
                         let components = array::map(key, fn(column) {
                             array::map(array::filter(raw, fn(d) { entity.fields[d.field].column == column }), fn(d) { d.id })
@@ -530,7 +648,7 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
                     row_type: None,
                     symbol: string::join([namespace, string::replace(entity.id, "-", "_")], "::"),
                     members,
-                    dimensions: array::map(dims::declared(entity.entity_type), fn(spec) {
+                    dimensions: array::map(entity.declared_dimensions, fn(spec) {
                         dimension(spec.name, spec.keys, spec.description, spec.temporal)
                     })
                 }.ty!(Dataset)
@@ -538,6 +656,10 @@ def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namesp
         ),
         types
     }
+};
+
+def collect: Fn(edsl::PreparedPayload, String) -> Collected = fn(payload, namespace) {
+    collect_with_types(payload, namespace, [])
 };
 
 type PublishedType = struct {
@@ -548,56 +670,28 @@ type PublishedType = struct {
 };
 # Public names are generated from type declarations on the model side, never
 # decoded from opaque knowledge addresses by the host.
-def symbol_part: Fn(Type, Bool) -> String = fn(ty, full) {
-    let name = match type_catalog::describe(ty).name {
-        Some(name) => if full {
-            string::replace(name, "/", "::")
-        } else {
-            let parts = string::split(name, "::");
-            parts[array::length(parts) - 1]
-        },
-        None => do {
-            let logical = info::generate_field_type_info(info::memorizer, ty).1.text;
-            if qb::is_sql_identifier(logical) {
-                logical
-            } else {
-                string::join(["Anonymous_", hash::sha256(logical)], "")
-            }
-        },
-    };
-    let children = type_catalog::describe(ty).children;
-    if children == [] {
-        name
+def symbol_part: Fn(String, Bool) -> String = fn(logical, full) {
+    let normalized = string::replace(logical, "/", "::");
+    let parts = string::split(normalized, "::");
+    let short_name = parts[array::length(parts) - 1];
+    let candidate = if full { normalized } else { short_name };
+    if qb::is_sql_identifier(candidate) || (full && array::all(parts, qb::is_sql_identifier)) {
+        candidate
     } else {
-        string::join(
-            [
-                name,
-                "Of",
-                string::join(
-                    array::map(
-                        children,
-                        fn(child) {
-                            symbol_part(child, full)
-                        }
-                    ),
-                    "::And::"
-                )
-            ],
-            "::"
-        )
+        string::join(["Anonymous_", hash::sha256(logical)], "")
     }
 };
 def type_symbols: Fn(String, Array(TypeRef)) -> Array(PublishedType) = fn(namespace, refs) {
-    let named = pipeline::run(
-        pipeline::from_array(refs) |> pipeline::map(
+    let named = distinct_by(
+        array::map(
+            refs,
             fn(ref) {
-                (symbol_part(ref.ty, True), ref, symbol_part(ref.ty, False))
+                (symbol_part(ref.logical, True), ref, symbol_part(ref.logical, False))
             }
-        ) |> pipeline::distinct_by(
-            fn(item) {
-                item.0
-            }
-        ) |> pipeline::collect()
+        ),
+        fn(item) {
+            item.0
+        }
     );
     # 每个类型只反射一次名字；别名判重使用计数表，不在每轮重新反射整个目录。
     let short_counts = array::fold(
@@ -645,7 +739,11 @@ def type_symbols: Fn(String, Array(TypeRef)) -> Array(PublishedType) = fn(namesp
 
 pub def supports_filter_operation: Fn(Array(edsl::FilterOp), edsl::FilterOp) -> Bool = fn(ops, requested) {
     array::any(ops, fn(op) {
-        op == requested || requested == edsl::FilterOp::Ne && op == edsl::FilterOp::Eq
+        op == requested ||
+        requested == edsl::FilterOp::Ne && op == edsl::FilterOp::Eq ||
+        requested == edsl::FilterOp::ContainsExact && op == edsl::FilterOp::Contains ||
+        requested == edsl::FilterOp::StartsWithExact && op == edsl::FilterOp::StartsWith ||
+        requested == edsl::FilterOp::EndsWithExact && op == edsl::FilterOp::EndsWith
     })
 };
 
@@ -709,7 +807,12 @@ def filter_dimension: Fn(
     };
     if !dimension.authorized || !dimension.filterable || !supports_filter_operation(dimension.ops, op) {
         fail!(
-            "dimension does not support this filter operation",
+            diag::format(
+                "model-filter-operation",
+                "dimension does not support this filter operation",
+                `维度 \{dimension_id} 未声明支持当前过滤操作符`,
+                "改用该维度在模型中允许的过滤条件（如 ==、!=、区间比较或文本匹配）"
+            ),
             dimension_id,
             op
         )
@@ -731,14 +834,14 @@ def comparison_function: Fn(edsl::FilterOp) -> qb::ScalarFunction = fn(op) {
     }
 };
 
-def bind_peer: Fn(edsl::PreparedPayload, Array(Dataset), qb::BuildCtx, qb::Plan, qb::Exists, Existence) -> (qb::BuildCtx, qb::Exists) = fn(payload, catalog, ctx, plan, item, spec) {
+def bind_peer: Fn(edsl::PreparedPayload, Array(Dataset), Array(TypeRef), qb::BuildCtx, qb::Plan, qb::Exists, Existence) -> (qb::BuildCtx, qb::Exists) = fn(payload, catalog, published_types, ctx, plan, item, spec) {
     # Graph lowering records the allocated peer even when the anchor is the subquery source.
     let peer = match item.predicate_source {
         Some(source) => source,
         None => item.source
     };
     let scoped = plan <~ {sources: [peer], joins: []};
-    let predicate = row_predicate(payload, [spec.peer], catalog, ctx, scoped, fn(id) { peer.alias }, spec.predicate);
+    let predicate = row_predicate(payload, [spec.peer], catalog, published_types, ctx, scoped, fn(id) { peer.alias }, spec.predicate);
     let filter = match item.filter {
         Some(previous) => qb::scalar(qb::ScalarFunction::And, [previous, predicate.1]),
         None => predicate.1
@@ -760,15 +863,26 @@ def bind_peer: Fn(edsl::PreparedPayload, Array(Dataset), qb::BuildCtx, qb::Plan,
     counted
 };
 
+pub def quant_numeric_match: Fn(Option(quantity::MetricMeasure), intent::ResultType, intent::ResultType) -> Bool = fn(measure, left, right) {
+    let numeric = fn(t: intent::ResultType) {
+        t == intent::ResultType::Int || t == intent::ResultType::Float
+    };
+    match measure {
+        Some(m) => m.quant != quantity::Quant::Scalar && numeric(left) && numeric(right),
+        None => False,
+    }
+};
+
 def row_predicate: Fn(
     edsl::PreparedPayload,
     Array(edsl::GraphNode),
     Array(Dataset),
+    Array(TypeRef),
     qb::BuildCtx,
     qb::Plan,
     Fn(String) -> String,
     RowPredicate
-) -> (qb::BuildCtx, qb::Expr, Array(qb::Join)) = fn(payload, nodes, catalog, ctx, plan, source_alias, value) {
+) -> (qb::BuildCtx, qb::Expr, Array(qb::Join)) = fn(payload, nodes, catalog, published_types, ctx, plan, source_alias, value) {
     match value {
         RowPredicate::Exists(index) => (ctx, qb::Expr::Exists(plan.exists[index]), []),
         RowPredicate::Nested(spec) => {
@@ -776,17 +890,17 @@ def row_predicate: Fn(
                 fail!("nested exists must start from the enclosing peer", spec.anchor)
             } else { () };
             let item = edsl::correlated_peer(ctx, payload, nodes[0], plan.sources[0], spec.peer, spec.edge);
-            let bound = bind_peer(payload, catalog, item.0, plan, item.1, spec);
+            let bound = bind_peer(payload, catalog, published_types, item.0, plan, item.1, spec);
             (bound.0, qb::Expr::Exists(bound.1), [])
         },
         RowPredicate::BoolParameter(index) => (ctx, qb::Expr::Parameter(index), []),
-        RowPredicate::Default(expression) => combine_predicates(payload, nodes, catalog, ctx, plan, source_alias, expression, qb::ScalarFunction::If),
-        RowPredicate::And(expression) => combine_predicates(payload, nodes, catalog, ctx, plan, source_alias, expression, qb::ScalarFunction::And),
+        RowPredicate::Default(expression) => combine_predicates(payload, nodes, catalog, published_types, ctx, plan, source_alias, expression, qb::ScalarFunction::If),
+        RowPredicate::And(expression) => combine_predicates(payload, nodes, catalog, published_types, ctx, plan, source_alias, expression, qb::ScalarFunction::And),
         RowPredicate::Not(expression) => {
-            let result = row_predicate(payload, nodes, catalog, ctx, plan, source_alias, expression);
+            let result = row_predicate(payload, nodes, catalog, published_types, ctx, plan, source_alias, expression);
             (result.0, qb::scalar(qb::ScalarFunction::Not, [result.1]), result.2)
         },
-        RowPredicate::Or(expression) => combine_predicates(payload, nodes, catalog, ctx, plan, source_alias, expression, qb::ScalarFunction::Or),
+        RowPredicate::Or(expression) => combine_predicates(payload, nodes, catalog, published_types, ctx, plan, source_alias, expression, qb::ScalarFunction::Or),
         RowPredicate::MappedComparison(predicate) => {
             if predicate.op != edsl::FilterOp::Eq && predicate.op != edsl::FilterOp::Ne {
                 fail!("semantic member comparison requires Eq or Ne", predicate.dimension)
@@ -801,12 +915,16 @@ def row_predicate: Fn(
                 );
                 (filtered.0, filtered.1, [])
             } else {
-                let ty = match edsl::resolved_type(payload.entities[owner].entity_type, dimension.id) {
-                    Some(ty) => groups::representation(ty),
+                let enum_name = match edsl::resolved_type(payload.entities[owner], dimension.id) {
+                    Some(name) => name,
                     None => fail!("semantic comparison requires a mapped or computed enum dimension", predicate.dimension)
                 };
-                if td::kind(ty) != td::TypeDescKind::Enum ||
-                    !array::any(td::variants(ty), fn(v) { v.name == predicate.member && v.payload == None }) {
+                let variants = match array::find(published_types, fn(t) { t.logical == enum_name }) {
+                    Some(t) => t.enum_variants,
+                    None => []
+                };
+                if variants == [] ||
+                    !array::any(variants, fn(v) { v.name == predicate.member && !v.has_payload }) {
                     fail!("unknown unit member of computed enum dimension", predicate.dimension, predicate.member)
                 } else { () };
                 let output = match edsl::graph_identity_output(ctx, payload, dimension, scoped.entities[owner].source) {
@@ -864,7 +982,15 @@ def row_predicate: Fn(
                 None => fail!("unknown query dimension", predicate.dimension)
             };
             if !dimension.authorized || !(dimension.filterable || dimension.projectable) {
-                fail!("dimension does not support filtering", predicate.dimension)
+                fail!(
+                    diag::format(
+                        "model-filter-operation",
+                        "dimension does not support filtering",
+                        `维度 \{predicate.dimension} 未授权用于过滤条件`,
+                        "改用支持过滤的维度或实体的标识维度，或仅将该成员用于投影展示"
+                    ),
+                    predicate.dimension
+                )
             } else {
                 ()
             };
@@ -896,6 +1022,28 @@ def row_predicate: Fn(
                 output.2
             )
         },
+        RowPredicate::CompareDimensions(predicate) => {
+            let (left_node, left_id) = predicate.left;
+            let (right_node, right_id) = predicate.right;
+            let (left_owner, left, left_dimension) = filter_dimension(payload, nodes, catalog, left_node, left_id, predicate.op);
+            let (right_owner, right, right_dimension) = filter_dimension(payload, nodes, catalog, right_node, right_id, predicate.op);
+            let instant_pair = (left.logical == "EpochMillis" || left.logical == "DateTimeUtc") &&
+                (right.logical == "EpochMillis" || right.logical == "DateTimeUtc");
+            if !instant_pair && (!comparable_logical(catalog, predicate.op, left.logical, right.logical) || (
+                left.storage != right.storage && !quant_numeric_match(left.measure, left.storage, right.storage)
+            )) {
+                fail!("dimension comparison requires operands of the same business type", left_id, right_id)
+            } else { () };
+            let a = edsl::dimension_output_with_context(ctx, predicate_scope(payload, left_owner, source_alias(left_node)), left_dimension);
+            let b = edsl::dimension_output_with_context(a.0, predicate_scope(payload, right_owner, source_alias(right_node)), right_dimension);
+            let lhs = if instant_pair && left.storage != right.storage && left.storage == intent::ResultType::EpochMillis {
+                qb::scalar(qb::ScalarFunction::EpochMillisToUtc, [a.1])
+            } else { a.1 };
+            let rhs = if instant_pair && left.storage != right.storage && right.storage == intent::ResultType::EpochMillis {
+                qb::scalar(qb::ScalarFunction::EpochMillisToUtc, [b.1])
+            } else { b.1 };
+            (b.0, qb::scalar(comparison_function(predicate.op), [lhs, rhs]), [])
+        },
         RowPredicate::CompareQuantities(predicate) => {
             let render = fn(initial: qb::BuildCtx, operand: QuantityOperand) {
                 let (next, base) = match operand.scalar {
@@ -913,27 +1061,22 @@ def row_predicate: Fn(
             let b = render(a.0, predicate.right);
             (b.0, qb::scalar(comparison_function(predicate.op), [a.1, b.1]), [])
         },
-        RowPredicate::CompareDimensions(predicate) => {
-            let (left_node, left_id) = predicate.left;
-            let (right_node, right_id) = predicate.right;
-            let (left_owner, left, left_dimension) = filter_dimension(payload, nodes, catalog, left_node, left_id, predicate.op);
-            let (right_owner, right, right_dimension) = filter_dimension(payload, nodes, catalog, right_node, right_id, predicate.op);
-            if !comparable_logical(catalog, predicate.op, left.logical, right.logical) || left.storage != right.storage {
-                fail!("dimension comparison requires operands of the same business type", left_id, right_id)
-            } else { () };
-            let a = edsl::dimension_output_with_context(ctx, predicate_scope(payload, left_owner, source_alias(left_node)), left_dimension);
-            let b = edsl::dimension_output_with_context(a.0, predicate_scope(payload, right_owner, source_alias(right_node)), right_dimension);
-            (b.0, qb::scalar(comparison_function(predicate.op), [a.1, b.1]), [])
-        },
         RowPredicate::Comparison(predicate) => {
             let (owner, published, dimension) = filter_dimension(
                 payload, nodes, catalog, predicate.node, predicate.dimension, predicate.op
             );
             if predicate.parameter < 0 || !(
-                predicate.input_type == published.storage || published.storage == intent::ResultType::Float && predicate.input_type == intent::ResultType::Int
+                predicate.input_type == published.storage ||
+                published.storage == intent::ResultType::Float && predicate.input_type == intent::ResultType::Int ||
+                quant_numeric_match(published.measure, published.storage, predicate.input_type)
             ) {
                 fail!(
-                    "filter parameter type does not match dimension",
+                    diag::format(
+                        "model-parameter-type",
+                        `filter parameter type does not match dimension \{predicate.dimension}: expected \{storage_name(published.storage)}, got \{storage_name(predicate.input_type)}`,
+                        `过滤参数存储类型与维度 \{predicate.dimension} 不一致：期望 \{storage_name(published.storage)}，实际传入 \{storage_name(predicate.input_type)}`,
+                        `将过滤参数转换为与 \{predicate.dimension} 匹配的 \{storage_name(published.storage)} 类型（枚举或名义类型请直接使用对应命名常量或构造器）`
+                    ),
                     predicate.dimension,
                     predicate.input_type
                 )
@@ -953,7 +1096,10 @@ def row_predicate: Fn(
                     edsl::FilterOp::Contains,
                     edsl::FilterOp::NotContains,
                     edsl::FilterOp::StartsWith,
-                    edsl::FilterOp::EndsWith
+                    edsl::FilterOp::EndsWith,
+                    edsl::FilterOp::ContainsExact,
+                    edsl::FilterOp::StartsWithExact,
+                    edsl::FilterOp::EndsWithExact
                 ],
                 fn(op) {
                     op == predicate.op
@@ -974,11 +1120,11 @@ def row_predicate: Fn(
 };
 
 def combine_predicates: Fn(
-    edsl::PreparedPayload, Array(edsl::GraphNode), Array(Dataset), qb::BuildCtx, qb::Plan, Fn(String) -> String,
+    edsl::PreparedPayload, Array(edsl::GraphNode), Array(Dataset), Array(TypeRef), qb::BuildCtx, qb::Plan, Fn(String) -> String,
     BooleanPredicate, qb::ScalarFunction
-) -> (qb::BuildCtx, qb::Expr, Array(qb::Join)) = fn(payload, nodes, catalog, ctx, plan, source_alias, expression, op) {
-    let left = row_predicate(payload, nodes, catalog, ctx, plan, source_alias, expression.left);
-    let right = row_predicate(payload, nodes, catalog, left.0, plan, source_alias, expression.right);
+) -> (qb::BuildCtx, qb::Expr, Array(qb::Join)) = fn(payload, nodes, catalog, published_types, ctx, plan, source_alias, expression, op) {
+    let left = row_predicate(payload, nodes, catalog, published_types, ctx, plan, source_alias, expression.left);
+    let right = row_predicate(payload, nodes, catalog, published_types, left.0, plan, source_alias, expression.right);
     let args = if op == qb::ScalarFunction::If {
         [qb::scalar(qb::ScalarFunction::IsNotNull, [left.1]), left.1, right.1]
     } else { [left.1, right.1] };
@@ -1043,8 +1189,8 @@ def predicate_quantity_scales: Fn(RowPredicate) -> Array(qb::ScalarFunction) = f
     }
 };
 
-# The source graph receives only scales already checked against published
-# types. Derived SQL consumes the same checked scalar through scalar_sql.
+# The source graph receives only scales already checked against metric unit policy.
+# Derived SQL consumes the same checked scalar through scalar_sql.
 pub def with_quantity_scales: Fn(edsl::PreparedPayload, Request) -> edsl::PreparedPayload = fn(payload, request) {
     let existence = match request.existence { Some(items) => array::map(items, fn(item) { item.predicate }), None => [] };
     let scales = array::flat_map(array::concat([request.row_predicates, existence]), predicate_quantity_scales);
@@ -1083,9 +1229,10 @@ def plan_extensions: Fn(edsl::PreparedPayload, Request, Array(Existence)) -> eds
         payload <~ {entities}
     };
 
-pub def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset), Request, Dialect, Bool, Option(String)) -> (Value, Array(fd::Dependency)) = fn(
+def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset), Array(TypeRef), Request, Dialect, Bool, Option(String)) -> (Value, Array(fd::Dependency)) = fn(
     payload,
     catalog,
+    published_types,
     request,
     dialect,
     encode_result,
@@ -1174,17 +1321,15 @@ pub def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset
             ),
         ]
     );
-    let measure_ids = pipeline::run(
-        pipeline::from_array(measure_ids) |> pipeline::distinct_by(
-            fn(id) {
-                `\{id.node}/\{id.measure}`
-            }
-        ) |> pipeline::collect()
+    let measure_ids = distinct_by(
+        measure_ids,
+        fn(id) {
+            `\{id.node}/\{id.measure}`
+        }
     );
-    let keys = pipeline::run(
-        pipeline::from_array(array::filter(request.projections, fn(p) { p.kind == "dimension" }))
-            |> pipeline::distinct_by(fn(p) { `\{p.node}/\{p.id}` })
-            |> pipeline::collect()
+    let keys = distinct_by(
+        array::filter(request.projections, fn(p) { p.kind == "dimension" }),
+        fn(p) { `\{p.node}/\{p.id}` }
     );
     let dimensions = array::map(keys, fn(p) {
         {node: p.node, dimension: p.id}.ty!(edsl::GraphSelect)
@@ -1275,7 +1420,7 @@ pub def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset
         qb::QueryPlan::Rows(plan) => do {
             let result = array::fold(existence, (ast.ctx, [], 0), fn(state, spec) {
                 let item = plan.exists[state.2];
-                let counted = bind_peer(payload, catalog, state.0, plan, item, spec);
+                let counted = bind_peer(payload, catalog, published_types, state.0, plan, item, spec);
                 (counted.0, array::push(state.1, counted.1), state.2 + 1)
             });
             ast <~ {ctx: result.0, plan: qb::QueryPlan::Rows(qb::validate(
@@ -1308,6 +1453,7 @@ pub def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset
                         payload,
                         outer_nodes,
                         catalog,
+                        published_types,
                         ast.ctx,
                         plan,
                         fn(id) { id },
@@ -1399,18 +1545,20 @@ pub def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset
                 Some(column) => column,
                 None => fail!("typed projection is absent from validated model result", p.id),
             };
+            let found_member = find(p.node, p.kind, p.id);
             {
                 name: p.name,
-                type: find(p.node, p.kind, p.id).storage,
+                type: found_member.storage,
                 nullable: if p.deny_none {
                     False
                 } else {
                     column.nullable
                 },
-                logical: find(p.node, p.kind, p.id).logical,
+                logical: found_member.logical,
                 wire_encoding: if array::any(epoch_columns, fn(name) { name == column.name }) {
                     Some("epoch_millis")
-                } else { None }
+                } else { None },
+                measure: found_member.measure
             }.ty!(Column)
         }
     );
@@ -1451,7 +1599,7 @@ pub def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset
                             Some(value) => array::push(values, value),
                             None => values
                         };
-                        let unique = pipeline::run(pipeline::from_array(domain) |> pipeline::distinct_by(fn(v) { v }) |> pipeline::collect());
+                        let unique = distinct_by(domain, fn(v) { v });
                         let size = array::length(unique) + if column.nullable { 1 } else { 0 };
                         match bound {
                             # Keep multiplication within the public row budget.
@@ -1505,7 +1653,8 @@ pub def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset
     ), dependencies)
 };
 def check_type: Fn(edsl::PreparedPayload, Array(Dataset), Request, Dialect) -> Value = fn(payload, catalog, request, dialect) {
-    check_type_with_result_encoding(payload, catalog, request, dialect, True, None).0
+    let published_types = collect(payload, "").types;
+    check_type_with_result_encoding(payload, catalog, published_types, request, dialect, True, None).0
 };
 
 pub use self::{
@@ -1518,14 +1667,21 @@ pub use self::{
     PublishedType,
     type_symbols,
     TypeRef,
+    EnumVariantTag,
+    type_ref_from_quantity,
+    type_ref_from_enum,
+    type_ref_from_entity,
+    resolve_type_ref,
     Collected,
     collect,
+    collect_with_types,
     primary,
     type_ref,
     type_key,
     storage_name,
     declared_type,
-    check_type
+    check_type,
+    check_type_with_result_encoding
 };
 
 def aggregate_threshold: Fn(edsl::PreparedPayload, qb::Plan, Threshold) -> qb::Plan = fn(
