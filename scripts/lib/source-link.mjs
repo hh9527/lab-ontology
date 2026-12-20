@@ -143,24 +143,6 @@ function extractWireValue(wire) {
   return String(wire);
 }
 
-function walkWasmRelationKey(key, fromFieldMap, toFieldMap, fromColumns, toColumns) {
-  if (!key || typeof key !== 'object') {
-    throw new Error(`Invalid Wasm relation key node: ${JSON.stringify(key)}`);
-  }
-  if (key.op === 'eq') {
-    fromColumns.push(fromFieldMap.get(key.from) ?? key.from);
-    toColumns.push(toFieldMap.get(key.to) ?? key.to);
-    return;
-  }
-  if (key.op === 'and' || key.op === 'or' || key.op === 'prefer') {
-    for (const child of key.inputs ?? []) {
-      walkWasmRelationKey(child, fromFieldMap, toFieldMap, fromColumns, toColumns);
-    }
-    return;
-  }
-  throw new Error(`Unsupported Wasm relation key op: ${String(key.op)}`);
-}
-
 function walkContractRelationKey(key, fromColumns, toColumns) {
   if (!key || typeof key !== 'object') {
     throw new Error(`Invalid contract relation key node: ${JSON.stringify(key)}`);
@@ -191,98 +173,6 @@ function encodeKnowledgeSegment(value) {
     /[!'()*]/g,
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
   );
-}
-
-function readBuildInfoFromWasm(wasmBytes) {
-  const mod = new WebAssembly.Module(wasmBytes);
-  const sections = WebAssembly.Module.customSections(mod, 'telora.build.information');
-  if (sections.length === 0) {
-    throw new Error('Wasm module is missing custom section "telora.build.information"');
-  }
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(sections[0]);
-  return JSON.parse(text);
-}
-
-/**
- * Extracts the model import signature directly from a compiled Wasm module's
- * `telora.build.information` custom section without instantiating Wasm.
- */
-export function extractImportSignatureFromWasm(wasmBytes) {
-  const buildInfo = readBuildInfoFromWasm(wasmBytes);
-  const instructions = buildInfo?.entries?.['ontology.knowledge']?.data?.instructions;
-  if (!Array.isArray(instructions)) {
-    throw new Error('Wasm build info is missing entries["ontology.knowledge"].data.instructions');
-  }
-
-  const datasets = [];
-  let rawCapabilities = null;
-
-  for (const instr of instructions) {
-    if (!Array.isArray(instr) || instr.length < 2) continue;
-    const [tag, payload] = instr;
-    if (tag === 'dataset') {
-      // A subset already imports its parent through the parent declaration.
-      // The extension contributes its own physical key and additional columns.
-      const extension = payload.extension;
-      const imported = extension ? new Set([...extension.keys, ...extension.fields]) : null;
-      datasets.push({
-        id: payload.id,
-        ...(extension ? {extension: true} : {}),
-        table: extension?.table ?? payload.source,
-        grain: payload.grain ?? [],
-        clock: payload.clock ?? null,
-        fields: (payload.fields ?? []).filter(f => !imported || imported.has(f.name)).map((f) => ({
-          name: f.name,
-          column: f.column,
-          scalar: normalizeScalar(f.storage_type),
-          nullable: Boolean(f.nullable),
-          unit: normalizeUnit(f.unit),
-        })),
-        roles: payload.roles ?? [],
-      });
-    } else if (tag === 'capabilities') {
-      rawCapabilities = payload;
-    }
-  }
-
-  const datasetMap = new Map(datasets.map((ds) => [ds.id, ds]));
-  const fieldMapsByDataset = new Map(
-    datasets.map((ds) => [ds.id, new Map(ds.fields.map((f) => [f.name, f]))]),
-  );
-
-  const dimensions = (rawCapabilities?.dimensions ?? []).map((d) => {
-    const field = fieldMapsByDataset.get(d.dataset)?.get(d.field);
-    return {
-      dataset: d.dataset,
-      id: d.id,
-      column: field?.column ?? d.field,
-      halfOpen: Boolean(d.half_open),
-      wires: (d.canonical_values ?? []).flatMap((v) => (v.wires ?? []).map(extractWireValue)),
-    };
-  });
-
-  const relations = (rawCapabilities?.relations ?? []).map((r) => {
-    const fromFieldNamesToCols = new Map(
-      (datasetMap.get(r.from_dataset)?.fields ?? []).map((f) => [f.name, f.column]),
-    );
-    const toFieldNamesToCols = new Map(
-      (datasetMap.get(r.to_dataset)?.fields ?? []).map((f) => [f.name, f.column]),
-    );
-    const fromColumns = [];
-    const toColumns = [];
-    walkWasmRelationKey(r.key, fromFieldNamesToCols, toFieldNamesToCols, fromColumns, toColumns);
-    return {
-      id: r.id,
-      fromDataset: r.from_dataset,
-      toDataset: r.to_dataset,
-      fromCardinality: r.cardinality.from,
-      toCardinality: r.cardinality.to,
-      fromColumns,
-      toColumns,
-    };
-  });
-
-  return { datasets, dimensions, relations };
 }
 
 export function extractImportSignatureFromContract(contractJson) {
@@ -473,114 +363,6 @@ export function isClosedCatalogEnum(sourceCol, maxValues = MAX_CLOSED_ENUM_VALUE
     return nonSentinelEntries.some((e) => isValidNonSentinelLabel(e.valueDescCn));
   }
   return sourceCol.enumSource === 'enum_recoveries' || sourceCol.enumSource === 'type.symbols';
-}
-
-export function checkImportAgainstContract(wasmSig, contractSig) {
-  const findings = [];
-  const wasmById = new Map(wasmSig.datasets.map((ds) => [ds.id, ds]));
-  const contractById = new Map(contractSig.datasets.map((ds) => [ds.id, ds]));
-
-  for (const [id, wDs] of wasmById) {
-    const cDs = contractById.get(id);
-    if (!cDs) {
-      findings.push({
-        code: 'WASM_CONTRACT_DRIFT',
-        dataset: id,
-        table: wDs.table,
-        message: `Dataset "${id}" exists in Wasm but is missing from contract`,
-      });
-      continue;
-    }
-
-    if (wDs.table !== cDs.table) {
-      findings.push({
-        code: 'WASM_CONTRACT_DRIFT',
-        dataset: id,
-        table: wDs.table,
-        contractTable: cDs.table,
-        message: `Dataset "${id}" table differs: Wasm="${wDs.table}" vs contract="${cDs.table}"`,
-      });
-    }
-
-    const wasmCols = new Map(wDs.fields.map((f) => [f.column, f]));
-    const contractCols = new Map(cDs.fields.map((f) => [f.column, f]));
-
-    for (const [col, wf] of wasmCols) {
-      const cf = contractCols.get(col);
-      if (!cf) {
-        findings.push({
-          code: 'WASM_CONTRACT_DRIFT',
-          dataset: id,
-          table: wDs.table,
-          column: col,
-          message: `Column "${wDs.table}.${col}" (dataset "${id}") exists in Wasm but is missing from contract`,
-        });
-        continue;
-      }
-      if (wf.scalar !== cf.scalar) {
-        findings.push({
-          code: 'WASM_CONTRACT_DRIFT',
-          dataset: id,
-          table: wDs.table,
-          column: col,
-          wasmScalar: wf.scalar,
-          contractScalar: cf.scalar,
-          message: `Column "${wDs.table}.${col}" scalar differs: Wasm="${wf.scalar}" vs contract="${cf.scalar}"`,
-        });
-      }
-      if (wf.nullable !== cf.nullable) {
-        findings.push({
-          code: 'WASM_CONTRACT_DRIFT',
-          dataset: id,
-          table: wDs.table,
-          column: col,
-          wasmNullable: wf.nullable,
-          contractNullable: cf.nullable,
-          message: `Column "${wDs.table}.${col}" nullable differs: Wasm=${wf.nullable} vs contract=${cf.nullable}`,
-        });
-      }
-      const wasmUnit = normalizeUnit(wf.unit);
-      const contractUnit = normalizeUnit(cf.unit);
-      if (!unitsEqual(wasmUnit, contractUnit)) {
-        findings.push({
-          code: 'WASM_CONTRACT_DRIFT',
-          dataset: id,
-          table: wDs.table,
-          column: col,
-          wasmUnit,
-          contractUnit,
-          message: `Column "${wDs.table}.${col}" unit differs: Wasm=${formatUnit(wasmUnit)} vs contract=${formatUnit(contractUnit)}`,
-        });
-      }
-    }
-
-    // The generator can populate more columns than a keyed extension imports.
-    if (wDs.extension) continue;
-    for (const [col] of contractCols) {
-      if (!wasmCols.has(col)) {
-        findings.push({
-          code: 'WASM_CONTRACT_DRIFT',
-          dataset: id,
-          table: cDs.table,
-          column: col,
-          message: `Column "${cDs.table}.${col}" (dataset "${id}") exists in contract but is missing from Wasm`,
-        });
-      }
-    }
-  }
-
-  for (const [id, cDs] of contractById) {
-    if (!wasmById.has(id)) {
-      findings.push({
-        code: 'WASM_CONTRACT_DRIFT',
-        dataset: id,
-        table: cDs.table,
-        message: `Dataset "${id}" exists in contract but is missing from Wasm`,
-      });
-    }
-  }
-
-  return findings;
 }
 
 function splitTableColumnKey(key) {
@@ -1282,24 +1064,6 @@ export function checkSourceLink(importSig, providerSig) {
     },
     errors,
     warnings,
-  };
-}
-
-/**
- * Executes the embedded `ontology.knowledge` publication program in a Wasm
- * module's `telora.build.information` custom section, returning `null` when
- * the Wasm carries only data instructions without a publication `program`.
- */
-export function extractKnowledgeFromWasm(wasmBytes) {
-  const buildInfo = readBuildInfoFromWasm(wasmBytes);
-  const publication = buildInfo?.entries?.['ontology.knowledge'];
-  if (typeof publication?.program !== 'string' || !publication?.data) {
-    return null;
-  }
-  const result = new Function('data', publication.program)(publication.data);
-  return {
-    graph: result?.graph ?? null,
-    vocabulary: result?.vocabulary ?? [],
   };
 }
 

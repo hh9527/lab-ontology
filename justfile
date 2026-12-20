@@ -27,7 +27,7 @@ test-link:
 
 # 校验构建产物与源目录契约对齐。
 check-link:
-    node scripts/check-source-link.mjs --wasm dist/ic-model.wasm --contract model_ic/data/generation-contract.json
+    node scripts/check-source-link.mjs --contract model_ic/data/generation-contract.json
 
 # 校验 IC 六类受管设备命名归一化及统一查询模板（需传入 Wasm 与 DARI 适配器路径）。
 check-device-naming wasm="dist/ic-model.wasm" adapter="":

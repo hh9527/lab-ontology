@@ -3,12 +3,13 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runPreservationSuite } from './lib/nullability-preservation.mjs';
-import { extractImportSignatureFromWasm } from './lib/source-link.mjs';
+import { extractImportSignatureFromContract } from './lib/source-link.mjs';
 
 function parseArgs(argv) {
   const positionals = [];
-  let catalogPath = fileURLToPath(new URL('../icloud_model/data/source_catalog.json', import.meta.url));
-  let exceptionsPath = fileURLToPath(new URL('../icloud_model/data/source_exceptions.json', import.meta.url));
+  let contractPath = fileURLToPath(new URL('../model_ic/data/generation-contract.json', import.meta.url));
+  let catalogPath = fileURLToPath(new URL('../model_ic/data/source_catalog.json', import.meta.url));
+  let exceptionsPath = fileURLToPath(new URL('../model_ic/data/source_exceptions.json', import.meta.url));
   let seed = 42;
   let json = false;
   let reportOnly = false;
@@ -19,6 +20,10 @@ function parseArgs(argv) {
       json = true;
     } else if (arg === '--report-only') {
       reportOnly = true;
+    } else if (arg === '--contract') {
+      contractPath = resolve(argv[++i] ?? '');
+    } else if (arg.startsWith('--contract=')) {
+      contractPath = resolve(arg.slice('--contract='.length));
     } else if (arg === '--catalog') {
       catalogPath = resolve(argv[++i] ?? '');
     } else if (arg.startsWith('--catalog=')) {
@@ -45,14 +50,14 @@ function parseArgs(argv) {
   const [artifact, adapter] = positionals;
   if (!artifact || !adapter) {
     throw new Error(
-      'Usage: node scripts/check-nullability-preservation.mjs <ic-model.wasm> <telora-model.ts> [--catalog ...] [--exceptions ...] [--seed 42] [--json] [--report-only]',
+      'Usage: node scripts/check-nullability-preservation.mjs <ic-model.wasm> <telora-model.ts> [--contract ...] [--catalog ...] [--exceptions ...] [--seed 42] [--json] [--report-only]',
     );
   }
 
-  return { artifact, adapter, catalogPath, exceptionsPath, seed, json, reportOnly };
+  return { artifact, adapter, contractPath, catalogPath, exceptionsPath, seed, json, reportOnly };
 }
 
-const { artifact, adapter, catalogPath, exceptionsPath, seed, json, reportOnly } = parseArgs(process.argv.slice(2));
+const { artifact, adapter, contractPath, catalogPath, exceptionsPath, seed, json, reportOnly } = parseArgs(process.argv.slice(2));
 
 const adapterUrl = pathToFileURL(resolve(adapter));
 const requireAdapter = createRequire(adapterUrl);
@@ -67,7 +72,7 @@ const { openModel } = await import(adapterUrl);
 
 const catalogJson = JSON.parse(readFileSync(catalogPath, 'utf8'));
 const exceptionsJson = JSON.parse(readFileSync(exceptionsPath, 'utf8'));
-const relationMetadata = extractImportSignatureFromWasm(readFileSync(artifact));
+const relationMetadata = extractImportSignatureFromContract(JSON.parse(readFileSync(contractPath, 'utf8')));
 
 const host = await openModel(artifact);
 try {

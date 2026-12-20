@@ -3,25 +3,20 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
-  checkImportAgainstContract,
-  checkKnowledgeChinese,
   checkSourceLink,
   extractImportSignatureFromContract,
-  extractImportSignatureFromWasm,
-  extractKnowledgeFromWasm,
   extractProviderSignatureFromCatalog,
   verifySqliteAgainstSignature,
 } from './lib/source-link.mjs';
 
 function parseArgs(argv) {
   const opts = {
-    wasm: null,
     contract: null,
-    catalog: 'icloud_model/data/source_catalog.json',
+    catalog: 'model_ic/data/source_catalog.json',
     catalogExplicit: false,
-    exceptions: 'icloud_model/data/source_exceptions.json',
+    exceptions: 'model_ic/data/source_exceptions.json',
     exceptionsExplicit: false,
-    termMappings: 'icloud_model/data/knowledge_term_mappings.json',
+    termMappings: 'model_ic/data/knowledge_term_mappings.json',
     termMappingsExplicit: false,
     sqlite: null,
     json: false,
@@ -39,9 +34,6 @@ function parseArgs(argv) {
     };
 
     switch (arg) {
-      case '--wasm':
-        opts.wasm = nextValue();
-        break;
       case '--contract':
         opts.contract = nextValue();
         break;
@@ -79,14 +71,13 @@ function parseArgs(argv) {
 
 function usage() {
   return [
-    'Usage: node scripts/check-source-link.mjs (--wasm <path> | --contract <path>) [options]',
+    'Usage: node scripts/check-source-link.mjs --contract <path> [options]',
     '',
     'Options:',
-    '  --wasm <path>        Path to compiled Telora model .wasm',
     '  --contract <path>    Path to generation-contract.json',
-    '  --catalog <path>       Path to source_catalog.json (default: icloud_model/data/source_catalog.json)',
-    '  --exceptions <path>    Path to source_exceptions.json (default: icloud_model/data/source_exceptions.json)',
-    '  --term-mappings <path> Path to knowledge_term_mappings.json (default: icloud_model/data/knowledge_term_mappings.json)',
+    '  --catalog <path>       Path to source_catalog.json (default: model_ic/data/source_catalog.json)',
+    '  --exceptions <path>    Path to source_exceptions.json (default: model_ic/data/source_exceptions.json)',
+    '  --term-mappings <path> Path to knowledge_term_mappings.json (default: model_ic/data/knowledge_term_mappings.json)',
     '  --sqlite <path>        Optional SQLite database to verify non-null assumptions',
     '  --json               Emit structured JSON report',
     '  --report-only        Always exit 0 even when errors are found',
@@ -177,19 +168,15 @@ function main() {
     return;
   }
 
-  if (!opts.wasm && !opts.contract) {
-    console.error('Error: at least one of --wasm or --contract is required.');
+  if (!opts.contract) {
+    console.error('Error: --contract is required.');
     console.error(usage());
     process.exit(1);
   }
 
-  const wasmBytes = opts.wasm ? readFileSync(resolve(opts.wasm)) : null;
-  const wasmSig = wasmBytes ? extractImportSignatureFromWasm(wasmBytes) : null;
-  const contractSig = opts.contract
-    ? extractImportSignatureFromContract(JSON.parse(readFileSync(resolve(opts.contract), 'utf8')))
-    : null;
-
-  const importSig = wasmSig ?? contractSig;
+  const importSig = extractImportSignatureFromContract(
+    JSON.parse(readFileSync(resolve(opts.contract), 'utf8')),
+  );
   const catalogJson = JSON.parse(readFileSync(resolve(opts.catalog), 'utf8'));
   const exceptionsJson = JSON.parse(readFileSync(resolve(opts.exceptions), 'utf8'));
   const useDefaultTermMappings = !opts.catalogExplicit && !opts.exceptionsExplicit;
@@ -210,17 +197,6 @@ function main() {
   const linkResult = checkSourceLink(importSig, providerSig);
   const errors = [...linkResult.errors];
   const warnings = [...linkResult.warnings];
-
-  const knowledge = wasmBytes ? extractKnowledgeFromWasm(wasmBytes) : null;
-  const knowledgeResult = knowledge ? checkKnowledgeChinese(knowledge, providerSig) : null;
-  if (knowledgeResult) {
-    errors.push(...knowledgeResult.errors);
-  }
-
-  const drift = wasmSig && contractSig ? checkImportAgainstContract(wasmSig, contractSig) : [];
-  if (drift.length > 0) {
-    errors.push(...drift);
-  }
 
   let sqlite = null;
   if (opts.sqlite) {
@@ -243,15 +219,12 @@ function main() {
     ok: errors.length === 0,
     summary: {
       ...linkResult.summary,
-      ...(knowledgeResult ? knowledgeResult.summary : {}),
-      staleEntries: linkResult.summary.staleEntries + (knowledgeResult?.summary.staleEntries ?? 0),
       errorCount: errors.length,
       errorsByCode,
       tablesWithErrors: [...tablesWithErrors].sort(),
     },
     errors,
     warnings,
-    ...(opts.wasm && opts.contract ? { drift } : {}),
     ...(sqlite ? { sqlite } : {}),
   };
 

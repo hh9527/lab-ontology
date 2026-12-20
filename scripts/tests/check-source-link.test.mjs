@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,12 +11,9 @@ import {
   GENERIC_CN_NOISE_NAMES,
   MAX_CLOSED_ENUM_VALUES,
   SOURCE_UNIT_MAP,
-  checkImportAgainstContract,
   checkKnowledgeChinese,
   checkSourceLink,
   extractImportSignatureFromContract,
-  extractImportSignatureFromWasm,
-  extractKnowledgeFromWasm,
   extractProviderSignatureFromCatalog,
   isCheckableCnTerm,
   isClosedCatalogEnum,
@@ -30,31 +27,6 @@ import {
 } from '../lib/source-link.mjs';
 
 const WORKTREE_ROOT = fileURLToPath(new URL('../../', import.meta.url));
-
-function encodeLeb128(value) {
-  const bytes = [];
-  let v = value >>> 0;
-  do {
-    let byte = v & 0x7f;
-    v >>>= 7;
-    if (v !== 0) byte |= 0x80;
-    bytes.push(byte);
-  } while (v !== 0);
-  return Buffer.from(bytes);
-}
-
-function buildTestWasm(buildInformationJson) {
-  const magicAndVersion = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-  const sectionName = Buffer.from('telora.build.information', 'utf8');
-  const payloadJson = Buffer.from(JSON.stringify(buildInformationJson), 'utf8');
-  const sectionBody = Buffer.concat([encodeLeb128(sectionName.length), sectionName, payloadJson]);
-  const customSection = Buffer.concat([
-    Buffer.from([0x00]),
-    encodeLeb128(sectionBody.length),
-    sectionBody,
-  ]);
-  return Buffer.concat([magicAndVersion, customSection]);
-}
 
 function makeBaseImportSig() {
   return {
@@ -221,174 +193,6 @@ test('SOURCE_UNIT_MAP, mapSourceUnit, and normalizeUnit cover all 16 source unit
   assert.throws(() => normalizeUnit({ symbol: 'MB', quantity: 'data_size', scale: Number.NaN }), /Invalid unit scale/);
   assert.throws(() => normalizeUnit({ symbol: 'MB', quantity: 'data_size', scale: Number.POSITIVE_INFINITY }), /Invalid unit scale/);
   assert.throws(() => normalizeUnit({ symbol: 'MB', quantity: 'data_size', scale: '1000' }), /Invalid unit scale/);
-});
-
-test('extractImportSignatureFromWasm parses custom section, normalizes scalars, maps relation keys, and detects contract drift', () => {
-  const buildInfo = {
-    entries: {
-      'ontology.knowledge': {
-        data: {
-          instructions: [
-            [
-              'dataset',
-              {
-                id: 'device',
-                source: 'T_DEVICE',
-                grain: ['device_id'],
-                clock: null,
-                roles: ['Entity'],
-                fields: [
-                  { name: 'device_id', column: 'id', storage_type: 'std::prelude::String', nullable: false },
-                  { name: 'is_active', column: 'active', storage_type: 'shape:2fae1baf16bbcd1f32f616100e313d697a3183ef54b76f74fd1c7719f2a5da0b', nullable: false },
-                  { name: 'site_ref', column: 'siteId', storage_type: 'std/prelude::String', nullable: true },
-                  {
-                    name: 'status',
-                    column: 'operStatus',
-                    storage_type: 'std::prelude::Int',
-                    nullable: false,
-                    unit: { symbol: 'ms', quantity: 'time', scale: 0.001 },
-                  },
-                ],
-              },
-            ],
-            [
-              'dataset',
-              {
-                id: 'site',
-                source: 'T_SITE',
-                grain: ['site_key'],
-                clock: null,
-                roles: [],
-                fields: [
-                  { name: 'site_key', column: 'SITE_ID', storage_type: 'String', nullable: false },
-                  { name: 'tenant_key', column: 'TENANT_ID', storage_type: 'String', nullable: false },
-                ],
-              },
-            ],
-            [
-              'capabilities',
-              {
-                dimensions: [
-                  {
-                    dataset: 'device',
-                    id: 'device_status',
-                    field: 'status',
-                    half_open: false,
-                    canonical_values: [
-                      { id: 'Up', wires: [{ Integer: 1 }] },
-                      { id: 'Down', wires: [{ Integer: 2 }, { Integer: 3 }] },
-                    ],
-                  },
-                ],
-                relations: [
-                  {
-                    id: 'device_to_site',
-                    from_dataset: 'device',
-                    to_dataset: 'site',
-                    cardinality: { from: 'Many0', to: 'Optional' },
-                    key: {
-                      op: 'prefer',
-                      inputs: [
-                        {
-                          op: 'and',
-                          inputs: [
-                            { op: 'eq', from: 'site_ref', to: 'site_key' },
-                            { op: 'eq', from: 'device_id', to: 'tenant_key' },
-                          ],
-                        },
-                        {
-                          op: 'or',
-                          inputs: [{ op: 'eq', from: 'site_ref', to: 'site_key' }],
-                        },
-                      ],
-                    },
-                  },
-                ],
-              },
-            ],
-          ],
-        },
-      },
-    },
-  };
-
-  const wasmBytes = buildTestWasm(buildInfo);
-  const wasmSig = extractImportSignatureFromWasm(wasmBytes);
-
-  assert.equal(wasmSig.datasets.length, 2);
-  assert.equal(wasmSig.datasets[0].fields[1].scalar, 'Bool');
-  assert.equal(wasmSig.datasets[0].fields[2].scalar, 'String');
-  assert.equal(wasmSig.datasets[0].fields[2].unit, null);
-  assert.deepEqual(wasmSig.datasets[0].fields[3].unit, { symbol: 'ms', quantity: 'time', scale: 0.001 });
-  assert.deepEqual(wasmSig.dimensions, [
-    {
-      dataset: 'device',
-      id: 'device_status',
-      column: 'operStatus',
-      halfOpen: false,
-      wires: ['1', '2', '3'],
-    },
-  ]);
-  assert.deepEqual(wasmSig.relations, [
-    {
-      id: 'device_to_site',
-      fromDataset: 'device',
-      toDataset: 'site',
-      fromCardinality: 'Many0',
-      toCardinality: 'Optional',
-      fromColumns: ['siteId', 'id', 'siteId'],
-      toColumns: ['SITE_ID', 'TENANT_ID', 'SITE_ID'],
-    },
-  ]);
-
-  const matchingContract = extractImportSignatureFromContract({
-    model: {
-      datasets: [
-        {
-          id: 'device',
-          table: 'T_DEVICE',
-          grain: ['device_id'],
-          fields: [
-            { name: 'device_id', column: 'id', scalar: 'String', nullable: false },
-            { name: 'is_active', column: 'active', scalar: 'Bool', nullable: false },
-            { name: 'site_ref', column: 'siteId', scalar: 'String', nullable: true },
-            {
-              name: 'status',
-              column: 'operStatus',
-              scalar: 'Int',
-              nullable: false,
-              unit: { symbol: 'ms', quantity: 'time', scale: 0.001 },
-            },
-          ],
-        },
-        {
-          id: 'site',
-          table: 'T_SITE',
-          grain: ['site_key'],
-          fields: [
-            { name: 'site_key', column: 'SITE_ID', scalar: 'String', nullable: false },
-            { name: 'tenant_key', column: 'TENANT_ID', scalar: 'String', nullable: false },
-          ],
-        },
-      ],
-      dimensions: [],
-      relations: [],
-    },
-  });
-  assert.deepEqual(checkImportAgainstContract(wasmSig, matchingContract), []);
-
-  const driftedContract = structuredClone(matchingContract);
-  driftedContract.datasets[0].fields[1].scalar = 'String';
-  driftedContract.datasets[0].fields[2].nullable = false;
-  driftedContract.datasets[0].fields[3].unit = { symbol: 'day', quantity: 'time', scale: 86400 };
-  driftedContract.datasets[1].table = 'T_SITE_ALT';
-  const drift = checkImportAgainstContract(wasmSig, driftedContract);
-  assert.equal(drift.length, 4);
-  assert.ok(drift.every((d) => d.code === 'WASM_CONTRACT_DRIFT'));
-  const unitDrift = drift.find((d) => d.column === 'operStatus');
-  assert.deepEqual(unitDrift.wasmUnit, { symbol: 'ms', quantity: 'time', scale: 0.001 });
-  assert.deepEqual(unitDrift.contractUnit, { symbol: 'day', quantity: 'time', scale: 86400 });
-  assert.match(unitDrift.message, /unit differs/);
 });
 
 test('checkSourceLink passes on valid aligned signature and reports all 6 rule violations on mismatches', () => {
@@ -914,16 +718,16 @@ test('verifySqliteAgainstSignature detects OVERRIDE_FALSIFIED_BY_DATA and MODEL_
 
 test('regression check on real icloud generation-contract, source_catalog, and source_exceptions', () => {
   const contractJson = JSON.parse(
-    readFileSync(join(WORKTREE_ROOT, 'icloud_model/data/generation-contract.json'), 'utf8'),
+    readFileSync(join(WORKTREE_ROOT, 'model_ic/data/generation-contract.json'), 'utf8'),
   );
   const catalogJson = JSON.parse(
-    readFileSync(join(WORKTREE_ROOT, 'icloud_model/data/source_catalog.json'), 'utf8'),
+    readFileSync(join(WORKTREE_ROOT, 'model_ic/data/source_catalog.json'), 'utf8'),
   );
   const exceptionsJson = JSON.parse(
-    readFileSync(join(WORKTREE_ROOT, 'icloud_model/data/source_exceptions.json'), 'utf8'),
+    readFileSync(join(WORKTREE_ROOT, 'model_ic/data/source_exceptions.json'), 'utf8'),
   );
   const termMappingsJson = JSON.parse(
-    readFileSync(join(WORKTREE_ROOT, 'icloud_model/data/knowledge_term_mappings.json'), 'utf8'),
+    readFileSync(join(WORKTREE_ROOT, 'model_ic/data/knowledge_term_mappings.json'), 'utf8'),
   );
 
   const importSig = extractImportSignatureFromContract(contractJson);
@@ -999,18 +803,6 @@ test('regression check on real icloud generation-contract, source_catalog, and s
   assert.equal(slotCardDim.values.find((v) => v.id === 'DaughterCard')?.wires.some((w) => w.Bool === true), true);
   assert.equal(slotCardDim.values.find((v) => v.id === 'MainBoard')?.wires.some((w) => w.Bool === false), true);
 
-  const wasmPath = join(WORKTREE_ROOT, 'dist/ic-model.wasm');
-  if (existsSync(wasmPath)) {
-    const wasmBytes = readFileSync(wasmPath);
-    const knowledge = extractKnowledgeFromWasm(wasmBytes);
-    assert.ok(knowledge);
-    const cnRes = checkKnowledgeChinese(knowledge, providerSig);
-    assert.equal(cnRes.ok, true, JSON.stringify(cnRes.errors));
-    assert.equal(cnRes.summary.knowledgeCnOverridesActive, 0);
-    assert.equal(cnRes.summary.termMappingsActive, 25);
-    assert.equal(cnRes.summary.staleEntries, 0);
-  }
-
   const enterpriseFrameErrors = result.errors.filter(
     (e) =>
       e.table === 'EnterpriseFrame' ||
@@ -1022,7 +814,7 @@ test('regression check on real icloud generation-contract, source_catalog, and s
 
 test('CLI check-source-link.mjs supports --json, --report-only, and exits 1 on errors', () => {
   const cliPath = join(WORKTREE_ROOT, 'scripts/check-source-link.mjs');
-  const contractPath = 'icloud_model/data/generation-contract.json';
+  const contractPath = 'model_ic/data/generation-contract.json';
   const runCli = (...args) => spawnSync(process.execPath, [cliPath, ...args], {
     cwd: WORKTREE_ROOT,
     encoding: 'utf8',
@@ -2079,295 +1871,6 @@ test('checkKnowledgeChinese enforces strict CJK matching on enum values, boolean
   assert.equal(staleDebtRes.summary.staleEntries, 1);
   assert.equal(staleDebtRes.errors[0].code, 'STALE_KNOWLEDGE_CN_DEBT');
   assert.equal(staleDebtRes.errors[0].reason, 'knowledge already covers source Chinese labels');
-});
-
-test('CLI check-source-link.mjs runs Rule A and Rule B on Wasm with embedded ontology.knowledge program', () => {
-  const knowledgeProgram = readFileSync(join(WORKTREE_ROOT, 'ontology/src/knowledge.js'), 'utf8');
-  const cliPath = join(WORKTREE_ROOT, 'scripts/check-source-link.mjs');
-  const workDir = mkdtempSync(join(tmpdir(), 'source-link-knowledge-cli-'));
-
-  try {
-    const makeBuildInfo = ({ withMeasureAlias = false } = {}) => ({
-      entries: {
-        'ontology.knowledge': {
-          program: knowledgeProgram,
-          data: {
-            revision: 'cli-test-v1',
-            instructions: [
-              ['types', []],
-              [
-                'field_types',
-                [
-                  { id: 'String', text: 'String', references: [] },
-                  { id: 'Float', text: 'Float', references: [] },
-                ],
-              ],
-              [
-                'dataset',
-                {
-                  id: 'ds_cli',
-                  source: 'T_CLI',
-                  grain: ['id'],
-                  clock: null,
-                  kind: 'Metric',
-                  scope: [],
-                  references: [],
-                  subjects: [],
-                  roles: [],
-                  description: null,
-                  fields: [
-                    {
-                      name: 'id',
-                      column: 'id',
-                      type: 'String',
-                      storage_type: 'String',
-                      nullable: false,
-                      key: true,
-                      reference_ids: [],
-                      roles: [],
-                      time: null,
-                      unit: null,
-                      valid_count: null,
-                    },
-                    {
-                      name: 'power',
-                      column: 'power',
-                      type: 'Float',
-                      storage_type: 'Float',
-                      nullable: true,
-                      key: false,
-                      reference_ids: [],
-                      roles: [],
-                      time: null,
-                      unit: null,
-                      valid_count: null,
-                    },
-                  ],
-                  bindings: [],
-                  domains: [],
-                  samples: [
-                    {
-                      definition: {
-                        name: 'power_stats',
-                        type: 'Float',
-                        mean_type: 'Float',
-                        primary: 'Mean',
-                        summaries: [],
-                      },
-                      field: 'power',
-                      nullable: true,
-                      names: [{ publish: 'power_avg', statistic: 'Mean' }],
-                    },
-                  ],
-                  member_texts: [],
-                  member_aliases: withMeasureAlias
-                    ? [{ kind: 'Measure', id: 'power_avg', label: '设备功率' }]
-                    : [],
-                },
-              ],
-              [
-                'capabilities',
-                {
-                  dimensions: [],
-                  measures: [
-                    {
-                      dataset: 'ds_cli',
-                      id: 'power_avg',
-                      anchor_field: 'power',
-                      aggregate: 'Avg',
-                      computed: null,
-                      observation_count: null,
-                      predicate: null,
-                      sampling: null,
-                      statistics: null,
-                    },
-                  ],
-                  relations: [],
-                  links: [],
-                },
-              ],
-              ['relations', { relations: [], alternatives: [] }],
-            ],
-          },
-        },
-      },
-    });
-
-    const catalogPath = join(workDir, 'catalog.json');
-    const exceptionsPath = join(workDir, 'exceptions.json');
-    const badWasmPath = join(workDir, 'bad.wasm');
-    const goodWasmPath = join(workDir, 'good.wasm');
-
-    writeFileSync(
-      catalogPath,
-      JSON.stringify({
-        datasets: [
-          {
-            table: 'T_CLI',
-            fields: [
-              {
-                name: 'id',
-                columnType: 'dimension',
-                businessName_cn: 'ID',
-                type: { type: 'string' },
-                nullable: 'N',
-                isPK: 'Y',
-                properties: {},
-              },
-              {
-                name: 'power',
-                columnType: 'measure',
-                businessName_cn: '设备功率',
-                type: { type: 'double' },
-                nullable: 'Y',
-                isPK: 'N',
-                properties: {},
-              },
-            ],
-          },
-        ],
-      }),
-    );
-    writeFileSync(exceptionsPath, JSON.stringify({}));
-    writeFileSync(badWasmPath, buildTestWasm(makeBuildInfo({ withMeasureAlias: false })));
-    writeFileSync(goodWasmPath, buildTestWasm(makeBuildInfo({ withMeasureAlias: true })));
-
-    assert.equal(extractKnowledgeFromWasm(buildTestWasm({ entries: { 'ontology.knowledge': { data: { instructions: [] } } } })), null);
-
-    const runCli = (...args) =>
-      spawnSync(process.execPath, [cliPath, ...args], {
-        cwd: WORKTREE_ROOT,
-        encoding: 'utf8',
-      });
-
-    const reportRun = runCli(
-      '--wasm',
-      badWasmPath,
-      '--catalog',
-      catalogPath,
-      '--exceptions',
-      exceptionsPath,
-      '--json',
-      '--report-only',
-    );
-    assert.equal(reportRun.status, 0, reportRun.stderr);
-    const report = JSON.parse(reportRun.stdout);
-    assert.equal(report.ok, false);
-    assert.equal(report.summary.knowledgeChecked, true);
-    assert.equal(report.summary.missingCnInKnowledge, 1);
-    assert.equal(report.summary.errorsByCode.MISSING_CN_IN_KNOWLEDGE, 1);
-
-    const failRun = runCli(
-      '--wasm',
-      badWasmPath,
-      '--catalog',
-      catalogPath,
-      '--exceptions',
-      exceptionsPath,
-    );
-    assert.equal(failRun.status, 1);
-    assert.match(failRun.stdout, /Knowledge CN: measures 0\/1 \| enum values 0\/0 \| dimensions 0\/0 \| bool semantics 0\/0 \| missing 1 \| mappings 0 \| overrides 0 \| debt 0/);
-    assert.match(failRun.stdout, /MISSING_CN_IN_KNOWLEDGE: 1/);
-
-    const passRun = runCli(
-      '--wasm',
-      goodWasmPath,
-      '--catalog',
-      catalogPath,
-      '--exceptions',
-      exceptionsPath,
-      '--json',
-    );
-    assert.equal(passRun.status, 0, passRun.stderr);
-    const passReport = JSON.parse(passRun.stdout);
-    assert.equal(passReport.ok, true);
-    assert.equal(passReport.summary.measureCnMatched, 1);
-    assert.equal(passReport.summary.missingCnInKnowledge, 0);
-
-    // Term mappings resolve rewritten aliases via --term-mappings and catch UNMATCHED_TERM_MAPPING
-    const mappedCatalogPath = join(workDir, 'mapped-catalog.json');
-    const mappingsPath = join(workDir, 'mappings.json');
-    writeFileSync(
-      mappedCatalogPath,
-      JSON.stringify({
-        datasets: [
-          {
-            table: 'T_CLI',
-            fields: [
-              {
-                name: 'id',
-                columnType: 'dimension',
-                businessName_cn: 'ID',
-                type: { type: 'string' },
-                nullable: 'N',
-                isPK: 'Y',
-                properties: {},
-              },
-              {
-                name: 'power',
-                columnType: 'measure',
-                businessName_cn: 'CPU使用率',
-                type: { type: 'double' },
-                nullable: 'Y',
-                isPK: 'N',
-                properties: {},
-              },
-            ],
-          },
-        ],
-      }),
-    );
-    writeFileSync(
-      mappingsPath,
-      JSON.stringify({
-        measures: {
-          'T_CLI.power': {
-            catalog_cn: 'CPU使用率',
-            published_cn: '设备功率',
-            category: 'terminology_normalization',
-            reason: 'normalized to device power',
-          },
-        },
-      }),
-    );
-
-    const mappedPassRun = runCli(
-      '--wasm',
-      goodWasmPath,
-      '--catalog',
-      mappedCatalogPath,
-      '--exceptions',
-      exceptionsPath,
-      '--term-mappings',
-      mappingsPath,
-      '--json',
-    );
-    assert.equal(mappedPassRun.status, 0, mappedPassRun.stderr);
-    const mappedPassReport = JSON.parse(mappedPassRun.stdout);
-    assert.equal(mappedPassReport.ok, true);
-    assert.equal(mappedPassReport.summary.termMappingsActive, 1);
-    assert.equal(mappedPassReport.summary.measureCnMatched, 1);
-
-    const mappedFailRun = runCli(
-      '--wasm',
-      badWasmPath,
-      '--catalog',
-      mappedCatalogPath,
-      '--exceptions',
-      exceptionsPath,
-      '--term-mappings',
-      mappingsPath,
-      '--json',
-      '--report-only',
-    );
-    assert.equal(mappedFailRun.status, 0, mappedFailRun.stderr);
-    const mappedFailReport = JSON.parse(mappedFailRun.stdout);
-    assert.equal(mappedFailReport.ok, false);
-    assert.equal(mappedFailReport.summary.unmatchedTermMappings, 1);
-    assert.equal(mappedFailReport.summary.errorsByCode.UNMATCHED_TERM_MAPPING, 1);
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-  }
 });
 
 test('checkKnowledgeChinese enforces strict forward enum matching, Bool polarity values, and term rewrite mappings', () => {

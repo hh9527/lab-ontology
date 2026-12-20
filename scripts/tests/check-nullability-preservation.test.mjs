@@ -10,8 +10,8 @@ import {
   runPreservationSuite,
 } from '../lib/nullability-preservation.mjs';
 
-const catalogPath = fileURLToPath(new URL('../../icloud_model/data/source_catalog.json', import.meta.url));
-const exceptionsPath = fileURLToPath(new URL('../../icloud_model/data/source_exceptions.json', import.meta.url));
+const catalogPath = fileURLToPath(new URL('../../model_ic/data/source_catalog.json', import.meta.url));
+const exceptionsPath = fileURLToPath(new URL('../../model_ic/data/source_exceptions.json', import.meta.url));
 const catalogJson = JSON.parse(readFileSync(catalogPath, 'utf8'));
 const exceptionsJson = JSON.parse(readFileSync(exceptionsPath, 'utf8'));
 
