@@ -1129,10 +1129,14 @@ def compose_inputs: Fn(String, Array(UnionLeaf), Bool) -> Array(rel::Fragment) =
 };
 # A unary plan boundary changes the naming scope, not the relation.
 # Keep the continuation private to the checker, outside the wire receipt.
+type WindowContract = struct { default_limit: Int, max_limit: Int };
+def WINDOW_DEFAULT_LIMIT: Int = 20;
+def WINDOW_MAX_LIMIT: Int = 100;
 type CheckedLeaf = struct {
     continuation: Option(ProjectedStage),
     leaf: UnionLeaf,
     pivot_rank: Option(Value),
+    window: Option(WindowContract),
     summary: ps::PlanSummary
 };
 type CheckedTemplate = struct {
@@ -1169,7 +1173,7 @@ def finish_template: Fn(CheckedTemplate) -> CheckedLeaf = fn(checked) {
         prefix: Some(t.prefix),
         order_clause: t.order_clause
     };
-    {continuation:None, leaf, pivot_rank: checked.pivot_rank, summary: checked.summary}
+    {continuation:None, leaf, pivot_rank: checked.pivot_rank, window: None, summary: checked.summary}
 };
 
 def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
@@ -1191,6 +1195,16 @@ def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
             Value::Object(dict::merge(fields, {pivot_column_bound: codec::encode(bound)}))
         },
         _ => encoded
+    };
+    let encoded = match checked.window {
+        Some(w) => match encoded {
+            Value::Object(fields) => Value::Object(dict::merge(fields, {
+                container: Value::String("window"),
+                window: codec::encode(w)
+            })),
+            _ => fail!("invalid plan result")
+        },
+        None => encoded
     };
     match pivot_rank {
         Some(rank) => match encoded {
@@ -2051,7 +2065,7 @@ def check_leaf: Fn(
         if step.kind == "filter" { predicates::infer(step.body, resolve) } else { [] }
     }) };
     let summary = if facts == [] { summary } else { ps::refine(summary, facts) <~ {ordered:state.ordered} };
-    {continuation:None, leaf:leaf <~ {max_rows:ps::row_bound_to_option(summary.row_bound)}, pivot_rank, summary}
+    {continuation:None, leaf:leaf <~ {max_rows:ps::row_bound_to_option(summary.row_bound)}, pivot_rank, window:None, summary}
 };
 
 pub type CastAttribute = struct {
@@ -2557,6 +2571,7 @@ def cast_result: Fn(CheckedLeaf, Option(RowAlignment), typed::Dialect, Bool, Arr
                 },
                 continuation:None,
                 pivot_rank: checked.pivot_rank,
+                window: None,
                 summary: aligned_summary(aligned, cast)
             }
         },
@@ -2719,6 +2734,7 @@ def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlign
                 },
                 continuation:None,
                 pivot_rank: checked.pivot_rank,
+                window: None,
                 summary
             }
         },
@@ -4119,6 +4135,7 @@ type ProjectedOp = enum {
     Distinct(Step),
     CountDistinct(Step),
     Take(Step),
+    Window(Step),
     Pivot(Step)
 };
 
@@ -4134,6 +4151,7 @@ def parse_projected_op: Fn(Step) -> ProjectedOp = fn(step) {
         "count_distinct" => ProjectedOp::CountDistinct(step),
         "take" => ProjectedOp::Take(step),
         "nth" => ProjectedOp::Take(step),
+        "window" => ProjectedOp::Window(step),
         "pivot" => ProjectedOp::Pivot(step),
         _ => fail!("unsupported projected operator", step.body)
     }
@@ -4166,6 +4184,7 @@ type ProjectedStage = struct {
     ranked_order: Option(Ordering),
     aggregation: Option(Aggregation),
     pivot: Option(Step),
+    window: Option(WindowContract),
     order_input: Option(String),
     tail: Option(rel::Tail),
     union_rows: Bool
@@ -4203,7 +4222,7 @@ def limit_projected: Fn(UnionTemplate, Option(String), Int) -> String = fn(templ
 };
 
 def start_projected: Fn(CheckedTemplate) -> ProjectedStage = fn(result) {
-    {result, counted_partition:None, ranked_order:None, order_input:None, tail:None, aggregation:None, pivot:None, union_rows:False}
+    {result, counted_partition:None, ranked_order:None, order_input:None, tail:None, aggregation:None, pivot:None, window:None, union_rows:False}
 };
 
 # A second ordering key avoids the single-text-key TopN rewrite over UQL unions.
@@ -4256,6 +4275,7 @@ def finish_projected: Fn(
         let stage = start_projected(result) <~ {counted_partition:previous.counted_partition};
         let op = entry.1;
         if previous.pivot != None { fail!("pivot is terminal") } else { () };
+        if previous.window != None { fail!("into_window() is terminal") } else { () };
         # Counts belong to exactly the selected rows. Only row-preserving
         # transforms and a proved complete final selection retain them.
         match previous.counted_partition {
@@ -4390,6 +4410,79 @@ def finish_projected: Fn(
                     },
                     summary: next_summary
                 }}
+            },
+            ProjectedOp::Window(window_step) => {
+                if result.template.order_clause == None && !ps::at_most_one(result.summary.row_bound) {
+                    fail!(
+                        diag::format(
+                            "window-ordering",
+                            "into_window() requires order_by unless the input is bounded to one row",
+                            "into_window() 需要显式 order_by 确定展示顺序（除非结果已证明至多一行）",
+                            "在 into_window() 前补充 order_by(...)，例如 order_by(asc($.name))"
+                        ),
+                        window_step.body
+                    )
+                } else { () };
+                let tie_names = match (previous.ranked_order, result.template.order_clause) {
+                    (Some(order), Some(_)) => {
+                        let ordered_names = array::flat_map(order.terms, fn(term) {
+                            if wire_kind(term.value) == "output" {
+                                [codec::decode@[Output](term.value).unwrap!().name]
+                            } else { [] }
+                        });
+                        if ps::is_unique(result.summary, ordered_names) { [] } else {
+                            match ps::result_key(result.summary) {
+                                Some(keys) => array::filter(keys, fn(name) {
+                                    !array::any(ordered_names, fn(seen) { seen == name }) &&
+                                    array::any(result.summary.columns, fn(col) {
+                                        col.name == name && col.order_strategy == ps::OrderStrategy::Direct
+                                    })
+                                }),
+                                None => []
+                            }
+                        }
+                    },
+                    _ => []
+                };
+                let tie_terms = array::map(tie_names, fn(name) {
+                    let dir = if explicit_nulls { " ASC NULLS FIRST" } else { " ASC" };
+                    `\{quote(name)}\{dir}`
+                });
+                let tie_suffix = string::join(tie_terms, ", ");
+                let next_clause = match result.template.order_clause {
+                    Some(clause) => if tie_suffix != "" { Some(`\{clause}, \{tie_suffix}`) } else { Some(clause) },
+                    None => None
+                };
+                let sql = match previous.order_input {
+                    Some(_) => {
+                        let ordered_sql = if tie_suffix != "" { `\{result.template.sql}, \{tie_suffix}` } else { result.template.sql };
+                        `\{ordered_sql} LIMIT :__dari_window_limit OFFSET :__dari_window_offset`
+                    },
+                    None => {
+                        let order_prefix = match next_clause {
+                            Some(clause) => ` ORDER BY \{clause}`,
+                            None => ""
+                        };
+                        rel::render(result.template.sql, RelPlan::Window(order_prefix))
+                    }
+                };
+                let count_input = match previous.order_input {
+                    Some(input) => input,
+                    None => result.template.sql,
+                };
+                let next_summary = ps::infer_summary(ps::SummaryOp::Take(WINDOW_MAX_LIMIT), [result.summary]) <~ { min_rows: 0 };
+                let contract: WindowContract = { default_limit: WINDOW_DEFAULT_LIMIT, max_limit: WINDOW_MAX_LIMIT };
+                stage <~ {
+                    window: Some(contract),
+                    result: result <~ {
+                        template: result.template <~ {
+                            sql,
+                            order_clause: next_clause,
+                            total_sql: Some(rel::render(count_input, RelPlan::Count))
+                        },
+                        summary: next_summary
+                    }
+                }
             },
             ProjectedOp::Filter(filter_step) => {
                 if relative_predicate(filter_step.body) {
@@ -4896,6 +4989,7 @@ def scan_projection: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(type
             },
             continuation:None,
             pivot_rank: leaf_checked.pivot_rank,
+            window: None,
             summary: ps::project_expressions(leaf_checked.summary, array::map(columns, fn(c) {
                 (c, if array::any(fields, fn(f) { f.name == c.name }) { Some(c.name) } else { None })
             }), array::flat_map(record.fields, fn(field) {
@@ -5025,7 +5119,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     # selection and bare sorting consume the same relation as a derived input.
     let request = match authored.source {
         RelSource::Scan(scan) => {
-            let derived = fn(step: Step) { step.kind == "nth" || step.kind == "top_per" || step.kind == "wide_per" };
+            let derived = fn(step: Step) { step.kind == "nth" || step.kind == "top_per" || step.kind == "wide_per" || step.kind == "window" };
             let sorted = match array::get(authored.steps, array::length(authored.steps) - 1) {
                 Some(last) => last.kind == "order_by", None => False
             };
@@ -5054,7 +5148,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     let child = fn(index: Int, branch: Value) {
         let input = check_plan_internal(rel::input_name(scope, index), payload, catalog, relations, contract_id,
             casts, alignments, published_types, envelope <~ {intent:branch}, decode_plan(branch));
-        if input.leaf.pivot != None {
+        if input.leaf.pivot != None || input.leaf.container == "window" {
             fail!("continued query requires a table input", branch)
         } else { input }
     };
@@ -5199,7 +5293,16 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         summary: next_summary
                     })
                 },
-                None => finish_template(result) <~ {continuation:Some(planned)},
+                None => {
+                    let finished = finish_template(result);
+                    match planned.window {
+                        Some(w) => finished <~ {
+                            leaf: finished.leaf <~ { container: "window" },
+                            window: Some(w)
+                        },
+                        None => finished <~ {continuation:Some(planned)},
+                    }
+                },
                 }
             };
             let receipt = {contractId: contract_id, inputDigest: hash::sha256(json::stringify(envelope.intent)),
