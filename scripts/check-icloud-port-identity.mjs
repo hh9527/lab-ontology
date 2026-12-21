@@ -39,8 +39,8 @@ try {
     ]);
   assert.deepEqual(run(compile('n:a.pon_port_kpi_sample_count', false)), [{n:4}],
     'Record count still counts sampling records, not port identities');
-  assert.throws(() => compile('ts:a.pon_port_kpi_ts,n:a.pon_port_kpi_sample_count'), /not authorized for grouping/);
-  assert.throws(() => compile('raw:a.pon_port_receive_sample,n:a.pon_port_kpi_sample_count'), /not authorized for grouping/);
+  assert.throws(() => compile('ts:a.ts,n:a.pon_port_kpi_sample_count'), /not authorized for grouping/);
+  assert.throws(() => compile('raw:a.if_in_band_rate,n:a.pon_port_kpi_sample_count'), /not authorized for grouping/);
   assert.throws(() => compile('name:a.pon_port_kpi__port_name,n:a.pon_port_kpi_sample_count', false), /not authorized for grouping/);
   db.exec(`CREATE TABLE EntPonElement(id TEXT,name TEXT,classification TEXT);
     INSERT INTO EntPonElement VALUES ('olt1','OLT A','ne.category.olt'),('olt2','OLT B','ne.category.olt'),('nonolt','ONU','ne.category.pon.onu');
@@ -52,7 +52,7 @@ try {
       |> connect(ic::relations::pon_port_kpi_of_olt).as!(o);
     let grouped = linked |> group_by_identity(p);
     let rows = grouped |> project({id:p.pon_port_kpi__res_id,name:p.pon_port_kpi__port_name,
-      olt:o.pon_olt_name,usage:p.pon_port_receive_usage,n:p.pon_port_kpi_sample_count});
+      olt:o.name,usage:p.pon_port_receive_usage,n:p.pon_port_kpi_sample_count});
     rows |> order_by(desc(rows.usage),asc(rows.id)) |> take(10)
   }; answer tree! { Answer ["验收"] };`, host.model);
   assert.equal(linked.bindings.get('result').type.inner.fields.olt.kind,'option',

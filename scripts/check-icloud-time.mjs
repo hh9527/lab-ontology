@@ -6,12 +6,12 @@ import { DatabaseSync } from 'node:sqlite';
 const artifact = process.argv[2] ?? 'bin/icloud_model.snapshot.wasm';
 const ns = process.argv[3] === 'ns';
 const cases = ns ? [['kpi-server-device', 'sede_sample_time', 'kpi_server_device']] : [
-  ['interface_kpi', 'interface_kpi_ts_raw', 'NetworkDeviceInterfaceKPI'],
+  ['interface_kpi', 'ts', 'NetworkDeviceInterfaceKPI'],
   ['onu_kpi', 'onu_kpi_ts', 'PonDeviceOnuKPI'],
-  ['pon_port_kpi', 'pon_port_kpi_ts', 'PonDevicePonPortKPI'],
-  ['ap_radio_ssid_kpi', 'ap_ssid_sample_time', 'NetworkApRadioSsidKPI'],
-  ['device_kpi', 'device_kpi_ts_raw', 'NetworkDeviceKPI'],
-  ['server_kpi', 'server_kpi_ts_raw', 'ServerDeviceKPI'],
+  ['pon_port_kpi', 'ts', 'PonDevicePonPortKPI'],
+  ['ap_radio_ssid_kpi', 'ts', 'NetworkApRadioSsidKPI'],
+  ['device_kpi', 'ts', 'NetworkDeviceKPI'],
+  ['server_kpi', 'ts', 'ServerDeviceKPI'],
   ...['NetworkAPKPI', 'NetworkApRadioKPI', 'NetworkCellLinkQualityKPI',
     'NetworkCellLinkTrafficKPI', 'NetworkDeviceBoardKPI', 'NetworkDeviceOnlineKPI',
     'PonDeviceEthernetPortKPI', 'PonDeviceKPI',

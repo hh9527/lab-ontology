@@ -83,7 +83,7 @@ try {
   // Discover canonical business IDs from the independently cached vocabulary.
   const terminology = JSON.parse(readFileSync('bin/icloud_model.terminology.json'));
   const average = terminology.measures.find(entry => entry.dataset === 'device_kpi' && entry.name === 'cpu_usage');
-  const clock = terminology.dimensions.find(entry => entry.dataset === 'device_kpi' && entry.name === 'device_kpi_ts_raw');
+  const clock = terminology.dimensions.find(entry => entry.dataset === 'device_kpi' && entry.name === 'ts');
   assert.ok(average && clock);
   const dataset = await info('Dataset/device_kpi');
   assert(dataset.links.some(link => link.key === 'Measure/device_kpi/cpu_usage'));

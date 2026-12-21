@@ -25,7 +25,7 @@ try{
  const ping=evaluate(`let a=from(ic::device_kpi);let r=a |> project({avg:a.device_ping_response_avg,min:a.device_ping_response_min,max:a.device_ping_response_max,n:a.device_ping_response_observation_count});r |> order_by(asc(r.avg)) |> take(1)`);
  assert.deepEqual(ping.rows,[{avg:40.5,min:40,max:41,n:2}]);
  const t=base(ping.program.bindings.get('rows').type.inner.fields.avg);assert.match(t.name,/MeanPingResponseTime/);assert.equal(t.inner.name,'Float');
- const window=evaluate(`let a=from(ic::device_kpi);let r=a |> filter(a.device_kpi_ts_raw >= DateTimeUtc("2026-11-01T01:00:00.000Z") && a.device_kpi_ts_raw < DateTimeUtc("2026-11-01T03:00:00.000Z")) |> project({avg:a.device_ping_response_avg,n:a.device_ping_response_observation_count});r |> order_by(asc(r.avg)) |> take(1)`);
+ const window=evaluate(`let a=from(ic::device_kpi);let r=a |> filter(a.ts >= DateTimeUtc("2026-11-01T01:00:00.000Z") && a.ts < DateTimeUtc("2026-11-01T03:00:00.000Z")) |> project({avg:a.device_ping_response_avg,n:a.device_ping_response_observation_count});r |> order_by(asc(r.avg)) |> take(1)`);
  assert.deepEqual(window.rows,[{avg:41,n:1}]);
  assert.deepEqual(evaluate(`let a=from(ic::source_NetworkAPKPI);let r=a |> project({avg:a.ap_memory_usage_avg,min:a.ap_memory_usage_min,max:a.ap_memory_usage_max,n:a.ap_memory_usage_observation_count});r |> order_by(asc(r.avg)) |> take(1)`).rows,[{avg:50,min:20,max:80,n:2}]);
  db.exec(`CREATE TABLE NetworkCellLinkQualityKPI(resId TEXT,ts TEXT,jitter REAL,delay REAL,packetLoss REAL,lqm REAL);

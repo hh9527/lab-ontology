@@ -44,8 +44,8 @@ try {
   const start = manifest.window.start;
   const end = manifest.window.endExclusive;
   const cpuCases = [
-    ['network_device', 'device_kpi', 'network_device_kpi_belongs_to_network_device', true, 'cpu_usage', 'cpuUsage', 'device_kpi_ts_raw'],
-    ['server_device', 'server_kpi', 'server_kpi_of_server', true, 'server_cpu_usage', 'cpuUsage', 'server_kpi_ts_raw'],
+    ['network_device', 'device_kpi', 'network_device_kpi_belongs_to_network_device', true, 'cpu_usage', 'cpuUsage', 'ts'],
+    ['server_device', 'server_kpi', 'server_kpi_of_server', true, 'server_cpu_usage', 'cpuUsage', 'ts'],
     ['storage_device', 'source_StorageDeviceKPI', 'source_HuaweiStorageDeviceAssociationStorageDeviceKPI', false, 'storage_cpu_usage', 'cpuusage', 'source_StorageDeviceKPI__ts'],
     ['fc_switch_device', 'source_StorageDeviceKPI', 'source_FCSwitchDevice_StorageDeviceKPI', false, 'storage_cpu_usage', 'cpuusage', 'source_StorageDeviceKPI__ts'],
     ['pon_device', 'source_PonDeviceKPI', 'source_EntPonElementAssociationPonDeviceKPI', false, 'pon_cpu_usage', 'cpuUsage', 'source_PonDeviceKPI__ts'],
@@ -65,7 +65,7 @@ try {
     nodes: [{ id: 'd', entity: 'network_device' }, { id: node, entity: 'device_kpi' }],
     edges: [{ relation: 'network_device_kpi_belongs_to_network_device', from: node, to: 'd' }],
     select: [], group_by_identity: ['d'], measures: [{ node, measure: 'cpu_usage' }],
-    time_windows: [{ node, dimension: 'device_kpi_ts_raw', start, end }] });
+    time_windows: [{ node, dimension: 'ts', start, end }] });
   const rows = await query({ op: 'GraphPair', left: graph('prev', start, middle), right: graph('curr', middle, end),
     align_by: [{ left: { node: 'd' }, right: { node: 'd' } }], select: [{ side: 'Right', node: 'd', dimension: 'device_name' }],
     rank_by: { op: 'GrowthRate', current: 'Right', baseline: 'Left', direction: 'Desc', take: 5 } });

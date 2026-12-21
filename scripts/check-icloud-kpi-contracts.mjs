@@ -90,7 +90,7 @@ try {
     data devices=query_remote! {
       let k=from(ic::device_kpi);
       let grouped=k |> group_by_identity(k);
-      let rows=grouped |> project({id:k.device_kpi_res_id,cpu:k.cpu_usage,
+      let rows=grouped |> project({id:k.res_id,cpu:k.cpu_usage,
         observations:k.cpu_usage_observation_count,samples:k.device_kpi_sample_count});
       rows |> order_by(asc(rows.id)) |> take(110)
     };

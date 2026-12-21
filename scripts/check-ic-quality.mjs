@@ -73,15 +73,15 @@ try {
     const portCount=db.prepare('SELECT count(*) n FROM EnterpriseNetworkLTP').get().n;
     const portQuery = {op:'Graph',root:'k',nodes:[{id:'k',entity:'interface_kpi'},{id:'p',entity:'port'},{id:'d',entity:'device'}],
       edges:[{relation:'interface_kpi_of_port',from:'k',to:'p'},{relation:'port_belongs_to_network_device',from:'p',to:'d'}],
-      select:[{node:'k',dimension:'interface_kpi_res_id'},{node:'p',dimension:'port_name'},{node:'d',dimension:'id'}],
+      select:[{node:'k',dimension:'res_id'},{node:'p',dimension:'port_name'},{node:'d',dimension:'id'}],
       measures:[{node:'k',measure:'interface_tx'}],limit:500};
     const ports = await run(portQuery);
     assert.equal(ports.length,Math.min(portCount,500));
-    assert.equal(new Set(ports.map(p=>p.k_interface_kpi_res_id)).size,ports.length);
+    assert.equal(new Set(ports.map(p=>p.k_res_id)).size,ports.length);
     assert(ports.every(p=>p.p_port_name.startsWith('GigabitEthernet')));
     const topPorts = await run({...portQuery,top_by_measure:{node:'k',measure:'interface_tx',direction:'Desc',take:10}});
     const expectedTop = db.prepare('SELECT resId id,avg(ifOutPktSpeed) speed FROM NetworkDeviceInterfaceKPI GROUP BY resId ORDER BY speed DESC LIMIT 10').all();
-    assert.deepEqual(topPorts.map(p=>p.k_interface_kpi_res_id),expectedTop.map(p=>p.id));
+    assert.deepEqual(topPorts.map(p=>p.k_res_id),expectedTop.map(p=>p.id));
     const power = await run({op:'Graph',root:'k',nodes:[{id:'k',entity:'server_kpi'}],edges:[],select:[],
       measures:['server_system_power','server_average_power','server_peak_power'].map(measure=>({node:'k',measure}))});
     const watts = db.prepare('SELECT avg(systemPower) system,avg(averagePower) average,avg(peakPower) peak FROM ServerDeviceKPI').get();

@@ -12,7 +12,7 @@ await withKnowledgeRunner(artifact, async (_, request) => {
   const inputs = [
     graph('network_device', ['device_name']),
     graph('current_alarm', ['alarm_severity', 'current_alarm__CLEARUTC']),
-    graph('device_kpi', ['device_kpi_ts_raw']),
+    graph('device_kpi', ['ts']),
     graph('device_kpi', [], ['cpu_usage']),
     graph('network_device', ['device_create_ms']),
   ];
@@ -21,7 +21,7 @@ await withKnowledgeRunner(artifact, async (_, request) => {
   assert.deepEqual(response.queries.map(query => query.columns.map(column => [column.name, column.type])), [
     [['x_device_name', 'String']],
     [['x_alarm_severity', 'String'], ['x_current_alarm__CLEARUTC', 'EpochMillis']],
-    [['x_device_kpi_ts_raw', 'DateTimeUtc']],
+    [['x_ts', 'DateTimeUtc']],
     [['x_cpu_usage', 'Float']],
     [['x_device_create_ms', 'EpochMillis']],
   ]);
