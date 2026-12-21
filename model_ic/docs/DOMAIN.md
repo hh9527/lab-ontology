@@ -36,7 +36,7 @@
 
 ### 物理链路的无序设备对
 
-`ic::PhysicalLink::SOURCE` 的 `physical_link_ne_low` 和 `physical_link_ne_high` 按二进制顺序规范化 A、Z 两端网元名称。交换 A/Z 端得到同一对键。任一端名称为空时两列均为空。按名称统计设备对时，先筛掉端点名称为空或相同的链路，再用这两列分组并统计链路条数。
+`ic::PhysicalLink::SOURCE` 的 `link_ne_names` 配对声明启用了无序文本键。模型按二进制顺序将 A、Z 两端网元名称发布为 `physical_link_ne_low` 和 `physical_link_ne_high`。交换 A/Z 端得到同一对键。任一端名称为空时两列均为空。按名称统计设备对时，先筛掉端点名称为空或相同的链路，再用这两列分组并统计链路条数。
 
 ### 告警主设备关系的基数
 
