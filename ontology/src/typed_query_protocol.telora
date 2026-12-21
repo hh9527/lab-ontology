@@ -3612,6 +3612,26 @@ fn(name, input, body, profile, dialect, published_types, quote, catalog) {
     }
 };
 
+def display_group_column: Fn(String, Array(ps::ColumnSummary), Array(Field)) -> String = fn(name, columns, groups) {
+    if string::starts_with(name, "__dari_key_") {
+        match array::find(groups, fn(g) {
+            wire_kind(g.value) == "output" && codec::decode@[Output](g.value).unwrap!().name == name
+        }) {
+            Some(g) => g.name,
+            None => name
+        }
+    } else if string::starts_with(name, "group_input_") {
+        match array::find(columns, fn(c) { c.name == name }) {
+            Some(c) => match c.origin {
+                ps::ColumnOrigin::Member(m) => m.member,
+                ps::ColumnOrigin::CastField(cf) => cf.field,
+                ps::ColumnOrigin::None => name
+            },
+            None => name
+        }
+    } else { name }
+};
+
 def project_group: Fn(
     CheckedTemplate, Step, Step, qb::PlanProfile, typed::Dialect, Array(typed::TypeRef), Fn(String) -> String, Array(typed::Dataset)
 ) -> CheckedTemplate = fn(input, group_step, project_step, profile, dialect, published_types, quote, catalog) {
@@ -3682,17 +3702,23 @@ def project_group: Fn(
             else if !array::any(columns, fn(c) { c.name == name }) { fail!(missing(name), item.0.value) }
             else if ps::determines_column(input.summary, grouping, name, catalog) { [name] }
             else {
-                let key_note = if grouping == [] {
+                let key_note = if named_keys == [] {
                     "（空分组键）"
                 } else {
-                    string::join(grouping, "、")
+                    string::join(named_keys, "、")
+                };
+                let col_label = display_group_column(name, columns, groups);
+                let key_hint = if named_keys == [] {
+                    ""
+                } else {
+                    `若要投影分组键，请直接引用分组键名（如 $.\{named_keys[0]}）；否则`
                 };
                 fail!(
                     diag::format(
                         "model-grouping",
                         "Grouped projection requires a declared group key or a dependent column. 当前分组键无法唯一确定该列。",
-                        `当前分组键为 \{key_note}，无法函数决定列 \{name}`,
-                        `将 \{name} 所属实体的标识键加入 group_by(...)，或对 \{name} 使用聚合函数（如 min/max/count_distinct），或仅投影由当前分组键唯一决定的列`
+                        `当前分组键为 \{key_note}，无法函数决定列 \{col_label}`,
+                        `\{key_hint}将 \{col_label} 所属实体的标识键加入 group_by(...)，或对 \{col_label} 使用聚合函数（如 min/max/count_distinct），或仅投影由当前分组键唯一决定的列`
                     ),
                     item.0.value
                 )
@@ -4070,7 +4096,45 @@ fn(value, columns, quote, dialect) {
     source <~ {plan, encoding}
 };
 
-def prepare_keys: Fn(CheckedTemplate, Step, Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset)) -> (CheckedTemplate, Step) =
+def rewrite_group_key_exprs: Fn(Value, Array((String, Value))) -> Value = fn(value, key_exprs) {
+    if key_exprs == [] { value } else {
+        match array::find(key_exprs, fn(item) { item.1 == value }) {
+            Some(hit) => codec::encode({kind: "output", name: hit.0}.ty!(Output)),
+            None => match value {
+                Value::Object(m) => {
+                    let kind = wire_kind(value);
+                    if kind == "call" {
+                        let call = codec::decode@[Call](value).unwrap!();
+                        if array::any(["count", "count_if", "count_distinct", "sum", "avg", "min", "max"], fn(agg) { agg == call.name }) {
+                            value
+                        } else {
+                            let next_args = array::map(call.args, fn(arg) { rewrite_group_key_exprs(arg, key_exprs) });
+                            Value::Object(dict::merge(m, dict::from_pairs([("args", Value::Array(next_args))])))
+                        }
+                    } else if kind == "binary" {
+                        let with_left = match dict::get(m, "left") {
+                            Some(left) => dict::merge(m, dict::from_pairs([("left", rewrite_group_key_exprs(left, key_exprs))])),
+                            None => m
+                        };
+                        let with_right = match dict::get(with_left, "right") {
+                            Some(right) => dict::merge(with_left, dict::from_pairs([("right", rewrite_group_key_exprs(right, key_exprs))])),
+                            None => with_left
+                        };
+                        Value::Object(with_right)
+                    } else if kind == "unary" || kind == "convert" {
+                        match dict::get(m, "value") {
+                            Some(inner) => Value::Object(dict::merge(m, dict::from_pairs([("value", rewrite_group_key_exprs(inner, key_exprs))]))),
+                            None => value
+                        }
+                    } else { value }
+                },
+                _ => value
+            }
+        }
+    }
+};
+
+def prepare_keys: Fn(CheckedTemplate, Step, Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset)) -> (CheckedTemplate, Step, Array((String, Value))) =
 fn(input, step, published_types, quote, dialect, catalog) {
     let record = codec::decode@[Record](step.body).unwrap!();
     let columns = input.summary.columns;
@@ -4094,16 +4158,17 @@ fn(input, step, published_types, quote, dialect, catalog) {
                 None => key
             };
             let (sql, column) = computed_column(alias, value, columns, published_types, quote, dialect, catalog);
-            [(entry.0, column, `\{sql} AS \{quote(alias)}`, body, features)]
+            [(entry.0, column, `\{sql} AS \{quote(alias)}`, body, features, field.name, value)]
         }
     });
-    if computed == [] { (input, step) } else {
+    if computed == [] { (input, step, []) } else {
         let fields = array::map(array::enumerate(record.fields), fn(entry) {
             match array::find(computed, fn(item) { item.0 == entry.0 }) {
                 Some(item) => entry.1 <~ {value: item.3}, None => entry.1
             }
         });
         let additions = string::join(array::map(computed, fn(item) { item.2 }), ", ");
+        let key_exprs = array::map(computed, fn(item) { (item.5, item.6) });
         let result = input <~ {
             summary: array::fold(computed, input.summary, fn(acc, item) {
                 ps::extend_with_mask(acc, item.1, array::map(item.4.free_inputs, fd::Attribute::Column), item.4.mask)
@@ -4112,7 +4177,7 @@ fn(input, step, published_types, quote, dialect, catalog) {
                 sql: rel::project(input.template.sql, `*, \{additions}`, "__dari_keys")
             }
         };
-        (result, step <~ {body: codec::encode(record <~ {fields})})
+        (result, step <~ {body: codec::encode(record <~ {fields})}, key_exprs)
     }
 };
 
@@ -4396,10 +4461,19 @@ def finish_projected: Fn(
                     });
                     group_step <~ {body:codec::encode({kind:"record", fields}.ty!(Record))}
                 } else { group_step };
-                let (prepared, prepared_group) = prepare_keys(result, grouping, published_types, quote, dialect, catalog);
+                let (prepared, prepared_group, key_exprs) = prepare_keys(result, grouping, published_types, quote, dialect, catalog);
                 let (group, required) = required_columns(prepared_group);
                 let source = require_present(prepared, required, quote);
-                let (projection, required) = required_columns(pair.1);
+                let rewritten_proj = if key_exprs == [] {
+                    pair.1
+                } else {
+                    let proj_rec = codec::decode@[Record](pair.1.body).unwrap!();
+                    let next_fields = array::map(proj_rec.fields, fn(field) {
+                        field <~ {value: rewrite_group_key_exprs(field.value, key_exprs)}
+                    });
+                    pair.1 <~ {body: codec::encode(proj_rec <~ {fields: next_fields})}
+                };
+                let (projection, required) = required_columns(rewritten_proj);
                 let grouped = project_group(source,group,projection,profile,dialect,published_types,quote,catalog);
                 let replay = if required == [] { Some(source) } else { None };
                 let aggregation = Some({source:replay, group, projection}.ty!(Aggregation));
