@@ -47,7 +47,8 @@ const resolveWallClock = (wallMs, zone) => {
 
 const zonedBucketStart = (instant, unit, zone) => {
     const wall = instant.getTime() + zoneOffsetMs(zone, instant);
-    const truncated = unit === 'month' ? utcMonthStart(wall).getTime() : Math.floor(wall / DAY_MS) * DAY_MS;
+    const width = unit === 'hour' ? 3600000 : DAY_MS;
+    const truncated = unit === 'month' ? utcMonthStart(wall).getTime() : Math.floor(wall / width) * width;
     return new Date(resolveWallClock(truncated, zone));
 };
 
@@ -60,13 +61,13 @@ export function registerUqlShims(db) {
     register('char_length', value => Array.from(value).length);
     register('regexp', (pattern, value) => Number(new RegExp(pattern).test(value)));
     register('date_trunc', (unit, value, zone) => {
-        assert.ok(unit === 'day' || unit === 'month');
+        assert.ok(unit === 'day' || unit === 'month' || unit === 'hour');
         if (zone !== undefined) {
             const instant = typeof value === 'number' ? new Date(value) : parseUtcDate(value);
             return formatUtcTimestamp(zonedBucketStart(instant, unit, zone));
         }
         const start = unit === 'month' ? utcMonthStart(parseUtcDate(value)) : parseUtcDate(value);
-        start.setUTCHours(0, 0, 0, 0);
+        start.setUTCHours(unit === 'hour' ? start.getUTCHours() : 0, 0, 0, 0);
         return formatUtcTimestamp(start).slice(0, value.length === 10 ? 10 : 19);
     });
     register('timestampadd', (unit, count, value) => {
