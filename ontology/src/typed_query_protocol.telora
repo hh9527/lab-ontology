@@ -1410,7 +1410,18 @@ def check_leaf: Fn(
                 }
             ) {
                 Some(r) => r,
-                None => fail!("unknown published Relation symbol", edge.relation)
+                None => match array::find(relation_paths, fn(rp) { rp.symbol == edge.relation }) {
+                    Some(_) => fail!(
+                        diag::format(
+                            "multipath-connect-usage",
+                            "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
+                            `组合多路径关系 \{edge.relation} 会沿多条路径扇出，不能直接作为普通 connect 使用。`,
+                            "若仅需按目标条件筛选来源行，请改用 filter(exists(...))；若需按目标分组计数，请用 connect(deny_none(...)) 后按目标 group_by 并对来源完整键 count_distinct。"
+                        ),
+                        step.body
+                    ),
+                    None => fail!("unknown published Relation symbol", edge.relation),
+                }
             };
             (edge, relation)
         }
@@ -1575,7 +1586,18 @@ def check_leaf: Fn(
                     }
                 ) {
                     Some(r) => r,
-                    None => fail!("unknown published Relation symbol", edge.relation)
+                    None => match array::find(relation_paths, fn(rp) { rp.symbol == edge.relation }) {
+                        Some(_) => fail!(
+                            diag::format(
+                                "multipath-connect-usage",
+                                "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
+                                `组合多路径关系 \{edge.relation} 会沿多条路径扇出，不能直接作为普通 connect 使用。`,
+                                "若仅需按目标条件筛选来源行，请改用 filter(exists(...))；若需按目标分组计数，请用 connect(deny_none(...)) 后按目标 group_by 并对来源完整键 count_distinct。"
+                            ),
+                            step.body
+                        ),
+                        None => fail!("unknown published Relation symbol", edge.relation),
+                    }
                 };
                 let graph_edge = {relation: relation.id, from: edge.from, to: edge.to}.ty!(edsl::GraphEdge);
                 state <~ {
@@ -5632,6 +5654,141 @@ def cast_info_list: Fn(Array(RowAlignment)) -> Array(union_lowering::CastInfo) =
     })
 };
 
+def lower_relation_path_connects: Fn(
+    RelExpr,
+    Array(typed::Dataset),
+    Array(typed::Relation),
+    Array(RelationPathSpec)
+) -> RelExpr = fn(expr, catalog, relations, relation_paths) {
+    if relation_paths == [] { expr } else {
+        let lower_branch = fn(branch: Value) {
+            let plan = decode_plan(branch);
+            let lowered = lower_relation_path_connects(plan, catalog, relations, relation_paths);
+            if lowered == plan { branch } else {
+                let encoded_source = match lowered.source {
+                    RelSource::Scan(s) => codec::encode(s),
+                    RelSource::Derived(v) => codec::encode({kind: "regroup", inputs: [v]}.ty!(Inputs)),
+                    RelSource::UnionAll(vs) => codec::encode({kind: "union_all", inputs: vs}.ty!(Inputs)),
+                    RelSource::Join(pair) => codec::encode({kind: "identity_join", inputs: [pair.0, pair.1]}.ty!(Inputs)),
+                    RelSource::Lookup(v) => codec::encode({kind: "lookup_identity", inputs: [v]}.ty!(Inputs)),
+                };
+                codec::encode({source: encoded_source, steps: lowered.steps}.ty!(PlanNode))
+            }
+        };
+        let has_group_by = array::length(expr.steps) > 0 && expr.steps[0].kind == "group_by";
+        match expr.source {
+            RelSource::Derived(branch) => {
+                if !has_group_by {
+                    expr <~ {source: RelSource::Derived(lower_branch(branch))}
+                } else {
+                    let branch_plan = decode_plan(branch);
+                    match branch_plan.source {
+                        RelSource::Scan(scan) => {
+                            let hit = array::find(
+                                array::enumerate(branch_plan.steps),
+                                fn(entry) {
+                                    if entry.1.kind != "connect" { False } else {
+                                        let c = codec::decode@[Connect](entry.1.body).unwrap!();
+                                        array::any(relation_paths, fn(rp) { rp.symbol == c.relation })
+                                    }
+                                }
+                            );
+                            match hit {
+                                None => expr,
+                                Some(entry) => {
+                                    let step_idx = entry.0;
+                                    let step = entry.1;
+                                    let c = codec::decode@[Connect](step.body).unwrap!();
+                                    if c.allow_missing == Some(True) {
+                                        fail!(
+                                            diag::format(
+                                                "multipath-connect-usage",
+                                                "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
+                                                `组合多路径关系 \{c.relation} 会沿多条路径扇出，不能使用 allow_none。`,
+                                                "若需保留未匹配来源行，请改用 filter(exists(...))；若需按目标分组计数，请使用 deny_none。"
+                                            ),
+                                            step.body
+                                        )
+                                    } else { () };
+                                    if c.from != scan.root {
+                                        fail!("Multi-path relation requires the source as the query root", step.body)
+                                    } else { () };
+                                    let rp = match array::find(relation_paths, fn(item) { item.symbol == c.relation }) {
+                                        Some(item) => item,
+                                        None => fail!("unknown relation path", c.relation),
+                                    };
+                                    let new_branches = array::map(
+                                        rp.paths,
+                                        fn(pair) {
+                                            let first = match array::find(relations, fn(r) { r.symbol == pair.0 }) {
+                                                Some(r) => r,
+                                                None => fail!("Invalid model relationship path", rp.symbol, pair.0),
+                                            };
+                                            let second = match array::find(relations, fn(r) { r.symbol == pair.1 }) {
+                                                Some(r) => r,
+                                                None => fail!("Invalid model relationship path", rp.symbol, pair.1),
+                                            };
+                                            let mid_ds = match array::find(catalog, fn(d) { d.id == first.to }) {
+                                                Some(d) => d,
+                                                None => fail!("Invalid model relationship path", rp.symbol, first.to),
+                                            };
+                                            if first.from != rp.from || second.to != rp.to || first.to != second.from {
+                                                fail!("Invalid model relationship path", rp.symbol)
+                                            } else { () };
+                                            let mid_id = `__rp_\{step_idx}`;
+                                            let mid_node = {id: mid_id, dataset: mid_ds.symbol, union: None}.ty!(union_lowering::Node);
+                                            let new_scan = scan <~ {nodes: array::push(scan.nodes, mid_node)};
+                                            let s0 = {
+                                                id: `\{step.id}__rp_0`,
+                                                kind: "connect",
+                                                body: codec::encode({
+                                                    relation: pair.0,
+                                                    from: c.from,
+                                                    to: mid_id,
+                                                    required: Some(True),
+                                                    allow_missing: None,
+                                                }.ty!(Connect)),
+                                            }.ty!(Step);
+                                            let s1 = {
+                                                id: `\{step.id}__rp_1`,
+                                                kind: "connect",
+                                                body: codec::encode({
+                                                    relation: pair.1,
+                                                    from: mid_id,
+                                                    to: c.to,
+                                                    required: Some(True),
+                                                    allow_missing: None,
+                                                }.ty!(Connect)),
+                                            }.ty!(Step);
+                                            let new_steps = array::flat_map(
+                                                array::enumerate(branch_plan.steps),
+                                                fn(se) {
+                                                    if se.0 == step_idx { [s0, s1] } else { [se.1] }
+                                                }
+                                            );
+                                            codec::encode({source: codec::encode(new_scan), steps: new_steps}.ty!(PlanNode))
+                                        }
+                                    );
+                                    if array::length(new_branches) == 1 {
+                                        expr <~ {source: RelSource::Derived(new_branches[0])}
+                                    } else {
+                                        expr <~ {source: RelSource::UnionAll(new_branches)}
+                                    }
+                                },
+                            }
+                        },
+                        _ => expr <~ {source: RelSource::Derived(lower_branch(branch))},
+                    }
+                }
+            },
+            RelSource::UnionAll(branches) => expr <~ {source: RelSource::UnionAll(array::map(branches, lower_branch))},
+            RelSource::Join(pair) => expr <~ {source: RelSource::Join((lower_branch(pair.0), lower_branch(pair.1)))},
+            RelSource::Lookup(inner) => expr <~ {source: RelSource::Lookup(lower_branch(inner))},
+            RelSource::Scan(_) => expr,
+        }
+    }
+};
+
 def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Array(abstract_union::UnionSet), Array(virtual::Subset), Envelope, RelExpr) -> CheckedLeaf = fn(scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, unions, subsets, envelope, authored) {
     array::fold(authored.steps, [].ty!(Array(String)), fn(ids, step) {
         if step.id == "" || array::any(ids, fn(id) { id == step.id }) {
@@ -5641,9 +5798,10 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     let authored_ids = array::map(authored.steps, fn(step) { step.id });
     # Lower AbstractDataset unions before deriving scan boundaries so viewport,
     # pivot, distinct and all post-projection operators share one legality path.
-    let lowered_unions = if unions == [] { authored } else {
+    let after_unions = if unions == [] { authored } else {
         union_lowering::lower_plan(authored, unions, subsets, catalog, relations, cast_info_list(casts))
     };
+    let lowered_unions = lower_relation_path_connects(after_unions, catalog, relations, relation_paths);
     # A scan binds model members. Once columns have names, positional
     # selection and bare sorting consume the same relation as a derived input.
     let request = match lowered_unions.source {
