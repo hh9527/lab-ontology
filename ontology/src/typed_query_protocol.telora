@@ -182,7 +182,9 @@ type Pivot = struct {
     rank_columns: Option(String)
 };
 type Take = struct {
-    count: Int
+    count: Int,
+    check_tie: Option(Bool),
+    tie_break: Option(Array(Term))
 };
 type Connect = struct {
     required: Option(Bool),
@@ -1130,6 +1132,8 @@ def compose_inputs: Fn(String, Array(UnionLeaf), Bool) -> Array(rel::Fragment) =
 # A unary plan boundary changes the naming scope, not the relation.
 # Keep the continuation private to the checker, outside the wire receipt.
 type ViewportContract = struct { default_limit: Int, max_limit: Int };
+type BoundaryTieContract = struct { limit: Int, keys: Array(String), display_keys: Array(String) };
+type TopProbe = struct { limit: Int, keys: Array(String), display_keys: Array(String), probe_sql: String };
 def VIEWPORT_DEFAULT_LIMIT: Int = 20;
 def VIEWPORT_MAX_LIMIT: Int = 100;
 type CheckedLeaf = struct {
@@ -1137,6 +1141,7 @@ type CheckedLeaf = struct {
     leaf: UnionLeaf,
     pivot_rank: Option(Value),
     viewport: Option(ViewportContract),
+    top_probe: Option(TopProbe),
     summary: ps::PlanSummary
 };
 type CheckedTemplate = struct {
@@ -1173,7 +1178,7 @@ def finish_template: Fn(CheckedTemplate) -> CheckedLeaf = fn(checked) {
         prefix: Some(t.prefix),
         order_clause: t.order_clause
     };
-    {continuation:None, leaf, pivot_rank: checked.pivot_rank, viewport: None, summary: checked.summary}
+    {continuation:None, leaf, pivot_rank: checked.pivot_rank, viewport: None, top_probe: None, summary: checked.summary}
 };
 
 def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
@@ -1204,7 +1209,16 @@ def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
             })),
             _ => fail!("invalid plan result")
         },
-        None => encoded
+        None => match (checked.leaf.pivot, checked.top_probe, encoded) {
+            (None, Some(probe), Value::Object(fields)) => {
+                let contract: BoundaryTieContract = { limit: probe.limit, keys: probe.keys, display_keys: probe.display_keys };
+                Value::Object(dict::merge(fields, {
+                    sql: Value::String(probe.probe_sql),
+                    boundary_tie: codec::encode(contract)
+                }))
+            },
+            _ => encoded
+        }
     };
     match pivot_rank {
         Some(rank) => match encoded {
@@ -1700,42 +1714,40 @@ def check_leaf: Fn(
                         )
                     }
                 } else {
-                    let terms = array::map(
-                        ordering.terms,
-                        fn(term) {
-                            let kind = match term.value {
-                                Value::Object(fields) => match dict::get(fields, "kind") {
-                                    Some(Value::String(kind)) => kind,
-                                    _ => fail!("order expression requires a kind"),
-                                },
-                                _ => fail!("order expression requires an object"),
-                            };
-                            let selected = if kind == "output" {
-                                let expr = codec::decode@[Output](term.value).unwrap!();
-                                match array::find(
-                                    state.projections,
-                                    fn(p) {
-                                        p.name == expr.name
-                                    }
-                                ) {
-                                    Some(p) => p,
-                                    None => fail!("unknown projected order member", expr.name),
+                    let lower_order_term = fn(term: Term) {
+                        let kind = match term.value {
+                            Value::Object(fields) => match dict::get(fields, "kind") {
+                                Some(Value::String(kind)) => kind,
+                                _ => fail!("order expression requires a kind"),
+                            },
+                            _ => fail!("order expression requires an object"),
+                        };
+                        let selected = if kind == "output" {
+                            let expr = codec::decode@[Output](term.value).unwrap!();
+                            match array::find(
+                                state.projections,
+                                fn(p) {
+                                    p.name == expr.name
                                 }
-                            } else {
-                                let m = member(term.value);
-                                if m.kind == "measure" { require_explicit_count(m.id, term.value) } else { () };
-                                {name: "", node: m.node, kind: m.kind, id: m.id, deny_none: False}.ty!(
-                                    typed::Projection
-                                )
-                            };
-                            {
-                                node: selected.node,
-                                kind: selected.kind,
-                                id: selected.id,
-                                direction: term.direction
-                            }.ty!(typed::Order)
-                        }
-                    );
+                            ) {
+                                Some(p) => p,
+                                None => fail!("unknown projected order member", expr.name),
+                            }
+                        } else {
+                            let m = member(term.value);
+                            if m.kind == "measure" { require_explicit_count(m.id, term.value) } else { () };
+                            {name: "", node: m.node, kind: m.kind, id: m.id, deny_none: False}.ty!(
+                                typed::Projection
+                            )
+                        };
+                        {
+                            node: selected.node,
+                            kind: selected.kind,
+                            id: selected.id,
+                            direction: term.direction
+                        }.ty!(typed::Order)
+                    };
+                    let terms = array::map(ordering.terms, lower_order_term);
                     state <~ {ordered: True, order_by: terms}
                 }
             } else if step.kind == "pivot" {
@@ -1779,8 +1791,33 @@ def check_leaf: Fn(
                 } else {
                     ()
                 };
-                let take = codec::decode@[Take](step.body).unwrap!().count;
-                state <~ {take: Some(qb::public_take(take))}
+                let take = codec::decode@[Take](step.body).unwrap!();
+                let extra_order = match take.tie_break {
+                    Some(tie_terms) => array::map(tie_terms, fn(term) {
+                        let kind = match term.value {
+                            Value::Object(fields) => match dict::get(fields, "kind") {
+                                Some(Value::String(kind)) => kind,
+                                _ => fail!("order expression requires a kind"),
+                            },
+                            _ => fail!("order expression requires an object"),
+                        };
+                        let selected = if kind == "output" {
+                            let expr = codec::decode@[Output](term.value).unwrap!();
+                            match array::find(state.projections, fn(p) { p.name == expr.name }) {
+                                Some(p) => p,
+                                None => fail!("unknown projected order member", expr.name),
+                            }
+                        } else {
+                            let m = member(term.value);
+                            if m.kind == "measure" { require_explicit_count(m.id, term.value) } else { () };
+                            {name: "", node: m.node, kind: m.kind, id: m.id, deny_none: False}.ty!(typed::Projection)
+                        };
+                        {node: selected.node, kind: selected.kind, id: selected.id, direction: term.direction}.ty!(typed::Order)
+                    }),
+                    None => []
+                };
+                let next_order = if extra_order == [] { state.order_by } else { array::concat([state.order_by, extra_order]) };
+                state <~ {take: Some(qb::public_take(take.count)), order_by: next_order}
             } else {
                 fail!("unsupported model operation", step.kind)
             };
@@ -2065,7 +2102,7 @@ def check_leaf: Fn(
         if step.kind == "filter" { predicates::infer(step.body, resolve) } else { [] }
     }) };
     let summary = if facts == [] { summary } else { ps::refine(summary, facts) <~ {ordered:state.ordered} };
-    {continuation:None, leaf:leaf <~ {max_rows:ps::row_bound_to_option(summary.row_bound)}, pivot_rank, viewport:None, summary}
+    {continuation:None, leaf:leaf <~ {max_rows:ps::row_bound_to_option(summary.row_bound)}, pivot_rank, viewport:None, top_probe:None, summary}
 };
 
 pub type CastAttribute = struct {
@@ -2572,6 +2609,7 @@ def cast_result: Fn(CheckedLeaf, Option(RowAlignment), typed::Dialect, Bool, Arr
                 continuation:None,
                 pivot_rank: checked.pivot_rank,
                 viewport: None,
+                top_probe: None,
                 summary: aligned_summary(aligned, cast)
             }
         },
@@ -2735,6 +2773,7 @@ def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlign
                 continuation:None,
                 pivot_rank: checked.pivot_rank,
                 viewport: None,
+                top_probe: None,
                 summary
             }
         },
@@ -2784,7 +2823,15 @@ fn(order, columns, quote, explicit_nulls, ranking) {
                 ),
                 term.value
             ),
-            ps::OrderStrategy::Unsupported => fail!(`ordering requires a projected scalar with declared ordering`, term.value),
+            ps::OrderStrategy::Unsupported => fail!(
+                diag::format(
+                    "business-ordering",
+                    `ordering requires a projected scalar with declared ordering`,
+                    `列 \{name}（类型 \{column.logical}）未声明业务排序能力`,
+                    "改按支持排序的可比类型或聚合指标排序，或在模型中为其声明排序能力"
+                ),
+                term.value
+            ),
         };
         let direction = match term.direction { qb::Ordering::Asc => "ASC", qb::Ordering::Desc => "DESC" };
         let nulls = if explicit_nulls {
@@ -3354,7 +3401,31 @@ fn(input, step, profile, dialect, quote) {
     let terms = array::map(spec.terms, fn(term) {
         {direction: term.direction, value: codec::encode({kind: "output", name: term.column}.ty!(Output))}.ty!(Term)
     });
-    let ranking = render_projected_order(projected_order_terms({terms}.ty!(Ordering), columns, quote, dialect != typed::Dialect::Sqlite, True));
+    let explicit_tie_terms = match spec.tie_break {
+        Some(ts) => array::map(ts, fn(term) {
+            {direction: term.direction, value: codec::encode({kind: "output", name: term.column}.ty!(Output))}.ty!(Term)
+        }),
+        None => []
+    };
+    let explicit_tie_cols = match spec.tie_break {
+        Some(ts) => array::map(ts, fn(term) { term.column }),
+        None => []
+    };
+    let covered_cols = array::concat([spec.keys, array::map(spec.terms, fn(t) { t.column }), explicit_tie_cols]);
+    let auto_tie_cols = if ps::is_unique(input.summary, covered_cols) { [] } else {
+        match ps::result_key(input.summary) {
+            Some(ks) => array::filter(ks, fn(name) {
+                !array::any(covered_cols, fn(seen) { seen == name }) &&
+                array::any(columns, fn(col) { col.name == name && col.order_strategy == ps::OrderStrategy::Direct })
+            }),
+            None => []
+        }
+    };
+    let auto_tie_terms = array::map(auto_tie_cols, fn(name) {
+        {direction: qb::Ordering::Asc, value: codec::encode({kind: "output", name}.ty!(Output))}.ty!(Term)
+    });
+    let all_terms = array::concat([terms, explicit_tie_terms, auto_tie_terms]);
+    let ranking = render_projected_order(projected_order_terms({terms: all_terms}.ty!(Ordering), columns, quote, dialect != typed::Dialect::Sqlite, True));
     let rank = quote("__dari_partition_rank");
     let total = quote("partition_total_count");
     let fetched = quote("partition_fetched_count");
@@ -4185,6 +4256,7 @@ type ProjectedStage = struct {
     aggregation: Option(Aggregation),
     pivot: Option(Step),
     viewport: Option(ViewportContract),
+    top_probe: Option(TopProbe),
     order_input: Option(String),
     tail: Option(rel::Tail),
     union_rows: Bool
@@ -4222,7 +4294,7 @@ def limit_projected: Fn(UnionTemplate, Option(String), Int) -> String = fn(templ
 };
 
 def start_projected: Fn(CheckedTemplate) -> ProjectedStage = fn(result) {
-    {result, counted_partition:None, ranked_order:None, order_input:None, tail:None, aggregation:None, pivot:None, viewport:None, union_rows:False}
+    {result, counted_partition:None, ranked_order:None, order_input:None, tail:None, aggregation:None, pivot:None, viewport:None, top_probe:None, union_rows:False}
 };
 
 # A second ordering key avoids the single-text-key TopN rewrite over UQL unions.
@@ -4315,12 +4387,13 @@ def finish_projected: Fn(
                     Some(order) => if result.summary.ordered && required == [] { remap_projected_order(order, fields) } else { None },
                     None => None
                 };
-                let (selected, order_input) = if result.template.total_sql != None && previous.ranked_order != None && required == [] && array::all(fields, fn(f) { wire_kind(f.value) == "output" }) {
+                let (selected, order_input, next_probe) = if result.template.total_sql != None && previous.ranked_order != None && required == [] && array::all(fields, fn(f) { wire_kind(f.value) == "output" }) {
                     # Qualify input columns even if a new alias shadows a hidden ordering key.
                     let order = match previous.ranked_order { Some(order) => order, None => fail!("missing selection order", proj_step.body) };
                     let columns = result.summary.columns;
                     let terms = projected_order_terms(order, columns, quote, explicit_nulls, False);
-                    let sql = if dialect == typed::Dialect::Uql && array::any(terms, fn(t) { t.enum_rank }) {
+                    let uql_enum = dialect == typed::Dialect::Uql && array::any(terms, fn(t) { t.enum_rank });
+                    let sql = if uql_enum {
                         let selection = string::join(array::map(fields, fn(field) {
                             let source = codec::decode@[Output](field.value).unwrap!();
                             `__dari_ordered.\{quote(source.name)} AS \{quote(field.name)}`
@@ -4331,17 +4404,63 @@ def finish_projected: Fn(
                             fn(name) { `__dari_projected.\{quote(name)}` }, explicit_nulls, False));
                         `\{projected.template.sql} ORDER BY \{clause}`
                     };
+                    let next_probe = match previous.top_probe {
+                        None => None,
+                        Some(probe) => {
+                            let mapped = array::map(array::enumerate(probe.keys), fn(entry) {
+                                let k = entry.1;
+                                match array::find(fields, fn(field) {
+                                    codec::decode@[Output](field.value).unwrap!().name == k
+                                }) {
+                                    Some(field) => (field.name, field.name, ""),
+                                    None => {
+                                        let alias = `__dari_tie_\{entry.0}`;
+                                        let prefix = if uql_enum { "__dari_ordered" } else { "__dari_projected" };
+                                        (alias, k, `\{prefix}.\{quote(k)} AS \{quote(alias)}`)
+                                    }
+                                }
+                            });
+                            let extra_selects = array::flat_map(mapped, fn(item) {
+                                if item.2 == "" { [] } else { [item.2] }
+                            });
+                            let probe_sql = if uql_enum {
+                                let base_select = array::map(fields, fn(field) {
+                                    let source = codec::decode@[Output](field.value).unwrap!();
+                                    `__dari_ordered.\{quote(source.name)} AS \{quote(field.name)}`
+                                });
+                                let selection = string::join(array::concat([base_select, extra_selects]), ", ");
+                                materialize_projected_order(probe.probe_sql, terms, columns, quote, Some(selection))
+                            } else {
+                                let base_select = array::map(fields, fn(field) {
+                                    let source = codec::decode@[Output](field.value).unwrap!();
+                                    `__dari_projected.\{quote(source.name)} AS \{quote(field.name)}`
+                                });
+                                let selection = string::join(array::concat([base_select, extra_selects]), ", ");
+                                let clause = render_projected_order(projected_order_terms(order, columns,
+                                    fn(name) { `__dari_projected.\{quote(name)}` }, explicit_nulls, False));
+                                `\{rel::project(probe.probe_sql, selection, "__dari_projected")} ORDER BY \{clause}`
+                            };
+                            Some(probe <~ {
+                                keys: array::map(mapped, fn(item) { item.0 }),
+                                display_keys: array::map(mapped, fn(item) { item.1 }),
+                                probe_sql
+                            })
+                        }
+                    };
                     (projected <~ {
                         summary: projected.summary <~ {ordered: True},
                         template: projected.template <~ {
                             sql,
                             total_sql: result.template.total_sql
                         }
-                    }, None)
+                    }, None, next_probe)
                 } else {
                     match order {
-                        Some(order) => order_projected(projected, None, order, dialect, quote, explicit_nulls),
-                        None => (projected, None)
+                        Some(order) => {
+                            let (ordered, oi) = order_projected(projected, None, order, dialect, quote, explicit_nulls);
+                            (ordered, oi, None)
+                        },
+                        None => (projected, None, None)
                     }
                 };
                 if stage.counted_partition != None {
@@ -4359,7 +4478,7 @@ def finish_projected: Fn(
                     Some(proof) => if required == [] { Some(proof) } else { Some(proof <~ {source:None}) },
                     None => None
                 };
-                stage <~ {result:require_present(selected, required, quote), ranked_order:order, aggregation, order_input,
+                stage <~ {result:require_present(selected, required, quote), ranked_order:order, aggregation, order_input, top_probe:next_probe,
                     union_rows:previous.union_rows}
             },
             ProjectedOp::IncludeEmpty(step) => match previous.aggregation {
@@ -4383,14 +4502,77 @@ def finish_projected: Fn(
                 if result.template.order_clause == None && !ps::at_most_one(result.summary.row_bound) {
                     fail!("row selection requires order_by unless the input is bounded to one row", take_step.body)
                 } else { () };
-                let count = codec::decode@[Take](take_step.body).unwrap!().count;
+                let take = codec::decode@[Take](take_step.body).unwrap!();
+                let count = take.count;
                 let ordinal = take_step.kind == "nth";
                 if ordinal && count < 1 { fail!("nth requires a positive position", take_step.body) } else { () };
                 let limit = if ordinal { 1 } else { qb::public_take(count) };
-                let template = if !ordinal && previous.union_rows && dialect == typed::Dialect::Uql {
+                let explicit_ties = match take.tie_break { Some(ts) => ts, None => [] };
+                if !ordinal && explicit_ties != [] && result.template.order_clause == None {
+                    fail!("tie-breaker terms require order_by", take_step.body)
+                } else { () };
+                let order_names = match previous.ranked_order {
+                    Some(order) => ps::dedup_strings(array::flat_map(order.terms, fn(term) {
+                        if wire_kind(term.value) == "output" {
+                            [codec::decode@[Output](term.value).unwrap!().name]
+                        } else { [] }
+                    })),
+                    None => []
+                };
+                let explicit_tie_rendered = if explicit_ties != [] {
+                    projected_order_terms({terms: explicit_ties}.ty!(Ordering), result.summary.columns, quote, explicit_nulls, False)
+                } else { [] };
+                let explicit_tie_names = array::flat_map(explicit_ties, fn(term) {
+                    if wire_kind(term.value) == "output" {
+                        [codec::decode@[Output](term.value).unwrap!().name]
+                    } else { [] }
+                });
+                let covered = array::concat([order_names, explicit_tie_names]);
+                let auto_tie_names = if !ordinal && (take.check_tie == Some(True) || explicit_ties != []) && result.template.order_clause != None && !ps::is_unique(result.summary, covered) {
+                    match ps::result_key(result.summary) {
+                        Some(keys) => array::filter(keys, fn(name) {
+                            !array::any(covered, fn(seen) { seen == name }) &&
+                            array::any(result.summary.columns, fn(col) {
+                                col.name == name && col.order_strategy == ps::OrderStrategy::Direct
+                            })
+                        }),
+                        None => []
+                    }
+                } else { [] };
+                let auto_tie_terms = array::map(auto_tie_names, fn(name) {
+                    {direction: qb::Ordering::Asc, value: codec::encode({kind: "output", name}.ty!(Output))}.ty!(Term)
+                });
+                let auto_tie_rendered = array::map(auto_tie_names, fn(name) {
+                    let dir = if explicit_nulls { " ASC NULLS FIRST" } else { " ASC" };
+                    `\{quote(name)}\{dir}`
+                });
+                let explicit_tie_sql = if explicit_tie_rendered != [] { [render_projected_order(explicit_tie_rendered)] } else { [] };
+                let tie_suffix = string::join(array::concat([explicit_tie_sql, auto_tie_rendered]), ", ");
+                let base_template = if !ordinal && tie_suffix == "" && previous.union_rows && dialect == typed::Dialect::Uql {
                     union_page_order(previous, quote)
                 } else { result.template };
+                let template = if tie_suffix != "" {
+                    let next_clause = match base_template.order_clause {
+                        Some(clause) => Some(`\{clause}, \{tie_suffix}`),
+                        None => None
+                    };
+                    let next_sql = match previous.order_input {
+                        Some(_) => `\{base_template.sql}, \{tie_suffix}`,
+                        None => base_template.sql
+                    };
+                    base_template <~ {sql: next_sql, order_clause: next_clause}
+                } else { base_template };
                 let selected = limit_projected(template, previous.order_input, limit);
+                let can_tie = !ordinal && take.check_tie == Some(True) && order_names != [] &&
+                    !ps::at_most_one(result.summary.row_bound) && !ps::is_unique(result.summary, order_names);
+                let top_probe = if can_tie {
+                    let probe_sql = limit_projected(template, previous.order_input, limit + 1);
+                    Some({limit, keys: order_names, display_keys: order_names, probe_sql}.ty!(TopProbe))
+                } else { None };
+                let full_order = match previous.ranked_order {
+                    Some(order) => Some(order <~ {terms: array::concat([order.terms, explicit_ties, auto_tie_terms])}),
+                    None => None
+                };
                 match stage.counted_partition {
                     Some(partition) => check_partition_limit(result.summary.row_bound,Some(limit),partition.body),
                     None => ()
@@ -4403,7 +4585,7 @@ def finish_projected: Fn(
                     Some(input) => input,
                     None => result.template.sql,
                 };
-                stage <~ {counted_partition:None, ranked_order:previous.ranked_order, result: result <~ {
+                stage <~ {counted_partition:None, ranked_order:full_order, top_probe, result: result <~ {
                     template: template <~ {
                         sql: if ordinal { rel::render(selected, RelPlan::Skip(count - 1)) } else { selected },
                         total_sql: Some(rel::render(count_input, RelPlan::Count))
@@ -4990,6 +5172,7 @@ def scan_projection: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(type
             continuation:None,
             pivot_rank: leaf_checked.pivot_rank,
             viewport: None,
+            top_probe: None,
             summary: ps::project_expressions(leaf_checked.summary, array::map(columns, fn(c) {
                 (c, if array::any(fields, fn(f) { f.name == c.name }) { Some(c.name) } else { None })
             }), array::flat_map(record.fields, fn(field) {
@@ -5123,7 +5306,43 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             let sorted = match array::get(authored.steps, array::length(authored.steps) - 1) {
                 Some(last) => last.kind == "order_by", None => False
             };
-            if sorted || array::any(authored.steps, derived) {
+            let take_needs_derived = scan.pair == None &&
+                array::any(authored.steps, fn(step) {
+                    if step.kind != "take" { False } else {
+                        let t = codec::decode@[Take](step.body).unwrap!();
+                        t.check_tie == Some(True) || t.tie_break != None
+                    }
+                }) &&
+                array::all(authored.steps, fn(step) {
+                    if step.kind == "order_by" {
+                        let ord = codec::decode@[Ordering](step.body).unwrap!();
+                        array::all(ord.terms, fn(term) { wire_kind(term.value) == "output" })
+                    } else if step.kind == "take" {
+                        let t = codec::decode@[Take](step.body).unwrap!();
+                        match t.tie_break {
+                            Some(ts) => array::all(ts, fn(term) { wire_kind(term.value) == "output" }),
+                            None => True
+                        }
+                    } else { True }
+                }) &&
+                (array::any(authored.steps, fn(step) { step.kind == "group_by" || step.kind == "group_by_identity" }) ||
+                 !array::any(authored.steps, fn(step) {
+                    if step.kind != "connect" { False } else {
+                        let c = codec::decode@[Connect](step.body).unwrap!();
+                        let from_ds = match array::find(scan.nodes, fn(n) { n.id == c.from }) { Some(n) => Some(n.dataset), None => None };
+                        match array::find(relations, fn(r) { r.symbol == c.relation }) {
+                            Some(rel) => {
+                                let many_to = rel.toCardinality == edsl::Cardinality::Many0 || rel.toCardinality == edsl::Cardinality::Many1;
+                                let many_from = rel.fromCardinality == edsl::Cardinality::Many0 || rel.fromCardinality == edsl::Cardinality::Many1;
+                                if rel.from == rel.to { many_to || many_from }
+                                else if from_ds == Some(rel.from) { many_to }
+                                else { many_from }
+                            },
+                            None => True
+                        }
+                    }
+                }));
+            if sorted || take_needs_derived || array::any(authored.steps, derived) {
                 let boundary = match array::find(array::enumerate(authored.steps), fn(entry) {
                     entry.1.kind == "order_by" || derived(entry.1)
                 }) { Some(entry) => entry.0, None => fail!("missing selection", envelope.intent) };
@@ -5276,7 +5495,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         ]}.ty!(Ordering);
                         let rank_steps = [group_step, project_step,
                             {id: "pivot_order", kind: "order_by", body: codec::encode(order)}.ty!(Step),
-                            {id: "pivot_take", kind: "take", body: codec::encode({count: pivot.max_columns}.ty!(Take))}.ty!(Step)
+                            {id: "pivot_take", kind: "take", body: codec::encode({count: pivot.max_columns, check_tie: None, tie_break: None}.ty!(Take))}.ty!(Step)
                         ];
                         let observations = match proof.source {
                             Some(input) => input,
@@ -5300,7 +5519,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                             leaf: finished.leaf <~ { container: "viewport" },
                             viewport: Some(v)
                         },
-                        None => finished <~ {continuation:Some(planned)},
+                        None => finished <~ {continuation:Some(planned), top_probe:planned.top_probe},
                     }
                 },
                 }
