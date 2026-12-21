@@ -40,7 +40,7 @@ def lower: Fn(Value) -> Value =
 - `UtcDaysAgo` 用 `timestampadd('DAY', …)` 计算 UTC 时间，再将时间戳转换为精确到秒的 ISO 文本并添加 `Z`
 - `EpochMillisToUtc` 在已声明 epoch 毫秒编码的结果列保留数值。文本路径从 UTC 纪元锚点分别加整天和日内整秒，随后拼接时间戳的日期和时钟、三位毫秒及 `Z`。日内余数和毫秒余数使用非负取模，支持负纪元值
 - UTC 时间桶支持时／日／月三个单位。epoch 毫秒的时／日桶按 UTC 纪元对齐，月桶用整日 `timestampadd`、月截断与 `timestampdiff`。原生时间戳的时桶用 `time_floor`，日／月桶用 `date_trunc`。`Date` 桶取 `date_trunc` 的日期结果
-- UTC 时间桶作为 `DateTimeUtc` 结果列时可通过 `wire_encoding: "epoch_millis"` 返回桶起点的整数毫秒，组合查询的 UTC 时间分组键也采用该编码
+- UTC 和地区时区时间桶作为 `DateTimeUtc` 结果列时可通过 `wire_encoding: "epoch_millis"` 返回桶起点的整数毫秒，组合查询的时间分组键也采用该编码
 - 地区时间桶渲染为三参 `date_trunc(unit, ts, zone)`，支持 Hour／Day／Month。`DateTimeUtc` 成员外包 `CAST(... AS TIMESTAMP)`（naive 值按 UTC 解释）；`EpochMillisToUtc` 组合传入时直接渲染原始整型毫秒值（引擎按纪元毫秒解释）；时区符号参数渲染为宿主绑定记号 `:__dari_<index>`，不进入出现序绑定，返回值为桶起点的绝对时刻
 - 联结组对齐使用固定语义别名 `__q_left`／`__q_right` 与 NULL 安全等值算子 `<=>`；计数包装、分区 Top-N、结果选择分别使用 `__q_count`、`__q_partitioned`（含 `__q_pk_<i>`／`__q_ok_<j>`／`__q_rn`）、`__q_result`
 - 排名键比较渲染为直接标量子查询，键在 SELECT 与 GROUP BY 中各自重述

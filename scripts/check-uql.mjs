@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {cpSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
@@ -13,10 +13,16 @@ const directory = mkdtempSync(join(tmpdir(), 'uql-reference-'));
 const db = new DatabaseSync(':memory:');
 
 try {
-    cpSync(join(root, 'ontology/src'), join(directory, 'ontology/src'), {recursive: true});
-    cpSync(join(root, 'ontology/telora-crate.json'), join(directory, 'ontology/telora-crate.json'));
-    writeFileSync(join(directory, "telora-config.json"), JSON.stringify({version: 1, members: ["ontology"]}));
-    writeFileSync(join(directory, "telora-lock.json"), JSON.stringify({version: 1, packages: {ontology: {source: {workspace: "ontology"}, dependencies: []}}}));
+    const members = ['ontology', 'ontology_meta'];
+    for (const member of members) {
+        cpSync(join(root, member, 'src'), join(directory, member, 'src'), {recursive: true});
+        cpSync(join(root, member, 'telora-crate.json'), join(directory, member, 'telora-crate.json'));
+    }
+    const config = JSON.parse(readFileSync(join(root, 'telora-config.json'), 'utf8'));
+    const lock = JSON.parse(readFileSync(join(root, 'telora-lock.json'), 'utf8'));
+    const packages = Object.fromEntries(members.map(member => [member, lock.packages[member]]));
+    writeFileSync(join(directory, 'telora-config.json'), JSON.stringify({...config, members}));
+    writeFileSync(join(directory, 'telora-lock.json'), JSON.stringify({...lock, packages}));
     cpSync(join(root, 'ontology/tests/uql.telora'), join(directory, 'ontology/src/uql_cases.telora'));
     const cases = JSON.parse(execFileSync(telora, [
         '-C', join(directory, 'ontology'), 'eval', '@src/uql_cases:execution_queries', '--request-fuel', '100000'
@@ -69,6 +75,9 @@ try {
         'zoned_day_midnight_repeat': 'America/Havana',
         'zoned_day_midnight_repeat_late': 'America/Havana',
         'zoned_day_midnight_skipped': 'America/Havana',
+        'zoned_result_day': 'Asia/Shanghai',
+        'zoned_result_hour': 'Asia/Kolkata',
+        'zoned_result_grouped': 'Asia/Shanghai',
     };
     const zonedExpected = {
         'zoned_day': [['2026-03-05 05:00:00']],
@@ -85,6 +94,9 @@ try {
         // America/Havana 2026-03-08: skipped local midnight, bucket start uses
         // the pre-transition offset (the 05:00Z transition instant).
         'zoned_day_midnight_skipped': [['2026-03-08 05:00:00']],
+        'zoned_result_day': [...Array(5).fill([-28800000]), [null], [-28800000]],
+        'zoned_result_hour': [...Array(5).fill([-1800000]), [null], [-1800000]],
+        'zoned_result_grouped': [[null], [-28800000]],
     };
     const unordered = new Set(['grouped', 'distinct', 'union', 'latest', 'joined']);
     const seen = new Set();
@@ -92,7 +104,7 @@ try {
         assert.equal(query.sql.match(/\?/g)?.length ?? 0, query.bindings.length, name);
         const zoned = Object.hasOwn(zones, name);
         const sql = normalizeUqlForSqlite(query.sql)
-            .replace(/:__dari_\d+/, zoned ? `'${zones[name]}'` : match => match);
+            .replace(/:__dari_\d+/g, zoned ? `'${zones[name]}'` : match => match);
         const statement = db.prepare(sql);
         statement.setReturnArrays(true);
         if (name === 'capacity_projection') statement.setReadBigInts(true);
