@@ -322,11 +322,24 @@ fn(value) {
     }
 };
 
+type WireOrderTerm = struct { direction: String, value: Value };
+type WireOrderStep = struct { terms: Array(WireOrderTerm) };
+type WireGroupIdentityStep = struct { node: String };
+type WireTakeStep = struct { count: Int, check_tie: Option(Bool), tie_break: Option(Array(WireOrderTerm)) };
+
 def step_references_node: Fn(Step, String) -> Bool =
 fn(step, node_id) {
     if step.kind == "connect" || step.kind == "exists" { touches_node(step, node_id) }
     else if step.kind == "filter" || step.kind == "project" || step.kind == "group_by" { expr_references_node(step.body, node_id) }
-    else { False }
+    else if step.kind == "group_by_identity" { codec::decode@[WireGroupIdentityStep](step.body).unwrap!().node == node_id }
+    else if step.kind == "order_by" {
+        array::any(codec::decode@[WireOrderStep](step.body).unwrap!().terms, fn(t) { expr_references_node(t.value, node_id) })
+    } else if step.kind == "take" {
+        match codec::decode@[WireTakeStep](step.body).unwrap!().tie_break {
+            Some(ts) => array::any(ts, fn(t) { expr_references_node(t.value, node_id) }),
+            None => False
+        }
+    } else { False }
 };
 
 def field_mapping: Fn(abstract_union::UnionSetMember, String) -> Option(String) =
@@ -434,7 +447,30 @@ fn(member, dataset, target_node_id, missing_truth, value, mc, attr, is_ne) {
                     if pair.1 == mc.member || constant_matches_variant(pair.1, mc.logical, mc.member) { [pair.0] } else { [] }
                 });
                 if native_cases == [] {
-                    if missing_truth == Some(False) { Folded::Const(is_ne) } else { Folded::Expr(value) }
+                    if missing_truth == Some(False) {
+                        if !is_ne { Folded::Const(False) } else {
+                            let all_mapped = array::fold(entry.1, [].ty!(Array(String)), fn(acc, pair) {
+                                push_unique_str(acc, pair.0)
+                            });
+                            if all_mapped == [] { Folded::Const(False) } else {
+                                let items = array::map(all_mapped, fn(nv) {
+                                    codec::encode({
+                                        kind: "mapped_comparison",
+                                        value: member_value(target_node_id, col),
+                                        logical: native_logical,
+                                        member: nv,
+                                        op: edsl::FilterOp::Eq
+                                    }.ty!(WireMembership))
+                                });
+                                let combined = array::fold(
+                                    array::filter(array::enumerate(items), fn(e) { e.0 > 0 }),
+                                    items[0],
+                                    fn(acc, e) { codec::encode({kind: "binary", op: "||", left: acc, right: e.1}.ty!(tex::Binary)) }
+                                );
+                                Folded::Expr(combined)
+                            }
+                        }
+                    } else { Folded::Expr(value) }
                 } else {
                     let items = array::map(native_cases, fn(nv) {
                         codec::encode({
@@ -547,10 +583,10 @@ fn(member, dataset, union_node_id, target_node_id, missing_truth, value) {
         if is_cmp && missing_truth != None && (is_absent_ref(member, union_node_id, b.left) || is_absent_ref(member, union_node_id, b.right)) {
             match missing_truth { Some(v) => Folded::Const(v), None => Folded::Expr(value) }
         } else {
-            let le = match specialize_expr(member, dataset, union_node_id, target_node_id, missing_truth, b.left) {
+            let le = match specialize_expr(member, dataset, union_node_id, target_node_id, None, b.left) {
                 Folded::Expr(e) => e, Folded::Const(c) => bool_const_value(c)
             };
-            let re = match specialize_expr(member, dataset, union_node_id, target_node_id, missing_truth, b.right) {
+            let re = match specialize_expr(member, dataset, union_node_id, target_node_id, None, b.right) {
                 Folded::Expr(e) => e, Folded::Const(c) => bool_const_value(c)
             };
             Folded::Expr(codec::encode(b <~ {left: le, right: re}))
@@ -1532,7 +1568,26 @@ fn(scan, binding, union, req_traits, opt_traits, incoming, filters, checked_edge
             (array::concat([[s], st.0]), push_unique_str(push_unique_str(st.1, a), b), next_slots)
         }
     });
-    let replaced_filters = array::map(base_filters, fn(s) { s <~ {body: replace_exists_slots(s.body, edge_build.2)} });
+    let nested_exists = array::filter(nested_build.0, fn(s) { s.kind == "exists" });
+    let edge_exists = array::filter(edge_build.0, fn(s) { s.kind == "exists" });
+    let ordered_exists = array::concat([nested_exists, edge_exists]);
+    let slot_remap = array::concat([
+        array::map(array::enumerate(ordered_exists), fn(e) {
+            (slot_index_of(filters, e.1.id), exists_ref_value(e.0))
+        }),
+        edge_build.2
+    ]);
+    let remap_exists_step = fn(s: Step) {
+        if s.kind != "exists" || slot_remap == [] { s } else {
+            let x = codec::decode@[WireExists](s.body).unwrap!();
+            s <~ {body: codec::encode(x <~ {predicate: replace_exists_slots(x.predicate, slot_remap)})}
+        }
+    };
+    let remapped_nested = array::map(nested_build.0, remap_exists_step);
+    let remapped_edge = array::map(edge_build.0, remap_exists_step);
+    let replaced_filters = if slot_remap == [] { base_filters } else {
+        array::map(base_filters, fn(s) { s <~ {body: replace_exists_slots(s.body, slot_remap)} })
+    };
     let b_fields = array::map(branch_proj_fields, fn(f) {
         if tex::wire_kind(f.value) != "member" { f } else {
             let mref = codec::decode@[WireMember](f.value).unwrap!();
@@ -1577,9 +1632,9 @@ fn(scan, binding, union, req_traits, opt_traits, incoming, filters, checked_edge
     let b_scan: Scan = {kind: "scan", root: scan.root, nodes: b_nodes, pair: scan.pair};
     let b_steps = array::concat([
         bf_steps,
-        nested_build.0,
-        array::filter(edge_build.0, fn(s) { s.kind != "filter" }),
-        array::filter(edge_build.0, fn(s) { s.kind == "filter" }),
+        remapped_nested,
+        array::filter(remapped_edge, fn(s) { s.kind != "filter" }),
+        array::filter(remapped_edge, fn(s) { s.kind == "filter" }),
         replaced_filters,
         [cast_step, b_proj]
     ]);
