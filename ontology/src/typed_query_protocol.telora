@@ -2,6 +2,7 @@ use crate::virtual_subdatasets as virtual;
 use crate::abstract_union as abstract_union;
 use crate::union_lowering as union_lowering;
 use crate::predicate_facts as predicates;
+use crate::pivot_sql as pivot_sql;
 use crate::functional_dependencies as fd;
 use crate::sqlite as sqlite;
 use crate::postgres as postgres;
@@ -1216,6 +1217,7 @@ type CheckedLeaf = struct {
     continuation: Option(ProjectedStage),
     leaf: UnionLeaf,
     pivot_rank: Option(Value),
+    pivot_packed: Option(Bool),
     viewport: Option(ViewportContract),
     top_probe: Option(TopProbe),
     summary: ps::PlanSummary
@@ -1254,7 +1256,7 @@ def finish_template: Fn(CheckedTemplate) -> CheckedLeaf = fn(checked) {
         prefix: Some(t.prefix),
         order_clause: t.order_clause
     };
-    {continuation:None, leaf, pivot_rank: checked.pivot_rank, viewport: None, top_probe: None, summary: checked.summary}
+    {continuation:None, leaf, pivot_rank: checked.pivot_rank, pivot_packed: None, viewport: None, top_probe: None, summary: checked.summary}
 };
 
 def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
@@ -1295,6 +1297,13 @@ def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
             },
             _ => encoded
         }
+    };
+    let encoded = match checked.pivot_packed {
+        Some(True) => match encoded {
+            Value::Object(fields) => Value::Object(dict::merge(fields, {pivot_packed: codec::encode(True)})),
+            _ => fail!("invalid plan result")
+        },
+        _ => encoded
     };
     match pivot_rank {
         Some(rank) => match encoded {
@@ -2357,18 +2366,47 @@ def check_leaf: Fn(
         if step.kind == "filter" { predicates::infer(step.body, resolve) } else { [] }
     }) };
     let summary = if facts == [] { summary } else { ps::refine(summary, facts) <~ {ordered:state.ordered} };
-    match state.pivot {
+    let (leaf, pivot_rank, pivot_packed) = match state.pivot {
         Some(pivot) => {
             let nullable_axes = array::filter([pivot.index, pivot.columns], fn(key) {
                 array::any(summary.columns, fn(c) { c.name == key && c.nullable })
             });
             if nullable_axes != [] {
                 fail!(`pivot requires nonnullable axes. Nullable: \{string::join(nullable_axes, ", ")}`, pivot.index)
-            } else { () }
+            } else { () };
+            let text_key = array::any(summary.columns, fn(c) { c.name == pivot.columns && c.storage == intent::ResultType::String });
+            let rank_parts = match pivot_rank {
+                None => None,
+                Some(rv) => match rv {
+                    Value::Object(rfields) => {
+                        let r_sql = match dict::get(rfields, "sql") { Some(Value::String(s)) => s, _ => fail!("invalid pivot ranking sql") };
+                        let r_bindings = dict::get(rfields, "bindings");
+                        let r_prefix = match dict::get(rfields, "prefix") {
+                            Some(pv) => codec::decode@[Array(rel::Fragment)](pv).unwrap!(),
+                            None => []
+                        };
+                        Some((r_prefix, r_sql, r_bindings))
+                    },
+                    _ => fail!("invalid pivot ranking template")
+                }
+            };
+            let src_prefix = match leaf.prefix { Some(p) => p, None => [] };
+            let (packed_prefix, packed_sql, packed_bindings) = pivot_sql::render(
+                src_prefix, leaf.sql, leaf.bindings,
+                pivot.index, pivot.columns, pivot.values,
+                pivot.max_rows, pivot.max_columns, pivot.rank_columns,
+                rank_parts, dialect, text_key
+            );
+            (leaf <~ {
+                prefix: Some(packed_prefix),
+                sql: packed_sql,
+                bindings: packed_bindings,
+                max_rows: ps::row_bound_to_option(summary.row_bound)
+            }, None, Some(True))
         },
-        None => ()
+        None => (leaf <~ {max_rows: ps::row_bound_to_option(summary.row_bound)}, pivot_rank, None)
     };
-    {continuation:None, leaf:leaf <~ {max_rows:ps::row_bound_to_option(summary.row_bound)}, pivot_rank, viewport:None, top_probe:None, summary}
+    {continuation:None, leaf, pivot_rank, pivot_packed, viewport:None, top_probe:None, summary}
 };
 
 pub type CastAttribute = struct {
@@ -2883,6 +2921,7 @@ def cast_result: Fn(CheckedLeaf, Option(RowAlignment), typed::Dialect, Bool, Arr
                 },
                 continuation:None,
                 pivot_rank: checked.pivot_rank,
+                pivot_packed: checked.pivot_packed,
                 viewport: None,
                 top_probe: None,
                 summary: aligned_summary(aligned, cast)
@@ -3047,6 +3086,7 @@ def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlign
                 },
                 continuation:None,
                 pivot_rank: checked.pivot_rank,
+                pivot_packed: checked.pivot_packed,
                 viewport: None,
                 top_probe: None,
                 summary
@@ -5530,6 +5570,7 @@ def scan_projection: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(type
             },
             continuation:None,
             pivot_rank: leaf_checked.pivot_rank,
+            pivot_packed: leaf_checked.pivot_packed,
             viewport: None,
             top_probe: None,
             summary: ps::project_expressions(leaf_checked.summary, array::map(columns, fn(c) {
@@ -5988,7 +6029,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         fail!(`grouped pivot axes must determine the complete projected group key. Axes: \{pivot.index}, \{pivot.columns}. Key: \{keys}`, step.body)
                     } else { () };
                     let next_summary = ps::infer_summary(ps::SummaryOp::Pivot(pivot.max_rows), [result.summary]);
-                    let pivot_rank = if pivot.rank_columns == Some("WindowMeasureDescKeyAsc") {
+                    let rank_parts = if pivot.rank_columns == Some("WindowMeasureDescKeyAsc") {
                         let proof = match planned.aggregation {
                             Some(proof) => proof,
                             None => fail!("window ranking requires the original observations and series aggregate", step.body)
@@ -6027,14 +6068,30 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         };
                         let ranking = finish_projected(`\{scope}_rank`,start_projected(observations),rank_steps,payload.profile,
                             dialect,published_types,row_budget,quote,catalog,casts);
-                        Some(encode_checked_plan(finish_template(ranking.result)))
+                        Some((ranking.result.template.prefix, ranking.result.template.sql, None))
                     } else { None };
-                    finish_template({
-                        template: result.template,
+                    let text_key = array::any(columns, fn(c) { c.name == pivot.columns && c.storage == intent::ResultType::String });
+                    let (packed_prefix, packed_sql, packed_bindings) = pivot_sql::render(
+                        result.template.prefix, result.template.sql, None,
+                        pivot.index, pivot.columns, pivot.values,
+                        pivot.max_rows, pivot.max_columns, pivot.rank_columns,
+                        rank_parts, dialect, text_key
+                    );
+                    let packed_leaf: UnionLeaf = {
+                        container: "table",
+                        receipt: result.template.receipt,
                         pivot: Some(pivot),
-                        pivot_rank,
-                        summary: next_summary
-                    })
+                        max_rows: ps::row_bound_to_option(next_summary.row_bound),
+                        total_sql: result.template.total_sql,
+                        total_bindings: None,
+                        sql: packed_sql,
+                        bindings: packed_bindings,
+                        columns: array::map(next_summary.columns, to_wire_column),
+                        key_columns: None,
+                        prefix: Some(packed_prefix),
+                        order_clause: result.template.order_clause
+                    };
+                    {continuation: None, leaf: packed_leaf, pivot_rank: None, pivot_packed: Some(True), viewport: None, top_probe: None, summary: next_summary}
                 },
                 None => {
                     let finished = finish_template(result);

@@ -1,0 +1,188 @@
+# 多方言透视表（Pivot）SQL 打包生成器。
+# 保持来源片段（prefix / sql / bindings）原样嵌入，不重排任何方言的位置或命名参数槽位。
+use crate::ontology as edsl;
+use crate::rel_plan as rel;
+use crate::typed_query as typed;
+use std::array as array;
+use std::string as string;
+use std::value::{Value};
+
+def frag: Fn(String) -> rel::Fragment = fn(sql) {
+    {sql, bindings: None}.ty!(rel::Fragment)
+};
+
+def quote_ident: Fn(String, Bool) -> String = fn(name, uql) {
+    if uql {
+        `\`\{string::replace(name, "`", "``")}\``
+    } else {
+        `"\{string::replace(name, "\"", "\"\"")}"`
+    }
+};
+
+# Note: when source_prefix is non-empty, it begins with "WITH ... " — we cannot wrap
+# a WITH clause directly inside `FROM (WITH ...)`. Instead, lift any leading source
+# CTE declarations into the top-level WITH list and reference the final source SELECT
+# inside `coordinates AS (SELECT ... FROM (<source_sql>) AS projected)`.
+# That matches sqlite-pivot.ts whenever source_prefix is empty, and is also valid SQL
+# for CTE-bearing Derived/UnionAll plans!
+def strip_leading_with: Fn(Array(rel::Fragment)) -> Array(rel::Fragment) = fn(prefix) {
+    if prefix == [] {
+        []
+    } else {
+        let first = prefix[0];
+        let trimmed = if string::starts_with(first.sql, "WITH ") {
+            let parts = string::split(first.sql, "WITH ");
+            let tail = array::flat_map(array::enumerate(parts), fn(entry) {
+                if entry.0 == 0 { [] } else { [entry.1] }
+            });
+            string::join(tail, "WITH ")
+        } else {
+            first.sql
+        };
+        let rest = array::flat_map(array::enumerate(prefix), fn(entry) {
+            if entry.0 == 0 { [] } else { [entry.1] }
+        });
+        array::concat([[{sql: trimmed, bindings: first.bindings}.ty!(rel::Fragment)], rest])
+    }
+};
+
+pub def render: Fn(
+    Array(rel::Fragment),
+    String,
+    Option(Value),
+    String,
+    String,
+    String,
+    Int,
+    Int,
+    Option(String),
+    Option((Array(rel::Fragment), String, Option(Value))),
+    typed::Dialect,
+    Bool
+) -> (Array(rel::Fragment), String, Option(Value)) = fn(
+    source_prefix,
+    source_sql,
+    source_bindings,
+    index,
+    columns,
+    values,
+    max_rows,
+    max_columns,
+    rank_columns,
+    rank,
+    dialect,
+    text_key
+) {
+    if max_rows < 1 || max_columns < 1 {
+        fail!("Pivot budgets must be positive integers", max_rows, max_columns)
+    } else { () };
+    if rank_columns == Some("WindowMeasureDescKeyAsc") && rank == None {
+        fail!("Checked pivot window ranking requires a ranking query")
+    } else { () };
+    let uql = dialect == typed::Dialect::Uql;
+    let sqlite = dialect == typed::Dialect::Sqlite;
+    let materialized = if uql { "" } else { " MATERIALIZED" };
+    let collation = if uql { "" } else if sqlite { " COLLATE BINARY" } else if text_key { " COLLATE \"C\"" } else { "" };
+    let q_index = quote_ident(index, uql);
+    let q_columns = quote_ident(columns, uql);
+    let q_values = quote_ident(values, uql);
+
+    # Build prefix fragments cleanly:
+    # 1. If source_prefix is non-empty, lift its CTEs (stripping leading "WITH ") into our WITH list.
+    let head = if source_prefix == [] {
+        [frag("WITH ")]
+    } else {
+        array::concat([[frag("WITH ")], strip_leading_with(source_prefix), [frag(", ")]])
+    };
+    let coords = array::concat([
+        head,
+        [
+            frag(`coordinates AS\{materialized} (\n    SELECT \{q_index} AS pivot_index,\n           \{q_columns} AS pivot_key,\n           \{q_values} AS pivot_value\n    FROM (`),
+            {sql: source_sql, bindings: source_bindings}.ty!(rel::Fragment),
+            frag(") AS projected\n)")
+        ]
+    ]);
+
+    let decline = rank_columns == Some("FirstLastDeclineDescKeyAsc");
+    let ranked = decline || rank_columns == Some("SumDescKeyAsc") || rank != None;
+    let selection = match rank {
+        Some(r) => {
+            let r_prefix = r.0;
+            let r_sql = r.1;
+            let r_bindings = r.2;
+            # If the ranking CTE prefix starts with the exact same source_prefix (common for
+            # Derived window ranking built from start_projected(observations)), emit only the
+            # non-overlapping suffix so CTE names are never duplicated.
+            let src_len = array::length(source_prefix);
+            let r_len = array::length(r_prefix);
+            let shares_prefix = src_len > 0 && r_len >= src_len && array::all(
+                edsl::int_range(src_len),
+                fn(i) { r_prefix[i] == source_prefix[i] }
+            );
+            let effective_r_prefix = if shares_prefix {
+                array::flat_map(array::enumerate(r_prefix), fn(entry) {
+                    if entry.0 < src_len { [] } else { [entry.1] }
+                })
+            } else {
+                strip_leading_with(r_prefix)
+            };
+            let rank_cte = if effective_r_prefix == [] {
+                [
+                    frag(`, selected_keys AS\{materialized} (\n    SELECT \{q_columns} AS pivot_key FROM (`),
+                    {sql: r_sql, bindings: r_bindings}.ty!(rel::Fragment),
+                    frag(`) AS ranked\n           WHERE \{q_values} IS NOT NULL\n), selected_coordinates AS\{materialized} (\n    SELECT coordinates.* FROM coordinates JOIN selected_keys USING (pivot_key)\n)`)
+                ]
+            } else {
+                # Lift ranking CTEs before selected_keys so nested WITH is avoided!
+                let sep = if shares_prefix && !string::starts_with(effective_r_prefix[0].sql, ",") {
+                    [frag(", ")]
+                } else if !shares_prefix {
+                    [frag(", ")]
+                } else {
+                    []
+                };
+                array::concat([
+                    sep,
+                    effective_r_prefix,
+                    [
+                        frag(`, selected_keys AS\{materialized} (\n    SELECT \{q_columns} AS pivot_key FROM (`),
+                        {sql: r_sql, bindings: r_bindings}.ty!(rel::Fragment),
+                        frag(`) AS ranked\n           WHERE \{q_values} IS NOT NULL\n), selected_coordinates AS\{materialized} (\n    SELECT coordinates.* FROM coordinates JOIN selected_keys USING (pivot_key)\n)`)
+                    ]
+                ])
+            };
+            rank_cte
+        },
+        None => if decline {
+            [frag(`, selected_keys AS\{materialized} (\n    SELECT pivot_key FROM (\n                 SELECT pivot_key,\n                        first_value(pivot_value) OVER (PARTITION BY pivot_key ORDER BY pivot_index) -\n                        first_value(pivot_value) OVER (PARTITION BY pivot_key ORDER BY pivot_index DESC) AS decline\n                 FROM coordinates WHERE pivot_value IS NOT NULL\n               ) AS scored\n               WHERE decline > 0\n               GROUP BY pivot_key, decline\n               ORDER BY decline DESC, pivot_key\{collation} ASC\n               LIMIT \{max_columns}\n), selected_coordinates AS\{materialized} (\n    SELECT coordinates.* FROM coordinates JOIN selected_keys USING (pivot_key)\n)`)]
+        } else if rank_columns == Some("SumDescKeyAsc") {
+            [frag(`, selected_keys AS\{materialized} (\n    SELECT pivot_key FROM coordinates\n           GROUP BY pivot_key\n           ORDER BY sum(pivot_value) DESC NULLS LAST, pivot_key\{collation} ASC\n           LIMIT \{max_columns}\n), selected_coordinates AS\{materialized} (\n    SELECT coordinates.* FROM coordinates JOIN selected_keys USING (pivot_key)\n)`)]
+        } else {
+            []
+        }
+    };
+
+    let input = if ranked { "selected_coordinates" } else { "coordinates" };
+    let valid = `WHERE (SELECT row_count <= \{max_rows} AND column_count <= \{max_columns} AND null_axes = 0 FROM axes)\n      AND NOT EXISTS (SELECT 1 FROM duplicates)`;
+    let axes_and_dups = `, axes AS\{materialized} (\n    SELECT count(DISTINCT pivot_index) AS row_count,\n           count(DISTINCT pivot_key) AS column_count,\n           (SELECT count(*) FROM coordinates WHERE pivot_index IS NULL OR pivot_key IS NULL) AS null_axes\n    FROM \{input}\n), duplicates AS\{materialized} (\n    SELECT 1 FROM coordinates\n    GROUP BY pivot_index, pivot_key HAVING count(*) > 1\n    LIMIT 1\n )`;
+    let prefix = array::concat([coords, selection, [frag(axes_and_dups)]]);
+
+    let final_sql = if uql {
+        let fields = array::map(
+            edsl::int_range(max_columns),
+            fn(i) {
+                let slot = i + 1;
+                `MAX(CASE WHEN slot = \{slot} THEN pivot_key END) AS k\{i}, MAX(CASE WHEN slot = \{slot} THEN pivot_value END) AS v\{i}`
+            }
+        );
+        `, numbered AS (\n    SELECT pivot_index, pivot_key, pivot_value, DENSE_RANK() OVER (ORDER BY pivot_key) AS slot\n    FROM \{input}\n    \{valid}\n), packed AS (\n    SELECT pivot_index, \{string::join(fields, ",\n           ")}\n    FROM numbered GROUP BY pivot_index\n)\nSELECT packed.*, axes.*, (SELECT count(*) FROM duplicates) AS duplicate_coordinates\nFROM axes LEFT JOIN packed ON TRUE ORDER BY pivot_index`
+    } else {
+        let cells = if sqlite {
+            "json_group_array(json_array(pivot_key, pivot_value) ORDER BY pivot_key)"
+        } else {
+            `json_agg(json_build_array(pivot_key, pivot_value) ORDER BY pivot_key\{collation})::text`
+        };
+        `, packed AS (\n    SELECT pivot_index, \{cells} AS cells\n    FROM \{input}\n    \{valid}\n    GROUP BY pivot_index\n)\nSELECT pivot_index, cells, row_count, column_count, null_axes,\n       EXISTS (SELECT 1 FROM duplicates) AS duplicate_coordinates\nFROM axes LEFT JOIN packed ON TRUE\nORDER BY pivot_index`
+    };
+    (prefix, final_sql, None)
+};
