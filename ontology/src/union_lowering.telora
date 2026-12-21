@@ -1,0 +1,1885 @@
+# Model-side lowering of AbstractDataset unions (UnionSet) into concrete
+# union_all / derived / scan plans before type checking and SQL generation.
+# Keeps all union semantics, branch pruning, relation mapping, reverse exists,
+# bridge splitting and post-projection operator legality in the ontology.
+use crate::abstract_union as abstract_union;
+use crate::diagnostics as diag;
+use crate::ontology as edsl;
+use crate::typed_expression as tex;
+use crate::typed_query as typed;
+use crate::virtual_subdatasets as virtual;
+use std::array as array;
+use std::codec as codec;
+use std::dict as dict;
+use std::string as string;
+use std::value::{Value};
+
+pub type UnionBranchFilter = struct {
+    dataset: String,
+    predicates: Array(Value)
+};
+
+pub type UnionNodeSpec = struct {
+    id: String,
+    datasets: Option(Array(String)),
+    traits: Option(Array(String)),
+    optional_traits: Option(Array(String)),
+    branch_filters: Option(Array(UnionBranchFilter))
+};
+
+pub type Node = struct {
+    id: String,
+    dataset: String,
+    union: Option(UnionNodeSpec)
+};
+
+pub type Step = struct {
+    id: String,
+    kind: String,
+    body: Value
+};
+
+pub type PairRoots = struct {
+    left: String,
+    right: String
+};
+
+pub type Scan = struct {
+    kind: String,
+    root: String,
+    nodes: Array(Node),
+    pair: Option(PairRoots)
+};
+
+pub type RelSource = enum {
+    Scan(Scan),
+    Derived(Value),
+    UnionAll(Array(Value)),
+    Join((Value, Value)),
+    Lookup(Value)
+};
+
+pub type RelExpr = struct {
+    source: RelSource,
+    steps: Array(Step)
+};
+
+pub type PlanNode = struct {
+    source: Value,
+    steps: Array(Step)
+};
+
+pub type BoolConstExpr = struct {
+    kind: String,
+    value: Bool
+};
+
+pub type CastFieldInfo = struct {
+    name: String,
+    base_logical: String,
+    nullable: Bool
+};
+
+pub type CastAttrInfo = struct {
+    name: String,
+    member: Option(String),
+    logical: String,
+    nullable: Bool
+};
+
+pub type CastInfo = struct {
+    dataset: String,
+    symbol: String,
+    target: String,
+    target_fields: Array(CastFieldInfo),
+    attributes: Array(CastAttrInfo)
+};
+
+type WireMember = struct { kind: String, node: String, member: String };
+type WireOutput = struct { kind: String, name: String };
+type WireField = struct { name: String, value: Value };
+type WireRecord = struct { kind: String, fields: Array(WireField) };
+type WireConnect = struct { required: Option(Bool), allow_missing: Option(Bool), relation: String, from: String, to: String };
+type WireExists = struct {
+    parent: Option(String),
+    embedded: Option(Bool),
+    relation: String,
+    from: String,
+    to: String,
+    predicate: Value,
+    min_count: Option(Int),
+    negated: Option(Bool),
+    any_group: Option(String)
+};
+type WireExistsRef = struct { kind: String, index: Int };
+type WireMembership = struct { kind: String, value: Value, logical: String, member: String, op: edsl::FilterOp };
+type WireSubnet = struct { kind: String, value: Value, cidr: String, negate: Bool };
+type WireUnary = struct { kind: String, op: String, value: Value };
+type WireCastTarget = struct {
+    target: String,
+    node: Option(String),
+    traits: Option(Array(String)),
+    optional_traits: Option(Array(String)),
+    keep_keys: Option(Array(WireField))
+};
+type WireCastNull = struct { kind: String, dataset: String, member: String };
+type WireInputs = struct { kind: String, inputs: Array(Value) };
+type WireIdentityKey = struct { left: String, right: String };
+type WireIdentityJoin = struct {
+    keys: Array(WireIdentityKey),
+    mode: String,
+    relation: Option(String),
+    marker: Option(String),
+    min_count: Option(Int),
+    strip_peers: Option(Bool)
+};
+
+type Folded = enum {
+    Const(Bool),
+    Expr(Value)
+};
+
+type CheckedEdge = struct {
+    step: Step,
+    relation: abstract_union::UnionSetRelation,
+    peer: Node
+};
+
+type PreparedMember = struct {
+    member: abstract_union::UnionSetMember,
+    dataset: typed::Dataset,
+    filters: Array(Step),
+    empty: Bool
+};
+
+def bool_const_value: Fn(Bool) -> Value = fn(value) {
+    codec::encode({kind: "bool_const", value}.ty!(BoolConstExpr))
+};
+
+def member_value: Fn(String, String) -> Value = fn(node, member) {
+    codec::encode({kind: "member", node, member}.ty!(WireMember))
+};
+
+def output_value: Fn(String) -> Value = fn(name) {
+    codec::encode({kind: "output", name}.ty!(WireOutput))
+};
+
+def exists_ref_value: Fn(Int) -> Value = fn(index) {
+    codec::encode({kind: "exists_ref", index}.ty!(WireExistsRef))
+};
+
+def is_null_policy: Fn(String) -> Bool = fn(name) {
+    name == "deny_none" || name == "allow_none"
+};
+
+def is_wrapped_expr_kind: Fn(String) -> Bool = fn(kind) {
+    kind == "calendar_bucket" || kind == "utc_bucket" ||
+    kind == "to_datetime_utc" || kind == "convert" ||
+    kind == "calendar_part" || kind == "fixed_bucket"
+};
+
+def find_union_for_node: Fn(Array(abstract_union::UnionSet), Node) -> Option(abstract_union::UnionSet) =
+fn(unions, node) {
+    match node.union {
+        Some(spec) => array::find(unions, fn(u) { u.id == spec.id }),
+        None => array::find(unions, fn(u) { u.id == node.dataset || u.all == Some(node.dataset) }),
+    }
+};
+
+def find_dataset_by_symbol: Fn(Array(typed::Dataset), String) -> Option(typed::Dataset) =
+fn(catalog, sym) {
+    array::find(catalog, fn(ds) {
+        ds.symbol == sym || string::ends_with(sym, `::\{ds.id}`)
+    })
+};
+
+def find_dataset_by_id: Fn(Array(typed::Dataset), String) -> Option(typed::Dataset) =
+fn(catalog, id) {
+    array::find(catalog, fn(ds) { ds.id == id })
+};
+
+def dataset_symbol_by_id: Fn(Array(typed::Dataset), String) -> String =
+fn(catalog, id) {
+    match find_dataset_by_id(catalog, id) { Some(ds) => ds.symbol, None => id }
+};
+
+def find_node: Fn(Array(Node), String) -> Option(Node) =
+fn(nodes, id) {
+    array::find(nodes, fn(n) { n.id == id })
+};
+
+def relation_endpoints_match: Fn(Array(typed::Relation), String, String, String) -> Bool =
+fn(relations, symbol, from_id, to_id) {
+    array::any(relations, fn(r) { r.symbol == symbol && r.from == from_id && r.to == to_id })
+};
+
+def step_endpoints: Fn(Step) -> (String, String) = fn(step) {
+    if step.kind == "connect" {
+        let c = codec::decode@[WireConnect](step.body).unwrap!();
+        (c.from, c.to)
+    } else {
+        let x = codec::decode@[WireExists](step.body).unwrap!();
+        (x.from, x.to)
+    }
+};
+
+def touches_node: Fn(Step, String) -> Bool =
+fn(step, node_id) {
+    if step.kind != "connect" && step.kind != "exists" { False }
+    else {
+        let (a, b) = step_endpoints(step);
+        a == node_id || b == node_id
+    }
+};
+
+def expr_references_node: Fn(Value, String) -> Bool =
+fn(value, node_id) {
+    let kind = tex::wire_kind(value);
+    if kind == "member" {
+        codec::decode@[WireMember](value).unwrap!().node == node_id
+    } else if kind == "mapped_comparison" {
+        expr_references_node(codec::decode@[WireMembership](value).unwrap!().value, node_id)
+    } else if kind == "subnet" {
+        expr_references_node(codec::decode@[WireSubnet](value).unwrap!().value, node_id)
+    } else if kind == "binary" {
+        let b = codec::decode@[tex::Binary](value).unwrap!();
+        expr_references_node(b.left, node_id) || expr_references_node(b.right, node_id)
+    } else if kind == "unary" {
+        expr_references_node(codec::decode@[WireUnary](value).unwrap!().value, node_id)
+    } else if kind == "call" {
+        array::any(codec::decode@[tex::Call](value).unwrap!().args, fn(a) { expr_references_node(a, node_id) })
+    } else if kind == "record" {
+        array::any(codec::decode@[WireRecord](value).unwrap!().fields, fn(f) { expr_references_node(f.value, node_id) })
+    } else if is_wrapped_expr_kind(kind) {
+        match value {
+            Value::Object(fields) => {
+                let v = match dict::get(fields, "value") { Some(x) => expr_references_node(x, node_id), None => False };
+                let tz = match dict::get(fields, "timeZone") { Some(x) => expr_references_node(x, node_id), None => False };
+                let orig = match dict::get(fields, "origin") { Some(x) => expr_references_node(x, node_id), None => False };
+                v || tz || orig
+            },
+            _ => False
+        }
+    } else {
+        False
+    }
+};
+
+def expr_uses_slot: Fn(Value, Int) -> Bool =
+fn(value, slot) {
+    let kind = tex::wire_kind(value);
+    if kind == "exists_ref" {
+        codec::decode@[WireExistsRef](value).unwrap!().index == slot
+    } else if kind == "binary" {
+        let b = codec::decode@[tex::Binary](value).unwrap!();
+        expr_uses_slot(b.left, slot) || expr_uses_slot(b.right, slot)
+    } else if kind == "unary" {
+        expr_uses_slot(codec::decode@[WireUnary](value).unwrap!().value, slot)
+    } else if kind == "call" {
+        array::any(codec::decode@[tex::Call](value).unwrap!().args, fn(a) { expr_uses_slot(a, slot) })
+    } else {
+        False
+    }
+};
+
+def replace_exists_slots: Fn(Value, Array((Int, Value))) -> Value =
+fn(value, mapping) {
+    let kind = tex::wire_kind(value);
+    if kind == "exists_ref" {
+        let idx = codec::decode@[WireExistsRef](value).unwrap!().index;
+        match array::find(mapping, fn(pair) { pair.0 == idx }) {
+            Some(pair) => pair.1,
+            None => value
+        }
+    } else if kind == "binary" {
+        let b = codec::decode@[tex::Binary](value).unwrap!();
+        codec::encode(b <~ {left: replace_exists_slots(b.left, mapping), right: replace_exists_slots(b.right, mapping)})
+    } else if kind == "unary" {
+        let u = codec::decode@[WireUnary](value).unwrap!();
+        codec::encode(u <~ {value: replace_exists_slots(u.value, mapping)})
+    } else if kind == "call" {
+        let c = codec::decode@[tex::Call](value).unwrap!();
+        codec::encode(c <~ {args: array::map(c.args, fn(a) { replace_exists_slots(a, mapping) })})
+    } else {
+        value
+    }
+};
+
+def collect_exists_slots: Fn(Value) -> Array(Int) =
+fn(value) {
+    let kind = tex::wire_kind(value);
+    if kind == "exists_ref" {
+        [codec::decode@[WireExistsRef](value).unwrap!().index]
+    } else if kind == "binary" {
+        let b = codec::decode@[tex::Binary](value).unwrap!();
+        array::concat([collect_exists_slots(b.left), collect_exists_slots(b.right)])
+    } else if kind == "unary" {
+        collect_exists_slots(codec::decode@[WireUnary](value).unwrap!().value)
+    } else if kind == "call" {
+        array::flat_map(codec::decode@[tex::Call](value).unwrap!().args, collect_exists_slots)
+    } else {
+        []
+    }
+};
+
+def step_references_node: Fn(Step, String) -> Bool =
+fn(step, node_id) {
+    if step.kind == "connect" || step.kind == "exists" { touches_node(step, node_id) }
+    else if step.kind == "filter" || step.kind == "project" || step.kind == "group_by" { expr_references_node(step.body, node_id) }
+    else { False }
+};
+
+def field_mapping: Fn(abstract_union::UnionSetMember, String) -> Option(String) =
+fn(member, name) {
+    match array::find(member.fields, fn(pair) { pair.0 == name }) {
+        Some(pair) => if pair.1 == "" { None } else { Some(pair.1) },
+        None => None
+    }
+};
+
+def has_member_field: Fn(abstract_union::UnionSetMember, String) -> Bool =
+fn(member, name) {
+    array::any(member.fields, fn(pair) { pair.0 == name })
+};
+
+def member_implements_trait: Fn(abstract_union::UnionSetMember, String) -> Bool =
+fn(member, trait_sym) {
+    array::any(member.traits, fn(pair) { pair.0 == trait_sym })
+};
+
+def short_type_name: Fn(String) -> String =
+fn(name) {
+    let parts = string::split(name, "::");
+    if array::length(parts) > 0 { parts[array::length(parts) - 1] } else { name }
+};
+
+def constant_matches_variant: Fn(String, String, String) -> Bool =
+fn(const_val, logical, variant) {
+    const_val == `\{logical}::\{variant}` ||
+    const_val == variant ||
+    string::ends_with(const_val, `::\{short_type_name(logical)}::\{variant}`) ||
+    string::ends_with(const_val, `::\{variant}`)
+};
+
+def is_absent_ref: Fn(abstract_union::UnionSetMember, String, Value) -> Bool =
+fn(member, union_node_id, expr) {
+    if tex::wire_kind(expr) != "member" { False }
+    else {
+        let m = codec::decode@[WireMember](expr).unwrap!();
+        m.node == union_node_id && !has_member_field(member, m.member)
+    }
+};
+
+def is_text_match_call: Fn(String) -> Bool =
+fn(name) {
+    name == "contains" || name == "not_contains" ||
+    name == "starts_with" || name == "ends_with" ||
+    name == "contains_exact" || name == "starts_with_exact" || name == "ends_with_exact"
+};
+
+def specialize_mapped_comparison: Fn(
+    abstract_union::UnionSetMember,
+    typed::Dataset,
+    String,
+    String,
+    Option(Bool),
+    Value
+) -> Folded =
+fn(member, dataset, union_node_id, target_node_id, missing_truth, value) {
+    let mc = codec::decode@[WireMembership](value).unwrap!();
+    if tex::wire_kind(mc.value) != "member" { Folded::Expr(value) }
+    else {
+        let m = codec::decode@[WireMember](mc.value).unwrap!();
+        if m.node != union_node_id { Folded::Expr(value) }
+        else {
+            let attr = m.member;
+            let is_ne = mc.op == edsl::FilterOp::Ne;
+            match array::find(member.constants, fn(pair) { pair.0 == attr }) {
+                Some(pair) => Folded::Const(constant_matches_variant(pair.1, mc.logical, mc.member) != is_ne),
+                None => specialize_nonconst_comparison(member, dataset, target_node_id, missing_truth, value, mc, attr, is_ne)
+            }
+        }
+    }
+};
+
+def specialize_nonconst_comparison: Fn(
+    abstract_union::UnionSetMember,
+    typed::Dataset,
+    String,
+    Option(Bool),
+    Value,
+    WireMembership,
+    String,
+    Bool
+) -> Folded =
+fn(member, dataset, target_node_id, missing_truth, value, mc, attr, is_ne) {
+    let domain_excludes = !is_ne && missing_truth == Some(False) &&
+        array::any(member.domains, fn(d) {
+            d.0 == attr && !array::any(d.1, fn(v) { constant_matches_variant(v, mc.logical, mc.member) })
+        });
+    if domain_excludes {
+        Folded::Const(False)
+    } else if !has_member_field(member, attr) {
+        match missing_truth { Some(b) => Folded::Const(b), None => Folded::Expr(value) }
+    } else {
+        match (field_mapping(member, attr), array::find(member.variants, fn(entry) { entry.0 == attr })) {
+            (None, _) => Folded::Expr(value),
+            (Some(col), None) => Folded::Expr(codec::encode(mc <~ {value: member_value(target_node_id, col)})),
+            (Some(col), Some(entry)) => {
+                let native_logical = match array::find(dataset.members, fn(dm) { dm.symbol == col }) {
+                    Some(dm) => dm.logical,
+                    None => mc.logical
+                };
+                let native_cases = array::flat_map(entry.1, fn(pair) {
+                    if pair.1 == mc.member || constant_matches_variant(pair.1, mc.logical, mc.member) { [pair.0] } else { [] }
+                });
+                if native_cases == [] {
+                    if missing_truth == Some(False) { Folded::Const(is_ne) } else { Folded::Expr(value) }
+                } else {
+                    let items = array::map(native_cases, fn(nv) {
+                        codec::encode({
+                            kind: "mapped_comparison",
+                            value: member_value(target_node_id, col),
+                            logical: native_logical,
+                            member: nv,
+                            op: mc.op
+                        }.ty!(WireMembership))
+                    });
+                    let combine_op = if is_ne { "&&" } else { "||" };
+                    let combined = array::fold(
+                        array::filter(array::enumerate(items), fn(e) { e.0 > 0 }),
+                        items[0],
+                        fn(acc, e) { codec::encode({kind: "binary", op: combine_op, left: acc, right: e.1}.ty!(tex::Binary)) }
+                    );
+                    Folded::Expr(combined)
+                }
+            }
+        }
+    }
+};
+
+def specialize_expr: Fn(
+    abstract_union::UnionSetMember,
+    typed::Dataset,
+    String,
+    String,
+    Option(Bool),
+    Value
+) -> Folded =
+fn(member, dataset, union_node_id, target_node_id, missing_truth, value) {
+    let kind = tex::wire_kind(value);
+    if kind == "bool_const" {
+        Folded::Const(codec::decode@[BoolConstExpr](value).unwrap!().value)
+    } else if kind == "member" {
+        let m = codec::decode@[WireMember](value).unwrap!();
+        if m.node != union_node_id { Folded::Expr(value) }
+        else {
+            match field_mapping(member, m.member) {
+                Some(col) => Folded::Expr(member_value(target_node_id, col)),
+                None => Folded::Expr(value)
+            }
+        }
+    } else if kind == "mapped_comparison" {
+        specialize_mapped_comparison(member, dataset, union_node_id, target_node_id, missing_truth, value)
+    } else if kind == "subnet" {
+        let sn = codec::decode@[WireSubnet](value).unwrap!();
+        if is_absent_ref(member, union_node_id, sn.value) && missing_truth != None {
+            match missing_truth { Some(b) => Folded::Const(b), None => Folded::Expr(value) }
+        } else {
+            match specialize_expr(member, dataset, union_node_id, target_node_id, missing_truth, sn.value) {
+                Folded::Const(_) => Folded::Expr(value),
+                Folded::Expr(next) => Folded::Expr(codec::encode(sn <~ {value: next}))
+            }
+        }
+    } else if kind == "unary" {
+        let u = codec::decode@[WireUnary](value).unwrap!();
+        let next_missing = if u.op == "!" {
+            match missing_truth { Some(b) => Some(!b), None => None }
+        } else { None };
+        match specialize_expr(member, dataset, union_node_id, target_node_id, next_missing, u.value) {
+            Folded::Const(b) => if u.op == "!" { Folded::Const(!b) } else { Folded::Expr(value) },
+            Folded::Expr(next) => Folded::Expr(codec::encode(u <~ {value: next}))
+        }
+    } else if kind == "binary" {
+        specialize_binary(member, dataset, union_node_id, target_node_id, missing_truth, value)
+    } else if kind == "call" {
+        specialize_call(member, dataset, union_node_id, target_node_id, missing_truth, value)
+    } else if is_wrapped_expr_kind(kind) {
+        match value {
+            Value::Object(fields) => match dict::get(fields, "value") {
+                Some(inner) => {
+                    let next = match specialize_expr(member, dataset, union_node_id, target_node_id, None, inner) {
+                        Folded::Expr(e) => e,
+                        Folded::Const(b) => bool_const_value(b)
+                    };
+                    Folded::Expr(Value::Object(dict::merge(fields, dict::from_pairs([("value", next)]))))
+                },
+                None => Folded::Expr(value)
+            },
+            _ => Folded::Expr(value)
+        }
+    } else {
+        Folded::Expr(value)
+    }
+};
+
+def specialize_binary: Fn(
+    abstract_union::UnionSetMember,
+    typed::Dataset,
+    String,
+    String,
+    Option(Bool),
+    Value
+) -> Folded =
+fn(member, dataset, union_node_id, target_node_id, missing_truth, value) {
+    let b = codec::decode@[tex::Binary](value).unwrap!();
+    if b.op == "&&" || b.op == "||" {
+        let neutral = b.op == "&&";
+        let left = specialize_expr(member, dataset, union_node_id, target_node_id, missing_truth, b.left);
+        let right = specialize_expr(member, dataset, union_node_id, target_node_id, missing_truth, b.right);
+        match (left, right) {
+            (Folded::Const(lv), r) => if lv == neutral { r } else { Folded::Const(lv) },
+            (l, Folded::Const(rv)) => if rv == neutral { l } else { Folded::Const(rv) },
+            (Folded::Expr(le), Folded::Expr(re)) => Folded::Expr(codec::encode(b <~ {left: le, right: re})),
+        }
+    } else {
+        let is_cmp = b.op == "==" || b.op == "!=" || b.op == "<" || b.op == ">" || b.op == "<=" || b.op == ">=";
+        if is_cmp && missing_truth != None && (is_absent_ref(member, union_node_id, b.left) || is_absent_ref(member, union_node_id, b.right)) {
+            match missing_truth { Some(v) => Folded::Const(v), None => Folded::Expr(value) }
+        } else {
+            let le = match specialize_expr(member, dataset, union_node_id, target_node_id, missing_truth, b.left) {
+                Folded::Expr(e) => e, Folded::Const(c) => bool_const_value(c)
+            };
+            let re = match specialize_expr(member, dataset, union_node_id, target_node_id, missing_truth, b.right) {
+                Folded::Expr(e) => e, Folded::Const(c) => bool_const_value(c)
+            };
+            Folded::Expr(codec::encode(b <~ {left: le, right: re}))
+        }
+    }
+};
+
+def specialize_call: Fn(
+    abstract_union::UnionSetMember,
+    typed::Dataset,
+    String,
+    String,
+    Option(Bool),
+    Value
+) -> Folded =
+fn(member, dataset, union_node_id, target_node_id, missing_truth, value) {
+    let c = codec::decode@[tex::Call](value).unwrap!();
+    let argc = array::length(c.args);
+    if (c.name == "is_some" || c.name == "is_none") && argc == 1 && is_absent_ref(member, union_node_id, c.args[0]) {
+        Folded::Const(c.name == "is_none")
+    } else if is_null_policy(c.name) && argc == 1 {
+        match specialize_expr(member, dataset, union_node_id, target_node_id, Some(c.name == "allow_none"), c.args[0]) {
+            Folded::Const(b) => Folded::Const(b),
+            Folded::Expr(next) => Folded::Expr(codec::encode(c <~ {args: [next]}))
+        }
+    } else if c.name == "unwrap_or" && argc == 2 && (tex::is_literal_false(c.args[1]) || tex::is_literal_true(c.args[1])) {
+        match specialize_expr(member, dataset, union_node_id, target_node_id, Some(tex::is_literal_true(c.args[1])), c.args[0]) {
+            Folded::Const(b) => Folded::Const(b),
+            Folded::Expr(next) => Folded::Expr(codec::encode(c <~ {args: [next, c.args[1]]}))
+        }
+    } else if is_text_match_call(c.name) && argc == 2 && missing_truth != None && is_absent_ref(member, union_node_id, c.args[0]) {
+        match missing_truth { Some(b) => Folded::Const(b), None => Folded::Expr(value) }
+    } else {
+        let next_args = array::map(c.args, fn(arg) {
+            match specialize_expr(member, dataset, union_node_id, target_node_id, None, arg) {
+                Folded::Expr(e) => e, Folded::Const(b) => bool_const_value(b)
+            }
+        });
+        Folded::Expr(codec::encode(c <~ {args: next_args}))
+    }
+};
+
+def expr_references_any_attr: Fn(Value, String, Array(String)) -> Bool =
+fn(value, node_id, attrs) {
+    let kind = tex::wire_kind(value);
+    if kind == "member" {
+        let m = codec::decode@[WireMember](value).unwrap!();
+        m.node == node_id && array::any(attrs, fn(a) { a == m.member })
+    } else if kind == "mapped_comparison" {
+        expr_references_any_attr(codec::decode@[WireMembership](value).unwrap!().value, node_id, attrs)
+    } else if kind == "subnet" {
+        expr_references_any_attr(codec::decode@[WireSubnet](value).unwrap!().value, node_id, attrs)
+    } else if kind == "binary" {
+        let b = codec::decode@[tex::Binary](value).unwrap!();
+        expr_references_any_attr(b.left, node_id, attrs) || expr_references_any_attr(b.right, node_id, attrs)
+    } else if kind == "unary" {
+        expr_references_any_attr(codec::decode@[WireUnary](value).unwrap!().value, node_id, attrs)
+    } else if kind == "call" {
+        array::any(codec::decode@[tex::Call](value).unwrap!().args, fn(a) { expr_references_any_attr(a, node_id, attrs) })
+    } else {
+        False
+    }
+};
+
+def collect_node_attrs: Fn(Value, String) -> Array(String) =
+fn(value, node_id) {
+    let kind = tex::wire_kind(value);
+    if kind == "member" {
+        let m = codec::decode@[WireMember](value).unwrap!();
+        if m.node == node_id { [m.member] } else { [] }
+    } else if kind == "mapped_comparison" {
+        collect_node_attrs(codec::decode@[WireMembership](value).unwrap!().value, node_id)
+    } else if kind == "subnet" {
+        collect_node_attrs(codec::decode@[WireSubnet](value).unwrap!().value, node_id)
+    } else if kind == "binary" {
+        let b = codec::decode@[tex::Binary](value).unwrap!();
+        array::concat([collect_node_attrs(b.left, node_id), collect_node_attrs(b.right, node_id)])
+    } else if kind == "unary" {
+        collect_node_attrs(codec::decode@[WireUnary](value).unwrap!().value, node_id)
+    } else if kind == "call" {
+        array::flat_map(codec::decode@[tex::Call](value).unwrap!().args, fn(a) { collect_node_attrs(a, node_id) })
+    } else {
+        []
+    }
+};
+
+def collect_all_member_refs: Fn(Value, Array(String)) -> Array((String, String)) =
+fn(value, node_ids) {
+    let kind = tex::wire_kind(value);
+    if kind == "member" {
+        let m = codec::decode@[WireMember](value).unwrap!();
+        if array::any(node_ids, fn(id) { id == m.node }) { [(m.node, m.member)] } else { [] }
+    } else if kind == "mapped_comparison" {
+        collect_all_member_refs(codec::decode@[WireMembership](value).unwrap!().value, node_ids)
+    } else if kind == "subnet" {
+        collect_all_member_refs(codec::decode@[WireSubnet](value).unwrap!().value, node_ids)
+    } else if kind == "binary" {
+        let b = codec::decode@[tex::Binary](value).unwrap!();
+        array::concat([collect_all_member_refs(b.left, node_ids), collect_all_member_refs(b.right, node_ids)])
+    } else if kind == "unary" {
+        collect_all_member_refs(codec::decode@[WireUnary](value).unwrap!().value, node_ids)
+    } else if kind == "call" {
+        array::flat_map(codec::decode@[tex::Call](value).unwrap!().args, fn(a) { collect_all_member_refs(a, node_ids) })
+    } else if kind == "record" {
+        array::flat_map(codec::decode@[WireRecord](value).unwrap!().fields, fn(f) { collect_all_member_refs(f.value, node_ids) })
+    } else if is_wrapped_expr_kind(kind) {
+        match value {
+            Value::Object(fields) => {
+                let a = match dict::get(fields, "value") { Some(x) => collect_all_member_refs(x, node_ids), None => [] };
+                let b = match dict::get(fields, "timeZone") { Some(x) => collect_all_member_refs(x, node_ids), None => [] };
+                let c = match dict::get(fields, "origin") { Some(x) => collect_all_member_refs(x, node_ids), None => [] };
+                array::concat([a, b, c])
+            },
+            _ => []
+        }
+    } else {
+        []
+    }
+};
+
+def rewrite_member_refs_to_output: Fn(Value, Array(((String, String), String))) -> Value =
+fn(value, mapping) {
+    let kind = tex::wire_kind(value);
+    if kind == "member" {
+        let m = codec::decode@[WireMember](value).unwrap!();
+        match array::find(mapping, fn(entry) { entry.0.0 == m.node && entry.0.1 == m.member }) {
+            Some(entry) => output_value(entry.1),
+            None => value
+        }
+    } else if kind == "mapped_comparison" {
+        let mc = codec::decode@[WireMembership](value).unwrap!();
+        codec::encode(mc <~ {value: rewrite_member_refs_to_output(mc.value, mapping)})
+    } else if kind == "subnet" {
+        let sn = codec::decode@[WireSubnet](value).unwrap!();
+        codec::encode(sn <~ {value: rewrite_member_refs_to_output(sn.value, mapping)})
+    } else if kind == "binary" {
+        let b = codec::decode@[tex::Binary](value).unwrap!();
+        codec::encode(b <~ {
+            left: rewrite_member_refs_to_output(b.left, mapping),
+            right: rewrite_member_refs_to_output(b.right, mapping)
+        })
+    } else if kind == "unary" {
+        let u = codec::decode@[WireUnary](value).unwrap!();
+        codec::encode(u <~ {value: rewrite_member_refs_to_output(u.value, mapping)})
+    } else if kind == "call" {
+        let c = codec::decode@[tex::Call](value).unwrap!();
+        codec::encode(c <~ {args: array::map(c.args, fn(a) { rewrite_member_refs_to_output(a, mapping) })})
+    } else if kind == "record" {
+        let rec = codec::decode@[WireRecord](value).unwrap!();
+        codec::encode(rec <~ {fields: array::map(rec.fields, fn(f) { f <~ {value: rewrite_member_refs_to_output(f.value, mapping)} })})
+    } else if is_wrapped_expr_kind(kind) {
+        match value {
+            Value::Object(fields) => {
+                let f1 = match dict::get(fields, "value") {
+                    Some(x) => dict::merge(fields, dict::from_pairs([("value", rewrite_member_refs_to_output(x, mapping))])),
+                    None => fields
+                };
+                let f2 = match dict::get(f1, "timeZone") {
+                    Some(x) => dict::merge(f1, dict::from_pairs([("timeZone", rewrite_member_refs_to_output(x, mapping))])),
+                    None => f1
+                };
+                let f3 = match dict::get(f2, "origin") {
+                    Some(x) => dict::merge(f2, dict::from_pairs([("origin", rewrite_member_refs_to_output(x, mapping))])),
+                    None => f2
+                };
+                Value::Object(f3)
+            },
+            _ => value
+        }
+    } else {
+        value
+    }
+};
+
+def rewrite_member_node: Fn(Value, String, String) -> Value =
+fn(value, old_id, new_id) {
+    let kind = tex::wire_kind(value);
+    if kind == "member" {
+        let m = codec::decode@[WireMember](value).unwrap!();
+        if m.node == old_id { member_value(new_id, m.member) } else { value }
+    } else if kind == "mapped_comparison" {
+        let mc = codec::decode@[WireMembership](value).unwrap!();
+        codec::encode(mc <~ {value: rewrite_member_node(mc.value, old_id, new_id)})
+    } else if kind == "subnet" {
+        let sn = codec::decode@[WireSubnet](value).unwrap!();
+        codec::encode(sn <~ {value: rewrite_member_node(sn.value, old_id, new_id)})
+    } else if kind == "binary" {
+        let b = codec::decode@[tex::Binary](value).unwrap!();
+        codec::encode(b <~ {
+            left: rewrite_member_node(b.left, old_id, new_id),
+            right: rewrite_member_node(b.right, old_id, new_id)
+        })
+    } else if kind == "unary" {
+        let u = codec::decode@[WireUnary](value).unwrap!();
+        codec::encode(u <~ {value: rewrite_member_node(u.value, old_id, new_id)})
+    } else if kind == "call" {
+        let c = codec::decode@[tex::Call](value).unwrap!();
+        codec::encode(c <~ {args: array::map(c.args, fn(a) { rewrite_member_node(a, old_id, new_id) })})
+    } else {
+        value
+    }
+};
+
+def rewrite_step_node_refs: Fn(Step, Array(((String, String), String))) -> Step =
+fn(step, mapping) {
+    if step.kind == "filter" || step.kind == "project" || step.kind == "group_by" {
+        step <~ {body: rewrite_member_refs_to_output(step.body, mapping)}
+    } else {
+        step
+    }
+};
+
+def push_unique_str: Fn(Array(String), String) -> Array(String) =
+fn(items, value) {
+    if array::any(items, fn(x) { x == value }) { items } else { array::push(items, value) }
+};
+
+def unique_refs: Fn(Array((String, String))) -> Array((String, String)) =
+fn(items) {
+    array::fold(items, [].ty!(Array((String, String))), fn(acc, value) {
+        if array::any(acc, fn(x) { x.0 == value.0 && x.1 == value.1 }) { acc } else { array::push(acc, value) }
+    })
+};
+
+def split_slice: Fn(Array(Step), Int, Int) -> Array(Step) =
+fn(steps, start, end) {
+    array::flat_map(array::enumerate(steps), fn(e) {
+        if e.0 >= start && e.0 < end { [e.1] } else { [] }
+    })
+};
+
+def reverse_steps: Fn(Array(Step)) -> Array(Step) =
+fn(steps) {
+    array::fold(steps, [].ty!(Array(Step)), fn(acc, step) {
+        array::concat([[step], acc])
+    })
+};
+
+def check_subset_disjoint: Fn(Array(abstract_union::UnionSetMember), Array(virtual::Subset), String) -> () =
+fn(selected, subsets, site) {
+    let ok = array::all(array::enumerate(selected), fn(ei) {
+        let sub_i = array::find(subsets, fn(s) { s.dataset == ei.1.dataset });
+        let root_i = match sub_i { Some(s) => s.parent, None => ei.1.dataset };
+        array::all(array::enumerate(selected), fn(ej) {
+            if ej.0 >= ei.0 { True } else {
+                let sub_j = array::find(subsets, fn(s) { s.dataset == ej.1.dataset });
+                let root_j = match sub_j { Some(s) => s.parent, None => ej.1.dataset };
+                if root_i != root_j { True }
+                else {
+                    match (sub_i, sub_j) {
+                        (Some(a), Some(b)) => a.predicate.member == b.predicate.member && a.predicate.equals != b.predicate.equals,
+                        _ => False
+                    }
+                }
+            }
+        })
+    });
+    if !ok {
+        fail!(diag::format(
+            "abstract-union",
+            "Selected union members have overlapping or unproven identity scopes",
+            "集合成员的身份范围重叠或无法证明互斥，请选择父集或互斥的子集",
+            "从集合中移除重叠的父/子数据集，或仅选择同一字段互斥取值的虚拟子集"
+        ), site)
+    } else { () }
+};
+
+def select_union_members: Fn(
+    Node,
+    abstract_union::UnionSet,
+    Array(virtual::Subset),
+    Array(typed::Dataset)
+) -> (Array(abstract_union::UnionSetMember), Array(String), Array(String)) =
+fn(binding, union, subsets, catalog) {
+    let spec_opt = binding.union;
+    let default_members = array::flat_map(union.datasets, fn(id) {
+        match array::find(union.members, fn(m) { m.dataset == id }) { Some(m) => [m], None => [] }
+    });
+    let requested = match spec_opt {
+        None => default_members,
+        Some(spec) => match spec.datasets {
+            None => default_members,
+            Some(syms) => if syms == [] { default_members } else {
+                array::map(syms, fn(sym) {
+                    let ds = match find_dataset_by_symbol(catalog, sym) {
+                        Some(d) => d,
+                        None => fail!(diag::format(
+                            "abstract-union",
+                            `Select a concrete member of \{union.id}`,
+                            `数据集 \{sym} 不是联合集合 \{union.id} 的具体成员`,
+                            `从 \{union.id} 已发布的成员中选择`
+                        ), binding.dataset)
+                    };
+                    match array::find(union.members, fn(m) { m.dataset == ds.id }) {
+                        Some(m) => m,
+                        None => fail!(diag::format(
+                            "abstract-union",
+                            `Select a concrete member of \{union.id}`,
+                            `数据集 \{sym} 不是联合集合 \{union.id} 的具体成员`,
+                            `从 \{union.id} 已发布的成员中选择`
+                        ), binding.dataset)
+                    }
+                })
+            }
+        }
+    };
+    let dedup_ids = array::fold(requested, [].ty!(Array(String)), fn(acc, m) { push_unique_str(acc, m.dataset) });
+    if array::length(dedup_ids) != array::length(requested) {
+        fail!(diag::format(
+            "abstract-union",
+            `Select each member of \{union.id} at most once`,
+            `联合集合 \{union.id} 中存在重复成员`,
+            "每个具体成员数据集最多选择一次"
+        ), binding.dataset)
+    } else { () };
+    let req_traits = match spec_opt {
+        Some(spec) => match spec.traits { Some(ts) => ts, None => [] },
+        None => []
+    };
+    let opt_traits = match spec_opt {
+        Some(spec) => match spec.optional_traits { Some(ts) => ts, None => [] },
+        None => []
+    };
+    let selected = array::filter(requested, fn(m) {
+        array::all(req_traits, fn(t) { member_implements_trait(m, t) })
+    });
+    if selected == [] {
+        fail!(diag::format(
+            "union-trait",
+            `No member of \{union.id} implements required traits`,
+            `\{union.id} 中没有成员同时实现 \{string::join(req_traits, "、")}`,
+            "检查 trait 约束或扩大候选成员范围"
+        ), binding.dataset)
+    } else { () };
+    check_subset_disjoint(selected, subsets, binding.dataset);
+    (selected, req_traits, opt_traits)
+};
+
+def check_union_edge: Fn(Scan, Node, abstract_union::UnionSet, Array(typed::Dataset), Step) -> CheckedEdge =
+fn(scan, binding, union, catalog, step) {
+    let rel_sym = if step.kind == "connect" { codec::decode@[WireConnect](step.body).unwrap!().relation }
+                  else { codec::decode@[WireExists](step.body).unwrap!().relation };
+    let (from_id, peer_id) = step_endpoints(step);
+    let relation = match array::find(union.relations, fn(r) { r.symbol == rel_sym }) {
+        Some(r) => r,
+        None => fail!(diag::format(
+            "abstract-union",
+            `Use a published \{union.id} relation with the union as the first endpoint`,
+            `\{rel_sym} 不是联合集合 \{union.id} 发布的关系`,
+            `使用 \{union.id} 已发布的关系，并以联合节点作为首端`
+        ), step.body)
+    };
+    if from_id != binding.id {
+        fail!(diag::format(
+            "abstract-union",
+            `Use a published \{union.id} relation with the union as the first endpoint`,
+            `关系 \{rel_sym} 的首端必须是联合节点 \{union.id}`,
+            "按关系方向将联合节点作为首端传入"
+        ), step.body)
+    } else { () };
+    let expected_sym = dataset_symbol_by_id(catalog, relation.peer);
+    let peer = match find_node(scan.nodes, peer_id) {
+        Some(n) => n,
+        None => fail!(diag::format(
+            "abstract-union",
+            `Invalid peer Dataset for \{rel_sym}; expected \{expected_sym}`,
+            `关系 \{rel_sym} 缺少对端节点`,
+            `预期对端为 \{expected_sym}`
+        ), step.body)
+    };
+    let peer_ok = match find_dataset_by_symbol(catalog, peer.dataset) {
+        Some(d) => d.id == relation.peer,
+        None => False
+    };
+    if !peer_ok {
+        fail!(diag::format(
+            "abstract-union",
+            `Invalid peer Dataset for \{rel_sym}; expected \{expected_sym}`,
+            `关系 \{rel_sym} 的对端数据集不匹配`,
+            `预期对端为 \{expected_sym}`
+        ), step.body)
+    } else { () };
+    {step, relation, peer}.ty!(CheckedEdge)
+};
+
+def check_edge_coverage: Fn(
+    Array(abstract_union::UnionSetMember),
+    abstract_union::UnionSet,
+    Array(typed::Dataset),
+    abstract_union::UnionSetRelation,
+    Value
+) -> () =
+fn(members, union, catalog, relation, site) {
+    let uncovered = array::flat_map(members, fn(m) {
+        if array::any(relation.members, fn(rm) { rm.dataset == m.dataset }) { [] }
+        else { [dataset_symbol_by_id(catalog, m.dataset)] }
+    });
+    if uncovered != [] {
+        fail!(diag::format(
+            "abstract-union-relation-coverage",
+            `Relation \{relation.symbol} is not modeled for \{string::join(uncovered, ", ")}`,
+            `所选成员中，\{string::join(uncovered, "、")} 尚未发布该关系的映射。`,
+            `用 dari_kg_info 查看 \{union.id} 的关系覆盖范围。题意允许缩小范围时，在 from 中显式选择已有映射的成员。`
+        ), site)
+    } else { () }
+};
+
+def branch_filters_for_member: Fn(Option(UnionNodeSpec), String, String, String, String) -> Array(Step) =
+fn(spec_opt, dataset_id, dataset_symbol, union_node_id, target_node_id) {
+    match spec_opt {
+        None => [],
+        Some(spec) => match spec.branch_filters {
+            None => [],
+            Some(list) => match array::find(list, fn(bf) { bf.dataset == dataset_id || bf.dataset == dataset_symbol }) {
+                None => [],
+                Some(bf) => array::map(array::enumerate(bf.predicates), fn(e) {
+                    let pred = if target_node_id == union_node_id { e.1 } else { rewrite_member_node(e.1, union_node_id, target_node_id) };
+                    {id: `__u_bf_\{target_node_id}_\{e.0}`, kind: "filter", body: pred}.ty!(Step)
+                })
+            }
+        }
+    }
+};
+
+def owner_of_node: Fn(Array((String, Int)), String) -> Option(Int) =
+fn(owners, nid) {
+    match array::find(owners, fn(p) { p.0 == nid }) { Some(p) => Some(p.1), None => None }
+};
+
+def build_bridge_join: Fn(Array(Value), Array(String)) -> (Value, Step) =
+fn(branches, grain) {
+    let make_keys = fn(rk_prefix: String) {
+        array::map(array::enumerate(grain), fn(ge) {
+            {left: `left_key_\{ge.0}`, right: `\{rk_prefix}\{ge.0}`}.ty!(WireIdentityKey)
+        })
+    };
+    let make_step = fn(idx: Int, rk_prefix: String) {
+        {
+            id: `__u_bridge_join_\{idx}`,
+            kind: "identity_join",
+            body: codec::encode({
+                keys: make_keys(rk_prefix),
+                mode: "expand",
+                relation: None,
+                marker: None,
+                min_count: None,
+                strip_peers: None
+            }.ty!(WireIdentityJoin))
+        }.ty!(Step)
+    };
+    let last_idx = array::length(branches) - 1;
+    let last_rk = if last_idx == 1 { "right_key_" } else { `right_\{last_idx}_key_` };
+    let left_input = array::fold(array::enumerate(branches), branches[0], fn(acc, e) {
+        if e.0 == 0 || e.0 == last_idx { acc } else {
+            let rk = if e.0 == 1 { "right_key_" } else { `right_\{e.0}_key_` };
+            codec::encode({
+                source: codec::encode({kind: "identity_join", inputs: [acc, e.1]}.ty!(WireInputs)),
+                steps: [make_step(e.0, rk)]
+            }.ty!(PlanNode))
+        }
+    });
+    (left_input, make_step(last_idx, last_rk))
+};
+
+def build_join_through_bridge: Fn(
+    Scan,
+    Array(Step),
+    Array(Node),
+    Array(abstract_union::UnionSet),
+    Array(typed::Dataset)
+) -> Option(RelExpr) =
+fn(scan, steps, union_nodes, unions, catalog) {
+    let boundary_opt = array::find(array::enumerate(steps), fn(e) { e.1.kind == "group_by" || e.1.kind == "project" });
+    match boundary_opt {
+        None => None,
+        Some(b_entry) => {
+            let boundary = b_entry.0;
+            let prefix = split_slice(steps, 0, boundary);
+            if array::any(prefix, fn(s) { s.kind != "filter" && s.kind != "connect" && s.kind != "exists" }) {
+                None
+            } else {
+                let connections = array::filter(prefix, fn(s) { s.kind == "connect" });
+                let candidates = array::flat_map(scan.nodes, fn(n) {
+                    if array::any(union_nodes, fn(un) { un.id == n.id }) { [] }
+                    else {
+                        match find_dataset_by_symbol(catalog, n.dataset) {
+                            None => [],
+                            Some(ds) => match ds.grain_keys {
+                                None => [],
+                                Some(gk) => {
+                                    let matching = array::filter(connections, fn(s) {
+                                        let c = codec::decode@[WireConnect](s.body).unwrap!();
+                                        c.allow_missing != Some(True) && c.to == n.id &&
+                                            array::any(union_nodes, fn(un) { un.id == c.from })
+                                    });
+                                    let ep_ids = array::fold(matching, [].ty!(Array(String)), fn(acc, s) {
+                                        push_unique_str(acc, codec::decode@[WireConnect](s.body).unwrap!().from)
+                                    });
+                                    if gk != [] && array::length(matching) >= 2 && array::length(ep_ids) == array::length(matching) {
+                                        [(n, gk, matching)]
+                                    } else { [] }
+                                }
+                            }
+                        }
+                    }
+                });
+                if candidates == [] { None }
+                else {
+                    let chosen = candidates[0];
+                    finish_bridge_join(scan, steps, boundary, prefix, chosen.0, chosen.1, chosen.2, unions)
+                }
+            }
+        }
+    }
+};
+
+def finish_bridge_join: Fn(
+    Scan,
+    Array(Step),
+    Int,
+    Array(Step),
+    Node,
+    Array(String),
+    Array(Step),
+    Array(abstract_union::UnionSet)
+) -> Option(RelExpr) =
+fn(scan, steps, boundary, prefix, bridge_node, grain, cut_edges, unions) {
+    let cut_ids = array::map(cut_edges, fn(s) { s.id });
+    let is_cut = fn(s: Step) { array::any(cut_ids, fn(id) { id == s.id }) };
+    let endpoint_nodes = array::map(cut_edges, fn(s) { step_endpoints(s).0 });
+    let init_owners: Array((String, Int)) = array::push(
+        array::map(array::enumerate(endpoint_nodes), fn(e) { (e.1, e.0) }),
+        (bridge_node.id, 0)
+    );
+    let remaining_edges = array::filter(prefix, fn(s) { s.kind != "filter" && !is_cut(s) });
+    let owners = array::fold(remaining_edges, init_owners, fn(acc, unused_edge) {
+        let next_opt = array::find(remaining_edges, fn(s) {
+            let (a, b) = step_endpoints(s);
+            let oa = owner_of_node(acc, a);
+            let ob = owner_of_node(acc, b);
+            (oa != None && ob == None) || (oa == None && ob != None)
+        });
+        match next_opt {
+            None => acc,
+            Some(s) => {
+                let (a, b) = step_endpoints(s);
+                match (owner_of_node(acc, a), owner_of_node(acc, b)) {
+                    (Some(idx), None) => array::push(acc, (b, idx)),
+                    (None, Some(idx)) => array::push(acc, (a, idx)),
+                    _ => acc
+                }
+            }
+        }
+    });
+    let all_assigned = array::all(remaining_edges, fn(s) {
+        let (a, b) = step_endpoints(s);
+        match (owner_of_node(owners, a), owner_of_node(owners, b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => False
+        }
+    });
+    if !all_assigned { None } else {
+        let owned_ids = array::map(owners, fn(p) { p.0 });
+        let tail = split_slice(steps, boundary, array::length(steps));
+        let witnesses = array::filter(array::enumerate(prefix), fn(e) { e.1.kind == "exists" });
+        let empty_sels = array::map(cut_edges, fn(unused_cut) { [].ty!(Array(Step)) });
+        let split = array::fold(prefix, (empty_sels, [].ty!(Array(Step))), fn(acc, s) {
+            if s.kind != "filter" {
+                if is_cut(s) { acc } else {
+                    let side = match owner_of_node(owners, step_endpoints(s).0) { Some(i) => i, None => 0 };
+                    let next_sels = array::map(array::enumerate(acc.0), fn(e) {
+                        if e.0 == side { array::push(e.1, s) } else { e.1 }
+                    });
+                    (next_sels, acc.1)
+                }
+            } else {
+                let direct = array::flat_map(owners, fn(p) { if expr_references_node(s.body, p.0) { [p.1] } else { [] } });
+                let ex_sides = array::flat_map(witnesses, fn(we) {
+                    if expr_uses_slot(s.body, we.0) {
+                        match owner_of_node(owners, step_endpoints(we.1).0) { Some(i) => [i], None => [] }
+                    } else { [] }
+                });
+                let sides = array::fold(array::concat([direct, ex_sides]), [].ty!(Array(Int)), fn(xs, v) {
+                    if array::any(xs, fn(x) { x == v }) { xs } else { array::push(xs, v) }
+                });
+                if array::length(sides) > 1 && array::any(witnesses, fn(we) { expr_uses_slot(s.body, we.0) }) {
+                    fail!("存在性条件与其他分支的条件引用了不同的关联端点。", s.body)
+                } else { () };
+                if array::length(sides) == 1 {
+                    let side = sides[0];
+                    let next_sels = array::map(array::enumerate(acc.0), fn(e) {
+                        if e.0 == side { array::push(e.1, s) } else { e.1 }
+                    });
+                    (next_sels, acc.1)
+                } else {
+                    (acc.0, array::push(acc.1, s))
+                }
+            }
+        });
+        let raw_refs = unique_refs(array::flat_map(array::concat([split.1, tail]), fn(s) {
+            if s.kind == "filter" || s.kind == "project" || s.kind == "group_by" {
+                collect_all_member_refs(s.body, owned_ids)
+            } else { [] }
+        }));
+        let ref_mapping: Array(((String, String), String)) = array::map(array::enumerate(raw_refs), fn(e) {
+            (e.1, `input_\{e.0}`)
+        });
+        let branches: Array(Value) = array::map(array::enumerate(cut_edges), fn(e) {
+            let idx = e.0;
+            let ep_id = endpoint_nodes[idx];
+            let ep_node = match find_node(scan.nodes, ep_id) { Some(n) => n, None => fail!("missing union endpoint", e.1.body) };
+            let union = match find_union_for_node(unions, ep_node) { Some(u) => u, None => fail!("missing union definition", e.1.body) };
+            if union.identityKeys == [] {
+                fail!("Joining two collections requires published endpoint identities", e.1.body)
+            } else { () };
+            let key_prefix = if idx == 0 { "left_key_" } else if idx == 1 { "right_key_" } else { `right_\{idx}_key_` };
+            let key_fields = array::map(array::enumerate(grain), fn(ge) {
+                {name: `\{key_prefix}\{ge.0}`, value: member_value(bridge_node.id, ge.1)}.ty!(WireField)
+            });
+            let id_fields = array::map(array::enumerate(union.identityKeys), fn(ie) {
+                {name: `endpoint_\{idx}_\{array::length(key_fields) + ie.0}`, value: member_value(ep_id, ie.1)}.ty!(WireField)
+            });
+            let data_fields = array::flat_map(ref_mapping, fn(entry) {
+                if owner_of_node(owners, entry.0.0) == Some(idx) {
+                    [{name: entry.1, value: member_value(entry.0.0, entry.0.1)}.ty!(WireField)]
+                } else { [] }
+            });
+            let proj_step: Step = {
+                id: `__u_bridge_proj_\{idx}`,
+                kind: "project",
+                body: codec::encode({kind: "record", fields: array::concat([key_fields, id_fields, data_fields])}.ty!(WireRecord))
+            };
+            let b_nodes = array::filter(scan.nodes, fn(n) { n.id == bridge_node.id || owner_of_node(owners, n.id) == Some(idx) });
+            let b_scan: Scan = {kind: "scan", root: bridge_node.id, nodes: b_nodes, pair: None};
+            codec::encode({source: codec::encode(b_scan), steps: array::concat([[e.1], split.0[idx], [proj_step]])}.ty!(PlanNode))
+        });
+        let (left_input, final_join) = build_bridge_join(branches, grain);
+        let rewritten_after = array::map(array::concat([split.1, tail]), fn(s) { rewrite_step_node_refs(s, ref_mapping) });
+        Some({
+            source: RelSource::Join((left_input, branches[array::length(branches) - 1])),
+            steps: array::concat([[final_join], rewritten_after])
+        }.ty!(RelExpr))
+    }
+};
+
+def select_unique_peer_rewrite: Fn(Scan, Array(Step), Node, Step, abstract_union::UnionSet) -> Option(RelExpr) =
+fn(scan, steps, binding, connection, union) {
+    let conn = codec::decode@[WireConnect](connection.body).unwrap!();
+    if conn.allow_missing == Some(True) || conn.from != binding.id { None }
+    else {
+        let unique_card = match array::find(union.relations, fn(r) { r.symbol == conn.relation }) {
+            Some(r) => match r.cardinality { Some(c) => c.from == "Optional" || c.from == "One", None => False },
+            None => False
+        };
+        let only_one_edge = array::all(steps, fn(s) { s.id == connection.id || (s.kind != "connect" && s.kind != "exists") });
+        let others_ok = array::all(steps, fn(s) { s.id == connection.id || !step_references_node(s, binding.id) || s.kind == "filter" });
+        if !unique_card || !only_one_edge || !others_ok { None } else {
+            let predicates = array::flat_map(steps, fn(s) {
+                if s.kind == "filter" && step_references_node(s, binding.id) { [s.body] } else { [] }
+            });
+            let pred = if predicates == [] { bool_const_value(True) } else {
+                array::fold(array::filter(array::enumerate(predicates), fn(e) { e.0 > 0 }), predicates[0], fn(acc, e) {
+                    codec::encode({kind: "binary", op: "&&", left: acc, right: e.1}.ty!(tex::Binary))
+                })
+            };
+            let ex_step: Step = {
+                id: `__u_sel_ex_\{connection.id}`,
+                kind: "exists",
+                body: codec::encode({
+                    parent: None, embedded: Some(True), relation: conn.relation, from: conn.from, to: conn.to,
+                    predicate: pred, min_count: None, negated: None, any_group: None
+                }.ty!(WireExists))
+            };
+            let flt_step: Step = {
+                id: `__u_sel_flt_\{connection.id}`,
+                kind: "filter",
+                body: exists_ref_value(0)
+            };
+            let next_steps = array::flat_map(steps, fn(s) {
+                if s.id == connection.id { [ex_step, flt_step] }
+                else if s.kind == "filter" && step_references_node(s, binding.id) { [] }
+                else { [s] }
+            });
+            Some({source: RelSource::Scan(scan <~ {root: conn.to}), steps: next_steps}.ty!(RelExpr))
+        }
+    }
+};
+
+def slot_index_of: Fn(Array(Step), String) -> Int =
+fn(steps, step_id) {
+    let exists_positions = array::flat_map(array::enumerate(steps), fn(e) {
+        if e.1.kind == "exists" { [e.0] } else { [] }
+    });
+    match array::find(array::enumerate(exists_positions), fn(e) { steps[e.1].id == step_id }) {
+        Some(e) => e.0,
+        None => -1
+    }
+};
+
+def expand_reverse_children: Fn(
+    Array(Step),
+    Array(CheckedEdge),
+    abstract_union::UnionSetMember,
+    String,
+    String,
+    Value,
+    Int,
+    Int
+) -> (Array(Step), Array((Int, Value))) =
+fn(all_steps, children, member, union_id, peer_alias, cond, base_exists_count, counter) {
+    array::fold(children, ([].ty!(Array(Step)), [].ty!(Array((Int, Value)))), fn(cst, child_ce) {
+        let c_slot = slot_index_of(all_steps, child_ce.step.id);
+        if !expr_uses_slot(cond, c_slot) { cst } else {
+            match array::find(child_ce.relation.members, fn(crm) { crm.dataset == member.dataset }) {
+                None => cst,
+                Some(crm) => if crm.absent == Some(True) {
+                    (cst.0, array::push(cst.1, (c_slot, bool_const_value(False))))
+                } else {
+                    match crm.relation {
+                        None => cst,
+                        Some(c_rel) => {
+                            let c_ex = codec::decode@[WireExists](child_ce.step.body).unwrap!();
+                            let new_c_slot = base_exists_count + array::length(cst.0);
+                            let (cf, ct) = if crm.reversed { (c_ex.to, peer_alias) } else { (peer_alias, c_ex.to) };
+                            let c_step: Step = {
+                                id: `__u_rev_c_\{counter}_\{c_slot}`,
+                                kind: "exists",
+                                body: codec::encode(c_ex <~ {
+                                    parent: Some(peer_alias), relation: c_rel, from: cf, to: ct,
+                                    predicate: rewrite_member_node(c_ex.predicate, union_id, peer_alias)
+                                })
+                            };
+                            (array::push(cst.0, c_step), array::push(cst.1, (c_slot, exists_ref_value(new_c_slot))))
+                        }
+                    }
+                }
+            }
+        }
+    })
+};
+
+def expand_reverse_member: Fn(
+    Array(Step),
+    Array(CheckedEdge),
+    Node,
+    CheckedEdge,
+    WireExists,
+    abstract_union::UnionSetMember,
+    Array(typed::Dataset),
+    Int,
+    Int
+) -> (Array(Step), Array(Node), Array(Value), Int) =
+fn(all_steps, children, binding, ce, ex, member, catalog, base_exists_count, counter) {
+    match array::find(ce.relation.members, fn(rm) { rm.dataset == member.dataset }) {
+        None => ([], [], [], counter),
+        Some(rm) => if rm.absent == Some(True) { ([], [], [], counter) } else {
+            match rm.relation {
+                None => ([], [], [], counter),
+                Some(concrete_rel) => {
+                    let ds = match find_dataset_by_id(catalog, member.dataset) {
+                        Some(d) => d,
+                        None => fail!("missing dataset in reverse union exists", ce.step.body)
+                    };
+                    let peer_alias = `\{binding.id}_peer_\{counter}`;
+                    match specialize_expr(member, ds, binding.id, peer_alias, Some(False), ex.predicate) {
+                        Folded::Const(False) => ([], [], [], counter),
+                        folded => {
+                            let cond = match folded { Folded::Expr(e) => e, Folded::Const(b) => bool_const_value(b) };
+                            let (c_steps, c_map) = expand_reverse_children(
+                                all_steps, children, member, binding.id, peer_alias, cond, base_exists_count, counter
+                            );
+                            let with_children = replace_exists_slots(cond, c_map);
+                            let bf_steps = branch_filters_for_member(binding.union, member.dataset, ds.symbol, binding.id, peer_alias);
+                            let combined = array::fold(bf_steps, with_children, fn(lhs, bfs) {
+                                codec::encode({kind: "binary", op: "&&", left: lhs, right: bfs.body}.ty!(tex::Binary))
+                            });
+                            let new_slot = base_exists_count + array::length(c_steps);
+                            let (ef, et) = if rm.reversed { (ex.to, peer_alias) } else { (peer_alias, ex.to) };
+                            let next_parent = match ex.parent { Some(_) => Some(ex.to), None => None };
+                            let e_step: Step = {
+                                id: `__u_rev_\{counter}`,
+                                kind: "exists",
+                                body: codec::encode(ex <~ {
+                                    parent: next_parent, relation: concrete_rel, from: ef, to: et, predicate: combined
+                                })
+                            };
+                            let new_node: Node = {id: peer_alias, dataset: ds.symbol, union: None};
+                            (array::concat([c_steps, [e_step]]), [new_node], [exists_ref_value(new_slot)], counter + 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
+def lower_reverse_exists: Fn(
+    Scan,
+    Array(Step),
+    Node,
+    abstract_union::UnionSet,
+    Array(abstract_union::UnionSetMember),
+    Array(CheckedEdge),
+    Array(typed::Dataset)
+) -> RelExpr =
+fn(scan, steps, binding, union, selected, checked_edges, catalog) {
+    let children = array::filter(checked_edges, fn(ce) {
+        ce.step.kind == "exists" && codec::decode@[WireExists](ce.step.body).unwrap!().parent == Some(binding.id)
+    });
+    let is_child = fn(step_id: String) { array::any(children, fn(ce) { ce.step.id == step_id }) };
+    let init = ([].ty!(Array(Step)), [].ty!(Array(Node)), [].ty!(Array((Int, Value))), 0);
+    let result = array::fold(steps, init, fn(acc, step) {
+        match array::find(checked_edges, fn(ce) { ce.step.id == step.id }) {
+            None => {
+                let next_step = if step.kind == "filter" {
+                    step <~ {body: replace_exists_slots(step.body, acc.2)}
+                } else if step.kind == "exists" {
+                    let ex = codec::decode@[WireExists](step.body).unwrap!();
+                    step <~ {body: codec::encode(ex <~ {predicate: replace_exists_slots(ex.predicate, acc.2)})}
+                } else { step };
+                let next_map = if step.kind == "exists" {
+                    let old_slot = slot_index_of(steps, step.id);
+                    let new_slot = array::length(array::filter(acc.0, fn(s) { s.kind == "exists" }));
+                    array::push(acc.2, (old_slot, exists_ref_value(new_slot)))
+                } else { acc.2 };
+                (array::push(acc.0, next_step), acc.1, next_map, acc.3)
+            },
+            Some(ce) => if is_child(step.id) { acc } else {
+                let ex = codec::decode@[WireExists](step.body).unwrap!();
+                match ex.min_count {
+                    Some(mc) => if mc > 1 {
+                        fail!(diag::format(
+                            "abstract-union",
+                            "A union peer supports existence only, not a cross-member minimum count",
+                            "跨成员联合对端只支持判断是否存在，不支持指定超过 1 的最少匹配数",
+                            "移除 min_count 或仅保留 exists(node->role as peer, predicate)"
+                        ), step.body)
+                    } else { () },
+                    None => ()
+                };
+                check_edge_coverage(selected, union, catalog, ce.relation, step.body);
+                let old_slot = slot_index_of(steps, step.id);
+                let acc_exists = array::length(array::filter(acc.0, fn(s) { s.kind == "exists" }));
+                let built = array::fold(selected, ([].ty!(Array(Step)), [].ty!(Array(Node)), [].ty!(Array(Value)), acc.3), fn(st, m) {
+                    let cur_exists = acc_exists + array::length(array::filter(st.0, fn(s) { s.kind == "exists" }));
+                    let (ms, mn, mr, mc) = expand_reverse_member(steps, children, binding, ce, ex, m, catalog, cur_exists, st.3);
+                    (array::concat([st.0, ms]), array::concat([st.1, mn]), array::concat([st.2, mr]), mc)
+                });
+                let disj = if built.2 == [] { bool_const_value(False) } else {
+                    array::fold(array::filter(array::enumerate(built.2), fn(e) { e.0 > 0 }), built.2[0], fn(lhs, e) {
+                        codec::encode({kind: "binary", op: "||", left: lhs, right: e.1}.ty!(tex::Binary))
+                    })
+                };
+                (array::concat([acc.0, built.0]), array::concat([acc.1, built.1]), array::push(acc.2, (old_slot, disj)), built.3)
+            }
+        }
+    });
+    let kept_nodes = array::concat([array::filter(scan.nodes, fn(n) { n.id != binding.id }), result.1]);
+    {source: RelSource::Scan(scan <~ {nodes: kept_nodes}), steps: result.0}.ty!(RelExpr)
+};
+
+def compute_aligned_attrs: Fn(
+    Array(abstract_union::UnionSetMember),
+    Array(typed::Dataset),
+    Array(CastInfo),
+    String
+) -> Array(String) =
+fn(selected, catalog, casts, row_type) {
+    let cast_info = match array::find(casts, fn(c) { c.dataset == selected[0].dataset && c.target == row_type }) {
+        Some(ci) => Some(ci),
+        None => array::find(casts, fn(c) { c.target == row_type })
+    };
+    let all_attrs = array::fold(selected, [].ty!(Array(String)), fn(acc, m) {
+        array::fold(m.fields, acc, fn(xs, p) { push_unique_str(xs, p.0) })
+    });
+    array::filter(all_attrs, fn(attr) {
+        let target_logical = match cast_info {
+            None => "",
+            Some(ci) => match array::find(ci.target_fields, fn(tf) { tf.name == attr }) {
+                Some(tf) => tf.base_logical,
+                None => match array::find(ci.attributes, fn(a) { a.name == attr }) { Some(a) => a.logical, None => "" }
+            }
+        };
+        array::any(selected, fn(m) {
+            match field_mapping(m, attr) {
+                None => True,
+                Some(col) => match find_dataset_by_id(catalog, m.dataset) {
+                    None => True,
+                    Some(ds) => match array::find(ds.members, fn(dm) { dm.symbol == col }) {
+                        None => True,
+                        Some(dm) => target_logical != "" && dm.logical != target_logical && short_type_name(dm.logical) != short_type_name(target_logical)
+                    }
+                }
+            }
+        })
+    })
+};
+
+def build_forward_branch: Fn(
+    Scan,
+    Node,
+    abstract_union::UnionSet,
+    Array(String),
+    Array(String),
+    Bool,
+    Array(Step),
+    Array(CheckedEdge),
+    Array(Step),
+    Array(WireField),
+    Array(typed::Dataset),
+    Array(typed::Relation),
+    PreparedMember,
+    Int,
+    Bool
+) -> (Scan, Array(Step)) =
+fn(scan, binding, union, req_traits, opt_traits, incoming, filters, checked_edges, concrete_edges, branch_proj_fields, catalog, relations, prep, bidx, force_empty) {
+    let m = prep.member;
+    let ds = prep.dataset;
+    let bf_steps = branch_filters_for_member(binding.union, m.dataset, ds.symbol, binding.id, binding.id);
+    let edge_build = array::fold(checked_edges, ([].ty!(Array(Step)), [].ty!(Array(String)), [].ty!(Array((Int, Value))), [].ty!(Array((String, String)))), fn(st, ce) {
+        match array::find(ce.relation.members, fn(rm) { rm.dataset == m.dataset }) {
+            None => if ce.step.kind == "connect" {
+                fail!(diag::format(
+                    "abstract-union",
+                    `Cannot project an unmapped endpoint of \{ce.relation.symbol} for \{ds.symbol}`,
+                    `\{ds.symbol} 未映射关系 \{ce.relation.symbol}`,
+                    "选择支持该关系的成员或改为可选连接"
+                ), ce.step.body)
+            } else { st },
+            Some(rm) => if rm.absent == Some(True) {
+                let next_slots = if ce.step.kind == "exists" { array::push(st.2, (slot_index_of(filters, ce.step.id), bool_const_value(False))) } else { st.2 };
+                let next_missing = if ce.step.kind == "connect" { array::push(st.3, (ce.peer.id, ce.relation.peer)) } else { st.3 };
+                (st.0, st.1, next_slots, next_missing)
+            } else {
+                let concrete_sym = match rm.relation {
+                    Some(r) => r,
+                    None => fail!(diag::format(
+                        "abstract-union",
+                        `Invalid \{ce.relation.symbol} mapping for \{ds.symbol}`,
+                        `\{ds.symbol} 的关系 \{ce.relation.symbol} 映射无效`,
+                        "检查模型关系映射"
+                    ), ce.step.body)
+                };
+                let (exp_from, exp_to) = if rm.reversed { (ce.relation.peer, ds.id) } else { (ds.id, ce.relation.peer) };
+                if !relation_endpoints_match(relations, concrete_sym, exp_from, exp_to) {
+                    fail!(diag::format(
+                        "abstract-union",
+                        `Invalid \{ce.relation.symbol} mapping for \{ds.symbol}`,
+                        `\{ds.symbol} 的关系 \{concrete_sym} 端点与声明不符`,
+                        "检查模型关系映射"
+                    ), ce.step.body)
+                } else { () };
+                let mapped_step = if ce.step.kind == "connect" {
+                    let c = codec::decode@[WireConnect](ce.step.body).unwrap!();
+                    let (nf, nt) = if rm.reversed { (c.to, c.from) } else { (c.from, c.to) };
+                    ce.step <~ {body: codec::encode(c <~ {relation: concrete_sym, from: nf, to: nt})}
+                } else {
+                    let x = codec::decode@[WireExists](ce.step.body).unwrap!();
+                    let (nf, nt) = if rm.reversed { (x.to, x.from) } else { (x.from, x.to) };
+                    ce.step <~ {body: codec::encode(x <~ {relation: concrete_sym, from: nf, to: nt})}
+                };
+                (array::push(st.0, mapped_step), push_unique_str(st.1, ce.peer.id), st.2, st.3)
+            }
+        }
+    });
+    let base_filters = if force_empty {
+        [{id: `__u_empty_\{bidx}`, kind: "filter", body: bool_const_value(False)}.ty!(Step)]
+    } else { prep.filters };
+    let active_init = array::flat_map(base_filters, fn(s) {
+        collect_exists_slots(replace_exists_slots(s.body, edge_build.2))
+    });
+    let nested_build = array::fold(reverse_steps(concrete_edges), ([].ty!(Array(Step)), edge_build.1, active_init), fn(st, s) {
+        if s.kind == "exists" && !array::any(st.2, fn(idx) { idx == slot_index_of(filters, s.id) }) { st }
+        else {
+            let (a, b) = step_endpoints(s);
+            let next_slots = if s.kind == "exists" {
+                array::concat([st.2, collect_exists_slots(codec::decode@[WireExists](s.body).unwrap!().predicate)])
+            } else { st.2 };
+            (array::concat([[s], st.0]), push_unique_str(push_unique_str(st.1, a), b), next_slots)
+        }
+    });
+    let replaced_filters = array::map(base_filters, fn(s) { s <~ {body: replace_exists_slots(s.body, edge_build.2)} });
+    let b_fields = array::map(branch_proj_fields, fn(f) {
+        if tex::wire_kind(f.value) != "member" { f } else {
+            let mref = codec::decode@[WireMember](f.value).unwrap!();
+            match array::find(edge_build.3, fn(mp) { mp.0 == mref.node }) {
+                None => f,
+                Some(mp) => {
+                    let pds = match find_dataset_by_id(catalog, mp.1) {
+                        Some(d) => d,
+                        None => fail!(diag::format("abstract-union", "Project a published dimension of the optional endpoint", "找不到可选对端数据集", "检查对端数据集声明"), f.value)
+                    };
+                    let pm = match array::find(pds.members, fn(dm) { dm.symbol == mref.member && dm.kind == "dimension" && dm.projectable }) {
+                        Some(dm) => dm,
+                        None => fail!(diag::format("abstract-union", "Project a published dimension of the optional endpoint", `\{mref.member} 不是可选对端已发布的可投影维度`, "改用可投影维度"), f.value)
+                    };
+                    f <~ {value: codec::encode({kind: "cast_null", dataset: pds.symbol, member: pm.symbol}.ty!(WireCastNull))}
+                }
+            }
+        }
+    });
+    let cast_step: Step = {
+        id: `__u_cast_\{bidx}`,
+        kind: "cast_as",
+        body: codec::encode({
+            target: union.rowType,
+            node: if incoming { Some(binding.id) } else { None },
+            traits: if req_traits == [] { None } else { Some(req_traits) },
+            optional_traits: if opt_traits == [] { None } else { Some(opt_traits) },
+            keep_keys: None
+        }.ty!(WireCastTarget))
+    };
+    let b_proj: Step = {
+        id: `__u_proj_\{bidx}`,
+        kind: "project",
+        body: codec::encode({kind: "record", fields: b_fields}.ty!(WireRecord))
+    };
+    let b_nodes = array::map(
+        array::filter(scan.nodes, fn(n) {
+            n.id == binding.id || n.id == scan.root || array::any(nested_build.1, fn(pid) { pid == n.id })
+        }),
+        fn(n) { if n.id == binding.id { {id: n.id, dataset: ds.symbol, union: None}.ty!(Node) } else { n } }
+    );
+    let b_scan: Scan = {kind: "scan", root: scan.root, nodes: b_nodes, pair: scan.pair};
+    let b_steps = array::concat([
+        bf_steps,
+        nested_build.0,
+        array::filter(edge_build.0, fn(s) { s.kind != "filter" }),
+        array::filter(edge_build.0, fn(s) { s.kind == "filter" }),
+        replaced_filters,
+        [cast_step, b_proj]
+    ]);
+    (b_scan, b_steps)
+};
+
+def lower_forward_union: Fn(
+    Scan,
+    Array(Step),
+    Node,
+    abstract_union::UnionSet,
+    Array(abstract_union::UnionSetMember),
+    Array(String),
+    Array(String),
+    Bool,
+    Array(typed::Dataset),
+    Array(typed::Relation),
+    Array(CastInfo)
+) -> RelExpr =
+fn(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, catalog, relations, casts) {
+    let proj_idx = match array::find(array::enumerate(steps), fn(e) { e.1.kind == "project" }) {
+        Some(e) => e.0,
+        None => fail!(diag::format(
+            "abstract-union",
+            `The \{union.id} branch ends before project; project the required fields before consuming the branch`,
+            `联合集合 \{union.id} 在 project 之前结束`,
+            "在使用联合查询结果前先通过 project({...}) 投影所需公共字段"
+        ), binding.dataset)
+    };
+    let filters = split_slice(steps, 0, proj_idx);
+    let projection = steps[proj_idx];
+    let tail = split_slice(steps, proj_idx + 1, array::length(steps));
+    array::fold(filters, (), fn(unused_acc, s) {
+        if s.kind != "filter" && s.kind != "connect" && s.kind != "exists" {
+            fail!(diag::format(
+                "abstract-union",
+                `Use filter or connect before projecting \{union.id}`,
+                `在投影 \{union.id} 之前仅支持 filter / connect / exists`,
+                "将该操作移至 project({...}) 之后"
+            ), s.body)
+        } else { () }
+    });
+    # No operator whitelist on tail: finish_projected owns legality for
+    # fit_to_view, pivot, distinct, order_by, top, group_by, etc.
+    array::fold(tail, (), fn(unused_acc, s) {
+        if s.kind == "connect" || s.kind == "exists" {
+            fail!(diag::format(
+                "abstract-union",
+                `Use filter or connect before projecting \{union.id}`,
+                `投影之后不能继续执行图关系操作 \{s.kind}`,
+                "将 connect / exists 移至 project({...}) 之前"
+            ), s.body)
+        } else { () }
+    });
+    let touches = fn(s: Step) { touches_node(s, binding.id) };
+    let checked_edges = array::map(array::filter(filters, touches), fn(s) {
+        check_union_edge(scan, binding, union, catalog, s)
+    });
+    let concrete_edges = array::filter(filters, fn(s) { !touches(s) && (s.kind == "connect" || s.kind == "exists") });
+    let aligned_attrs = compute_aligned_attrs(selected, catalog, casts, union.rowType);
+    let deferred_ids = array::fold(filters, [].ty!(Array(String)), fn(acc, s) {
+        if s.kind != "filter" { acc } else {
+            let needs = array::any(selected, fn(m) {
+                match find_dataset_by_id(catalog, m.dataset) {
+                    None => False,
+                    Some(ds) => match specialize_expr(m, ds, binding.id, binding.id, Some(False), s.body) {
+                        Folded::Const(_) => False,
+                        Folded::Expr(e) => expr_references_any_attr(e, binding.id, aligned_attrs)
+                    }
+                }
+            });
+            if needs { array::push(acc, s.id) } else { acc }
+        }
+    });
+    let is_deferred = fn(id: String) { array::any(deferred_ids, fn(x) { x == id }) };
+    let deferred_filters = array::filter(filters, fn(s) { s.kind == "filter" && is_deferred(s.id) });
+    let prepared = array::map(selected, fn(m) {
+        let ds = match find_dataset_by_id(catalog, m.dataset) {
+            Some(d) => d,
+            None => fail!("missing dataset in union lowering", binding.dataset)
+        };
+        let folded = array::flat_map(filters, fn(s) {
+            if s.kind != "filter" || is_deferred(s.id) { [] }
+            else { [specialize_expr(m, ds, binding.id, binding.id, Some(False), s.body)] }
+        });
+        let empty = array::any(folded, fn(f) { match f { Folded::Const(False) => True, _ => False } });
+        let residual = array::flat_map(array::enumerate(folded), fn(e) {
+            match e.1 {
+                Folded::Const(_) => [],
+                Folded::Expr(expr) => [{id: `__u_flt_\{m.dataset}_\{e.0}`, kind: "filter", body: expr}.ty!(Step)]
+            }
+        });
+        {member: m, dataset: ds, filters: residual, empty}.ty!(PreparedMember)
+    });
+    let survivors = array::filter(prepared, fn(p) { !p.empty });
+    let survivor_members = array::map(survivors, fn(p) { p.member });
+    array::fold(checked_edges, (), fn(unused_acc, ce) {
+        check_edge_coverage(survivor_members, union, catalog, ce.relation, ce.step.body)
+    });
+    let matched = array::filter(survivors, fn(p) {
+        !array::any(checked_edges, fn(ce) {
+            let retain_absent = ce.step.kind == "exists" || codec::decode@[WireConnect](ce.step.body).unwrap!().allow_missing == Some(True);
+            if retain_absent { False } else {
+                match array::find(ce.relation.members, fn(rm) { rm.dataset == p.member.dataset }) {
+                    Some(rm) => rm.absent == Some(True),
+                    None => False
+                }
+            }
+        })
+    });
+    let emit_list = if matched != [] { matched } else { [prepared[0]] };
+    let force_empty = matched == [];
+    let connected_peers = array::concat([
+        array::flat_map(checked_edges, fn(ce) { if ce.step.kind == "connect" { [ce.peer.id] } else { [] } }),
+        array::flat_map(concrete_edges, fn(s) {
+            if s.kind == "connect" { let (a, b) = step_endpoints(s); [a, b] } else { [] }
+        })
+    ]);
+    let orig_rec = codec::decode@[WireRecord](projection.body).unwrap!();
+    let orig_names = array::map(orig_rec.fields, fn(f) { f.name });
+    let deferred_attrs = array::fold(deferred_filters, [].ty!(Array(String)), fn(acc, s) {
+        array::fold(collect_node_attrs(s.body, binding.id), acc, push_unique_str)
+    });
+    let extra_mapping: Array(((String, String), String)) = array::map(array::enumerate(deferred_attrs), fn(e) {
+        let base = `input_\{e.0}`;
+        let name = if array::any(orig_names, fn(n) { n == base }) { `__u_in_\{e.0}` } else { base };
+        ((binding.id, e.1), name)
+    });
+    let extra_fields = array::map(extra_mapping, fn(entry) {
+        {name: entry.1, value: member_value(binding.id, entry.0.1)}.ty!(WireField)
+    });
+    let policies = array::flat_map(orig_rec.fields, fn(f) {
+        if tex::wire_kind(f.value) == "call" {
+            let c = codec::decode@[tex::Call](f.value).unwrap!();
+            if c.name == "deny_none" && array::length(c.args) == 1 { [f.name] } else { [] }
+        } else { [] }
+    });
+    let branch_proj_fields = array::map(array::concat([orig_rec.fields, extra_fields]), fn(f) {
+        let unwrapped = if tex::wire_kind(f.value) == "call" {
+            let c = codec::decode@[tex::Call](f.value).unwrap!();
+            if is_null_policy(c.name) && array::length(c.args) == 1 { c.args[0] } else { f.value }
+        } else { f.value };
+        let vkind = tex::wire_kind(unwrapped);
+        if vkind == "collection_count" {
+            f <~ {value: unwrapped}
+        } else if vkind == "member" {
+            let m = codec::decode@[WireMember](unwrapped).unwrap!();
+            if m.node == binding.id {
+                if !array::any(selected, fn(sm) { has_member_field(sm, m.member) }) {
+                    fail!(diag::format(
+                        "abstract-union",
+                        `Attribute \{m.member} has no mapping in the selected members of \{union.id}`,
+                        `属性 \{m.member} 在所选成员中均无映射`,
+                        "确认所选成员是否包含该字段"
+                    ), unwrapped)
+                } else { () };
+                f <~ {value: output_value(m.member)}
+            } else if array::any(connected_peers, fn(id) { id == m.node }) {
+                f <~ {value: unwrapped}
+            } else {
+                fail!(diag::format(
+                    "abstract-union",
+                    `Project a direct \{union.id} attribute or connected member`,
+                    `只能投影 \{union.id} 的公共属性或已连接节点的成员`,
+                    "先 connect 对应节点再投影其字段"
+                ), unwrapped)
+            }
+        } else {
+            fail!(diag::format(
+                "abstract-union",
+                `Project a direct \{union.id} attribute or connected member`,
+                `只能投影 \{union.id} 的公共属性或已连接节点的成员`,
+                "先在 project 中仅引用公共字段或已连接节点成员"
+            ), unwrapped)
+        }
+    });
+    let aligned_tail_filters = array::map(deferred_filters, fn(s) { rewrite_step_node_refs(s, extra_mapping) });
+    let outer_restore = if policies != [] || extra_fields != [] {
+        let out_fields = array::map(orig_rec.fields, fn(f) {
+            let r = output_value(f.name);
+            let v = if array::any(policies, fn(p) { p == f.name }) {
+                codec::encode({kind: "call", name: "deny_none", args: [r]}.ty!(tex::Call))
+            } else { r };
+            {name: f.name, value: v}.ty!(WireField)
+        });
+        [{id: `__u_restore_\{projection.id}`, kind: "project", body: codec::encode({kind: "record", fields: out_fields}.ty!(WireRecord))}.ty!(Step)]
+    } else { [] };
+    let next_tail = array::concat([aligned_tail_filters, outer_restore, tail]);
+    let branches = array::map(array::enumerate(emit_list), fn(be) {
+        build_forward_branch(
+            scan, binding, union, req_traits, opt_traits, incoming, filters,
+            checked_edges, concrete_edges, branch_proj_fields, catalog, relations, be.1, be.0, force_empty
+        )
+    });
+    if array::length(branches) == 1 {
+        let single = branches[0];
+        if next_tail == [] { {source: RelSource::Scan(single.0), steps: single.1}.ty!(RelExpr) }
+        else {
+            let encoded = codec::encode({source: codec::encode(single.0), steps: single.1}.ty!(PlanNode));
+            {source: RelSource::Derived(encoded), steps: next_tail}.ty!(RelExpr)
+        }
+    } else {
+        let encoded_branches = array::map(branches, fn(b) {
+            codec::encode({source: codec::encode(b.0), steps: b.1}.ty!(PlanNode))
+        });
+        {source: RelSource::UnionAll(encoded_branches), steps: next_tail}.ty!(RelExpr)
+    }
+};
+
+def lower_scan_union: Fn(
+    Scan,
+    Array(Step),
+    Array(Node),
+    Array(abstract_union::UnionSet),
+    Array(virtual::Subset),
+    Array(typed::Dataset),
+    Array(typed::Relation),
+    Array(CastInfo)
+) -> RelExpr =
+fn(scan, steps, union_nodes, unions, subsets, catalog, relations, casts) {
+    let binding = union_nodes[0];
+    let union = match find_union_for_node(unions, binding) {
+        Some(u) => u,
+        None => fail!("missing abstract union definition", binding.dataset)
+    };
+    let touches = fn(s: Step) { touches_node(s, binding.id) };
+    let incoming_opt = if scan.root == binding.id { None } else {
+        array::find(steps, fn(s) { s.kind == "connect" && touches(s) })
+    };
+    let incoming = incoming_opt != None;
+    match incoming_opt {
+        None => (),
+        Some(conn_step) => {
+            let conn = codec::decode@[WireConnect](conn_step.body).unwrap!();
+            if conn.allow_missing == Some(True) {
+                fail!(diag::format(
+                    "abstract-union",
+                    `Connecting to \{union.id} requires deny_none to expand matching rows`,
+                    `对联合集合 \{union.id} 做左连接（allow_none）会在多个成员分支上重复展开未匹配左行。`,
+                    "请改用 connect(deny_none(...)) 只保留可匹配行；若要统计未归属/未匹配数量，可分别计算主表总数与可归属（deny_none）数量再做差，或用 filter(!exists(...)) 筛选未匹配行。"
+                ), conn_step.body)
+            } else if conn.from != binding.id {
+                fail!(diag::format(
+                    "abstract-union",
+                    "The first endpoint of this relation must be the union node",
+                    `关系 \{conn.relation} 的首端必须是联合节点 \{union.id}`,
+                    "按关系声明方向以联合节点作为首端连接"
+                ), conn_step.body)
+            } else { () }
+        }
+    };
+    let reverse = !incoming && scan.root != binding.id;
+    let (selected, req_traits, opt_traits) = select_union_members(binding, union, subsets, catalog);
+    let unique_opt = match incoming_opt {
+        Some(conn_step) => select_unique_peer_rewrite(scan, steps, binding, conn_step, union),
+        None => None
+    };
+    match unique_opt {
+        Some(rewritten) => lower_plan(rewritten, unions, subsets, catalog, relations, casts),
+        None => if reverse {
+            let edge_steps = array::filter(steps, touches);
+            if edge_steps == [] {
+                fail!(diag::format(
+                    "abstract-union",
+                    "An abstract peer must be bound by exists",
+                    `反向引用的抽象联合节点 \{union.id} 必须通过 exists 绑定`,
+                    "改用 filter(exists(node->role as peer, ...)) 筛选"
+                ), binding.dataset)
+            } else { () };
+            let checked = array::map(edge_steps, fn(s) { check_union_edge(scan, binding, union, catalog, s) });
+            let expanded = lower_reverse_exists(scan, steps, binding, union, selected, checked, catalog);
+            lower_plan(expanded, unions, subsets, catalog, relations, casts)
+        } else {
+            lower_forward_union(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, catalog, relations, casts)
+        }
+    }
+};
+
+pub def lower_plan: Fn(
+    RelExpr,
+    Array(abstract_union::UnionSet),
+    Array(virtual::Subset),
+    Array(typed::Dataset),
+    Array(typed::Relation),
+    Array(CastInfo)
+) -> RelExpr =
+fn(request, unions, subsets, catalog, relations, casts) {
+    match request.source {
+        RelSource::Scan(scan) => {
+            let union_nodes = array::filter(scan.nodes, fn(n) { find_union_for_node(unions, n) != None });
+            if union_nodes == [] { request } else {
+                let bridged = if array::length(union_nodes) >= 2 {
+                    build_join_through_bridge(scan, request.steps, union_nodes, unions, catalog)
+                } else { None };
+                match bridged {
+                    Some(joined) => joined,
+                    None => lower_scan_union(scan, request.steps, union_nodes, unions, subsets, catalog, relations, casts)
+                }
+            }
+        },
+        _ => request
+    }
+};

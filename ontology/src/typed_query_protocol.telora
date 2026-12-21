@@ -1,4 +1,6 @@
 use crate::virtual_subdatasets as virtual;
+use crate::abstract_union as abstract_union;
+use crate::union_lowering as union_lowering;
 use crate::predicate_facts as predicates;
 use crate::functional_dependencies as fd;
 use crate::sqlite as sqlite;
@@ -35,19 +37,9 @@ type Envelope = struct {
     intent: Value,
     dialect: Option(typed::Dialect)
 };
-type Node = struct {
-    id: String,
-    dataset: String
-};
-type Step = struct {
-    id: String,
-    kind: String,
-    body: Value
-};
-type PairRoots = struct {
-    left: String,
-    right: String
-};
+type Node = union_lowering::Node;
+type Step = union_lowering::Step;
+type PairRoots = union_lowering::PairRoots;
 type Intent = struct {
     root: String,
     pair: Option(PairRoots),
@@ -55,16 +47,10 @@ type Intent = struct {
     steps: Array(Step)
 };
 # A source owns its inputs. Each child is evaluated once in its own role scope.
-type RelSource = enum {
-    Scan(Scan),
-    Derived(Value),
-    UnionAll(Array(Value)),
-    Join((Value, Value)),
-    Lookup(Value)
-};
-type RelExpr = struct {source: RelSource, steps: Array(Step)};
-type PlanNode = struct {source: Value, steps: Array(Step)};
-type Scan = struct {kind: String, root: String, nodes: Array(Node), pair: Option(PairRoots)};
+type RelSource = union_lowering::RelSource;
+type RelExpr = union_lowering::RelExpr;
+type PlanNode = union_lowering::PlanNode;
+type Scan = union_lowering::Scan;
 type Inputs = struct {kind: String, inputs: Array(Value)};
 def require_source: Fn(Value) -> () = fn(value) {
     match value {
@@ -376,7 +362,10 @@ def parameter_logical: Fn(Parameter) -> String = fn(parameter) {
 
 def row_atom: Fn(Value, Fn(Value) -> BoundMember) -> CheckedExpression(RowOperand) = fn(value, member) {
     let kind = wire_kind(value);
-    if kind == "parameter" {
+    if kind == "bool_const" {
+        let constant = codec::decode@[union_lowering::BoolConstExpr](value).unwrap!();
+        boolean_expression(RowOperand::Predicate(typed::RowPredicate::BoolConst(constant.value)), False)
+    } else if kind == "parameter" {
         let parameter = read_parameter(value);
         {plan: RowOperand::Parameter(parameter), encoding: None, logical: parameter_logical(parameter),
             storage: parameter.input_type, nullable: parameter.nullable, measure: None}
@@ -2417,7 +2406,7 @@ def cast_paths: Fn(Intent, RowAlignment) -> (Array(Node), Array(Step), Array(Fie
         let path = item.1;
         let owner = `cast_owner_\{item.0}`;
         let extra = `cast_extra_\{item.0}`;
-        let nodes = [{id:owner,dataset:path.dataset}.ty!(Node), {id:extra,dataset:path.extra_dataset}.ty!(Node)];
+        let nodes = [{id:owner,dataset:path.dataset,union:None}.ty!(Node), {id:extra,dataset:path.extra_dataset,union:None}.ty!(Node)];
         let edges = [if path.reverse { edge(owner, plan.root, path.relation, owner) } else {
             edge(plan.root, owner, path.relation, owner)
         }, edge(owner, extra, path.extra_relation, extra)];
@@ -3097,6 +3086,11 @@ fn(body, columns, quote) {
                 None => fail!("projected expression references an unknown column", body)
             }
         },
+        "bool_const" => {
+            let constant = codec::decode@[union_lowering::BoolConstExpr](body).unwrap!();
+            let sql = if constant.value { "1 = 1" } else { "1 = 0" };
+            boolean_expression(sql, False)
+        },
         "parameter" => {
             let parameter = read_parameter(body);
             {plan: `:__dari_\{parameter.index}`, encoding: None, logical: parameter_logical(parameter),
@@ -3455,7 +3449,7 @@ fn(scope, payload, catalog, relations, envelope, step, ranked, receipt, publishe
         };
         let record = {kind: "record", fields: [field("identity", id_member), field("label", label_member)]}.ty!(Record);
         let plan = {root: "target", pair: None,
-            nodes: [{id: "target", dataset: symbol}.ty!(Node)],
+            nodes: [{id: "target", dataset: symbol, union: None}.ty!(Node)],
             steps: [{id: "snapshot", kind: "project", body: codec::encode(record)}.ty!(Step)]}.ty!(Intent);
         let checked = check_leaf(payload, catalog, relations, [], receipt.contractId, published_types,
             {intent: codec::encode(plan), dialect: envelope.dialect}.ty!(Envelope), plan, True, None);
@@ -5115,7 +5109,7 @@ fn(payload, catalog, relations, types, envelope, contract, symbol, left, right, 
     let connection = {required:Some(True), allow_missing:None, relation:symbol,
         from:if forward { "l" } else { "r" }, to:if forward { "r" } else { "l" }}.ty!(Connect);
     let plan = {root:"l", pair:None,
-        nodes:[{id:"l",dataset:a.0}.ty!(Node), {id:"r",dataset:b.0}.ty!(Node)],
+        nodes:[{id:"l",dataset:a.0,union:None}.ty!(Node), {id:"r",dataset:b.0,union:None}.ty!(Node)],
         steps:[{id:"edge",kind:"connect",body:codec::encode(connection)}.ty!(Step),
             {id:"keys",kind:"project",body:codec::encode(record)}.ty!(Step)]}.ty!(Intent);
     let checked = check_leaf(payload, catalog, relations, [], contract, types, envelope <~ {intent:codec::encode(plan)}, plan, True, None);
@@ -5556,29 +5550,50 @@ def compose_tables: Fn(String, Array(Value), Array(CheckedLeaf), Array(RowAlignm
     }
 };
 
-def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Envelope, RelExpr) -> CheckedLeaf = fn(scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, envelope, authored) {
+def cast_info_list: Fn(Array(RowAlignment)) -> Array(union_lowering::CastInfo) = fn(casts) {
+    array::map(casts, fn(c) {
+        {
+            dataset: c.dataset,
+            symbol: c.symbol,
+            target: c.target,
+            target_fields: array::map(c.target_fields, fn(tf) {
+                {name: tf.name, base_logical: tf.base_logical, nullable: tf.nullable}.ty!(union_lowering::CastFieldInfo)
+            }),
+            attributes: array::map(c.attributes, fn(a) {
+                {name: a.name, member: a.member, logical: a.logical, nullable: a.nullable}.ty!(union_lowering::CastAttrInfo)
+            }),
+        }.ty!(union_lowering::CastInfo)
+    })
+};
+
+def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Array(abstract_union::UnionSet), Array(virtual::Subset), Envelope, RelExpr) -> CheckedLeaf = fn(scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, unions, subsets, envelope, authored) {
     array::fold(authored.steps, [].ty!(Array(String)), fn(ids, step) {
         if step.id == "" || array::any(ids, fn(id) { id == step.id }) {
             fail!("query step identities must be nonempty and unique", step.body)
         } else { array::push(ids, step.id) }
     });
     let authored_ids = array::map(authored.steps, fn(step) { step.id });
+    # Lower AbstractDataset unions before deriving scan boundaries so viewport,
+    # pivot, distinct and all post-projection operators share one legality path.
+    let lowered_unions = if unions == [] { authored } else {
+        union_lowering::lower_plan(authored, unions, subsets, catalog, relations, cast_info_list(casts))
+    };
     # A scan binds model members. Once columns have names, positional
     # selection and bare sorting consume the same relation as a derived input.
-    let request = match authored.source {
+    let request = match lowered_unions.source {
         RelSource::Scan(scan) => {
             let derived = fn(step: Step) { step.kind == "nth" || step.kind == "top_per" || step.kind == "wide_per" || step.kind == "viewport" };
-            let sorted = match array::get(authored.steps, array::length(authored.steps) - 1) {
+            let sorted = match array::get(lowered_unions.steps, array::length(lowered_unions.steps) - 1) {
                 Some(last) => last.kind == "order_by", None => False
             };
             let take_needs_derived = scan.pair == None &&
-                array::any(authored.steps, fn(step) {
+                array::any(lowered_unions.steps, fn(step) {
                     if step.kind != "take" { False } else {
                         let t = codec::decode@[Take](step.body).unwrap!();
                         t.check_tie == Some(True) || t.tie_break != None
                     }
                 }) &&
-                array::all(authored.steps, fn(step) {
+                array::all(lowered_unions.steps, fn(step) {
                     if step.kind == "order_by" {
                         let ord = codec::decode@[Ordering](step.body).unwrap!();
                         array::all(ord.terms, fn(term) { wire_kind(term.value) == "output" })
@@ -5590,8 +5605,8 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         }
                     } else { True }
                 }) &&
-                (array::any(authored.steps, fn(step) { step.kind == "group_by" || step.kind == "group_by_identity" }) ||
-                 !array::any(authored.steps, fn(step) {
+                (array::any(lowered_unions.steps, fn(step) { step.kind == "group_by" || step.kind == "group_by_identity" }) ||
+                 !array::any(lowered_unions.steps, fn(step) {
                     if step.kind != "connect" { False } else {
                         let c = codec::decode@[Connect](step.body).unwrap!();
                         let from_ds = match array::find(scan.nodes, fn(n) { n.id == c.from }) { Some(n) => Some(n.dataset), None => None };
@@ -5607,20 +5622,20 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         }
                     }
                 }));
-            if sorted || take_needs_derived || array::any(authored.steps, derived) {
-                let boundary = match array::find(array::enumerate(authored.steps), fn(entry) {
+            if sorted || take_needs_derived || array::any(lowered_unions.steps, derived) {
+                let boundary = match array::find(array::enumerate(lowered_unions.steps), fn(entry) {
                     entry.1.kind == "order_by" || derived(entry.1)
                 }) { Some(entry) => entry.0, None => fail!("missing selection", envelope.intent) };
                 let split = fn(before: Bool) {
-                    array::flat_map(array::enumerate(authored.steps), fn(entry) {
+                    array::flat_map(array::enumerate(lowered_unions.steps), fn(entry) {
                         if (entry.0 < boundary) == before { [entry.1] } else { [] }
                     })
                 };
                 let input = codec::encode({source:codec::encode(scan), steps:split(True)}.ty!(PlanNode));
                 {source:RelSource::Derived(input), steps:split(False)}.ty!(RelExpr)
-            } else { authored }
+            } else { lowered_unions }
         },
-        _ => authored
+        _ => lowered_unions
     };
     let dialect = match envelope.dialect { Some(d) => d, None => typed::Dialect::Sqlite };
     let uql = envelope.dialect == Some(typed::Dialect::Uql);
@@ -5631,7 +5646,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     };
     let child = fn(index: Int, branch: Value) {
         let input = check_plan_internal(rel::input_name(scope, index), payload, catalog, relations, relation_paths, contract_id,
-            casts, alignments, published_types, envelope <~ {intent:branch}, decode_plan(branch));
+            casts, alignments, published_types, unions, subsets, envelope <~ {intent:branch}, decode_plan(branch));
         if input.leaf.pivot != None || input.leaf.container == "viewport" {
             fail!("continued query requires a table input", branch)
         } else { input }
@@ -5664,7 +5679,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             let leaf_envelope = if mapping == None && count_step == None { envelope }
                 else { envelope <~ {intent: codec::encode(lowered_source)} };
             let checked = scan_projection(payload, catalog, relations, relation_paths, contract_id, published_types, leaf_envelope, lowered_source, count_step == None, counted_column, dialect);
-            if mapping == None && count_step == None {
+            if mapping == None && count_step == None && lowered_unions == authored {
                 checked
             } else {
                 let projected = match mapping {
@@ -5837,11 +5852,11 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     checked_plan
 };
 
-pub def check_with_casts_and_paths: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Value) -> Value =
-    fn(payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, input) {
+pub def check_with_casts_paths_and_unions: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Array(abstract_union::UnionSet), Array(virtual::Subset), Value) -> Value =
+    fn(payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, unions, subsets, input) {
         let envelope = codec::decode@[Envelope](input).unwrap!();
         let authored = decode_plan(envelope.intent);
-        let checked = check_plan_internal(rel::root_scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, envelope, authored);
+        let checked = check_plan_internal(rel::root_scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, unions, subsets, envelope, authored);
         match checked.summary.row_bound {
             ps::RowBound::Zero => encode_checked_plan(checked),
             ps::RowBound::AtMost(rows) => if rows >= 0 && rows <= 500 {
@@ -5867,6 +5882,11 @@ pub def check_with_casts_and_paths: Fn(edsl::PreparedPayload, Array(typed::Datas
                 envelope.intent
             ),
         }
+    };
+
+pub def check_with_casts_and_paths: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Value) -> Value =
+    fn(payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, input) {
+        check_with_casts_paths_and_unions(payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, [], [], input)
     };
 
 pub def check_with_casts: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Value) -> Value =
