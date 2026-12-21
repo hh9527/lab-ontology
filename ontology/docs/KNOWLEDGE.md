@@ -3,29 +3,17 @@
 模型发布领域知识事实：稳定身份、描述、关系、逻辑类型、值和已声明业务约束。
 工具用法、请求语法、检索方法和 Agent 工作流由消费方负责。宿主收集完整图，并可向 Agent 暴露紧凑投影。
 
-## WasmGC RPC 发布与静态程序
+## WasmGC RPC 发布与纯数据描述符
 
 IC 通过 `ontology::publication` 从同一准备结果发布模型知识、类型与查询契约。
 WasmGC 制品通过模型 RPC 方法提供元数据：
 
-- `knowledge`：返回 `{knowledge, polymorphic_references, abstract_dataset_unions, virtual_subdatasets, relation_paths}`，其中 `knowledge` 为 `{knowledge_contract:"ontology-knowledge-javascript-v1",program,data}`
-- `contract`：返回公开符号、数据集/成员/关系/类型契约、codec 模块与行证据目标，供宿主一次性装配本地只读索引与查询检查器
+- `knowledge`：返回 `{knowledge, polymorphic_references, abstract_dataset_unions, virtual_subdatasets, relation_paths}`，其中 `knowledge` 为纯数据信封 `{knowledge_contract:"ontology-knowledge-data-v1",data}`
+- `contract`：返回公开符号、数据集/成员/关系/类型契约、纯数据 `codec_descriptors` 与行证据目标，供宿主一次性装配本地只读索引与查询检查器
 
-program 是 ontology 的固定 JS 函数体，同一版本对所有模型完全一致。模型标注只派生 JSON，不生成 JS 源码。
-data 为 `{revision,instructions}`，instructions 的每项为 `[operation,...args]`。当前顺序为完整类型表 types、Entity、Dataset、能力和关系；领域操作由静态程序解释，插件无需理解其含义。
+模型侧不嵌入任何 JavaScript 源码字符串。宿主调用 `knowledge` RPC 后，直接在本地 TypeScript 中依据 `data` 构图并生成 `{ graph, vocabulary }`。
 
-宿主调用 `knowledge` RPC 后执行：
-
-```js
-const buildKnowledge = new Function("data", publication.program);
-const { graph, vocabulary } = buildKnowledge(publication.data);
-```
-
-宿主信任模型代码，直接同步执行。静态程序使用 Map／Set 和原地更新，负责规范地址、SHA256 Group 哈希、类型内联、节点展开与事实合并；输入 JSON 保持不变。构图状态只在一次调用中使用，不经跨调用序列化。
-
-最终 graph 使用 `ontology-knowledge-v5` 图结构，含 facts 和 items。vocabulary 每项为 `{key,kind,name,doc,aliases,owner,ownerValue}`，供消费方词汇发现使用。宿主验证词条身份及唯一性，外部展示文件可补充说明和别名。编译、执行或验证错误直接拒绝加载，成功结果按模型及外部展示身份缓存。
-
-库的 `knowledge::export` 保留完整图等价验收参考实现；默认构建使用 `knowledge::publication`。
+最终 graph 使用 `ontology-knowledge-v5` 图结构，含 facts 和 items。vocabulary 每项为 `{key,kind,name,doc,aliases,owner,ownerValue}`，供消费方词汇发现使用。宿主验证词条身份及唯一性，外部展示文件可补充说明和别名。验证错误直接拒绝加载，成功结果按模型及外部展示身份缓存。
 
 ## 最终知识事实
 每条独立事实为 `{key,value,references,reference_sites}`。独立根为 Dataset、Entity、Type；字段、角色、维度、指标和值域成员作为所属根的内容发布；关系通过顶层描述表交换。references 连接独立根，reference_sites 记录内容中的精确引用位置。

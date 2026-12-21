@@ -1181,7 +1181,132 @@ test('Rule A (UNPUBLISHED_CATALOG_ENUM): detects bare String catalog enums, resp
   assert.equal(staleDebt.get('T_ENUM.func_type'), 'model already publishes enum wires');
 });
 
-test('Rule B (MISSING_CN_IN_KNOWLEDGE): validates measure & enum Chinese aliases against real ontology/src/knowledge.js', () => {
+function materializeFixtureKnowledge(data) {
+  const encode = (v) => encodeURIComponent(String(v)).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  const addr = (root, id) => `${root}/${encode(id)}`;
+  const member = (ds, kind, id) => `${addr('datasets', ds)}#${kind}/${encode(id)}`;
+  const typeMap = new Map();
+  const fieldTypeText = new Map();
+  const dsMap = new Map();
+  const vocabMap = new Map();
+  const pushVocab = (entry) => {
+    const prev = vocabMap.get(entry.key);
+    if (prev) {
+      prev.aliases = [...new Set([...prev.aliases, ...entry.aliases])];
+      if (!prev.doc && entry.doc) prev.doc = entry.doc;
+    } else {
+      vocabMap.set(entry.key, entry);
+    }
+  };
+  for (const [op, payload] of data.instructions || []) {
+    if (op === 'types') {
+      for (const t of payload) {
+        const values = {};
+        for (const v of t.variants || []) {
+          if (v.payload !== null) continue;
+          values[v.name] = { label: v.names?.[0] || v.name, names: v.names || [] };
+          pushVocab({
+            key: `${addr('types', t.id)}#values/${encode(v.name)}`,
+            kind: 'Value',
+            name: v.name,
+            doc: '',
+            aliases: (v.names || []).filter((n) => n !== v.name),
+            owner: 'ty',
+            ownerValue: t.id,
+          });
+        }
+        typeMap.set(addr('types', t.id), {
+          key: addr('types', t.id),
+          value: { name: t.name, kind: t.kind, variants: t.variants || [], values },
+          references: [],
+          reference_sites: [],
+        });
+      }
+    } else if (op === 'field_types') {
+      for (const info of payload) fieldTypeText.set(info.id, info.text);
+    } else if (op === 'dataset') {
+      const fields = {};
+      for (const f of payload.fields || []) {
+        fields[f.name] = { column: f.column, nullable: f.nullable, type: fieldTypeText.get(f.type) || f.type };
+      }
+      const dimensions = {};
+      for (const d of payload.domains || []) {
+        dimensions[d.id] = { type: fieldTypeText.get(d.definition.type) || d.definition.type, nullable: d.nullable, projectable: d.projectable, filters: d.filters };
+      }
+      const measures = {};
+      for (const s of payload.samples || []) {
+        for (const n of s.names || []) {
+          measures[n.publish] = { type: fieldTypeText.get(s.definition.type) || s.definition.type, statistic: n.statistic, field: member(payload.id, 'fields', s.field) };
+        }
+      }
+      const dsKey = addr('datasets', payload.id);
+      const node = { key: dsKey, value: { source: payload.source, grain: payload.grain, fields, dimensions, measures }, references: [], reference_sites: [] };
+      dsMap.set(payload.id, node);
+      for (const a of payload.member_aliases || []) {
+        const cat = a.kind === 'Measure' ? 'measures' : 'dimensions';
+        const target = cat === 'measures' ? measures : dimensions;
+        target[a.id] ??= {};
+        target[a.id].names = [...new Set([...(target[a.id].names || []), a.label])];
+        pushVocab({
+          key: member(payload.id, cat, a.id),
+          kind: a.kind,
+          name: a.id,
+          doc: '',
+          aliases: [a.label],
+          owner: 'dataset',
+          ownerValue: payload.id,
+        });
+      }
+      for (const mt of payload.member_texts || []) {
+        const cat = mt.kind === 'Measure' ? 'measures' : 'dimensions';
+        const target = cat === 'measures' ? measures : dimensions;
+        target[mt.id] ??= {};
+        const label = typeof mt.text === 'string' ? mt.text : mt.text?.label || '';
+        const doc = typeof mt.text === 'string' ? mt.text : mt.text?.summary || '';
+        if (label) target[mt.id].names = [...new Set([...(target[mt.id].names || []), label])];
+        if (doc) target[mt.id].doc = doc;
+        pushVocab({
+          key: member(payload.id, cat, mt.id),
+          kind: mt.kind,
+          name: mt.id,
+          doc,
+          aliases: label ? [label] : [],
+          owner: 'dataset',
+          ownerValue: payload.id,
+        });
+      }
+    } else if (op === 'capabilities') {
+      for (const d of payload.dimensions || []) {
+        const node = dsMap.get(d.dataset);
+        if (!node) continue;
+        node.value.dimensions[d.id] ??= {};
+        if (d.field) node.value.dimensions[d.id].field = member(d.dataset, 'fields', d.field);
+        if (d.canonical_values?.length) node.value.dimensions[d.id].canonical_values = d.canonical_values;
+      }
+      for (const m of payload.measures || []) {
+        const node = dsMap.get(m.dataset);
+        if (!node) continue;
+        node.value.measures[m.id] ??= {};
+        if (m.anchor_field) node.value.measures[m.id].anchor_field = member(m.dataset, 'fields', m.anchor_field);
+        if (m.aggregate) node.value.measures[m.id].aggregate = m.aggregate;
+      }
+    }
+  }
+  return {
+    graph: {
+      knowledge_contract: 'ontology-knowledge-v5',
+      intent_contract: 'ontology-intent-v1',
+      addressing: 'node-member-uri-v1',
+      revision: data.revision || 'fixture',
+      facts: [...typeMap.values(), ...dsMap.values()],
+      relations: [],
+      items: [],
+    },
+    vocabulary: [...vocabMap.values()],
+  };
+}
+
+test('Rule B (MISSING_CN_IN_KNOWLEDGE): validates measure & enum Chinese aliases against materialized knowledge fixtures', () => {
   assert.equal(GENERIC_CN_NOISE_NAMES.has('ID'), true);
   assert.equal(GENERIC_CN_NOISE_NAMES.has('名称'), true);
   assert.equal(normalizeCnText(' 设备 功率 '), '设备功率');
@@ -1190,7 +1315,6 @@ test('Rule B (MISSING_CN_IN_KNOWLEDGE): validates measure & enum Chinese aliases
   assert.equal(isCheckableCnTerm('OLT'), false);
   assert.equal(isCheckableCnTerm('设备功率'), true);
 
-  const knowledgeProgram = readFileSync(join(WORKTREE_ROOT, 'ontology/src/knowledge.js'), 'utf8');
   const buildPublicationData = ({
     measureAlias = null,
     variantNames = { Up: ['Up'], Down: ['Down'] },
@@ -1368,7 +1492,7 @@ test('Rule B (MISSING_CN_IN_KNOWLEDGE): validates measure & enum Chinese aliases
     ],
   });
 
-  const runKnowledge = (data) => new Function('data', knowledgeProgram)(data);
+  const runKnowledge = (data) => materializeFixtureKnowledge(data);
 
   const makeCatalog = () => ({
     datasets: [
@@ -1559,8 +1683,7 @@ test('parseBooleanValueSemantics parses {true, false} labels and rejects invalid
 });
 
 test('checkKnowledgeChinese enforces strict CJK matching on enum values, boolean_semantics gate, and dimensionCn metrics', () => {
-  const knowledgeProgram = readFileSync(join(WORKTREE_ROOT, 'ontology/src/knowledge.js'), 'utf8');
-  const runKnowledge = (data) => new Function('data', knowledgeProgram)(data);
+  const runKnowledge = (data) => materializeFixtureKnowledge(data);
 
   const buildData = ({
     variantNames = { Lldp: ['Lldp'], Sas: ['Sas'] },
@@ -1874,8 +1997,7 @@ test('checkKnowledgeChinese enforces strict CJK matching on enum values, boolean
 });
 
 test('checkKnowledgeChinese enforces strict forward enum matching, Bool polarity values, and term rewrite mappings', () => {
-  const knowledgeProgram = readFileSync(join(WORKTREE_ROOT, 'ontology/src/knowledge.js'), 'utf8');
-  const runKnowledge = (data) => new Function('data', knowledgeProgram)(data);
+  const runKnowledge = (data) => materializeFixtureKnowledge(data);
 
   const buildData = ({
     tianguanNames = ['Tianguan', '天关'],
