@@ -17,7 +17,7 @@
 
 ## 资源角色与统计总体
 
-服务器清单以服务器身份为粒度，按 `unified_status` 分组后用 `count()` 统计各状态下的台数。该维度由 `PhysicalServerView.unifiedStatus` 分类得到，`unified_status_raw` 保留原始编码。按 ONU 子集计数得到 ONU 台数，按 ONU KPI 采样行计数得到采样次数。
+服务器清单以服务器身份为粒度，按 `unified_status` 分组后用 `count()` 统计各状态下的台数。该维度由 `PhysicalServerView.unifiedStatus` 分类得到。按 ONU 子集计数得到 ONU 台数，按 ONU KPI 采样行计数得到采样次数。
 
 ONU 接收光功率按 ONU 分布时，先按 ONU 身份聚合窗口指标，再对每个 ONU 的结果分箱并计数。若采用有界明细做本地分箱，应核对完整性；达到 take 上界不能证明总体完整。按原始采样功率分箱表达采样分布，属于另一统计口径。阈值由查询显式选择，模型不预设通用光功率告警门限。
 
@@ -25,7 +25,7 @@ ONU 接收光功率按 ONU 分布时，先按 ONU 身份聚合窗口指标，再
 
 AP 关系统一引用 `inventory::ap_subject` 限定端点，由 `device_class == DeviceClass::Ap` 解析来源值；AP 分类的 wire 与别名只维护在分类映射中，关系不另列编码。正向与反向关系复用同一端点。
 
-`DeviceClass::Others` 显式匹配来源类别 `ne.category.unknown`；`DeviceClass::Unknown` 表达未匹配来源类别的兜底。两者是不同成员，原始分类字段与计算分类字段分别可查询。
+`DeviceClass::Others` 显式匹配来源类别 `ne.category.unknown`；`DeviceClass::Unknown` 表达未匹配来源类别的兜底。两者是不同成员，原始分类编码维度默认不对外暴露。
 
 ## KPI 的实体身份
 

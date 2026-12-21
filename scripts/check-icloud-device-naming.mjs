@@ -170,25 +170,25 @@ try {
 
   db.exec(`
     INSERT INTO EntNetworkElementView VALUES
-      ('dev-1', 'Net 1', 'A', 'ne.category.lsw', '10.0.0.1', '00:11:22:33:00:01', 'SN-N1', 'S5735', '0', 'site-1', NULL),
-      ('dev-2', 'Net 2', 'A', 'ne.category.lsw', '10.0.0.2', '00:11:22:33:00:02', 'SN-N2', 'S5735', '0', 'site-1', NULL),
-      ('dev-3', 'Net 3', 'B', 'ne.category.router', '10.0.0.3', NULL, 'SN-N3', 'NE40E', '0', 'site-1', NULL);
+      ('dev-1', 'Net 1', 'Huawei', 'ne.category.lsw', '10.0.0.1', '00:11:22:33:00:01', 'SN-N1', 'S5735', '0', 'site-1', NULL),
+      ('dev-2', 'Net 2', 'Huawei', 'ne.category.lsw', '10.0.0.2', '00:11:22:33:00:02', 'SN-N2', 'S5735', '0', 'site-1', NULL),
+      ('dev-3', 'Net 3', 'Cisco', 'ne.category.router', '10.0.0.3', NULL, 'SN-N3', 'NE40E', '0', 'site-1', NULL);
     INSERT INTO EntPonElement VALUES
-      ('dev-1', 'OLT 1', 'A', 'ne.category.olt', '10.0.1.1', '00:11:22:33:01:01', 'SN-P1', 'MA5800', '0', 'site-1', NULL),
-      ('dev-2', 'ONU 2', 'A', 'ne.category.pon.onu', '10.0.1.2', '00:11:22:33:01:02', 'SN-P2', 'HG8245', '0', 'site-1', NULL),
-      ('dev-3', 'OLT 3', 'B', 'ne.category.olt', '10.0.1.3', NULL, 'SN-P3', 'MA5800', '0', 'site-1', NULL);
+      ('dev-1', 'OLT 1', 'Huawei', 'ne.category.olt', '10.0.1.1', '00:11:22:33:01:01', 'SN-P1', 'MA5800', '0', 'site-1', NULL),
+      ('dev-2', 'ONU 2', 'Huawei', 'ne.category.pon.onu', '10.0.1.2', '00:11:22:33:01:02', 'SN-P2', 'HG8245', '0', 'site-1', NULL),
+      ('dev-3', 'OLT 3', 'Cisco', 'ne.category.olt', '10.0.1.3', NULL, 'SN-P3', 'MA5800', '0', 'site-1', NULL);
     INSERT INTO PhysicalServerView VALUES
-      ('dev-1', 'Srv 1', 'A', 'ne.category.server', '10.0.2.1', '00:11:22:33:02:01', 'SN-S1', '2288H', '0', 'site-1', NULL),
-      ('dev-2', 'Srv 2', 'A', 'ne.category.server', '10.0.2.2', '00:11:22:33:02:02', 'SN-S2', '2288H', '0', 'site-1', NULL),
-      ('dev-3', 'Srv 3', 'B', 'ne.category.server', '10.0.2.3', NULL, 'SN-S3', '2488H', '0', 'site-1', NULL);
+      ('dev-1', 'Srv 1', 'Huawei', 'ne.category.server', '10.0.2.1', '00:11:22:33:02:01', 'SN-S1', '2288H', '0', 'site-1', NULL),
+      ('dev-2', 'Srv 2', 'Huawei', 'ne.category.server', '10.0.2.2', '00:11:22:33:02:02', 'SN-S2', '2288H', '0', 'site-1', NULL),
+      ('dev-3', 'Srv 3', 'Cisco', 'ne.category.server', '10.0.2.3', NULL, 'SN-S3', '2488H', '0', 'site-1', NULL);
     INSERT INTO HuaweiStorageDevice VALUES
-      ('dev-1', 'FC 1', 'A', 'tenant-1', '10.0.3.1', '00:11:22:33:03:01', 'SN-F1', 'SNS2624', '0', 'site-1', NULL),
-      ('dev-2', 'FC 2', 'A', 'tenant-1', '10.0.3.2', '00:11:22:33:03:02', 'SN-F2', 'SNS2624', '0', 'site-1', NULL),
-      ('dev-3', 'FC 3', 'B', 'tenant-1', '10.0.3.3', NULL, 'SN-F3', 'SNS5192', '0', 'site-1', NULL);
+      ('dev-1', 'FC 1', 'Huawei', 'tenant-1', '10.0.3.1', '00:11:22:33:03:01', 'SN-F1', 'SNS2624', '0', 'site-1', NULL),
+      ('dev-2', 'FC 2', 'Huawei', 'tenant-1', '10.0.3.2', '00:11:22:33:03:02', 'SN-F2', 'SNS2624', '0', 'site-1', NULL),
+      ('dev-3', 'FC 3', 'Cisco', 'tenant-1', '10.0.3.3', NULL, 'SN-F3', 'SNS5192', '0', 'site-1', NULL);
     INSERT INTO HuaweiStorageDevice VALUES
-      ('sto-1', 'Sto 1', 'A', 'EnterpriseStorage', '10.0.4.1', '00:11:22:33:04:01', 'SN-T1', 'Dorado5000', '0', 'site-1', NULL),
-      ('sto-2', 'Sto 2', 'A', 'EnterpriseStorage', '10.0.4.2', '00:11:22:33:04:02', 'SN-T2', 'Dorado5000', '0', 'site-1', NULL),
-      ('sto-3', 'Sto 3', 'B', 'EnterpriseStorage', '10.0.4.3', NULL, 'SN-T3', 'Dorado8000', '0', 'site-1', NULL);
+      ('sto-1', 'Sto 1', 'Huawei', 'EnterpriseStorage', '10.0.4.1', '00:11:22:33:04:01', 'SN-T1', 'Dorado5000', '0', 'site-1', NULL),
+      ('sto-2', 'Sto 2', 'Huawei', 'EnterpriseStorage', '10.0.4.2', '00:11:22:33:04:02', 'SN-T2', 'Dorado5000', '0', 'site-1', NULL),
+      ('sto-3', 'Sto 3', 'Cisco', 'EnterpriseStorage', '10.0.4.3', NULL, 'SN-T3', 'Dorado8000', '0', 'site-1', NULL);
     ALTER TABLE HuaweiStorageDevice ADD COLUMN deviceType TEXT;
     ALTER TABLE HuaweiStorageDevice ADD COLUMN subClassName TEXT;
     UPDATE HuaweiStorageDevice SET deviceType='fcswitch',subClassName='FCSwitchDevice' WHERE id LIKE 'dev-%';
@@ -271,7 +271,7 @@ try {
                 |> project({id: d.id, maker: d.manufacturer});
       r |> order_by(asc(r.id)) |> truncate(20)
     `);
-    assert.deepEqual(idResult.rows, [{ id: 'dev-1', maker: 'A' }], `${spec.dataset}: identity filter`);
+    assert.deepEqual(idResult.rows, [{ id: 'dev-1', maker: { tag: 'Huawei' } }], `${spec.dataset}: identity filter`);
 
     assert.throws(
       () =>
@@ -294,8 +294,8 @@ try {
     assert.deepEqual(
       mfgResult.rows,
       [
-        { maker: 'A', n: spec.dataset === 'StorageDevice::SOURCE' ? 4 : 2 },
-        { maker: 'B', n: spec.dataset === 'StorageDevice::SOURCE' ? 2 : 1 },
+        { maker: { tag: 'Cisco' }, n: spec.dataset === 'StorageDevice::SOURCE' ? 2 : 1 },
+        { maker: { tag: 'Huawei' }, n: spec.dataset === 'StorageDevice::SOURCE' ? 4 : 2 },
       ],
       `${spec.dataset}: manufacturer grouping`,
     );
@@ -425,7 +425,6 @@ try {
     INSERT INTO V_SITE VALUES ('s2','Campus','2'), ('s3','Cloud','1'), ('s4','Local','2048');
   `);
   for (const [source, key, expected] of [
-    ['PhysicalLink', 'physical_link_status_raw', [[2, 1], [3, 1], [0, 1]]],
     ['PhysicalLink', 'physical_link_status', [['Fault', 2], ['Normal', 1]]],
     ['Site', 'site_source', [['OcCloudCampus', 1], ['OcImasterCloud', 1], ['OpNeosight', 1], [null, 1]]],
     ['Site', 'site_type', [['Online', 2], ['Offline', 1], [null, 1]]],

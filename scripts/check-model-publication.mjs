@@ -34,8 +34,8 @@ try {
   assert(alarm.members.alarm_severity);
   assert(!alarm.members.alarm_severity_raw, 'Closed enums expose the typed field directly');
   const device = host.model.datasets['ic::NetworkDevice::SOURCE'];
-  assert(device.members.device_class_raw);
-  assert(device.members.device_class, 'Open source keeps parallel raw and classification members');
+  assert(!device.members.device_class_raw, 'Enum dimensions hide raw source codes');
+  assert(device.members.device_class, 'Enum classification member stays published');
   const datasetsById = new Map(Object.values(host.model.datasets).map(d => [d.id, d]));
   let plans = 0;
   function transform(dataset, member, predicate, orderMember) {
@@ -89,7 +89,6 @@ try {
   const constants = transform(device, id, left => ({ kind: 'binary', op: '==', left, right: { kind: 'literal', value: 'd1', type } }));
   const severityPlan=transform(alarm,alarm.members.alarm_severity);
   const classificationPlan=transform(device,device.members.device_class,undefined,id);
-  const rawClassPlan=transform(device,device.members.device_class_raw,undefined,id);
   const deviceCastTargets = (host.contract.cast_targets ?? []).filter(c => c.target === 'ic::AbstractDevice');
   assert.ok(deviceCastTargets.length > 0, 'contract must declare ic::AbstractDevice cast targets');
   for (const target of deviceCastTargets) {
