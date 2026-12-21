@@ -34,6 +34,10 @@
 | 硬盘 | 硬盘台账分为 `ic::ServerDisk::SOURCE` 与 `ic::StorageDisk::SOURCE` 两张独立表，未指明来源或单侧按盘名落空时应检查两源；跨源容量比较使用 `capacity` 与 `total_capacity_mb`（同为 MB）。存储盘来源枚举 `disk_type` 同时包含 SAS、SATA、SSD、M.2 等类别，仅凭接口类型不能确定机械或固态介质 |
 | 电源状态 | 电源部件分布在 `ic::NetworkSlot::SOURCE`（`function_type = Pwr`）、`ic::ServerPowerSupply::SOURCE` 与 `ic::StoragePowerSupply::SOURCE` 三源。健康状态 `unified_health_status` 中 `Fault`（2）仅表示故障，异常或非正常为排除 `Unknown`（0）与 `Normal`（1）后的其余状态（含 `Offline` 等）；存储电源另有独立运行状态轴 `running_status`（`Offline` 为 28） |
 
+### 物理链路的无序设备对
+
+`ic::PhysicalLink::SOURCE` 的 `link_ne_names` 配对声明启用了无序文本键。模型按二进制顺序将 A、Z 两端网元名称发布为 `physical_link_ne_low` 和 `physical_link_ne_high`。交换 A/Z 端得到同一对键。任一端名称为空时两列均为空。按名称统计设备对时，先筛掉端点名称为空或相同的链路，再用这两列分组并统计链路条数。
+
 ### 告警主设备关系的基数
 
 六条主设备关系均从多条告警出发，按资源类别与租户限定目标。PON 和 FC 使用台账 ID，连接键覆盖目标粒度。网络、服务器和存储先按 ID 匹配，未命中时仅接受同租户唯一的序列号匹配。协作设备的实体身份为 ID，序列号允许为空，非空序列号在全表唯一。按序列号等值关联时，空值不参与匹配。六条关系的目标基数均为 Optional。
