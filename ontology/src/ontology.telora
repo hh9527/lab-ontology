@@ -561,6 +561,7 @@ type FilterRequest = struct {
 
 type FieldEntry = struct {
     time: Option(TimeField),
+    storage_encoding: Option(String),
     nullable: Bool,
     has_samples: Bool,
     index: Int,
@@ -2264,6 +2265,7 @@ def entity_source_at_with_context: Fn(
     };
     let source = allocated.1 <~ {
         extension: entity.source.extension,
+        uuid_columns: entity.source.uuid_columns,
         scope: match template.expression {
             Some(expr) => Some(
                 instantiate_scope(
@@ -2660,24 +2662,24 @@ def same_match_columns: Fn(Array(qb::ColumnEq)) -> Array((String, String)) = fn(
     array::map(pairs, fn(pair) { (pair.right.column, pair.right.column) })
 };
 
-def match_key_condition: Fn(qb::Source, Array(qb::ColumnEq)) -> qb::JoinCondition = fn(target, pairs) {
+def match_key_condition: Fn(Array(qb::ColumnEq)) -> qb::JoinCondition = fn(pairs) {
     qb::on_and(array::map(pairs, fn(pair) {
-        qb::on_eq(pair.left, qb::matching_column_ref(target, pair.right.column))
+        qb::on_eq(pair.left, pair.right)
     }))
 };
 
 # The target row carries the existence and uniqueness facts about its own keys.
 # The fallback key supplies the values needed to probe the primary key.
 def graph_join_source: Fn(
-    qb::BuildCtx, PreparedPayload, RelationEntry, qb::Source, qb::Source, Bool
-) -> (qb::BuildCtx, qb::Source, qb::JoinCondition) = fn(ctx, payload, relation, from_source, to_source, forward) {
+    qb::BuildCtx, PreparedPayload, RelationEntry, qb::Source, qb::Source, Bool, Bool
+) -> (qb::BuildCtx, qb::Source, qb::Source, qb::JoinCondition) = fn(ctx, payload, relation, from_source, to_source, forward, allow_reverse) {
     let target = payload.entities[relation.to];
     let other_join = fn() {
         let condition = graph_guarded_join(ctx, payload, relation, from_source, to_source);
-        (condition.0, if forward { to_source } else { from_source }, condition.1)
+        (condition.0, from_source, to_source, condition.1)
     };
     match relation.key {
-        RelationKey::Prefer(parts) => if !forward || array::length(target.grain_fields) != 1 {
+        RelationKey::Prefer(parts) => if (!forward && !allow_reverse) || array::length(target.grain_fields) != 1 {
             other_join()
         } else {
             let primary = graph_correlation_pairs(payload, relation, from_source, to_source, True, parts.0);
@@ -2691,16 +2693,17 @@ def graph_join_source: Fn(
             if array::length(shared) != array::length(primary) {
                 other_join()
             } else {
-                let identity_field = target.fields[target.grain_fields[0]];
-                let identity = identity_field.column;
-                let match_source = if identity_field.ty == "String" {
-                    qb::with_text_identity(to_source, array::map(target.fields, fn(field) { field.column }), identity)
-                } else {
-                    to_source
-                };
-                let presence = match_group(match_source, target, shared, None, "__primary_match");
+                let identity = target.fields[target.grain_fields[0]].column;
+                let presence = match_group(to_source, target, shared, None, "__primary_match");
                 let unique = match_group(presence.0, target, same_match_columns(secondary), Some(identity), "__unique_fallback");
-                let primary_condition = match_key_condition(match_source, primary);
+                let is_common = fn(pair: qb::ColumnEq, others: Array(qb::ColumnEq)) {
+                    array::any(others, fn(other) { other.left.column == pair.left.column && other.right.column == pair.right.column })
+                };
+                let common = array::filter(primary, fn(pair) { is_common(pair, secondary) });
+                let primary_only = array::filter(primary, fn(pair) { !is_common(pair, secondary) });
+                let secondary_only = array::filter(secondary, fn(pair) { !is_common(pair, primary) });
+                let factor_common = common != [] && primary_only != [] && secondary_only != [];
+                let primary_condition = match_key_condition(if factor_common { primary_only } else { primary });
                 let preferred = if array::any(primary, fn(pair) { pair.right.column == identity }) {
                     (unique.0, primary_condition)
                 } else {
@@ -2709,7 +2712,7 @@ def graph_join_source: Fn(
                 };
                 let guard = bind_relation_guard(ctx, payload, relation <~ {guard: parts.2}, from_source, to_source);
                 let fallback_conditions = [
-                    match_key_condition(match_source, secondary),
+                    match_key_condition(if factor_common { secondary_only } else { secondary }),
                     qb::on_predicate(qb::scalar(qb::ScalarFunction::Not, [qb::is_not_null(presence.1)])),
                     qb::on_predicate(qb::is_not_null(unique.1)),
                 ];
@@ -2717,9 +2720,13 @@ def graph_join_source: Fn(
                     None => fallback_conditions,
                     Some(expr) => array::push(fallback_conditions, qb::on_predicate(expr)),
                 });
-                let joined = guarded_condition(guard.0, payload, relation, from_source, to_source,
-                    qb::on_or([preferred.1, secondary_condition]));
-                (joined.0, preferred.0, joined.1)
+                let match_condition = if factor_common {
+                    qb::on_and([match_key_condition(common), qb::on_or([preferred.1, secondary_condition])])
+                } else {
+                    qb::on_or([preferred.1, secondary_condition])
+                };
+                let joined = guarded_condition(guard.0, payload, relation, from_source, to_source, match_condition);
+                (joined.0, from_source, preferred.0, joined.1)
             }
         },
         _ => other_join(),
@@ -2739,20 +2746,20 @@ fn(ctx, payload, owner, source, spec) {
         } else { () };
         let identity = target.fields[target.grain_fields[0]].column;
         let peer = entity_source_at_with_context(state.0, payload, target, "resolved_identity");
-        let joined = graph_join_source(peer.0, payload, relation, source, peer.1, True);
+        let joined = graph_join_source(peer.0, payload, relation, source, peer.1, True, False);
         let confirmed = match relation.key {
-            RelationKey::Prefer(_) => joined,
+            RelationKey::Prefer(_) => (joined.0, joined.2, joined.3),
             key => {
                 let pairs = graph_correlation_pairs(payload, relation, source, peer.1, True, key);
                 if covers_key(target, [identity], array::map(pairs, fn(pair) { pair.right.column })) {
-                    joined
+                    (joined.0, joined.2, joined.3)
                 } else {
-                    let unique = match_group(joined.1, target, same_match_columns(pairs), Some(identity), "__unique_identity");
-                    (joined.0, unique.0, qb::on_and([joined.2, qb::on_predicate(qb::is_not_null(unique.1))]))
+                    let unique = match_group(joined.2, target, same_match_columns(pairs), Some(identity), "__unique_identity");
+                    (joined.0, unique.0, qb::on_and([joined.3, qb::on_predicate(qb::is_not_null(unique.1))]))
                 }
             },
         };
-        let value = qb::expr_ref(qb::matching_column_ref(confirmed.1, identity));
+        let value = prepared_column(confirmed.1, identity);
         let join = qb::join_on(qb::JoinKind::Left, confirmed.1, confirmed.2);
         (confirmed.0, qb::scalar_if(qb::is_not_null(value), value, state.1), array::push(state.2, join))
     })
@@ -3468,17 +3475,19 @@ def graph_link_existence: Fn(
                                             } else {
                                                 previous.source
                                             },
-                                            forward
+                                            forward,
+                                            False
                                         );
+                                        let next_source = if forward { condition.2 } else { condition.1 };
                                         let next_join = qb::join_on(
                                             qb::JoinKind::Inner,
-                                            condition.1,
-                                            condition.2
+                                            next_source,
+                                            condition.3
                                         );
                                         let instance: GraphInstance = {
                                             id: new_id,
                                             entity: new_entity,
-                                            source: source.1
+                                            source: next_source
                                         };
                                         (
                                             condition.0,
@@ -3947,15 +3956,16 @@ def graph_existence: Fn(
                                                 relation,
                                                 from_source,
                                                 to_source,
-                                                forward
+                                                forward,
+                                                False
                                             );
                                             (
                                                 joined.0,
                                                 [
                                                     qb::join_on(
                                                         qb::JoinKind::Inner,
-                                                        joined.1,
-                                                        joined.2
+                                                        if forward { joined.2 } else { joined.1 },
+                                                        joined.3
                                                     )
                                                 ],
                                                 []
@@ -5777,15 +5787,31 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
                                     relation,
                                     from_source,
                                     to_source,
-                                    forward
+                                    forward,
+                                    True
                                 );
-                                let condition = (matched.0, matched.2);
+                                let condition = (matched.0, matched.3);
+                                let new_source = if forward { matched.2 } else { matched.1 };
+                                let prior_instances = if forward {
+                                    state.1
+                                } else {
+                                    array::map(state.1, fn(item) {
+                                        if item.id == edge.to { item <~ {source: matched.2} } else { item }
+                                    })
+                                };
+                                let prior_joins = if forward {
+                                    state.2
+                                } else {
+                                    array::map(state.2, fn(existing) {
+                                        if existing.source.alias == matched.2.alias { existing <~ {source: matched.2} } else { existing }
+                                    })
+                                };
                                 let instance: GraphInstance = {
                                     id: new_node.id,
                                     entity: new_entity,
-                                    source: target.1
+                                    source: new_source
                                 };
-                                let instances = array::push(state.1, instance);
+                                let instances = array::push(prior_instances, instance);
                                 let narrowed = if request.include_empty {
                                     array::fold(
                                         array::filter(
@@ -5817,10 +5843,10 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
                                     } else {
                                         qb::JoinKind::Inner
                                     },
-                                    matched.1,
+                                    new_source,
                                     narrowed.1
                                 );
-                                (narrowed.0, instances, array::push(state.2, join))
+                                (narrowed.0, instances, array::push(prior_joins, join))
                             }
                         },
                     }
@@ -6313,7 +6339,7 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
             );
             let sources = array::concat(
                 [
-                    [root.1],
+                    [built.1[0].source],
                     array::map(
                         joins,
                         fn(join) {

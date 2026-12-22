@@ -180,10 +180,17 @@ pub type MatchGroup = struct {
 type Source = struct {
     extension: Option(Extension),
     match_groups: Array(MatchGroup),
-    text_identity: Option((String, String)),
+    uuid_columns: Array(String),
     alias: String,
     table: String,
     scope: Option(Expr),
+};
+
+pub def match_group_needs_lookup: Fn(MatchGroup) -> Bool = fn(group) {
+    match group.identity {
+        None => True,
+        Some(_) => !array::all(group.pairs, fn(pair) { pair.0 == pair.1 }),
+    }
 };
 
 pub def source_match_groups: Fn(Source, String, Array(String), Fn(String) -> String, String) -> String =
@@ -191,47 +198,59 @@ fn(source, base, lookups, quote, text_type) {
     if source.match_groups == [] {
         base
     } else {
+        let is_uuid = fn(column: String) {
+            text_type != "" && array::any(source.uuid_columns, fn(c) { c == column })
+        };
         let lookup_key = fn(column) {
-            match source.text_identity {
-                Some(key) => if column == key.0 { `CAST(\{quote(column)} AS \{text_type})` } else { quote(column) },
-                None => quote(column),
-            }
+            let qualified = `match_input.\{quote(column)}`;
+            if is_uuid(column) { `CAST(\{qualified} AS \{text_type})` } else { qualified }
         };
-        let parts = array::map(array::enumerate(source.match_groups), fn(item) {
+        let base_key = fn(column) {
+            let qualified = `match_base.\{quote(column)}`;
+            if is_uuid(column) { `CAST(\{qualified} AS \{text_type})` } else { qualified }
+        };
+        let initial: (Array(String), Array(String), Int) = ([], [], 0);
+        let built = array::fold(array::enumerate(source.match_groups), initial, fn(state, item) {
             let group = item.1;
-            let alias = `match_group_\{item.0}`;
-            let columns = array::fold(group.pairs, [].ty!(Array(String)), fn(used, pair) {
-                if array::any(used, fn(column) { column == pair.1 }) { used } else { array::push(used, pair.1) }
-            });
-            let projection = string::join(array::map(columns, fn(column) {
-                `\{lookup_key(column)} AS \{quote(column)}`
-            }), ", ");
-            let grouping = string::join(array::map(columns, lookup_key), ", ");
             let marker = quote(group.marker);
-            let having = match group.identity {
-                None => "",
-                Some(identity) => ` HAVING COUNT(DISTINCT \{lookup_key(identity)}) = 1`,
-            };
-            let condition = string::join(array::map(group.pairs, fn(pair) {
-                let column = `match_base.\{quote(pair.0)}`;
-                let base_key = match source.text_identity {
-                    Some(key) => if pair.0 == key.0 { `CAST(\{column} AS \{text_type})` } else { column },
-                    None => column,
+            if !match_group_needs_lookup(group) {
+                let identity = match group.identity {
+                    Some(col) => col,
+                    None => fail!("window match group requires an identity column", group.marker),
                 };
-                `\{base_key} = \{alias}.\{quote(pair.1)}`
-            }), " AND ");
-            (
-                `\{alias}.\{marker}`,
-                ` LEFT JOIN (SELECT \{projection}, 1 AS \{marker} FROM \{lookups[item.0]} AS match_input GROUP BY \{grouping}\{having}) AS \{alias} ON \{condition}`
-            )
+                let part_cols = array::fold(group.pairs, [].ty!(Array(String)), fn(used, pair) {
+                    if array::any(used, fn(column) { column == pair.0 }) { used } else { array::push(used, pair.0) }
+                });
+                let not_null_guards = string::join(array::map(part_cols, fn(column) {
+                    `match_base.\{quote(column)} IS NOT NULL`
+                }), " AND ");
+                let part_by = string::join(array::map(part_cols, base_key), ", ");
+                let id_expr = base_key(identity);
+                let marker_expr = `CASE WHEN \{not_null_guards} AND MIN(\{id_expr}) OVER (PARTITION BY \{part_by}) = MAX(\{id_expr}) OVER (PARTITION BY \{part_by}) THEN 1 END AS \{marker}`;
+                (array::push(state.0, marker_expr), state.1, state.2)
+            } else {
+                let alias = `match_group_\{state.2}`;
+                let columns = array::fold(group.pairs, [].ty!(Array(String)), fn(used, pair) {
+                    if array::any(used, fn(column) { column == pair.1 }) { used } else { array::push(used, pair.1) }
+                });
+                let projection = string::join(array::map(columns, fn(column) {
+                    `\{lookup_key(column)} AS \{quote(column)}`
+                }), ", ");
+                let grouping = string::join(array::map(columns, lookup_key), ", ");
+                let having = match group.identity {
+                    None => "",
+                    Some(identity) => ` HAVING COUNT(DISTINCT \{lookup_key(identity)}) = 1`,
+                };
+                let condition = string::join(array::map(group.pairs, fn(pair) {
+                    `\{base_key(pair.0)} = \{alias}.\{quote(pair.1)}`
+                }), " AND ");
+                let join_sql = ` LEFT JOIN (SELECT \{projection}, 1 AS \{marker} FROM \{lookups[state.2]} AS match_input GROUP BY \{grouping}\{having}) AS \{alias} ON \{condition}`;
+                (array::push(state.0, `\{alias}.\{marker}`), array::push(state.1, join_sql), state.2 + 1)
+            }
         });
-        let markers = string::join(array::map(parts, fn(part) { part.0 }), ", ");
-        let joins = string::join(array::map(parts, fn(part) { part.1 }), "");
-        let identity = match source.text_identity {
-            Some(key) => `, CAST(match_base.\{quote(key.0)} AS \{text_type}) AS \{quote(key.1)}`,
-            None => "",
-        };
-        `(SELECT match_base.*, \{markers}\{identity} FROM \{base} AS match_base\{joins})`
+        let markers = string::join(built.0, ", ");
+        let joins = string::join(built.1, "");
+        `(SELECT match_base.*, \{markers} FROM \{base} AS match_base\{joins})`
     }
 };
 
@@ -318,24 +337,13 @@ fn(source, reserved, pairs, identity, hint) {
     )
 };
 
-pub def with_text_identity: Fn(Source, Array(String), String) -> Source = fn(source, reserved, column) {
-    source <~ {text_identity: Some((column, available_source_alias(reserved, "__matched_identity_text", 1)))}
-};
-
-pub def matching_column_ref: Fn(Source, String) -> ColumnRef = fn(source, column) {
-    source_column_ref(source, match source.text_identity {
-        Some(key) => if column == key.0 { key.1 } else { column },
-        None => column,
-    })
-};
-
 def source_with_hint: Fn(BuildCtx, String, String) -> (BuildCtx, Source) = fn(ctx, table, hint) {
     if !is_sql_identifier(table) || !is_sql_identifier(hint) {
         fail!("invalid source table or alias hint", (table, hint))
     } else {
         let alias = available_source_alias(ctx.source_aliases, hint, 1);
         let next: BuildCtx = {...ctx, source_aliases: array::push(ctx.source_aliases, alias)};
-        (next, {alias, table, extension: None, scope: None, match_groups: [], text_identity: None})
+        (next, {alias, table, extension: None, scope: None, match_groups: [], uuid_columns: []})
     }
 };
 
@@ -1608,7 +1616,7 @@ def latest_stage: Fn(Plan) -> LatestStage = fn(plan) {
         };
         names[found.0]
     };
-    let source: Source = {table: "__latest_stage", alias: "__latest_stage", extension: None, scope: None, match_groups: [], text_identity: None};
+    let source: Source = {table: "__latest_stage", alias: "__latest_stage", extension: None, scope: None, match_groups: [], uuid_columns: []};
     let mapped: Fn(Expr) -> Expr = fn(expr) {
         column(source, name_of(expr))
     };
@@ -1780,7 +1788,7 @@ def source_valid: Fn(Source) -> Bool = fn(source_item) {
             None => True,
             Some(column) => is_sql_identifier(column),
         }
-    }) && (
+    }) && array::all(source_item.uuid_columns, is_sql_identifier) && (
         match source_item.scope {
             Some(expr) => expr_valid(expr, [source_item.alias]),
             None => True,
@@ -5303,5 +5311,78 @@ pub def equality_set: Fn(Expr) -> Option(EqualitySet) = fn(expr) {
             None
         },
         _ => None
+    }
+};
+
+def source_uuid_entry: Fn(Source) -> Array((String, Array(String))) = fn(source) {
+    if source.uuid_columns == [] { [] } else { [(source.alias, source.uuid_columns)] }
+};
+
+def join_uuid_sources: Fn(Join) -> Array((String, Array(String))) = fn(join) {
+    array::concat([source_uuid_entry(join.source), condition_uuid_sources(join.condition)])
+};
+
+def condition_uuid_sources: Fn(JoinCondition) -> Array((String, Array(String))) = fn(condition) {
+    match condition {
+        JoinCondition::Eq(_) => [],
+        JoinCondition::Predicate(_) => [],
+        JoinCondition::Exists(ex) => exists_uuid_sources(ex),
+        JoinCondition::And(items) => array::flat_map(items, condition_uuid_sources),
+        JoinCondition::Or(items) => array::flat_map(items, condition_uuid_sources),
+    }
+};
+
+def exists_uuid_sources: Fn(Exists) -> Array((String, Array(String))) = fn(ex) {
+    let pred_src = match ex.predicate_source { Some(s) => source_uuid_entry(s), None => [] };
+    let peer_src = match ex.peer {
+        Some(p) => array::concat([source_uuid_entry(p.origin), source_uuid_entry(p.peer)]),
+        None => [],
+    };
+    let link_src = match ex.link {
+        Some(l) => array::concat([
+            source_uuid_entry(l.source),
+            match l.tail { Some(t) => source_uuid_entry(t.source), None => [] },
+        ]),
+        None => [],
+    };
+    array::concat([
+        source_uuid_entry(ex.source),
+        pred_src,
+        peer_src,
+        link_src,
+        array::flat_map(ex.path, join_uuid_sources),
+    ])
+};
+
+def plan_node_uuid_sources: Fn(Plan) -> Array((String, Array(String))) = fn(plan) {
+    let derived_src = match plan.derived {
+        Some(d) => array::flat_map(d.branches, fn(b) { source_uuid_entry(b.source) }),
+        None => [],
+    };
+    let scalar_src = array::flat_map(plan.scalar_comparisons, fn(c) {
+        array::concat([source_uuid_entry(c.inner.source), array::flat_map(c.inner.joins, join_uuid_sources)])
+    });
+    let ranked_src = array::flat_map(plan.ranked_key_comparisons, fn(c) {
+        array::concat([source_uuid_entry(c.inner.source), array::flat_map(c.inner.joins, join_uuid_sources)])
+    });
+    array::concat([
+        array::flat_map(plan.sources, source_uuid_entry),
+        derived_src,
+        array::flat_map(plan.joins, join_uuid_sources),
+        array::flat_map(plan.exists, exists_uuid_sources),
+        scalar_src,
+        ranked_src,
+    ])
+};
+
+pub def plan_uuid_sources: Fn(QueryPlan) -> Array((String, Array(String))) = fn(query_plan) {
+    match query_plan {
+        QueryPlan::Rows(p) => plan_node_uuid_sources(p),
+        QueryPlan::DistinctRows(p) => plan_node_uuid_sources(p),
+        QueryPlan::GroupCount(p) => plan_node_uuid_sources(p),
+        QueryPlan::SetRows(s) => array::flat_map(s.operands, plan_node_uuid_sources),
+        QueryPlan::SetCount(s) => array::flat_map(s.operands, plan_node_uuid_sources),
+        QueryPlan::JoinedGroups(j) => array::concat([plan_node_uuid_sources(j.left), plan_node_uuid_sources(j.right)]),
+        QueryPlan::JoinedGroupCount(j) => array::concat([plan_node_uuid_sources(j.left), plan_node_uuid_sources(j.right)]),
     }
 };
