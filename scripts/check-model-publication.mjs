@@ -65,7 +65,7 @@ try {
   }
   // Each published counter is a scalar aggregate without a fabricated identity grouping.
   for (const fact of graph.facts.filter(f => f.key.startsWith('datasets/'))) {
-    const counters = fact.value.props.flatMap(prop => prop.counters);
+    const counters = (fact.value.members ?? []).flatMap(member => member.counters);
     if (!counters.length) continue;
     const id = decodeURIComponent(counters[0].split('#measures/')[1]);
     const dataset = datasetsById.get(fact.key.slice(9));
