@@ -43,8 +43,8 @@ type DiagRelationParam = struct { relation: String };
 type DiagRowBoundParam = struct { max_rows: Int, actual_rows: Option(Int) };
 def envelope_row_budget: Fn(Envelope) -> Int = fn(e) {
     match e.max_rows {
-        Some(n) => if n > 0 { n } else { 500 },
-        None => 500,
+        Some(n) => if n > 0 { n } else { 400 },
+        None => 400,
     }
 };
 type Node = union_lowering::Node;
@@ -2081,7 +2081,8 @@ def check_leaf: Fn(
                     None => []
                 };
                 let next_order = if extra_order == [] { state.order_by } else { array::concat([state.order_by, extra_order]) };
-                state <~ {take: Some(qb::public_take(take.count)), order_by: next_order}
+                let take_ceiling = if envelope_row_budget(envelope) > ps::MAX_FINITE_BOUND { envelope_row_budget(envelope) } else { ps::MAX_FINITE_BOUND };
+                state <~ {take: Some(qb::public_take_within(take.count, take_ceiling)), order_by: next_order}
             } else {
                 fail!("unsupported model operation", step.kind)
             };
@@ -2366,7 +2367,7 @@ def check_leaf: Fn(
         if step.kind == "filter" { predicates::infer(step.body, resolve) } else { [] }
     }) };
     let summary = if facts == [] { summary } else { ps::refine(summary, facts) <~ {ordered:state.ordered} };
-    let (leaf, pivot_rank, pivot_packed) = match state.pivot {
+    let (leaf, pivot_rank, pivot_packed, summary) = match state.pivot {
         Some(pivot) => {
             let nullable_axes = array::filter([pivot.index, pivot.columns], fn(key) {
                 array::any(summary.columns, fn(c) { c.name == key && c.nullable })
@@ -2397,14 +2398,15 @@ def check_leaf: Fn(
                 pivot.max_rows, pivot.max_columns, pivot.rank_columns,
                 rank_parts, dialect, text_key
             );
+            let next_summary = ps::infer_summary(ps::SummaryOp::Pivot(pivot.max_rows), [summary]);
             (leaf <~ {
                 prefix: Some(packed_prefix),
                 sql: packed_sql,
                 bindings: packed_bindings,
-                max_rows: ps::row_bound_to_option(summary.row_bound)
-            }, None, Some(True))
+                max_rows: ps::row_bound_to_option(next_summary.row_bound)
+            }, None, Some(True), next_summary)
         },
-        None => (leaf <~ {max_rows: ps::row_bound_to_option(summary.row_bound)}, pivot_rank, None)
+        None => (leaf <~ {max_rows: ps::row_bound_to_option(summary.row_bound)}, pivot_rank, None, summary)
     };
     {continuation:None, leaf, pivot_rank, pivot_packed, viewport:None, top_probe:None, summary}
 };
@@ -3746,7 +3748,8 @@ fn(input, step, profile, dialect, row_budget, quote) {
         fail!("grouped partition ranking requires partition capability in the query dialect", step.body)
     } else { () };
     let spec = codec::decode@[typed::Partition](step.body).unwrap!();
-    let count = qb::public_take(spec.count);
+    let take_ceiling = if row_budget > ps::MAX_FINITE_BOUND { row_budget } else { ps::MAX_FINITE_BOUND };
+    let count = qb::public_take_within(spec.count, take_ceiling);
     if spec.keys == [] || spec.terms == [] || array::any(spec.keys, fn(key) {
         !array::any(columns, fn(column) { column.name == key })
     }) { fail!("top_per requires projected partition keys and sort keys", step.body) } else { () };
@@ -4937,7 +4940,8 @@ def finish_projected: Fn(
                 let count = take.count;
                 let ordinal = take_step.kind == "nth";
                 if ordinal && count < 1 { fail!("nth requires a positive position", take_step.body) } else { () };
-                let limit = if ordinal { 1 } else { qb::public_take(count) };
+                let take_ceiling = if row_budget > ps::MAX_FINITE_BOUND { row_budget } else { ps::MAX_FINITE_BOUND };
+                let limit = if ordinal { 1 } else { qb::public_take_within(count, take_ceiling) };
                 let explicit_ties = match take.tie_break { Some(ts) => ts, None => [] };
                 if !ordinal && explicit_ties != [] && result.template.order_clause == None {
                     fail!("tie-breaker terms require order_by", take_step.body)
@@ -5083,8 +5087,10 @@ def finish_projected: Fn(
                     Some(input) => input,
                     None => result.template.sql,
                 };
-                let next_summary = ps::infer_summary(ps::SummaryOp::Take(VIEWPORT_MAX_LIMIT), [result.summary]) <~ { min_rows: 0 };
-                let contract: ViewportContract = { default_limit: VIEWPORT_DEFAULT_LIMIT, max_limit: VIEWPORT_MAX_LIMIT };
+                let effective_max = if VIEWPORT_MAX_LIMIT < row_budget { VIEWPORT_MAX_LIMIT } else { row_budget };
+                let effective_default = if VIEWPORT_DEFAULT_LIMIT < effective_max { VIEWPORT_DEFAULT_LIMIT } else { effective_max };
+                let next_summary = ps::infer_summary(ps::SummaryOp::Take(effective_max), [result.summary]) <~ { min_rows: 0 };
+                let contract: ViewportContract = { default_limit: effective_default, max_limit: effective_max };
                 stage <~ {
                     viewport: Some(contract),
                     result: result <~ {
@@ -6202,7 +6208,7 @@ pub def check_with_casts_paths_and_unions: Fn(edsl::PreparedPayload, Array(typed
                     diag::format_with_params(
                         "remote-row-bound",
                         `remote query requires a proven result bound <= \{row_budget}`,
-                        `模型推导出当前远程查询结果上界为 \{rows} 行，超过了上限 \{row_budget} 行`,
+                        `当前远程查询的静态上界为 \{rows} 行，超出表达范围（<= \{row_budget}）`,
                         "",
                         codec::encode({max_rows: row_budget, actual_rows: Some(rows)}.ty!(DiagRowBoundParam))
                     ),
@@ -6212,8 +6218,8 @@ pub def check_with_casts_paths_and_unions: Fn(edsl::PreparedPayload, Array(typed
             ps::RowBound::Unbounded => fail!(
                 diag::format_with_params(
                     "remote-row-bound",
-                    `remote query requires a proven result bound <= \{row_budget}`,
-                    `模型未能证明当前远程查询的结果行数上界 <= \{row_budget}（结果规模无界）`,
+                    "remote query requires a proven result bound (unbounded)",
+                    "当前远程查询的结果规模无界，尚未落入有限视界",
                     "",
                     codec::encode({max_rows: row_budget, actual_rows: None}.ty!(DiagRowBoundParam))
                 ),
