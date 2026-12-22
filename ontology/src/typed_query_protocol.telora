@@ -20,7 +20,7 @@ use crate::quantity as quantity;
 use crate::diagnostics as diag;
 use crate::type_capabilities as capabilities;
 use crate::typed_expression::{
-    instant_millis, is_literal_false,
+    instant_millis, is_literal_false, is_literal_true,
     Parameter, read_parameter, Binary, Call, Unary, decode_conversion, source_quant, wire_kind, comparison_filter_op, filter_sql_operator, CheckedExpression,
     ExpressionOperator, Phase, check_expression, check_filter, boolean_expression, operator_expression, scalar_sql,
     numeric_storage, measure_matches_unit_literal
@@ -3350,63 +3350,142 @@ fn(body, columns, published_types, quote, dialect, catalog) {
     }
 };
 
-def projected_filter_sql: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset)) -> String =
+def raw_projected_filter_sql: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset)) -> String =
 fn(body, columns, published_types, quote, dialect, catalog) {
     check_filter(check_expression(Phase::Predicate, body, published_types,
         fn(value) { projected_atom(value, columns, published_types, quote) }, scalar_sql(dialect, catalog)), body)
 };
 
-def uql_count_filter: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, Array(typed::Dataset)) -> String =
-fn(body, columns, published_types, quote, catalog) {
-    let render = fn(value: Value) { projected_filter_sql(value, columns, published_types, quote, typed::Dialect::Uql, catalog) };
-    let original = render(body);
+def invert_binary_op: Fn(String) -> Option(String) = fn(op) {
+    match op {
+        "==" => Some("!="),
+        "!=" => Some("=="),
+        "<" => Some(">="),
+        "<=" => Some(">"),
+        ">" => Some("<="),
+        ">=" => Some("<"),
+        _ => None,
+    }
+};
+
+def uql_expand_nullable_comparison: Fn(Value, Bool, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, Array(typed::Dataset)) -> Option(String) =
+fn(cond, negate, columns, published_types, quote, catalog) {
     let atom = fn(value: Value) { projected_atom(value, columns, published_types, quote) };
+    let render = fn(value: Value) { raw_projected_filter_sql(value, columns, published_types, quote, typed::Dialect::Uql, catalog) };
     let include_nulls = fn(predicate: String, operands: Array(CheckedExpression(String))) {
         let nulls = array::flat_map(operands, fn(operand) {
             if operand.nullable { [`(\{operand.plan} IS NULL)`] } else { [] }
         });
         `(\{string::join(array::concat([[predicate], nulls]), " OR ")})`
     };
-    # In a filter, testing a False fallback for False accepts both FALSE and NULL.
+    if wire_kind(cond) == "mapped_comparison" {
+        let mapped = codec::decode@[Membership](cond).unwrap!();
+        let op = if negate {
+            if mapped.op == edsl::FilterOp::Eq { edsl::FilterOp::Ne } else { edsl::FilterOp::Eq }
+        } else { mapped.op };
+        if wire_kind(mapped.value) == "output" {
+            Some(include_nulls(render(codec::encode(mapped <~ {op})), [atom(mapped.value)]))
+        } else { None }
+    } else if wire_kind(cond) == "binary" {
+        let cmp = codec::decode@[Binary](cond).unwrap!();
+        let target_op = if negate { invert_binary_op(cmp.op) }
+            else if invert_binary_op(cmp.op) != None { Some(cmp.op) } else { None };
+        match target_op {
+            Some(op) => if array::all([cmp.left, cmp.right], fn(value) { wire_kind(value) == "output" || wire_kind(value) == "parameter" }) {
+                let operands = array::map([cmp.left, cmp.right], atom);
+                # Direct scalar comparisons yield NULL if and only if an operand is NULL.
+                if array::all(operands, fn(operand) {
+                    operand.encoding == None && operand.logical != "DateTimeTz" &&
+                        (operand.storage == intent::ResultType::Int ||
+                            operand.storage == intent::ResultType::Float ||
+                            operand.storage == intent::ResultType::String ||
+                            operand.storage == intent::ResultType::Bool)
+                }) {
+                    Some(include_nulls(render(codec::encode(cmp <~ {op})), operands))
+                } else { None }
+            } else { None },
+            None => None,
+        }
+    } else { None }
+};
+
+def uql_filter_sql: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, Array(typed::Dataset)) -> String =
+fn(body, columns, published_types, quote, catalog) {
+    let fallback = fn() { raw_projected_filter_sql(body, columns, published_types, quote, typed::Dialect::Uql, catalog) };
+    let default_with = fn(value: Value, want_true: Bool) {
+        match operator_expression(value) {
+            Some(expr) => if expr.operator == ExpressionOperator::Default &&
+                (if want_true { is_literal_true(expr.operands[1]) } else { is_literal_false(expr.operands[1]) }) {
+                Some(expr.operands[0])
+            } else { None },
+            None => None,
+        }
+    };
+    let expand_or_fallback = fn(cond: Value, negate: Bool) {
+        match uql_expand_nullable_comparison(cond, negate, columns, published_types, quote, catalog) {
+            Some(sql) => sql,
+            None => fallback(),
+        }
+    };
+    let recurse = fn(child: Value) { uql_filter_sql(child, columns, published_types, quote, catalog) };
+    # GaussDB/Zenith gsc_prepare rejects comparison predicates inside COALESCE(...).
     match operator_expression(body) {
-        Some(test) => if test.operator == ExpressionOperator::Compare(edsl::FilterOp::Eq) {
-            let fallback = if is_literal_false(test.operands[1]) { Some(test.operands[0]) }
-                else if is_literal_false(test.operands[0]) { Some(test.operands[1]) } else { None };
-            match fallback {
-                Some(value) => match operator_expression(value) {
-                    Some(default) => if default.operator == ExpressionOperator::Default && is_literal_false(default.operands[1]) {
-                        let cond = default.operands[0];
-                        if wire_kind(cond) == "mapped_comparison" {
-                            let mapped = codec::decode@[Membership](cond).unwrap!();
-                            let op = if mapped.op == edsl::FilterOp::Eq { edsl::FilterOp::Ne } else { edsl::FilterOp::Eq };
-                            if wire_kind(mapped.value) == "output" {
-                                include_nulls(render(codec::encode(mapped <~ {op})), [atom(mapped.value)])
-                            } else { original }
-                        } else if wire_kind(cond) == "binary" {
-                            let cmp = codec::decode@[Binary](cond).unwrap!();
-                            if (cmp.op == "==" || cmp.op == "!=") &&
-                                array::all([cmp.left, cmp.right], fn(value) { wire_kind(value) == "output" || wire_kind(value) == "parameter" }) {
-                                let operands = array::map([cmp.left, cmp.right], atom);
-                                # A direct string comparison is NULL exactly when one of its operands is NULL.
-                                if array::all(operands, fn(operand) {
-                                    operand.storage == intent::ResultType::String && operand.encoding == None &&
-                                        (operand.logical == "String" || array::any(published_types, fn(t) {
-                                            t.logical == operand.logical && t.enum_variants != []
-                                        }))
-                                }) {
-                                    let op = if cmp.op == "==" { "!=" } else { "==" };
-                                    include_nulls(render(codec::encode(cmp <~ {op})), operands)
-                                } else { original }
-                            } else { original }
-                        } else { original }
-                    } else { original },
-                    None => original,
+        Some(expr) => {
+            let ops = expr.operands;
+            match expr.operator {
+                ExpressionOperator::And => `(\{recurse(ops[0])} AND \{recurse(ops[1])})`,
+                ExpressionOperator::Or => `(\{recurse(ops[0])} OR \{recurse(ops[1])})`,
+                ExpressionOperator::Not => match default_with(ops[0], False) {
+                    Some(cond) => expand_or_fallback(cond, True),
+                    None => fallback(),
                 },
-                None => original,
+                ExpressionOperator::Default =>
+                    if is_literal_false(ops[1]) { recurse(ops[0]) }
+                    else if is_literal_true(ops[1]) { expand_or_fallback(ops[0], False) }
+                    else { fallback() },
+                ExpressionOperator::Compare(edsl::FilterOp::Eq) =>
+                    if is_literal_false(ops[1]) || is_literal_false(ops[0]) {
+                        let other = if is_literal_false(ops[1]) { ops[0] } else { ops[1] };
+                        match default_with(other, False) {
+                            Some(cond) => expand_or_fallback(cond, True),
+                            None => fallback(),
+                        }
+                    } else if is_literal_true(ops[1]) || is_literal_true(ops[0]) {
+                        let other = if is_literal_true(ops[1]) { ops[0] } else { ops[1] };
+                        match default_with(other, False) {
+                            Some(cond) => recurse(cond),
+                            None => match default_with(other, True) {
+                                Some(cond) => expand_or_fallback(cond, False),
+                                None => fallback(),
+                            },
+                        }
+                    } else { fallback() },
+                ExpressionOperator::Compare(edsl::FilterOp::Ne) =>
+                    if is_literal_true(ops[1]) || is_literal_true(ops[0]) {
+                        let other = if is_literal_true(ops[1]) { ops[0] } else { ops[1] };
+                        match default_with(other, False) {
+                            Some(cond) => expand_or_fallback(cond, True),
+                            None => fallback(),
+                        }
+                    } else if is_literal_false(ops[1]) || is_literal_false(ops[0]) {
+                        let other = if is_literal_false(ops[1]) { ops[0] } else { ops[1] };
+                        match default_with(other, False) {
+                            Some(cond) => recurse(cond),
+                            None => fallback(),
+                        }
+                    } else { fallback() },
+                _ => fallback(),
             }
-        } else { original },
-        None => original,
+        },
+        None => fallback(),
     }
+};
+
+def projected_filter_sql: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset)) -> String =
+fn(body, columns, published_types, quote, dialect, catalog) {
+    let checked = raw_projected_filter_sql(body, columns, published_types, quote, dialect, catalog);
+    if dialect == typed::Dialect::Uql { uql_filter_sql(body, columns, published_types, quote, catalog) }
+    else { checked }
 };
 
 def count_if_call: Fn(Value) -> Option(Call) = fn(value) {
@@ -4384,7 +4463,7 @@ def project_group: Fn(
     });
     let count_filter = if dialect == typed::Dialect::Uql && keys == [] && array::length(fields) == 1 {
         match count_if_call(fields[0].value) {
-            Some(call) => Some(uql_count_filter(call.args[0], columns, published_types, quote, catalog)),
+            Some(call) => Some(projected_filter_sql(call.args[0], columns, published_types, quote, dialect, catalog)),
             None => None,
         }
     } else { None };
