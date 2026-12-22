@@ -200,6 +200,8 @@ pub def default_profile: qb::PlanProfile = {
         qb::ScalarFunction::BinaryText,
         qb::ScalarFunction::RegexMatch,
         qb::ScalarFunction::CheckedParse(qb::CheckedParseKind::NonNegativeInt),
+        qb::ScalarFunction::CheckedParse(qb::CheckedParseKind::NonNegativeDecimal),
+        qb::ScalarFunction::CheckedParse(qb::CheckedParseKind::NumberWithUnit([])),
         qb::ScalarFunction::If,
         qb::ScalarFunction::Add,
         qb::ScalarFunction::Sub,
@@ -458,6 +460,76 @@ pub def parse_aggregate: Fn(String) -> qb::AggregateFunction = fn(raw) {
         "Latest" => qb::AggregateFunction::Latest,
         "latest" => qb::AggregateFunction::Latest,
         _ => fail!("unsupported aggregate function name", raw),
+    }
+};
+
+def parse_null_sentinel_val: Fn(String, String, String, String) -> qb::Val =
+fn(ds_id, field_name, ty, raw) {
+    if ty == "String" {
+        qb::Val::String(raw)
+    } else if ty == "Int" {
+        match string::parse@[Int](raw) {
+            Ok(n) => qb::Val::Int(n),
+            Err(_) => fail!("null_sentinel requires a valid Int literal for Int field", ds_id, field_name, raw),
+        }
+    } else if ty == "Float" {
+        match string::parse@[Float](raw) {
+            Ok(x) => qb::Val::Float(x),
+            Err(_) => fail!("null_sentinel requires a valid Float literal for Float field", ds_id, field_name, raw),
+        }
+    } else {
+        fail!("null_sentinel is supported only on String, Int, or Float fields", ds_id, field_name, ty)
+    }
+};
+
+def is_number_with_unit_encoding: Fn(String) -> Bool = fn(enc) {
+    enc == "NumberWithUnit" || string::starts_with(enc, "NumberWithUnit(")
+};
+
+def is_text_decoded_encoding: Fn(Option(String)) -> Bool = fn(enc) {
+    match enc {
+        Some("NonNegativeIntText") => True,
+        Some("NonNegativeDecimalText") => True,
+        Some(raw) => is_number_with_unit_encoding(raw),
+        None => False,
+    }
+};
+
+def decoded_field_expr: Fn(String, spec::FieldSpec, edsl::FieldEntry) -> edsl::ExprNode =
+fn(ds_id, f, fe) {
+    let base = edsl::ExprNode::Column(f.column);
+    let sentinel_wrapped = match f.null_sentinel {
+        None => base,
+        Some(raw) => do {
+            let sentinel_ty = if is_text_decoded_encoding(f.storage_encoding) { "String" } else { fe.ty };
+            let sentinel_val = parse_null_sentinel_val(ds_id, f.name, sentinel_ty, raw);
+            edsl::ExprNode::NullIf((base, sentinel_val))
+        },
+    };
+    match f.storage_encoding {
+        Some("NonNegativeIntText") => edsl::ExprNode::CheckedParse({
+            input: sentinel_wrapped,
+            kind: qb::CheckedParseKind::NonNegativeInt,
+        }),
+        Some("NonNegativeDecimalText") => edsl::ExprNode::CheckedParse({
+            input: sentinel_wrapped,
+            kind: qb::CheckedParseKind::NonNegativeDecimal,
+        }),
+        Some(raw) => if is_number_with_unit_encoding(raw) {
+            match fe.measure {
+                Some(m) => do {
+                    let units = array::map(quantity::parse_number_with_unit_spec(raw, m.quant), fn(pair) {
+                        {suffix: pair.0, scale: pair.1}.ty!(qb::UnitSuffixScale)
+                    });
+                    edsl::ExprNode::CheckedParse({
+                        input: sentinel_wrapped,
+                        kind: qb::CheckedParseKind::NumberWithUnit(units),
+                    })
+                },
+                None => fail!("storage_encoding(NumberWithUnit) requires a metric unit", ds_id, f.name),
+            }
+        } else { sentinel_wrapped },
+        _ => sentinel_wrapped,
     }
 };
 
@@ -972,15 +1044,42 @@ pub def assemble: Fn(ModelSpec) -> AssembledModel = fn(model) {
                         None => scalars::time_role_by_name(f.field_type),
                     };
                     let ty = resolve_field_storage_ty(model, f, time);
+                    let measure = match f.metric {
+                        Some(ms) => Some(quantity::measure_from_spec(ms)),
+                        None => None,
+                    };
                     let storage_encoding = match f.storage_encoding {
                         None => None,
-                        Some(enc) => if enc != "Uuid" {
-                            fail!("unsupported storage_encoding annotation", ds.id, f.name, enc)
-                        } else if ty != "String" {
+                        Some("Uuid") => if ty != "String" {
                             fail!("storage_encoding(Uuid) requires a String field", ds.id, f.name, ty)
+                        } else { Some("Uuid") },
+                        Some("NonNegativeIntText") => if ty != "Int" || !f.nullable {
+                            fail!("storage_encoding(NonNegativeIntText) requires an Option(Int) field", ds.id, f.name, ty)
+                        } else { Some("NonNegativeIntText") },
+                        Some("NonNegativeDecimalText") => if ty != "Float" || !f.nullable {
+                            fail!("storage_encoding(NonNegativeDecimalText) requires an Option(Float) field", ds.id, f.name, ty)
+                        } else { Some("NonNegativeDecimalText") },
+                        Some(enc) => if is_number_with_unit_encoding(enc) {
+                            if ty != "Float" || !f.nullable {
+                                fail!("storage_encoding(NumberWithUnit) requires an Option(Float) field", ds.id, f.name, ty)
+                            } else {
+                                match measure {
+                                    Some(m) => do {
+                                        let _ = quantity::parse_number_with_unit_spec(enc, m.quant);
+                                        Some(enc)
+                                    },
+                                    None => fail!("storage_encoding(NumberWithUnit) requires a metric unit", ds.id, f.name),
+                                }
+                            }
                         } else {
-                            Some(enc)
+                            fail!("unsupported storage_encoding annotation", ds.id, f.name, enc)
                         },
+                    };
+                    let _ = match f.null_sentinel {
+                        Some(_) => if !f.nullable {
+                            fail!("null_sentinel requires an Option(...) field", ds.id, f.name)
+                        } else { () },
+                        None => (),
                     };
                     let declared_type = match f.enum_ref {
                         Some(er) => er,
@@ -993,10 +1092,6 @@ pub def assemble: Fn(ModelSpec) -> AssembledModel = fn(model) {
                             },
                             None => f.field_type,
                         },
-                    };
-                    let measure = match f.metric {
-                        Some(ms) => Some(quantity::measure_from_spec(ms)),
-                        None => None,
                     };
                     {
                         time,
@@ -1174,10 +1269,11 @@ pub def assemble: Fn(ModelSpec) -> AssembledModel = fn(model) {
                         None => fe.ty,
                     };
                     let primary_ty = if is_primary_ipv4 { "Ipv4" } else { dim_field_ty };
+                    let decoded_expr = decoded_field_expr(ds.id, f, fe);
                     let primary_expr = if is_primary_ipv4 {
                         edsl::ExprNode::Ipv4(edsl::ExprNode::Column(f.column))
                     } else {
-                        edsl::ExprNode::Column(f.column)
+                        decoded_expr
                     };
                     let primary_input = input_kind_for_ty(primary_ty, fe.time);
                     let overridden = array::any(
@@ -1232,7 +1328,7 @@ pub def assemble: Fn(ModelSpec) -> AssembledModel = fn(model) {
                                         f,
                                         fe,
                                         aid,
-                                        edsl::ExprNode::Column(f.column),
+                                        decoded_expr,
                                         dim_field_ty,
                                         ops_for_alias,
                                         input_kind_for_ty(fe.ty, fe.time),
@@ -1279,6 +1375,11 @@ pub def assemble: Fn(ModelSpec) -> AssembledModel = fn(model) {
                 fn(f_entry) {
                     let f = f_entry.1;
                     let fe = fields[f_entry.0];
+                    let decoded_expr = decoded_field_expr(ds.id, f, fe);
+                    let row_expression = match decoded_expr {
+                        edsl::ExprNode::Column(_) => None,
+                        _ => Some({expr: decoded_expr}.ty!(edsl::MeasureExpression)),
+                    };
                     array::map(
                         f.measures,
                         fn(fm) {
@@ -1332,7 +1433,7 @@ pub def assemble: Fn(ModelSpec) -> AssembledModel = fn(model) {
                                 alias: measure_id,
                                 predicate: None,
                                 computed: None,
-                                row_expression: None,
+                                row_expression,
                             }.ty!(edsl::MeasureEntry)
                         }
                     )
