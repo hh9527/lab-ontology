@@ -1221,7 +1221,6 @@ def VIEWPORT_DEFAULT_LIMIT: Int = 20;
 def VIEWPORT_MAX_LIMIT: Int = 100;
 type CheckedLeaf = struct {
     continuation: Option(ProjectedStage),
-    uql_rows: Option(typed::UqlRowProjection),
     leaf: UnionLeaf,
     pivot_rank: Option(Value),
     pivot_packed: Option(Bool),
@@ -1264,7 +1263,7 @@ def finish_template: Fn(CheckedTemplate) -> CheckedLeaf = fn(checked) {
         prefix: Some(t.prefix),
         order_clause: t.order_clause
     };
-    {continuation:None, uql_rows:None, leaf, pivot_rank: checked.pivot_rank, pivot_packed: None, viewport: None, overview: None, top_probe: None, summary: checked.summary}
+    {continuation:None, leaf, pivot_rank: checked.pivot_rank, pivot_packed: None, viewport: None, overview: None, top_probe: None, summary: checked.summary}
 };
 
 def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
@@ -2126,15 +2125,15 @@ def check_leaf: Fn(
         identity: state.identity
     }.ty!(typed::Request);
     let payload = typed::with_quantity_scales(payload, lowered_request);
-    let (lowered, dependencies, uql_rows) = match request.pair {
-        None => typed::check_type_with_row_projection(payload, catalog, published_types, lowered_request, dialect, encode_result, distinct_column),
+    let (lowered, dependencies) = match request.pair {
+        None => typed::check_type_with_result_encoding(payload, catalog, published_types, lowered_request, dialect, encode_result, distinct_column),
         Some(roots) => (pair::check_type_with_types(
             payload,
             catalog,
             published_types,
             {request: lowered_request, left: roots.left, right: roots.right, rank: state.rank}.ty!(pair::Input),
             dialect
-        ), [], None),
+        ), []),
     };
     let pivot_rank = match state.pivot {
         Some(pivot) => if pivot.rank_columns == Some("WindowMeasureDescKeyAsc") {
@@ -2432,7 +2431,7 @@ def check_leaf: Fn(
         },
         None => (leaf <~ {max_rows: ps::row_bound_to_option(summary.row_bound)}, pivot_rank, None, summary)
     };
-    {continuation:None, uql_rows, leaf, pivot_rank, pivot_packed, viewport:None, overview:None, top_probe:None, summary}
+    {continuation:None, leaf, pivot_rank, pivot_packed, viewport:None, overview:None, top_probe:None, summary}
 };
 
 pub type CastAttribute = struct {
@@ -2960,7 +2959,7 @@ def cast_result: Fn(CheckedLeaf, Option(RowAlignment), typed::Dialect, Bool, Arr
                     columns: array::map(columns, to_wire_column),
                     sql: rel::project(leaf.sql, select, "__union_cast")
                 },
-                continuation:None, uql_rows:None,
+                continuation:None,
                 pivot_rank: checked.pivot_rank,
                 pivot_packed: checked.pivot_packed,
                 viewport: None,
@@ -3138,7 +3137,7 @@ def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlign
                     sql: rel::project(result.sql, projection, "__cast_projection"),
                     receipt: result.receipt <~ {consumedStepIds: array::map(plan.steps, fn(s) { s.id })}
                 },
-                continuation:None, uql_rows:None,
+                continuation:None,
                 pivot_rank: checked.pivot_rank,
                 pivot_packed: checked.pivot_packed,
                 viewport: None,
@@ -3361,10 +3360,10 @@ def uql_count_filter: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef),
 fn(body, columns, published_types, quote, catalog) {
     let render = fn(value: Value) { projected_filter_sql(value, columns, published_types, quote, typed::Dialect::Uql, catalog) };
     let original = render(body);
-    let include_nulls = fn(predicate: String, values: Array(Value)) {
-        let nulls = array::flat_map(values, fn(value) {
-            let checked = projected_expression(value, columns, published_types, quote, typed::Dialect::Uql, catalog);
-            if checked.nullable { [`(\{checked.plan} IS NULL)`] } else { [] }
+    let atom = fn(value: Value) { projected_atom(value, columns, published_types, quote) };
+    let include_nulls = fn(predicate: String, operands: Array(CheckedExpression(String))) {
+        let nulls = array::flat_map(operands, fn(operand) {
+            if operand.nullable { [`(\{operand.plan} IS NULL)`] } else { [] }
         });
         `(\{string::join(array::concat([[predicate], nulls]), " OR ")})`
     };
@@ -3380,12 +3379,24 @@ fn(body, columns, published_types, quote, catalog) {
                         if wire_kind(cond) == "mapped_comparison" {
                             let mapped = codec::decode@[Membership](cond).unwrap!();
                             let op = if mapped.op == edsl::FilterOp::Eq { edsl::FilterOp::Ne } else { edsl::FilterOp::Eq };
-                            include_nulls(render(codec::encode(mapped <~ {op})), [mapped.value])
+                            if wire_kind(mapped.value) == "output" {
+                                include_nulls(render(codec::encode(mapped <~ {op})), [atom(mapped.value)])
+                            } else { original }
                         } else if wire_kind(cond) == "binary" {
                             let cmp = codec::decode@[Binary](cond).unwrap!();
-                            if cmp.op == "==" || cmp.op == "!=" {
-                                let op = if cmp.op == "==" { "!=" } else { "==" };
-                                include_nulls(render(codec::encode(cmp <~ {op})), [cmp.left, cmp.right])
+                            if (cmp.op == "==" || cmp.op == "!=") &&
+                                array::all([cmp.left, cmp.right], fn(value) { wire_kind(value) == "output" || wire_kind(value) == "parameter" }) {
+                                let operands = array::map([cmp.left, cmp.right], atom);
+                                # A direct string comparison is NULL exactly when one of its operands is NULL.
+                                if array::all(operands, fn(operand) {
+                                    operand.storage == intent::ResultType::String && operand.encoding == None &&
+                                        (operand.logical == "String" || array::any(published_types, fn(t) {
+                                            t.logical == operand.logical && t.enum_variants != []
+                                        }))
+                                }) {
+                                    let op = if cmp.op == "==" { "!=" } else { "==" };
+                                    include_nulls(render(codec::encode(cmp <~ {op})), operands)
+                                } else { original }
                             } else { original }
                         } else { original }
                     } else { original },
@@ -3402,104 +3413,6 @@ def count_if_call: Fn(Value) -> Option(Call) = fn(value) {
     if wire_kind(value) != "call" { None } else {
         let call = codec::decode@[Call](value).unwrap!();
         if call.name == "count_if" && array::length(call.args) == 1 { Some(call) } else { None }
-    }
-};
-
-def uql_hit_predicate: Fn(Value, typed::UqlRowProjection, Array(ps::ColumnSummary)) -> Option(qb::Expr) = fn(body, rows, columns) {
-    match operator_expression(body) {
-        Some(expr) => match expr.operator {
-            ExpressionOperator::Default => if is_literal_false(expr.operands[1]) {
-                uql_hit_predicate(expr.operands[0], rows, columns)
-            } else { None },
-            ExpressionOperator::Compare(op) => {
-                let left = expr.operands[0];
-                let right = expr.operands[1];
-                if wire_kind(left) != "output" || wire_kind(right) != "parameter" { None } else {
-                    let name = codec::decode@[Output](left).unwrap!().name;
-                    match (typed::row_projection_column(rows, name), array::find(columns, fn(c) { c.name == name })) {
-                        (Some(physical), Some(column)) => {
-                            let parameter = read_parameter(right);
-                            let column_unit = source_quant(column.measure, column.logical, column.storage);
-                            let parameter_unit = source_quant(None, parameter_logical(parameter), parameter.input_type);
-                            # The projected checker can insert a unit or encoding conversion.
-                            # A direct physical comparison is valid only when neither is needed.
-                            if column.wire_encoding == None && numeric_storage(column.storage) &&
-                                column.storage == parameter.input_type && column_unit == parameter_unit {
-                                Some(qb::scalar(typed::comparison_function(op), [physical, qb::Expr::Parameter(parameter.index)]))
-                            } else { None }
-                        },
-                        _ => None,
-                    }
-                }
-            },
-            _ => None,
-        },
-        None => None,
-    }
-};
-
-def mentions_name: Fn(Value, String) -> Bool = fn(value, name) {
-    match value {
-        Value::String(text) => text == name,
-        Value::Array(items) => array::any(items, fn(item) { mentions_name(item, name) }),
-        Value::Object(fields) => array::any(dict::pairs(fields), fn(pair) { mentions_name(pair.1, name) }),
-        _ => False,
-    }
-};
-
-def materialize_uql_count_hits: Fn(CheckedLeaf, Array(Step), Array(typed::TypeRef), Fn(String) -> String, Array(typed::Dataset)) -> (CheckedLeaf, Array(Step)) =
-fn(input, steps, published_types, quote, catalog) {
-    match (input.uql_rows, array::get(steps, 0), array::get(steps, 1)) {
-        (Some(rows), Some(group), Some(project)) => if group.kind != "group_by" || project.kind != "project" {
-            (input, steps)
-        } else {
-            let record = codec::decode@[Record](project.body).unwrap!();
-            let groups = if wire_kind(group.body) == "record" { Some(codec::decode@[Record](group.body).unwrap!().fields) } else { None };
-            if groups == Some([]) && array::length(record.fields) == 1 { (input, steps) } else {
-                let columns = input.summary.columns;
-                let hits = array::flat_map(array::enumerate(record.fields), fn(entry) {
-                    let alias = `__dari_count_hit_\{entry.0}`;
-                    if array::any(rows.renames, fn(pair) { pair.0 == alias || pair.1 == alias }) ||
-                        array::any(steps, fn(step) { mentions_name(step.body, alias) }) { [] } else {
-                        match count_if_call(entry.1.value) {
-                            Some(call) => match uql_hit_predicate(call.args[0], rows, columns) {
-                                Some(predicate) => {
-                                    projected_filter_sql(call.args[0], columns, published_types, quote, typed::Dialect::Uql, catalog);
-                                    [(entry.0, alias, predicate)]
-                                },
-                                None => [],
-                            },
-                            None => [],
-                        }
-                    }
-                });
-                if hits == [] { (input, steps) } else {
-                    let query = typed::render_uql_row_hits(rows, array::map(hits, fn(hit) { (hit.1, hit.2) }));
-                    let summary = array::fold(hits, input.summary, fn(summary, hit) {
-                        let checked: CheckedExpression(String) = {
-                            plan: "", encoding: None, logical: "Int", storage: intent::ResultType::Int, nullable: True, measure: None
-                        };
-                        ps::add_column(summary, expression_column(hit.1, checked, published_types))
-                    });
-                    let fields = array::map(array::enumerate(record.fields), fn(entry) {
-                        match array::find(hits, fn(hit) { hit.0 == entry.0 }) {
-                            Some(hit) => {
-                                let value = codec::encode({kind:"output", name:hit.1}.ty!(Output));
-                                entry.1 <~ {value:codec::encode({kind:"call", name:"count", args:[value]}.ty!(Call))}
-                            },
-                            None => entry.1,
-                        }
-                    });
-                    let steps = array::map(array::enumerate(steps), fn(entry) {
-                        if entry.0 == 1 { project <~ {body:codec::encode(record <~ {fields})} } else { entry.1 }
-                    });
-                    (input <~ {summary, uql_rows:None, leaf:input.leaf <~ {
-                        sql:query.sql, bindings:Some(codec::encode(query.bindings)), columns:array::map(summary.columns, to_wire_column)
-                    }}, steps)
-                }
-            }
-        },
-        _ => (input, steps),
     }
 };
 
@@ -5927,7 +5840,7 @@ def scan_projection: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(type
                 columns: array::map(columns, to_wire_column),
                 sql: rel::project(leaf_checked.leaf.sql, select, quote("union_branch"))
             },
-            continuation:None, uql_rows:None,
+            continuation:None,
             pivot_rank: leaf_checked.pivot_rank,
             pivot_packed: leaf_checked.pivot_packed,
             viewport: None,
@@ -6330,7 +6243,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             } else {
                 let projected = match mapping {
                     None => checked,
-                    Some(_) => project_cast(payload, casts, mapping, cast_result(checked, mapping, dialect, cast_projection(source) != None, published_types), source, dialect, catalog, published_types) <~ {uql_rows:None},
+                    Some(_) => project_cast(payload, casts, mapping, cast_result(checked, mapping, dialect, cast_projection(source) != None, published_types), source, dialect, catalog, published_types),
                 };
                 let receipt = {contractId: contract_id, inputDigest: hash::sha256(json::stringify(envelope.intent)),
                     consumedStepIds: authored_ids}.ty!(Receipt);
@@ -6350,7 +6263,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                                 total_bindings: None,
                                 receipt
                             },
-                            summary, uql_rows:None
+                            summary
                         }
                     },
                 }
@@ -6476,7 +6389,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                                 order_clause: result.template.order_clause
                             };
                             let final_vp = vp <~ { has_overview: overview != None };
-                            {continuation: None, uql_rows: None, leaf: packed_leaf, pivot_rank: None, pivot_packed: Some(True), viewport: Some(final_vp), overview, top_probe: None, summary: next_summary}
+                            {continuation: None, leaf: packed_leaf, pivot_rank: None, pivot_packed: Some(True), viewport: Some(final_vp), overview, top_probe: None, summary: next_summary}
                         },
                         None => {
                             let resolved_max_rows = match pivot.max_rows { Some(mr) => mr, None => fail!("pivot requires max_rows", step.body) };
@@ -6501,7 +6414,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                                 prefix: Some(packed_prefix),
                                 order_clause: result.template.order_clause
                             };
-                            {continuation: None, uql_rows: None, leaf: packed_leaf, pivot_rank: None, pivot_packed: Some(True), viewport: None, overview: None, top_probe: None, summary: next_summary}
+                            {continuation: None, leaf: packed_leaf, pivot_rank: None, pivot_packed: Some(True), viewport: None, overview: None, top_probe: None, summary: next_summary}
                         }
                     }
                 },
@@ -6545,7 +6458,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                 },
                 RelSource::Scan(_) => fail!("unexpected scan in derived relation", envelope.intent),
                 RelSource::Derived(input) => {
-                    let (checked, steps) = materialize_uql_count_hits(child(0,input), request.steps, published_types, quote, catalog);
+                    let checked = child(0,input);
                     let stage = match checked.continuation {
                         Some(stage) => {
                             let template = stage.result.template <~ {receipt};
@@ -6553,7 +6466,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         },
                         None => tables([input], [checked])
                     };
-                    (stage, steps)
+                    (stage, request.steps)
                 },
                 RelSource::UnionAll(branches) => {
                     let inputs = array::map(array::enumerate(branches), fn(entry) { child(entry.0,entry.1) });
