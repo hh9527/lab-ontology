@@ -29,6 +29,14 @@ test-link:
 check-link:
     node scripts/check-source-link.mjs --contract model_ic/data/generation-contract.json
 
+# 从当前 assembled 模型重新导出生成契约。
+export-contract: _check_telora
+    TELORA_BIN="{{telora}}" node scripts/export-generation-contract.mjs --write
+
+# 校验 generation-contract.json 与当前 assembled 模型一致。
+check-contract: _check_telora
+    TELORA_BIN="{{telora}}" node scripts/export-generation-contract.mjs --check
+
 # 校验 IC 六类受管设备命名归一化及统一查询模板（需传入 Wasm 与 DARI 适配器路径）。
 check-device-naming wasm="dist/ic-model.wasm" adapter="":
     #!/usr/bin/env bash

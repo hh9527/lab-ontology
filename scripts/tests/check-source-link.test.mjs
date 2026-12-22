@@ -762,8 +762,8 @@ test('regression check on real icloud generation-contract, source_catalog, and s
   assert.equal(result.summary.nullabilityWidening, 0);
   assert.equal(result.summary.nullableFkOneCardinality, 0);
   assert.equal(result.summary.missingEnumWires, 0);
-  assert.equal(result.summary.enumColumnsWithValues, 81);
-  assert.equal(result.summary.enumColumnsMatched, 81);
+  assert.equal(result.summary.enumColumnsWithValues, 95);
+  assert.equal(result.summary.enumColumnsMatched, 95);
   assert.equal(result.summary.unpublishedCatalogEnums, 0);
   assert.equal(result.summary.enumOverridesActive, 0);
   assert.equal(result.summary.enumDebtActive, 0);
@@ -842,8 +842,8 @@ test('CLI check-source-link.mjs supports --json, --report-only, and exits 1 on e
   assert.equal(parsed.summary.unverifiedModelOnlyUnits, 0);
   assert.equal(parsed.summary.nullableFkOneCardinality, 0);
   assert.equal(parsed.summary.missingEnumWires, 0);
-  assert.equal(parsed.summary.enumColumnsWithValues, 81);
-  assert.equal(parsed.summary.enumColumnsMatched, 81);
+  assert.equal(parsed.summary.enumColumnsWithValues, 95);
+  assert.equal(parsed.summary.enumColumnsMatched, 95);
   assert.equal(parsed.summary.unpublishedCatalogEnums, 0);
   assert.equal(parsed.summary.enumOverridesActive, 0);
   assert.equal(parsed.summary.enumDebtActive, 0);
