@@ -26,12 +26,12 @@
 ```sh
 bin/telora -C icloud_model build @src/lib --staged \
   --initialization-fuel 400000 --request-fuel 100000 --with-memory-limit 2048 \
-  -o "$TMPDIR/ic-service.wasm"
-node scripts/check-model-publication.mjs "$TMPDIR/ic-service.wasm" \
+  -o "$TMPDIR/ontology_ic.wasm"
+node scripts/check-model-publication.mjs "$TMPDIR/ontology_ic.wasm" \
   /path/to/dari/packages/dari-model/src/telora-model.ts
-node scripts/check-icloud-grain-quantities.mjs "$TMPDIR/ic-service.wasm" \
+node scripts/check-icloud-grain-quantities.mjs "$TMPDIR/ontology_ic.wasm" \
   /path/to/dari/packages/dari-model/src/telora-model.ts
-node icloud_model/tests/semantic-knowledge.mjs "$TMPDIR/ic-service.wasm"
+node icloud_model/tests/semantic-knowledge.mjs "$TMPDIR/ontology_ic.wasm"
 ```
 
 统一制品验收核对全量知识与查询目录一致，并为各数据集转换查询计划；关闭模型通道后，在内存 SQLite 上复用同一计划绑定不同参数及常量。查询内核的样本统计、空总体、分类映射、IPv4、计数、Latest、GraphPair、GraphUnion 等能力由对应的内核测试独立验收。
@@ -54,6 +54,6 @@ node icloud_model/tests/semantic-knowledge.mjs "$TMPDIR/ic-service.wasm"
 本批验收：
 
 ```sh
-node --experimental-strip-types scripts/check-icloud-fact-gaps.mjs "$TMPDIR/ic-model.wasm" "$DARI_MODEL_ADAPTER"
+node --experimental-strip-types scripts/check-icloud-fact-gaps.mjs "$TMPDIR/ontology_ic.wasm" "$DARI_MODEL_ADAPTER"
 just --justfile "$EXAM_REPO/justfile" test-data "$PWD/icloud_model/data/generation-contract.json" "$PWD/icloud_model/data/source_catalog.json"
 ```

@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 
 const [artifact, adapter] = process.argv.slice(2);
-assert.ok(artifact && adapter, 'Usage: node scripts/check-model-publication.mjs <ic-model.wasm> <telora-model.ts>');
+assert.ok(artifact && adapter, 'Usage: node scripts/check-model-publication.mjs <ontology_ic.wasm> <telora-model.ts>');
 const adapterUrl = pathToFileURL(resolve(adapter));
 const requireAdapter = createRequire(adapterUrl);
 const { encodeIntent, verifyReceipt, proofTarget } = await import(pathToFileURL(requireAdapter.resolve(Object.keys(requireAdapter('../package.json').dependencies).find(name=>name.endsWith('/dari-core')))));

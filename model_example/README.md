@@ -12,11 +12,11 @@
 
 各方法也有同路径加 `/` 前缀的 HTTP POST 路由。服务生成 SQL 和绑定，由宿主执行。
 
-将支持构建期双路产出（RFC 0318）和 `std::type_memorizer`（RFC 0319）的 Telora 二进制放在 `bin/telora` 和 `bin/telora-run` 后，从仓库根目录构建：
+从仓库根目录运行：
 
 ```sh
-bin/telora -C relation_model build relation_model --staged -o "$TMPDIR/relation-model.wasm"
-bin/telora-run "$TMPDIR/relation-model.wasm" --serve stdio+jsonl://
+just build relation
+bin/telora-run dist/ontology_relation.wasm --serve stdio+jsonl://
 ```
 
 每行发送一个 JSON 请求：
@@ -57,5 +57,5 @@ def inventory = decl::dataset(DeviceRow.type);
 
 
 当前实验服务通过 `ontology::world::stage` 在构建期间准备 transform 与静态知识。
-使用支持 RFC 0318／0319 的 Telora 以 `build relation_model --staged -o relation_model.wasm` 构建；
+使用支持 RFC 0318／0319 的 Telora 以 `just build relation` 构建；
 普通运行期不会执行该准备过程。验收与 IC 测量见 [构建期双路产出](../evaluations/build-time-staging.md)。

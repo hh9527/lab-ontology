@@ -50,7 +50,7 @@ function parseArgs(argv) {
   const [artifact, adapter] = positionals;
   if (!artifact || !adapter) {
     throw new Error(
-      'Usage: node scripts/check-nullability-preservation.mjs <ic-model.wasm> <telora-model.ts> [--contract ...] [--catalog ...] [--exceptions ...] [--seed 42] [--json] [--report-only]',
+      'Usage: node scripts/check-nullability-preservation.mjs <ontology_ic.wasm> <telora-model.ts> [--contract ...] [--catalog ...] [--exceptions ...] [--seed 42] [--json] [--report-only]',
     );
   }
 

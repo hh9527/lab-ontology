@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 const [artifact, adapter] = process.argv.slice(2);
 assert.ok(
   artifact && adapter,
-  'Usage: node --experimental-strip-types scripts/check-icloud-device-naming.mjs <ic-model.wasm> <telora-model.ts>',
+  'Usage: node --experimental-strip-types scripts/check-icloud-device-naming.mjs <ontology_ic.wasm> <telora-model.ts>',
 );
 
 const adapterUrl = pathToFileURL(pathResolve(adapter));

@@ -13,10 +13,11 @@ IC 的统一模型服务使用 `ontology/model`，在同一制品发布知识、
 ## 1. 构建运行期制品
 
 ```sh
-telora -C <module> build @src/lib --staged -o <artifact>.wasm
+just build ic
+just build relation
 ```
 
-`<module>` 是拥有 `MainService` 的 Telora 工作区成员，不是请求中的领域名。
+制品为 `dist/ontology_ic.wasm` 和 `dist/ontology_relation.wasm`。若模型源码目录提供 `domain-defaults.md`，打包步骤将文档复制到 `dist/ontology_<领域>/domain-defaults.md`。运行时从 Wasm 旁的同名目录读取该文件。
 构建期间执行封闭的准备程序 A，P1 支撑运行期程序 B，P2 写入 `telora.build.information` custom section。
 本仓库模型无需外部构建源；`--staged` 拒绝运行期外部输入和 `--source`，不能通过重新导入配置改变准备结果。
 `--staged=full` 保留完整代码用于对照；默认裁剪仅构建期可达的代码，保留运行期输入校验。

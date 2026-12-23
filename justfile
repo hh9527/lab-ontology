@@ -10,13 +10,29 @@ _check_telora:
     set -euo pipefail
     command -v "{{telora}}" >/dev/null || { echo "找不到 telora：设置 TELORA_BIN 或把它放进 PATH" >&2; exit 1; }
 
-# 默认制品：IC 领域的统一模型服务，产物为 dist/ic-model.wasm。
-build: _check_telora
+# 默认制品：IC 领域的统一模型服务，产物为 dist/ontology_ic.wasm。
+[positional-arguments]
+build domain="ic": _check_telora
     #!/usr/bin/env bash
     set -euo pipefail
+    case "$1" in
+      ic) crate=model_ic; entry=model_ic/hosted ;;
+      relation) crate=model_example; entry=model_example ;;
+      *) echo "未知的模型领域：$1" >&2; exit 1 ;;
+    esac
     mkdir -p dist
-    "{{telora}}" -C model_ic build model_ic/hosted -o dist/ic-model.wasm
-    ls -l dist/ic-model.wasm
+    staging=$(mktemp -d dist/.model-XXXXXXXX)
+    trap 'rm -rf "$staging"' EXIT
+    artifact="ontology_$1.wasm"
+    "{{telora}}" -C "$crate" build "$entry" -o "$staging/$artifact"
+    if [[ -f "$crate/domain-defaults.md" ]]; then
+      mkdir -p "dist/ontology_$1"
+      cp "$crate/domain-defaults.md" "$staging/domain-defaults.md"
+      mv "$staging/domain-defaults.md" "dist/ontology_$1/domain-defaults.md"
+    else
+      rm -f "dist/ontology_$1/domain-defaults.md"
+    fi
+    mv "$staging/$artifact" "dist/$artifact"
 
 clean:
     rm -rf dist
@@ -38,7 +54,7 @@ check-contract: _check_telora
     TELORA_BIN="{{telora}}" node scripts/export-generation-contract.mjs --check
 
 # 校验 IC 六类受管设备命名归一化及统一查询模板（需传入 Wasm 与 DARI 适配器路径）。
-check-device-naming wasm="dist/ic-model.wasm" adapter="":
+check-device-naming wasm="dist/ontology_ic.wasm" adapter="":
     #!/usr/bin/env bash
     set -euo pipefail
     adapter_path="{{adapter}}"
