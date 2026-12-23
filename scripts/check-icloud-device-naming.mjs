@@ -440,7 +440,7 @@ try {
   }
   for (const [key, expected] of [
     ['function_type', new Map([['Fan',2], ['Pwr',1], ['Other',1], [null,1]])],
-    ['slot_is_daughter_card', new Map([['DaughterCard',2], ['MainBoard',2], [null,1]])],
+    ['card_kind', new Map([['DaughterCard',2], ['MainBoard',2], [null,1]])],
   ]) {
     const slots = evaluate(`
       let s = from(ic::NetworkSlot::SOURCE);
@@ -454,7 +454,7 @@ try {
     let a = from(ic::CurrentAlarm::SOURCE);
     let f = from(ic::StorageDevice::FC_SWITCH);
     let j = a |> connect(deny_none(ic::ALARM_MAIN_STORAGE_DEVICE), a, f);
-    let r = j |> project({csn: a.alarm_csn, id: f.id});
+    let r = j |> project({csn: a.alarm_sequence_number, id: f.id});
     r |> order_by(asc(r.csn)) |> truncate(20)
   `);
   assert.deepEqual(fcAlarms.rows, [{ csn: 101, id: 'dev-1' }]);
