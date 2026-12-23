@@ -20,7 +20,7 @@ for (const [name, symbol, scale] of [['Percent','%',0.01],['Fraction','1',1],['M
   assert.equal(quantity?.value.unit?.scale, scale, name);
   assert(Object.values(index.knowledge.types).some(t=>t.unit?.symbol===symbol&&t.unit?.scale===scale));
 }
-for (const name of ['DeviceClass','ServerClass','CurrentAlarmCLEARCATEGORY']) {
+for (const name of ['DeviceClass','ServerClass','CurrentAlarmClearCategory']) {
   const parent = type(name);assert(parent, name);
   assert.equal(parent.value.half_open, name==='DeviceClass', `${name}: declared domain openness`);
   const values = Object.values(parent.value.values);

@@ -1,4 +1,4 @@
-// 五类设备命名归一化验收：知识/契约一致性、身份筛选、厂商分组与任一端链路查询。
+// 六类设备命名归一化验收：知识/契约一致性、身份筛选、厂商分组与任一端链路查询。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -18,17 +18,13 @@ const coreName = Object.keys(requireAdapter('../package.json').dependencies).fin
   name.endsWith('/dari-core'),
 );
 const { check, resolve } = await import(pathToFileURL(requireAdapter.resolve(coreName)));
-const { openModel } = await import(adapterUrl);
-
-const wasmBytes = readFileSync(pathResolve(artifact));
-const module = new WebAssembly.Module(wasmBytes);
-const sections = WebAssembly.Module.customSections(module, 'telora.build.information');
-assert.equal(sections.length, 1);
-const publication = JSON.parse(new TextDecoder().decode(sections[0])).entries['ontology.knowledge'];
-const { graph } = new Function('data', publication.program)(publication.data);
+const { openModel, fetchWasmGcKnowledge } = await import(adapterUrl);
+const { collectProgrammedKnowledge } = await import(new URL('./programmed-knowledge.ts', adapterUrl));
+const payload = await fetchWasmGcKnowledge(artifact);
+const { graph } = await collectProgrammedKnowledge(payload.knowledge);
 const facts = new Map(graph.facts.map((f) => [f.key, f.value]));
 const contract = JSON.parse(
-  readFileSync(new URL('../icloud_model/data/generation-contract.json', import.meta.url), 'utf8'),
+  readFileSync(new URL('../model_ic/data/generation-contract.json', import.meta.url), 'utf8'),
 ).model;
 
 // 1. 静态知识与 generation-contract 一致性核对
@@ -48,15 +44,32 @@ for (const retiredId of ['source_FCSwitchDevice', 'source_EntCollaborationElemen
   );
 }
 
+// 私有来源不形成无名字段，公开分类仍可从成员注释取得业务说明。
+for (const dataset of payload.knowledge.data.datasets) {
+  assert.ok(dataset.fields.every(field => field.name && !field.name.startsWith('_')), dataset.id);
+  assert.ok(dataset.relations.every(r => r.from_key !== '' && r.to_key !== ''), dataset.id);
+}
+for (const entity of payload.knowledge.data.prepared_entities) {
+  const names = new Set(entity.fields.map(field => field.name));
+  assert.ok(entity.grain.every(key => names.has(key)), entity.id);
+  for (const member of [...entity.dimensions, ...entity.measures]) {
+    assert.ok(member.field_name === null || names.has(member.field_name), `${entity.id}.${member.id}`);
+  }
+}
+const cardKind = facts.get('datasets/network_slot').dimensions.card_kind;
+assert.ok(cardKind.names.includes('是否子卡'));
+assert.match(cardKind.doc, /区分槽位单板与子卡/);
+assert.equal(cardKind.field, undefined);
+
 const expectedDatasets = [
-  ['network_device', 'NetworkDevice::SOURCE', 'EntNetworkElementView', 'NetworkDeviceById', true],
-  ['pon_device', 'PonDevice::SOURCE', 'EntPonElement', 'PonElementById', true],
-  ['pon_olt_role', 'PonDevice::OLT', 'EntPonElement', 'PonElementById', true],
-  ['pon_onu_role', 'PonDevice::ONU', 'EntPonElement', 'PonElementById', true],
-  ['server_device', 'ServerDevice::SOURCE', 'PhysicalServerView', 'ServerById', true],
-  ['fc_switch_device', 'StorageDevice::FC_SWITCH', 'FCSwitchDevice', 'StorageById', true],
-  ['storage_device', 'StorageDevice::SOURCE', 'HuaweiStorageDevice', 'StorageById', true],
-  ['collaboration_device', 'CollaborationDevice::SOURCE', 'EntCollaborationElement', 'CollaborationById', false],
+  ['network_device', 'NETWORK_DEVICE', 'EntNetworkElementView', 'NetworkDeviceById', true],
+  ['pon_device', 'PON_DEVICE', 'EntPonElement', 'PonElementById', true],
+  ['pon_olt_role', 'PON_OLT', 'EntPonElement', 'PonElementById', true],
+  ['pon_onu_role', 'PON_ONU', 'EntPonElement', 'PonElementById', true],
+  ['server_device', 'SERVER_DEVICE', 'PhysicalServerView', 'ServerById', true],
+  ['fc_switch_device', 'FC_SWITCH', 'FCSwitchDevice', 'StorageById', true],
+  ['storage_device', 'STORAGE_DEVICE', 'HuaweiStorageDevice', 'StorageById', true],
+  ['collaboration_device', 'COLLABORATION_DEVICE', 'EntCollaborationElement', 'CollaborationById', false],
 ];
 
 for (const [datasetId, , table, idType, hasManufacturer] of expectedDatasets) {
@@ -97,12 +110,12 @@ for (const [datasetId, , table, idType, hasManufacturer] of expectedDatasets) {
 const host = await openModel(artifact);
 const db = new DatabaseSync(':memory:');
 
-function evaluate(query, more = '') {
+async function evaluate(query) {
   const program = check(
-    `data rows = query_remote! { ${query} }; ${more} answer tree! { Answer [Table(data = rows)] };`,
+    `data rows = query! { ${query} }; answer tree! { Answer [Table(data = rows)] };`,
     host.model,
   );
-  const result = resolve(
+  const result = await resolve(
     program,
     {},
     {
@@ -204,206 +217,66 @@ try {
       (103, 'SN-C1', 'tenant-1', 'CollaborationElement');
   `);
 
-  const devices = [
-    {
-      dataset: 'NetworkDevice::SOURCE',
-      idType: 'NetworkDeviceById',
-      aRel: 'PHYSICAL_LINK_A_DEVICE',
-      aFrom: 'l',
-      aTo: 'd',
-      zRel: 'PHYSICAL_LINK_Z_DEVICE',
-      zFrom: 'l',
-      zTo: 'd',
-      attachedRel: 'PHYSICAL_LINK_ATTACHED_DEVICE',
-    },
-    {
-      dataset: 'PonDevice::SOURCE',
-      idType: 'PonElementById',
-      aRel: 'PON_DEVICE_AT_LINK_A_END',
-      aFrom: 'd',
-      aTo: 'l',
-      zRel: 'PON_DEVICE_AT_LINK_Z_END',
-      zFrom: 'd',
-      zTo: 'l',
-      attachedRel: 'PON_DEVICE_ATTACHED_LINK',
-    },
-    {
-      dataset: 'ServerDevice::SOURCE',
-      idType: 'ServerById',
-      aRel: 'SERVER_DEVICE_AT_LINK_A_END',
-      aFrom: 'd',
-      aTo: 'l',
-      zRel: 'SERVER_DEVICE_AT_LINK_Z_END',
-      zFrom: 'd',
-      zTo: 'l',
-      attachedRel: 'PHYSICAL_LINK_ATTACHED_SERVER',
-    },
-    {
-      dataset: 'StorageDevice::FC_SWITCH',
-      idType: 'StorageById',
-      aRel: 'STORAGE_DEVICE_AT_LINK_A_END',
-      aFrom: 'd',
-      aTo: 'l',
-      zRel: 'STORAGE_DEVICE_AT_LINK_Z_END',
-      zFrom: 'd',
-      zTo: 'l',
-      attachedRel: 'STORAGE_DEVICE_ATTACHED_LINK',
-    },
-    {
-      dataset: 'StorageDevice::SOURCE',
-      idType: 'StorageById',
-      aRel: 'STORAGE_DEVICE_AT_LINK_A_END',
-      aFrom: 'd',
-      aTo: 'l',
-      zRel: 'STORAGE_DEVICE_AT_LINK_Z_END',
-      zFrom: 'd',
-      zTo: 'l',
-      attachedRel: 'STORAGE_DEVICE_ATTACHED_LINK',
-    },
-  ];
-
-  // 2. 五类设备统一模板验证：身份筛选、厂商分组、任一端链路与业务方向
-  for (const spec of devices) {
-    // 2a. 身份筛选（必须使用各自名义身份类型，禁止裸 String）
-    const idResult = evaluate(`
-      let d = from(ic::${spec.dataset});
-      let r = d |> filter(d.id == ic::${spec.idType}("dev-1"))
-                |> project({id: d.id, maker: d.manufacturer});
-      r |> order_by(asc(r.id)) |> truncate(20)
+  for (const [, dataset, , idType, hasManufacturer] of expectedDatasets) {
+    if (['PON_OLT', 'PON_ONU'].includes(dataset)) continue;
+    const device = `from(ic::${dataset} as d)`;
+    const selected = `filter(d.id == ic::${idType}("dev-1"))`;
+    const identity = await evaluate(`
+      ${device} |> ${selected}
+      |> project({id: d.id, ${hasManufacturer ? 'maker: d.manufacturer' : 'name: d.name'}})
+      |> order_by(asc($.id)) |> top(20)
     `);
-    assert.deepEqual(idResult.rows, [{ id: 'dev-1', maker: { tag: 'Huawei' } }], `${spec.dataset}: identity filter`);
+    assert.deepEqual(identity.rows, hasManufacturer
+      ? [{ id: 'dev-1', maker: { tag: 'Huawei' } }]
+      : [{ id: 'dev-1', name: 'Col 1' }], dataset);
+    await assert.rejects(evaluate(`
+      ${device} |> filter(d.id == "dev-1") |> project({id: d.id})
+      |> order_by(asc($.id)) |> top(20)
+    `), new RegExp(idType));
+    if (!hasManufacturer) continue;
 
-    assert.throws(
-      () =>
-        evaluate(`
-          let d = from(ic::${spec.dataset});
-          let r = d |> filter(d.id == "dev-1") |> project({id: d.id});
-          r |> order_by(asc(r.id)) |> truncate(20)
-        `),
-      new RegExp(`Cannot compare ic::${spec.idType} and String`),
-      `${spec.dataset}: raw string must not match identity type`,
-    );
-
-    // 2b. 厂商分组统计
-    const mfgResult = evaluate(`
-      let d = from(ic::${spec.dataset});
-      let g = d |> group_by({maker: d.manufacturer});
-      let r = g |> project({maker: g.maker, n: count()});
-      r |> order_by(asc(r.maker)) |> truncate(20)
+    const makers = await evaluate(`
+      ${device} |> group_by({maker: allow_none(d.manufacturer)})
+      |> project({maker: $.maker, n: count()})
+      |> order_by(asc($.maker)) |> top(20)
     `);
-    assert.deepEqual(
-      mfgResult.rows,
-      [
-        { maker: { tag: 'Cisco' }, n: spec.dataset === 'StorageDevice::SOURCE' ? 2 : 1 },
-        { maker: { tag: 'Huawei' }, n: spec.dataset === 'StorageDevice::SOURCE' ? 4 : 2 },
-      ],
-      `${spec.dataset}: manufacturer grouping`,
-    );
+    const scale = dataset === 'STORAGE_DEVICE' ? 2 : 1;
+    assert.deepEqual(new Map(makers.rows.map(row => [row.maker.tag, row.n])),
+      new Map([['Cisco', scale], ['Huawei', 2 * scale]]), dataset);
 
-    // 2c. 任一端链路查询及 A/Z 并集与业务方向保持
-    const aResult = evaluate(`
-      let d = from(ic::${spec.dataset});
-      let l = from(ic::PhysicalLink::SOURCE);
-      let j = l |> connect(deny_none(ic::${spec.aRel}), ${spec.aFrom}, ${spec.aTo});
-      let r = j |> filter(d.id == ic::${spec.idType}("dev-1"))
-                |> project({link_id: l.physical_link_id, direction: l.physical_link_direction});
-      r |> order_by(asc(r.link_id)) |> truncate(20)
-    `);
-    assert.deepEqual(
-      aResult.rows,
-      [{ link_id: 'link-a', direction: { tag: 'Bidirectional' } }],
-      `${spec.dataset}: A-end link query`,
-    );
-
-    const zResult = evaluate(`
-      let d = from(ic::${spec.dataset});
-      let l = from(ic::PhysicalLink::SOURCE);
-      let j = l |> connect(deny_none(ic::${spec.zRel}), ${spec.zFrom}, ${spec.zTo});
-      let r = j |> filter(d.id == ic::${spec.idType}("dev-1"))
-                |> project({link_id: l.physical_link_id, direction: l.physical_link_direction});
-      r |> order_by(asc(r.link_id)) |> truncate(20)
-    `);
-    assert.deepEqual(
-      zResult.rows,
-      [{ link_id: 'link-z', direction: { tag: 'Unidirectional' } }],
-      `${spec.dataset}: Z-end link query`,
-    );
-
-    const attachedResult = evaluate(`
-      let d = from(ic::${spec.dataset});
-      let l = from(ic::PhysicalLink::SOURCE);
-      let r = l |> filter(exists(ic::${spec.attachedRel}, l, d, d.id == ic::${spec.idType}("dev-1")))
-                |> project({link_id: l.physical_link_id, direction: l.physical_link_direction});
-      r |> order_by(asc(r.link_id)) |> truncate(20)
-    `);
-    assert.deepEqual(
-      attachedResult.rows,
-      [
-        { link_id: 'link-a', direction: { tag: 'Bidirectional' } },
-        { link_id: 'link-z', direction: { tag: 'Unidirectional' } },
-      ],
-      `${spec.dataset}: attached link union`,
-    );
-
-    const bidirectionalAttached = evaluate(`
-      let d = from(ic::${spec.dataset});
-      let l = from(ic::PhysicalLink::SOURCE);
-      let r = l |> filter(exists(ic::${spec.attachedRel}, l, d, d.id == ic::${spec.idType}("dev-1")))
-        |> filter((l.physical_link_direction == ic::PhysicalLinkDirection::Bidirectional) |> unwrap_or(False))
-        |> project({link_id: l.physical_link_id});
-      r |> order_by(asc(r.link_id)) |> truncate(20)
-    `);
-    assert.deepEqual(
-      bidirectionalAttached.rows,
-      [{ link_id: 'link-a' }],
-      `${spec.dataset}: direction filter preserves link direction`,
-    );
+    const links = async (role, filter = '') => (await evaluate(`
+      ${device} |> ${selected} |> connect(deny_none(d->${role}) as l)
+      ${filter}
+      |> project({link_id: l.id, direction: l.direction})
+      |> order_by(asc($.link_id)) |> top(20)
+    `)).rows;
+    const a = { link_id: 'link-a', direction: { tag: 'Bidirectional' } };
+    const z = { link_id: 'link-z', direction: { tag: 'Unidirectional' } };
+    assert.deepEqual(await links('a_end_links'), [a], dataset);
+    assert.deepEqual(await links('z_end_links'), [z], dataset);
+    assert.deepEqual(await links('links'), [a, z], dataset);
+    assert.deepEqual(await links('links',
+      '|> filter(deny_none(l.direction == ic::PhysicalLinkDirection::Bidirectional))'), [a], dataset);
   }
 
-  // 3. 验证协作设备身份筛选与告警、FC 交换机告警、跨域 DeviceBase::ALL 及链路端点站点路径
-  const colIdentity = evaluate(`
-    let d = from(ic::CollaborationDevice::SOURCE);
-    let r = d |> filter(d.id == ic::CollaborationById("dev-1"))
-              |> project({id: d.id, name: d.name});
-    r |> order_by(asc(r.id)) |> truncate(20)
-  `);
-  assert.deepEqual(colIdentity.rows, [{ id: 'dev-1', name: 'Col 1' }]);
+  const serialKeys = async value => (await evaluate(`
+    from(ic::COLLABORATION_DEVICE as c)
+    |> project({serial: ${value}}) |> project({code: $.serial})
+    |> order_by(asc($.code)) |> top(20)
+  `)).program.bindings.get('rows').result.keyColumns;
+  assert.deepEqual(await serialKeys('deny_none(c.serial_number)'), ['code']);
+  assert.equal(await serialKeys('c.serial_number'), undefined);
 
-  assert.throws(
-    () =>
-      evaluate(`
-        let d = from(ic::CollaborationDevice::SOURCE);
-        let r = d |> filter(d.id == "dev-1") |> project({id: d.id});
-        r |> order_by(asc(r.id)) |> truncate(20)
-      `),
-    /Cannot compare ic::CollaborationById and String/,
-  );
-
-  const serialKeys = (value) => evaluate(`
-    let c = from(ic::CollaborationDevice::SOURCE);
-    let p = c |> project({serial: ${value}});
-    let r = p |> project({code: p.serial});
-    r |> order_by(asc(r.code)) |> truncate(20)
-  `).program.bindings.get('rows').result.keyColumns;
-  assert.deepEqual(serialKeys('deny_none(c.sn)'), ['code']);
-  assert.equal(serialKeys('c.sn'), undefined);
-
-  const colAlarms = evaluate(`
-    let a = from(ic::CurrentAlarm::SOURCE);
-    let c = from(ic::CollaborationDevice::SOURCE);
-    let r = a |> filter(exists(ic::ALARM_MAIN_COLLABORATION_DEVICE, a, c, c.id == ic::CollaborationById("dev-1")))
-              |> project({csn: a.alarm_csn});
-    r |> order_by(asc(r.csn)) |> truncate(20)
+  const colAlarms = await evaluate(`
+    from(ic::CURRENT_ALARM as a)
+    |> filter(exists(a->main_collaboration_device as c, c.id == ic::CollaborationById("dev-1")))
+    |> project({csn: a.alarm_sequence_number}) |> order_by(asc($.csn)) |> top(20)
   `);
   assert.deepEqual(colAlarms.rows, [{ csn: 103 }]);
-
-  const colCounts = evaluate(`
-    let a = from(ic::CurrentAlarm::SOURCE);
-    let c = from(ic::CollaborationDevice::SOURCE);
-    let j = a |> connect(deny_none(ic::ALARM_MAIN_COLLABORATION_DEVICE), a, c);
-    let g = j |> group_by({id: c.id});
-    let r = g |> project({id: g.id, n: count()});
-    r |> order_by(asc(r.id)) |> truncate(20)
+  const colCounts = await evaluate(`
+    from(ic::CURRENT_ALARM as a) |> connect(deny_none(a->main_collaboration_device) as c)
+    |> group_by({id: c.id}) |> project({id: $.id, n: count()})
+    |> order_by(asc($.id)) |> top(20)
   `);
   assert.deepEqual(colCounts.rows, [{ id: 'dev-1', n: 1 }]);
 
@@ -413,11 +286,9 @@ try {
     CREATE TABLE EnterpriseSlot (id TEXT, functionType TEXT, isDaughterCard INTEGER);
     INSERT INTO EnterpriseSlot VALUES ('a','FAN',1),('b','PWR',0),('c','OTHER',0),('d','FAN',NULL),('e',NULL,1);
   `);
-  const faults = evaluate(`
-    let l = from(ic::PhysicalLink::SOURCE);
-    let r = l |> filter(deny_none(l.physical_link_status == ic::PhysicalLinkStatus::Fault))
-              |> project({id: l.physical_link_id});
-    r |> order_by(asc(r.id)) |> truncate(20)
+  const faults = await evaluate(`
+    from(ic::PHYSICAL_LINK as l) |> filter(deny_none(l.status == ic::PhysicalLinkStatus::Fault))
+    |> project({id: l.id}) |> order_by(asc($.id)) |> top(20)
   `);
   assert.deepEqual(faults.rows, [{id:'link-a'}, {id:'link-z'}]);
   db.exec(`
@@ -425,45 +296,29 @@ try {
     INSERT INTO V_SITE VALUES ('s2','Campus','2'), ('s3','Cloud','1'), ('s4','Local','2048');
   `);
   for (const [source, key, expected] of [
-    ['PhysicalLink', 'physical_link_status', [['Fault', 2], ['Normal', 1]]],
-    ['Site', 'site_source', [['OcCloudCampus', 1], ['OcImasterCloud', 1], ['OpNeosight', 1], [null, 1]]],
-    ['Site', 'site_type', [['Online', 2], ['Offline', 1], [null, 1]]],
+    ['PHYSICAL_LINK', 'status', [['Fault', 2], ['Normal', 1]]],
+    ['SITE', 'site_source', [['OcCloudCampus', 1], ['OcImasterCloud', 1], ['OpNeosight', 1], [null, 1]]],
+    ['SITE', 'site_type', [['Online', 2], ['Offline', 1], [null, 1]]],
+    ['NETWORK_SLOT', 'function_type', [['Fan',2], ['Pwr',1], ['Other',1], [null,1]]],
+    ['NETWORK_SLOT', 'card_kind', [['DaughterCard',2], ['MainBoard',2], [null,1]]],
   ]) {
-    const {rows} = evaluate(`
-      let s = from(ic::${source}::SOURCE);
-      let g = s |> group_by({k: allow_none(s.${key})});
-      let result = g |> project({k: g.k, n: count()});
-      ${key.endsWith('_raw') ? 'result |> order_by(asc(result.k)) |> truncate(20)' : 'result'}
+    const {rows} = await evaluate(`
+      from(ic::${source} as s) |> group_by({k: allow_none(s.${key})})
+      |> project({k: $.k, n: count()}) |> order_by(asc($.k)) |> top(20)
     `);
     assert.equal(rows.length, expected.length, key);
     assert.deepEqual(new Map(rows.map(row => [row.k?.tag ?? row.k, row.n])), new Map(expected), key);
   }
-  for (const [key, expected] of [
-    ['function_type', new Map([['Fan',2], ['Pwr',1], ['Other',1], [null,1]])],
-    ['card_kind', new Map([['DaughterCard',2], ['MainBoard',2], [null,1]])],
-  ]) {
-    const slots = evaluate(`
-      let s = from(ic::NetworkSlot::SOURCE);
-      let g = s |> group_by({k: allow_none(s.${key})});
-      g |> project({k: g.k, n: count()})
-    `);
-    assert.deepEqual(new Map(slots.rows.map(row => [row.k?.tag ?? row.k, row.n])), expected);
-  }
-
-  const fcAlarms = evaluate(`
-    let a = from(ic::CurrentAlarm::SOURCE);
-    let f = from(ic::StorageDevice::FC_SWITCH);
-    let j = a |> connect(deny_none(ic::ALARM_MAIN_STORAGE_DEVICE), a, f);
-    let r = j |> project({csn: a.alarm_sequence_number, id: f.id});
-    r |> order_by(asc(r.csn)) |> truncate(20)
+  const fcAlarms = await evaluate(`
+    from(ic::FC_SWITCH as f) |> connect(deny_none(f->main_alarms) as a)
+    |> project({csn: a.alarm_sequence_number, id: f.id}) |> order_by(asc($.csn)) |> top(20)
   `);
   assert.deepEqual(fcAlarms.rows, [{ csn: 101, id: 'dev-1' }]);
 
-  const unionDevices = evaluate(`
-    let d = from_union!(ic::AbstractDevice, ic::AbstractDevice::ALL);
-    let p = d |> project({id: d.device_id, kind: d.resource_kind, name: d.name, ip: d.ip, mac: d.mac});
-    let r = p |> filter(p.id == ic::DeviceById("dev-1"));
-    r |> order_by(asc(r.name), asc(r.id)) |> truncate(20)
+  const unionDevices = await evaluate(`
+    from(ic::ALL_DEVICES as d) |> filter(d.device_id == ic::DeviceById("dev-1"))
+    |> project({id: d.device_id, kind: d.resource_kind, name: d.name, ip: d.ip_address, mac: d.mac_address})
+    |> order_by(asc($.name), asc($.id)) |> top(20)
   `);
   assert.equal(unionDevices.rows.length, 5);
   assert.deepEqual(
@@ -477,20 +332,20 @@ try {
     ],
   );
 
-  const managedByName = evaluate(`
-    let d = from_union!(ic::AbstractDevice, ic::AbstractDevice::MANAGED);
-    let r = d |> filter(d.name == "Net 1") |> project({name: d.name, ip: d.ip, mac: d.mac});
-    r |> order_by(asc(r.name)) |> truncate(20)
+  const managedByName = await evaluate(`
+    from(ic::MANAGED_DEVICES as d)
+    |> filter(d.name == "Net 1") |> project({name: d.name, ip: d.ip_address, mac: d.mac_address})
+    |> order_by(asc($.name)) |> top(20)
   `);
   assert.deepEqual(managedByName.rows, [
     { name: 'Net 1', ip: '10.0.0.1', mac: '00:11:22:33:00:01' },
   ]);
 
-  const managedPonRoles = evaluate(`
-    let d = from_union!(ic::AbstractDevice, ic::AbstractDevice::MANAGED);
-    let r = d |> filter(d.resource_kind == ic::ResourceKind::PonElement)
-              |> project({name: d.name, class: d.resource_class, ip: d.ip, mac: d.mac});
-    r |> order_by(asc(r.name)) |> truncate(20)
+  const managedPonRoles = await evaluate(`
+    from(ic::MANAGED_DEVICES as d)
+    |> project({kind: d.resource_kind, name: d.name, class: d.resource_class, ip: d.ip_address, mac: d.mac_address})
+    |> filter($.kind == ic::ResourceKind::PonElement)
+    |> order_by(asc($.name)) |> top(20)
   `);
   assert.deepEqual(
     managedPonRoles.rows.map((row) => ({ name: row.name, class: row.class?.tag, ip: row.ip, mac: row.mac })),
@@ -501,11 +356,11 @@ try {
     ],
   );
 
-  const unionByMacEq = evaluate(`
-    let d = from_union!(ic::AbstractDevice, ic::AbstractDevice::ALL);
-    let r = d |> filter((d.mac == "00:11:22:33:04:01") |> unwrap_or(False))
-              |> project({kind: d.resource_kind, name: d.name, mac: d.mac});
-    r |> order_by(asc(r.name)) |> truncate(20)
+  const unionByMacEq = await evaluate(`
+    from(ic::ALL_DEVICES as d)
+    |> filter((d.mac_address == "00:11:22:33:04:01") |> unwrap_or(False))
+    |> project({kind: d.resource_kind, name: d.name, mac: d.mac_address})
+    |> order_by(asc($.name)) |> top(20)
   `);
   assert.deepEqual(
     unionByMacEq.rows.map((row) => ({ kind: row.kind?.tag, name: row.name, mac: row.mac })),
@@ -513,41 +368,38 @@ try {
   );
 
   const byMac = `
-    let d = from_union!(ic::AbstractDevice, ic::AbstractDevice::ALL);
-    let r = d |> filter(contains(d.mac, "33:00:") |> unwrap_or(False))
-              |> project({name: d.name, mac: d.mac});
-    r |> order_by(asc(r.name)) |> truncate(20)
+    from(ic::ALL_DEVICES as d)
+    |> filter(contains(d.mac_address, "33:00:") |> unwrap_or(False))
+    |> project({name: d.name, mac: d.mac_address})
+    |> order_by(asc($.name)) |> top(20)
   `;
-  assert.throws(() => evaluate(byMac), /mac .*does not support filter contains/);
-  const searchable = byMac.replace('ic::AbstractDevice::ALL', '[ic::NetworkDevice::SOURCE, ic::ServerDevice::SOURCE]');
-  assert.deepEqual(evaluate(searchable).rows, [
+  const searchable = byMac.replace('from(ic::ALL_DEVICES as d)', 'union_all!(ic::AbstractDevice, [from(ic::NETWORK_DEVICE as n), from(ic::SERVER_DEVICE as s)] as d)');
+  const macMatches = (await evaluate(byMac)).rows;
+  assert.deepEqual(macMatches, (await evaluate(searchable)).rows);
+  assert.deepEqual(macMatches, [
     { name: 'Net 1', mac: '00:11:22:33:00:01' },
     { name: 'Net 2', mac: '00:11:22:33:00:02' },
   ]);
 
-  const unionAttachedLinks = evaluate(`
-    let d = from_union!(ic::AbstractDevice, ic::AbstractDevice::ALL);
-    let l = from(ic::PhysicalLink::SOURCE);
-    let r = d |> filter(exists(ic::DEVICE_ATTACHED_LINK, d, l, l.physical_link_id == ic::PhysicalLinkById("link-a")))
-              |> project({id: d.device_id, kind: d.resource_kind, name: d.name});
-    r |> order_by(asc(r.name), asc(r.id)) |> truncate(20)
+  const unionAttachedLinks = await evaluate(`
+    from(ic::ALL_DEVICES as d)
+    |> filter(exists(d->links as l, l.id == ic::PhysicalLinkById("link-a")))
+    |> project({id: d.device_id, kind: d.resource_kind, name: d.name})
+    |> order_by(asc($.name), asc($.id)) |> top(20)
   `);
   assert.equal(unionAttachedLinks.rows.length, 4);
   assert.ok(unionAttachedLinks.rows.some((row) => row.kind?.tag === 'Storage' && row.id === 'dev-1'));
   assert.ok(!unionAttachedLinks.rows.some((row) => row.kind?.tag === 'Collaboration'));
 
-  const linkSites = evaluate(`
-    let l = from(ic::PhysicalLink::SOURCE);
-    let s = from(ic::Site::SOURCE);
-    let j = l |> connect(deny_none(ic::PHYSICAL_LINK_ENDPOINT_SITE), l, s);
-    let g = j |> group_by({site: s.site_id});
-    let r = g |> project({site: g.site, links: count_distinct(l.physical_link_id)});
-    r |> order_by(asc(r.site)) |> truncate(20)
+  const linkSites = await evaluate(`
+    from(ic::PHYSICAL_LINK as l) |> connect(deny_none(l->endpoint_sites) as s)
+    |> group_by({site: s.id}) |> project({site: $.site, links: count_distinct(l.id)})
+    |> order_by(asc($.site)) |> top(20)
   `);
   assert.deepEqual(linkSites.rows, [{ site: 'site-1', links: 3 }]);
 
   console.log(
-    'Passed: all 6 managed device families verified for identity filtering, manufacturer grouping, A/Z/attached links, direction preservation, FC & collaboration alarms, DeviceBase::ALL, DEVICE_ATTACHED_LINK, and link endpoint sites',
+    'Passed: all 6 managed device families verified for identity filtering, manufacturer grouping, A/Z/attached links, direction preservation, FC & collaboration alarms, ALL_DEVICES, DEVICE_ATTACHED_LINK, and link endpoint sites',
   );
 } finally {
   db.close();
