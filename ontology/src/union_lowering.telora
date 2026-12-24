@@ -1197,6 +1197,73 @@ fn(scan, steps, boundary, prefix, bridge_node, grain, cut_edges, unions) {
     }
 };
 
+# Only an equality observer can consume a different representative of the
+# same partition. Unknown consumers and intermediate row limits observe values.
+type DistinctColumn = struct { column: String };
+
+def partition_projection: Fn(Array(Step), String, String) -> Option((Step, String)) = fn(steps, node, identity) {
+    let size = array::length(steps);
+    if size < 2 || steps[size - 1].kind != "count_distinct" || steps[size - 2].kind != "project" { None } else {
+        let projection = steps[size - 2];
+        let fields = codec::decode@[WireRecord](projection.body).unwrap!().fields;
+        let observed = codec::decode@[DistinctColumn](steps[size - 1].body).unwrap!().column;
+        let field = array::find(fields, fn(f) { f.name == observed });
+        match field {
+            Some(f) => if f.value == member_value(node, identity) && array::length(fields) == 1 {
+                Some((projection, observed))
+            } else { None },
+            None => None,
+        }
+    }
+};
+
+def substitute_partition: Fn(Scan, Array(Step), Node, Step, abstract_union::UnionSet, Array(uk::EdgeProof), Array(typed::Dataset)) -> Option(RelExpr) =
+fn(scan, steps, binding, connection, union, proofs, catalog) {
+    let conn = codec::decode@[WireConnect](connection.body).unwrap!();
+    let evidence = array::find(proofs, fn(p) {
+        p.relation == conn.relation && p.coverage != uk::Coverage::Unproven && p.identity_partition != None
+    });
+    let valid_scope = scan.pair == None && conn.from == binding.id && conn.to == scan.root &&
+        array::length(scan.nodes) == 2 && array::length(union.identityKeys) == 1;
+    let observed = if valid_scope && evidence != None {
+        partition_projection(steps, binding.id, union.identityKeys[0])
+    } else { None };
+    match (evidence, observed) {
+        (Some(proof), Some((projection, name))) => {
+            let checked = check_union_edge(scan, binding, union, catalog, connection);
+            let column = match find_dataset_by_id(catalog, checked.relation.peer) {
+                None => None,
+                Some(ds) => array::find(ds.members, fn(m) {
+                    m.kind == "dimension" && m.projectable && Some(m.id) == proof.identity_partition
+                }),
+            };
+            let safe = array::all(array::enumerate(steps), fn(e) {
+                e.0 >= array::length(steps) - 2 || e.1.id == connection.id ||
+                    (e.1.kind == "filter" && !step_references_node(e.1, binding.id))
+            });
+            match column {
+                Some(m) => if safe {
+                    let value = member_value(scan.root, m.symbol);
+                    let fields = [{name, value}.ty!(WireField)];
+                    let project = projection <~ {body: codec::encode({kind: "record", fields}.ty!(WireRecord))};
+                    let rewritten = array::flat_map(steps, fn(s) {
+                        if s.id == projection.id { [project] }
+                        else if s.id != connection.id { [s] }
+                        else if conn.allow_missing == Some(True) || proof.coverage == uk::Coverage::Total { [] }
+                        else {
+                            let body = codec::encode({kind: "call", name: "is_some", args: [value]}.ty!(tex::Call));
+                            [s <~ {kind: "filter", body}]
+                        }
+                    });
+                    Some({source: RelSource::Scan(scan <~ {nodes: [checked.peer]}), steps: rewritten}.ty!(RelExpr))
+                } else { None },
+                None => None,
+            }
+        },
+        _ => None,
+    }
+};
+
 def select_unique_peer_rewrite: Fn(Scan, Array(Step), Node, Step, abstract_union::UnionSet, Array(uk::EdgeProof)) -> Option(RelExpr) =
 fn(scan, steps, binding, connection, union, proofs) {
     let conn = codec::decode@[WireConnect](connection.body).unwrap!();
@@ -1970,11 +2037,22 @@ fn(scan, steps, union_nodes, union_catalog, catalog, relations, casts) {
         array::find(steps, fn(s) { s.kind == "connect" && touches(s) })
     };
     let incoming = incoming_opt != None;
+    let reverse = !incoming && scan.root != binding.id;
+    let (selected, req_traits, opt_traits) = select_union_members(binding, union, union_catalog.subsets, catalog);
+    let branch_filtered = match binding.union {
+        Some(spec) => spec.branch_filters != None,
+        None => False,
+    };
+    let proofs = uk::restrict(union_catalog.proofs, union.id, selected, branch_filtered);
+    let partition = match incoming_opt {
+        Some(step) => substitute_partition(scan, steps, binding, step, union, proofs, catalog),
+        None => None,
+    };
     match incoming_opt {
         None => (),
         Some(conn_step) => {
             let conn = codec::decode@[WireConnect](conn_step.body).unwrap!();
-            if conn.allow_missing == Some(True) {
+            if partition == None && conn.allow_missing == Some(True) {
                 fail!(diag::format(
                     "abstract-union",
                     `Connecting to \{union.id} requires deny_none to expand matching rows`,
@@ -1991,16 +2069,9 @@ fn(scan, steps, union_nodes, union_catalog, catalog, relations, casts) {
             } else { () }
         }
     };
-    let reverse = !incoming && scan.root != binding.id;
-    let (selected, req_traits, opt_traits) = select_union_members(binding, union, union_catalog.subsets, catalog);
-    let branch_filtered = match binding.union {
-        Some(spec) => spec.branch_filters != None,
-        None => False,
-    };
-    let proofs = uk::restrict(union_catalog.proofs, union.id, selected, branch_filtered);
-    let unique_opt = match incoming_opt {
-        Some(conn_step) => select_unique_peer_rewrite(scan, steps, binding, conn_step, union, proofs),
-        None => None,
+    let unique_opt = match (partition, incoming_opt) {
+        (None, Some(conn_step)) => select_unique_peer_rewrite(scan, steps, binding, conn_step, union, proofs),
+        _ => partition,
     };
     match unique_opt {
         Some(rewritten) => lower_plan(rewritten, union_catalog, catalog, relations, casts),
