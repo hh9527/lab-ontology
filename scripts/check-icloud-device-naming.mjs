@@ -343,7 +343,7 @@ try {
   );
 
   const managedByName = await evaluate(`
-    from_union!(ic::AbstractDevice + ic::IsManaged, ic::ALL_DEVICES as d)
+    from(ic::MANAGED_DEVICES as d)
     |> filter(d.name == "Net 1") |> project({name: d.name, ip: d.ip_address, mac: d.mac_address})
     |> order_by(asc($.name)) |> top(20)
   `);
@@ -352,7 +352,7 @@ try {
   ]);
 
   const managedPonRoles = await evaluate(`
-    from_union!(ic::AbstractDevice + ic::IsManaged, ic::ALL_DEVICES as d)
+    from(ic::MANAGED_DEVICES as d)
     |> project({kind: d.resource_domain, name: d.name, class: d.resource_class, ip: d.ip_address, mac: d.mac_address})
     |> filter($.kind == ic::ResourceDomain::PonElement)
     |> order_by(asc($.name)) |> top(20)
