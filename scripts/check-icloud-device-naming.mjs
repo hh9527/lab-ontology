@@ -497,6 +497,10 @@ try {
         const grouped = plans[4];
         assert.deepEqual(db.prepare(grouped.sql).all(...grouped.bindings).map(row => row.n).sort(), [0, expected]);
       }
+      const major = compile(`${alarms} |> filter(${active} && a.severity == ic::AlarmSeverity::Major)
+        |> project({id:a.main_device_id}) |> count_distinct($.id)`);
+      assert.doesNotMatch(major.text, /JOIN/);
+      assert.match(major.text, /WHERE .*CLEARED.*SEVERITY/);
       const pair = compile(`${alarms} |> project({id:a.main_device_id,domain:a.main_resource_domain})
         |> order_by(asc($.id)) |> top(10)`, true);
       assert.equal(pair.text.match(/JOIN EntCollaborationElement/g)?.length, 1, pair.sql);
