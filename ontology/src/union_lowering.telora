@@ -1341,6 +1341,42 @@ fn(all_steps, children, binding, ce, ex, member, catalog, base_exists_count, cou
     }
 };
 
+# A membership test over the complete key image is the source presence test.
+# Bind it in the same expression slot so surrounding boolean logic stays intact.
+def source_membership: Fn(Scan, WireExists, CheckedEdge, Array(uk::EdgeProof), Array(typed::Dataset)) -> Option(Value) =
+fn(scan, ex, edge, proofs, catalog) {
+    if scan.pair != None || ex.to != scan.root || ex.parent != None || ex.embedded != Some(True) ||
+        ex.any_group != None || ex.min_count != None || ex.predicate != bool_const_value(True) {
+        None
+    } else {
+        let positive = ex.negated != Some(True);
+        let coverage = match array::find(proofs, fn(p) {
+            p.relation == edge.relation.symbol && p.coverage != uk::Coverage::Unproven
+        }) {
+            Some(p) => p.coverage,
+            None => uk::Coverage::Unproven,
+        };
+        match coverage {
+            uk::Coverage::Unproven => None,
+            uk::Coverage::Total => Some(bool_const_value(positive)),
+            uk::Coverage::WhenPresent(id) => {
+                let source = match find_dataset_by_id(catalog, edge.relation.peer) {
+                    Some(ds) => ds,
+                    None => fail!("missing checked relation peer", edge.relation.peer),
+                };
+                match array::find(source.members, fn(m) { m.id == id && m.kind == "dimension" && m.nullable }) {
+                    None => None,
+                    Some(m) => Some(codec::encode({
+                        kind: "call",
+                        name: if positive { "is_some" } else { "is_none" },
+                        args: [member_value(ex.to, m.symbol)],
+                    }.ty!(tex::Call))),
+                }
+            },
+        }
+    }
+};
+
 def lower_reverse_exists: Fn(
     Scan,
     Array(Step),
@@ -1348,9 +1384,10 @@ def lower_reverse_exists: Fn(
     abstract_union::UnionSet,
     Array(abstract_union::UnionSetMember),
     Array(CheckedEdge),
+    Array(uk::EdgeProof),
     Array(typed::Dataset)
 ) -> RelExpr =
-fn(scan, steps, binding, union, selected, checked_edges, catalog) {
+fn(scan, steps, binding, union, selected, checked_edges, proofs, catalog) {
     let children = array::filter(checked_edges, fn(ce) {
         ce.step.kind == "exists" && codec::decode@[WireExists](ce.step.body).unwrap!().parent == Some(binding.id)
     });
@@ -1387,18 +1424,23 @@ fn(scan, steps, binding, union, selected, checked_edges, catalog) {
                 };
                 check_edge_coverage(selected, union, catalog, ce.relation, step.body);
                 let old_slot = slot_index_of(steps, step.id);
-                let acc_exists = array::length(array::filter(acc.0, fn(s) { s.kind == "exists" }));
-                let built = array::fold(selected, ([].ty!(Array(Step)), [].ty!(Array(Node)), [].ty!(Array(Value)), acc.3), fn(st, m) {
-                    let cur_exists = acc_exists + array::length(array::filter(st.0, fn(s) { s.kind == "exists" }));
-                    let (ms, mn, mr, mc) = expand_reverse_member(steps, children, binding, ce, ex, m, catalog, cur_exists, st.3);
-                    (array::concat([st.0, ms]), array::concat([st.1, mn]), array::concat([st.2, mr]), mc)
-                });
-                let disj = if built.2 == [] { bool_const_value(False) } else {
-                    array::fold(array::filter(array::enumerate(built.2), fn(e) { e.0 > 0 }), built.2[0], fn(lhs, e) {
-                        codec::encode({kind: "binary", op: "||", left: lhs, right: e.1}.ty!(tex::Binary))
-                    })
-                };
-                (array::concat([acc.0, built.0]), array::concat([acc.1, built.1]), array::push(acc.2, (old_slot, disj)), built.3)
+                match source_membership(scan, ex, ce, proofs, catalog) {
+                    Some(value) => (acc.0, acc.1, array::push(acc.2, (old_slot, value)), acc.3),
+                    None => {
+                        let acc_exists = array::length(array::filter(acc.0, fn(s) { s.kind == "exists" }));
+                        let built = array::fold(selected, ([].ty!(Array(Step)), [].ty!(Array(Node)), [].ty!(Array(Value)), acc.3), fn(st, m) {
+                            let cur_exists = acc_exists + array::length(array::filter(st.0, fn(s) { s.kind == "exists" }));
+                            let (ms, mn, mr, mc) = expand_reverse_member(steps, children, binding, ce, ex, m, catalog, cur_exists, st.3);
+                            (array::concat([st.0, ms]), array::concat([st.1, mn]), array::concat([st.2, mr]), mc)
+                        });
+                        let disj = if built.2 == [] { bool_const_value(False) } else {
+                            array::fold(array::filter(array::enumerate(built.2), fn(e) { e.0 > 0 }), built.2[0], fn(lhs, e) {
+                                codec::encode({kind: "binary", op: "||", left: lhs, right: e.1}.ty!(tex::Binary))
+                            })
+                        };
+                        (array::concat([acc.0, built.0]), array::concat([acc.1, built.1]), array::push(acc.2, (old_slot, disj)), built.3)
+                    },
+                }
             }
         }
     });
@@ -1860,20 +1902,14 @@ fn(scan, steps, union_nodes, union_catalog, catalog, relations, casts) {
     };
     let reverse = !incoming && scan.root != binding.id;
     let (selected, req_traits, opt_traits) = select_union_members(binding, union, union_catalog.subsets, catalog);
+    let branch_filtered = match binding.union {
+        Some(spec) => spec.branch_filters != None,
+        None => False,
+    };
+    let proofs = uk::restrict(union_catalog.proofs, union.id, selected, branch_filtered);
     let unique_opt = match incoming_opt {
-        Some(conn_step) => {
-            let branch_filtered = match binding.union {
-                Some(spec) => spec.branch_filters != None,
-                None => False,
-            };
-            let filtered = branch_filtered || array::any(steps, fn(s) {
-                s.id != conn_step.id && (s.kind == "filter" || s.kind == "connect" || s.kind == "exists") &&
-                    step_references_node(s, binding.id)
-            });
-            let proofs = uk::restrict(union_catalog.proofs, union.id, selected, filtered);
-            select_unique_peer_rewrite(scan, steps, binding, conn_step, union, proofs)
-        },
-        None => None
+        Some(conn_step) => select_unique_peer_rewrite(scan, steps, binding, conn_step, union, proofs),
+        None => None,
     };
     match unique_opt {
         Some(rewritten) => lower_plan(rewritten, union_catalog, catalog, relations, casts),
@@ -1888,7 +1924,7 @@ fn(scan, steps, union_nodes, union_catalog, catalog, relations, casts) {
                 ), binding.dataset)
             } else { () };
             let checked = array::map(edge_steps, fn(s) { check_union_edge(scan, binding, union, catalog, s) });
-            let expanded = lower_reverse_exists(scan, steps, binding, union, selected, checked, catalog);
+            let expanded = lower_reverse_exists(scan, steps, binding, union, selected, checked, proofs, catalog);
             lower_plan(expanded, union_catalog, catalog, relations, casts)
         } else {
             lower_forward_union(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, catalog, relations, casts)
