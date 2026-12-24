@@ -59,6 +59,8 @@ type Item = struct {
 
 例如采样记录的 grain 可以是 `["res_id", "tenant_id", "ts"]`，而业务身份只绑定 `res_id`。多个采样时刻可以描述同一对象。没有唯一性依据的来源可以没有 grain；对象计数和记录级身份操作仍要求相应证明。
 
+`regroup` 的 `group_by` 记录可同时包含命名维度和身份字段。直接扫描时，`{"kind":"identity","node":"d","policy":"allow_none"}` 引用输入节点。模型从该节点解析完整分组键，复用已有投影并补齐缺少的分量。经过投影时，`{"kind":"projected_identity","columns":["device_id"],"policy":"deny_none"}` 限定身份发现范围。模型根据列来源要求唯一且完整的身份。`allow_none` 保留空组，`deny_none` 在聚合前排空。非聚合属性由输入计划的函数依赖证明。
+
 `group_by_identity` 使用已绑定的业务身份，没有绑定时使用完整记录 grain。它可以形成带聚合指标的身份组，也可以只投影身份及其决定的属性，得到对象集合；不同身份的同名标签分别保留。
 
 当身份比记录 grain 更粗时，身份属性通过 `@semantic::attribute(...)` 声明。单次采样值、时间戳等不自动成为身份属性。记录计数、采样排序和关系保持记录粒度的证明使用 grain，不用业务身份替代。

@@ -3958,9 +3958,17 @@ def visible_variant: Fn(Array(RowAlignment), Array(ps::ColumnSummary), Array(ps:
     }}
 };
 
+def fresh_group_name: Fn(Array(Field), String) -> String = fn(fields, base) {
+    if !array::any(fields, fn(f) { f.name == base }) { base } else {
+        array::fold(fields, base, fn(name, ignored) {
+            if array::any(fields, fn(f) { f.name == name }) { `\{name}_` } else { name }
+        })
+    }
+};
+
 # A named input restricts identity discovery to its visible columns.
-def identity_columns: Fn(Array(typed::Dataset), Array(RowAlignment), Array(ps::ColumnSummary), Array(String), String, Value) -> Array(String) =
-fn(catalog, casts, columns, scope, operation, site) {
+def identity_columns: Fn(Array(typed::Dataset), Array(RowAlignment), Array(ps::ColumnSummary), Array(String), String, Value, Bool) -> Array(String) =
+fn(catalog, casts, columns, scope, operation, site, explicit_policy) {
     let candidates = if scope == [] { columns } else {
         array::filter(columns, fn(column) { array::any(scope, fn(key) { key == column.name }) })
     };
@@ -3972,9 +3980,36 @@ fn(catalog, casts, columns, scope, operation, site) {
     else { () };
     let visible = array::concat([matches[0].columns, visible_variant(casts, candidates, matches[0].columns)]);
     array::map(visible, fn(c) {
-        if c.nullable { fail!(`身份\{operation}键 \{c.name} 可空，请先用 deny_none 排除空键或显式指定\{operation}列。`, site) }
+        if c.nullable && !explicit_policy { fail!(`身份\{operation}键 \{c.name} 可空，请先用 deny_none 排除空键或显式指定\{operation}列。`, site) }
         else { c.name }
     })
+};
+
+type ProjectedIdentity = struct { kind: String, columns: Array(String), policy: String };
+
+def projected_group_keys: Fn(Step, Array(typed::Dataset), Array(RowAlignment), Array(ps::ColumnSummary)) -> Step =
+fn(step, catalog, casts, columns) {
+    let record = codec::decode@[Record](step.body).unwrap!();
+    let selected = array::filter(record.fields, fn(f) { wire_kind(f.value) == "projected_identity" });
+    if selected == [] { step } else {
+        let dimensions = array::filter(record.fields, fn(f) { wire_kind(f.value) != "projected_identity" });
+        let fields = array::fold(selected, dimensions, fn(acc, field) {
+            let id = codec::decode@[ProjectedIdentity](field.value).unwrap!();
+            if id.columns == [] || array::any(id.columns, fn(name) { !array::any(columns, fn(c) { c.name == name }) }) {
+                fail!("unknown projected identity scope", field.value)
+            } else { () };
+            if id.policy != "allow_none" && id.policy != "deny_none" { fail!("invalid identity null policy", field.value) } else { () };
+            let keys = identity_columns(catalog, casts, columns, id.columns, "分组", field.value, True);
+            array::fold(keys, acc, fn(result, name) {
+                let output = codec::encode({kind:"output", name}.ty!(Output));
+                let value = if id.policy == "deny_none" && array::any(columns, fn(c) { c.name == name && c.nullable }) {
+                    codec::encode({kind:"call", name:"deny_none", args:[output]}.ty!(Call))
+                } else { output };
+                array::push(result, {name:fresh_group_name(result, name), value}.ty!(Field))
+            })
+        });
+        step <~ {body:codec::encode(record <~ {fields})}
+    }
 };
 
 def rank_projected: Fn(CheckedTemplate, Step, qb::PlanProfile, typed::Dialect, Int, Fn(String) -> String) -> (CheckedTemplate, Bool) =
@@ -4211,7 +4246,7 @@ def display_group_column: Fn(String, Array(ps::ColumnSummary), Array(Field)) -> 
             Some(g) => g.name,
             None => name
         }
-    } else if string::starts_with(name, "group_input_") {
+    } else if string::starts_with(name, "group_input_") || string::starts_with(name, "identity_input_") {
         match array::find(columns, fn(c) { c.name == name }) {
             Some(c) => match c.origin {
                 ps::ColumnOrigin::Member(m) => m.member,
@@ -4296,10 +4331,10 @@ def project_group: Fn(
                 let key_note = if named_keys == [] {
                     "（空分组键）"
                 } else {
-                    string::join(named_keys, "、")
+                    string::join(array::map(named_keys, fn(key) { display_group_column(key, columns, groups) }), "、")
                 };
                 let col_label = display_group_column(name, columns, groups);
-                let key_hint = if named_keys == [] {
+                let key_hint = if named_keys == [] || string::starts_with(named_keys[0], "identity_input_") || string::starts_with(named_keys[0], "group_input_") {
                     ""
                 } else {
                     `要显示分组键时，直接引用其输出名（如 $.\{named_keys[0]}）。`
@@ -5169,12 +5204,12 @@ def finish_projected: Fn(
                     let call = codec::decode@[Call](group_step.body).unwrap!();
                     if call.name != "identity" { fail!("unknown grouping expression", group_step.body) } else { () };
                     let scope = array::map(call.args, fn(arg) { codec::decode@[Output](arg).unwrap!().name });
-                    let keys = identity_columns(catalog, casts, result.summary.columns, scope, "分组", group_step.body);
+                    let keys = identity_columns(catalog, casts, result.summary.columns, scope, "分组", group_step.body, False);
                     let fields = array::map(keys, fn(name) {
                         {name, value:codec::encode({kind:"output", name}.ty!(Output))}.ty!(Field)
                     });
                     group_step <~ {body:codec::encode({kind:"record", fields}.ty!(Record))}
-                } else { group_step };
+                } else { projected_group_keys(group_step, catalog, casts, result.summary.columns) };
                 let (prepared, prepared_group, key_exprs) = prepare_keys(result, grouping, published_types, quote, dialect, catalog);
                 let (group, required) = required_columns(prepared_group);
                 let source = require_present(prepared, required, quote);
@@ -5608,7 +5643,7 @@ def finish_projected: Fn(
             ProjectedOp::TopPer(top_step) => {
                 let partition = codec::decode@[typed::Partition](top_step.body).unwrap!();
                 let top_step = if partition.by_identity == Some(True) {
-                    let keys = identity_columns(catalog, casts, result.summary.columns, partition.keys, "分区", top_step.body);
+                    let keys = identity_columns(catalog, casts, result.summary.columns, partition.keys, "分区", top_step.body, False);
                     top_step <~ {body:codec::encode(partition <~ {keys})}
                 } else { top_step };
                 let (ranked, counted) = rank_projected(result, top_step, profile, dialect, row_budget, quote);
@@ -6424,6 +6459,67 @@ def lower_relation_path_connects: Fn(
     }
 };
 
+type GroupIdentity = struct { kind: String, node: String, policy: String };
+
+# Resolve identity members in the scan's scope before union lowering or
+# projection can discard them. Only the model supplies physical key columns.
+def expand_group_identities: Fn(RelExpr, uk::Catalog, Array(typed::Dataset)) -> RelExpr = fn(plan, scope, catalog) {
+    match (plan.source, array::get(plan.steps, 0)) {
+        (RelSource::Derived(input), Some(group)) => if group.kind != "group_by" || wire_kind(group.body) != "record" { plan } else {
+            let record = codec::decode@[Record](group.body).unwrap!();
+            let identities = array::filter(record.fields, fn(f) { wire_kind(f.value) == "identity" });
+            if identities == [] { plan } else {
+                let names = array::map(record.fields, fn(f) { f.name });
+                if ps::dedup_strings(names) != names { fail!("duplicate grouping alias", group.body) } else { () };
+                let branch = codec::decode@[PlanNode](input).unwrap!();
+                let scan = codec::decode@[Scan](branch.source).unwrap!();
+                let last = array::length(branch.steps) - 1;
+                let project = match array::get(branch.steps, last) {
+                    Some(p) => p,
+                    None => fail!("identity grouping requires a scan projection", group.body)
+                };
+                if scan.kind != "scan" || project.kind != "project" || wire_kind(project.body) != "record" {
+                    fail!("identity grouping requires a scan projection", group.body)
+                } else { () };
+                let projection = codec::decode@[Record](project.body).unwrap!();
+                let dimensions = array::filter(record.fields, fn(f) { wire_kind(f.value) != "identity" });
+                let expanded = array::fold(identities, (projection.fields, dimensions), fn(state, field) {
+                    let id = codec::decode@[GroupIdentity](field.value).unwrap!();
+                    let node = match array::find(scan.nodes, fn(n) { n.id == id.node }) {
+                        Some(n) => n,
+                        None => fail!("unknown grouped node", field.value)
+                    };
+                    if id.policy != "allow_none" && id.policy != "deny_none" { fail!("invalid identity null policy", field.value) } else { () };
+                    let keys = union_lowering::group_members(scope, catalog, node);
+                    if keys == [] { fail!("identity grouping requires a complete published key", field.value) } else { () };
+                    array::fold(keys, state, fn(acc, key) {
+                        let member = codec::encode({kind:"member", node:id.node, member:key}.ty!(Member));
+                        let value = if id.policy == "deny_none" {
+                            codec::encode({kind:"call", name:"deny_none", args:[member]}.ty!(Call))
+                        } else { member };
+                        let existing = array::find(acc.0, fn(f) { f.value == member || f.value == value });
+                        let name = match existing { Some(f) => f.name, None => fresh_group_name(acc.0, `identity_input_\{array::length(acc.0)}`) };
+                        let inputs = match existing {
+                            Some(_) => array::map(acc.0, fn(f) { if f.name == name { f <~ {value} } else { f } }),
+                            None => array::push(acc.0, {name, value}.ty!(Field))
+                        };
+                        let output = codec::encode({kind:"output", name}.ty!(Output));
+                        (inputs, array::push(acc.1, {name:fresh_group_name(acc.1, name), value:output}.ty!(Field)))
+                    })
+                });
+                let steps = array::map(array::enumerate(branch.steps), fn(item) {
+                    if item.0 == last { project <~ {body:codec::encode(projection <~ {fields:expanded.0})} } else { item.1 }
+                });
+                let source = RelSource::Derived(codec::encode(branch <~ {steps}));
+                plan <~ {source, steps:array::map(plan.steps, fn(s) {
+                    if s.id == group.id { s <~ {body:codec::encode(record <~ {fields:expanded.1})} } else { s }
+                })}
+            }
+        },
+        _ => plan
+    }
+};
+
 def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), uk::Catalog, Envelope, RelExpr, union_lowering::Demand) -> CheckedLeaf = fn(scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, union_catalog, envelope, authored, consumers) {
     array::fold(authored.steps, [].ty!(Array(String)), fn(ids, step) {
         if step.id == "" || array::any(ids, fn(id) { id == step.id }) {
@@ -6433,8 +6529,9 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     let authored_ids = array::map(authored.steps, fn(step) { step.id });
     # Lower AbstractDataset unions before deriving scan boundaries so viewport,
     # pivot, distinct and all post-projection operators share one legality path.
-    let after_unions = if union_catalog.unions == [] { authored } else {
-        union_lowering::lower_with_consumers(authored, consumers, union_catalog, catalog, relations, cast_info_list(casts))
+    let grouped = expand_group_identities(authored, union_catalog, catalog);
+    let after_unions = if union_catalog.unions == [] { grouped } else {
+        union_lowering::lower_with_consumers(grouped, consumers, union_catalog, catalog, relations, cast_info_list(casts))
     };
     let lowered_unions = lower_relation_path_connects(after_unions, catalog, relations, relation_paths);
     # A scan binds model members. Once columns have names, positional
