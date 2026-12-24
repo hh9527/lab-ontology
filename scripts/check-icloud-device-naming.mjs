@@ -259,13 +259,23 @@ try {
       '|> filter(deny_none(l.direction == ic::PhysicalLinkDirection::Bidirectional))'), [a], dataset);
   }
 
-  const serialKeys = async value => (await evaluate(`
+  const bySerial = `
     from(ic::COLLABORATION_DEVICE as c)
-    |> project({serial: ${value}}) |> project({code: $.serial})
+    |> filter(contains(c.serial_number, "SN-C"))
+    |> project({serial: c.serial_number}) |> project({code: $.serial})
     |> order_by(asc($.code)) |> top(20)
-  `)).program.bindings.get('rows').result.keyColumns;
-  assert.deepEqual(await serialKeys('deny_none(c.serial_number)'), ['code']);
-  assert.equal(await serialKeys('c.serial_number'), undefined);
+  `;
+  const serialResult = await evaluate(bySerial);
+  assert.deepEqual(serialResult.program.bindings.get('rows').result.keyColumns, ['code']);
+  assert.deepEqual(serialResult.rows, [{code: 'SN-C1'}]);
+  const mixedIdentities = bySerial.replace('contains(c.serial_number, "SN-C")', 'c.serial_number == c.id');
+  await assert.rejects(evaluate(mixedIdentities), /CheckFailed/);
+  const unionSerial = await evaluate(`
+    from(ic::ALL_DEVICES as d)
+    |> filter(contains(d.serial_number, "SN-C") |> unwrap_or(False))
+    |> project({code: d.serial_number}) |> order_by(asc($.code)) |> top(20)
+  `);
+  assert.deepEqual(unionSerial.rows, serialResult.rows);
 
   const colAlarms = await evaluate(`
     from(ic::CURRENT_ALARM as a)
