@@ -21,6 +21,7 @@ pub type UnionBranchFilter = struct {
 };
 
 pub type UnionNodeSpec = struct {
+    require_all: Option(Bool),
     id: String,
     datasets: Option(Array(String)),
     traits: Option(Array(String)),
@@ -871,6 +872,10 @@ fn(binding, union, subsets, catalog) {
         ), binding.dataset)
     } else { () };
     let selected = abstract_union::select_members(union, subsets, requested, syms != [], req_traits, binding.dataset);
+    let require_all = match spec_opt { Some(spec) => spec.require_all == Some(True), None => False };
+    if require_all && array::length(selected) != array::length(requested) {
+        fail!("every union branch must implement the requested traits", binding.dataset)
+    } else { () };
     if selected == [] {
         fail!(diag::format(
             "union-trait",
@@ -880,6 +885,42 @@ fn(binding, union, subsets, catalog) {
         ), binding.dataset)
     } else { () };
     (selected, req_traits, opt_traits)
+};
+
+# Editor bindings and query lowering resolve the same scope. A computed
+# projection retains its declared nullability unless a constant proves more.
+pub def union_fields: Fn(uk::Catalog, Array(typed::Dataset), Value) -> Value = fn(scope, catalog, input) {
+    let spec = codec::decode@[UnionNodeSpec](input).unwrap!();
+    let node = {id: spec.id, dataset: spec.id, union: Some(spec)}.ty!(Node);
+    let union = match find_union_for_node(scope.unions, node) {
+        Some(u) => u, None => fail!("unknown abstract union", input)
+    };
+    let selected = select_union_members(node, union, scope.subsets, catalog).0;
+    let fields = array::fold(selected, [].ty!(Array(String)), fn(names, member) {
+        array::fold(member.fields, names, fn(acc, pair) { push_unique_str(acc, pair.0) })
+    });
+    let columns = array::map(fields, fn(name) {
+        let nullable = array::map(selected, fn(member) {
+            if !has_member_field(member, name) { Some(True) }
+            else if array::any(member.constants, fn(c) { c.0 == name }) { Some(False) }
+            else {
+                match (field_mapping(member, name), find_dataset_by_id(catalog, member.dataset)) {
+                    (Some(field), Some(ds)) => match array::find(ds.members, fn(m) { m.symbol == field }) {
+                        Some(m) => Some(m.nullable), None => None
+                    },
+                    _ => None
+                }
+            }
+        });
+        let result = if array::any(nullable, fn(n) { n == Some(True) }) { Some(True) }
+            else if array::all(nullable, fn(n) { n == Some(False) }) { Some(False) }
+            else { None };
+        (name, result)
+    });
+    let grouping = if union.subjectKeys != [] { (union.subjectKeys, union.subjectAttributes) }
+        else if union.identityKeys != [] { (union.identityKeys, fields) }
+        else { ([], []) };
+    codec::encode((columns, grouping.0, grouping.1))
 };
 
 def check_union_edge: Fn(Scan, Node, abstract_union::UnionSet, Array(typed::Dataset), Step) -> CheckedEdge =
@@ -1201,45 +1242,55 @@ fn(scan, steps, boundary, prefix, bridge_node, grain, cut_edges, unions) {
 # same partition. Unknown consumers and intermediate row limits observe values.
 type DistinctColumn = struct { column: String };
 
-# Only the aggregate argument may observe the replacement. Group keys and
-# exposed values must all be independent of it. Ordering after aggregation
-# observes the result of the aggregate, not the original representative.
-def partition_only: Fn(Array(Step), String) -> Bool = fn(consumers, name) {
-    if consumers == [] { False }
-    else if consumers[0].kind == "count_distinct" {
-        codec::decode@[DistinctColumn](consumers[0].body).unwrap!().column == name
-    } else if array::length(consumers) >= 2 && consumers[0].kind == "group_by" && consumers[1].kind == "project" {
-        let keys = codec::decode@[WireRecord](consumers[0].body).unwrap!().fields;
-        let outputs = codec::decode@[WireRecord](consumers[1].body).unwrap!().fields;
-        let independent = fn(f: WireField) { tex::wire_kind(f.value) == "output" && f.value != output_value(name) };
-        let observes_partition = fn(f: WireField) {
-            if tex::wire_kind(f.value) != "call" { False } else {
-                let call = codec::decode@[tex::Call](f.value).unwrap!();
-                call.name == "count_distinct" && call.args == [output_value(name)]
-            }
-        };
-        array::all(keys, independent) && array::any(outputs, observes_partition) &&
-            array::all(outputs, fn(f) { independent(f) || observes_partition(f) })
-    } else { False }
-};
+# Backwards demand at a relation boundary. Only the listed columns may be
+# replaced by another representative with identical equality and null classes.
+# A value use dominates any number of partition uses of the same input.
+pub type Demand = struct { partitions: Array(String) };
+pub def observable_values: Demand = {partitions: []};
 
-def partition_projection: Fn(Array(Step), Array(Step), String, String) -> Option((Step, String)) =
-fn(steps, consumers, node, identity) {
-    match array::find(steps, fn(s) { s.kind == "project" }) {
-        None => None,
-        Some(projection) => {
-            let fields = codec::decode@[WireRecord](projection.body).unwrap!().fields;
-            let observed = array::filter(fields, fn(f) { expr_references_node(f.value, node) });
-            if array::all(fields, fn(f) { tex::wire_kind(f.value) == "member" }) &&
-                array::length(observed) == 1 && observed[0].value == member_value(node, identity) &&
-                partition_only(consumers, observed[0].name) {
-                Some((projection, observed[0].name))
+def projection_demand: Fn(Array(WireField), Demand) -> Demand = fn(fields, downstream) {
+    let uses = array::map(fields, fn(field) {
+        let value = field.value;
+        if tex::wire_kind(value) == "output" {
+            let source = codec::decode@[WireOutput](value).unwrap!().name;
+            Some((source, array::any(downstream.partitions, fn(name) { name == field.name })))
+        } else if tex::wire_kind(value) == "call" {
+            let call = codec::decode@[tex::Call](value).unwrap!();
+            if call.name == "count_distinct" && array::length(call.args) == 1 && tex::wire_kind(call.args[0]) == "output" {
+                Some((codec::decode@[WireOutput](call.args[0]).unwrap!().name, True))
             } else { None }
-        },
+        } else { None }
+    });
+    if array::any(uses, fn(u) { u == None }) { observable_values } else {
+        let partitions = array::flat_map(uses, fn(u) {
+            match u {
+                Some((name, True)) => if array::any(uses, fn(other) { other == Some((name, False)) }) { [] } else { [name] },
+                _ => []
+            }
+        });
+        {partitions}.ty!(Demand)
     }
 };
 
-def substitute_partition: Fn(Scan, Array(Step), Array(Step), Node, Step, abstract_union::UnionSet, Array(uk::EdgeProof), Array(typed::Dataset)) -> Option(RelExpr) =
+pub def input_demand: Fn(Array(Step), Demand) -> Demand = fn(steps, downstream) {
+    array::fold(reverse_steps(steps), downstream, fn(demand, step) {
+        if step.kind == "count_distinct" {
+            {partitions: [codec::decode@[DistinctColumn](step.body).unwrap!().column]}.ty!(Demand)
+        } else if step.kind == "project" && tex::wire_kind(step.body) == "record" {
+            projection_demand(codec::decode@[WireRecord](step.body).unwrap!().fields, demand)
+        } else if step.kind == "group_by" && tex::wire_kind(step.body) == "record" {
+            let keys = codec::decode@[WireRecord](step.body).unwrap!().fields;
+            let partitions = array::filter(demand.partitions, fn(name) {
+                array::all(keys, fn(key) {
+                    tex::wire_kind(key.value) == "output" && key.name != name && key.value != output_value(name)
+                })
+            });
+            {partitions}.ty!(Demand)
+        } else { observable_values }
+    })
+};
+
+def substitute_partition: Fn(Scan, Array(Step), Demand, Node, Step, abstract_union::UnionSet, Array(uk::EdgeProof), Array(typed::Dataset)) -> Option(RelExpr) =
 fn(scan, steps, consumers, binding, connection, union, proofs, catalog) {
     let conn = codec::decode@[WireConnect](connection.body).unwrap!();
     let evidence = array::find(proofs, fn(p) {
@@ -1247,12 +1298,24 @@ fn(scan, steps, consumers, binding, connection, union, proofs, catalog) {
     });
     let valid_scope = scan.pair == None && conn.from == binding.id && conn.to == scan.root &&
         array::length(scan.nodes) == 2 && array::length(union.identityKeys) == 1;
-    let size = array::length(steps);
-    let terminal = size > 0 && steps[size - 1].kind == "count_distinct";
-    let consumers = if terminal { [steps[size - 1]] } else { consumers };
-    let observed = if valid_scope && evidence != None {
-        partition_projection(steps, consumers, binding.id, union.identityKeys[0])
-    } else { None };
+    let observed = if !valid_scope || evidence == None { None } else {
+        match array::find(array::enumerate(steps), fn(e) { e.1.kind == "project" }) {
+            None => None,
+            Some((index, projection)) => {
+                let inputs = split_slice(steps, 0, index);
+                let outputs = split_slice(steps, index + 1, array::length(steps));
+                let demand = input_demand(outputs, consumers);
+                let fields = codec::decode@[WireRecord](projection.body).unwrap!().fields;
+                let refs = array::filter(fields, fn(f) { expr_references_node(f.value, binding.id) });
+                let safe = array::any(inputs, fn(s) { s.id == connection.id }) &&
+                    array::all(inputs, fn(s) { s.id == connection.id || (s.kind == "filter" && !step_references_node(s, binding.id)) }) &&
+                    array::all(fields, fn(f) { tex::wire_kind(f.value) == "member" }) &&
+                    array::length(refs) == 1 && refs[0].value == member_value(binding.id, union.identityKeys[0]) &&
+                    array::any(demand.partitions, fn(name) { name == refs[0].name });
+                if safe { Some((projection, refs[0].name)) } else { None }
+            }
+        }
+    };
     match (evidence, observed) {
         (Some(proof), Some((projection, name))) => {
             let checked = check_union_edge(scan, binding, union, catalog, connection);
@@ -1262,14 +1325,8 @@ fn(scan, steps, consumers, binding, connection, union, proofs, catalog) {
                     m.kind == "dimension" && m.projectable && Some(m.id) == proof.identity_partition
                 }),
             };
-            let project_index = if terminal { size - 2 } else { size - 1 };
-            let safe = array::all(array::enumerate(steps), fn(e) {
-                (terminal && e.0 == size - 1) || e.1.id == connection.id ||
-                    (e.0 == project_index && e.1.id == projection.id) ||
-                    (e.1.kind == "filter" && !step_references_node(e.1, binding.id))
-            });
             match column {
-                Some(m) => if safe {
+                Some(m) => {
                     let value = member_value(scan.root, m.symbol);
                     let fields = array::map(codec::decode@[WireRecord](projection.body).unwrap!().fields, fn(f) {
                         if f.name == name { f <~ {value} } else { f }
@@ -1285,7 +1342,7 @@ fn(scan, steps, consumers, binding, connection, union, proofs, catalog) {
                         }
                     });
                     Some({source: RelSource::Scan(scan <~ {nodes: [checked.peer]}), steps: rewritten}.ty!(RelExpr))
-                } else { None },
+                },
                 None => None,
             }
         },
@@ -1298,11 +1355,8 @@ fn(scan, steps, binding, connection, union, proofs) {
     let conn = codec::decode@[WireConnect](connection.body).unwrap!();
     if conn.allow_missing == Some(True) || conn.from != binding.id { None }
     else {
-        let declared_unique = match array::find(union.relations, fn(r) { r.symbol == conn.relation }) {
-            Some(r) => match r.cardinality { Some(c) => c.from == "Optional" || c.from == "One", None => False },
-            None => False
-        };
-        let unique_card = declared_unique || array::any(proofs, fn(proof) { proof.relation == conn.relation });
+        let unique_card = array::any(proofs, fn(proof) { proof.relation == conn.relation }) &&
+            array::any(union.relations, fn(edge) { edge.symbol == conn.relation });
         let only_one_edge = array::all(steps, fn(s) { s.id == connection.id || (s.kind != "connect" && s.kind != "exists") });
         let others_ok = array::all(steps, fn(s) { s.id == connection.id || !step_references_node(s, binding.id) || s.kind == "filter" });
         if !unique_card || !only_one_edge || !others_ok { None } else {
@@ -1784,17 +1838,14 @@ def bind_peer_expr: Fn(Array(PeerBinding), Value) -> Value = fn(peers, value) {
     let refs = if peers == [] { [] } else { collect_all_member_refs(value, array::map(peers, fn(p) { p.node })) };
     let used = array::filter(peers, fn(p) { array::any(refs, fn(r) { r.0 == p.node }) });
     array::fold(used, value, fn(expr, p) {
-        match array::find(refs, fn(r) { r.0 == p.node && field_mapping(p.member, r.1) == None }) {
-            Some(r) => fail!(diag::format(
-                "abstract-union",
-                `No direct relation endpoint mapping for \{r.1}`,
-                `关联目标的字段 \{r.1} 需要通过完整的行映射计算。`,
-                "请从目标集合查询计算字段。"
-            ), value),
-            None => (),
-        };
-        match specialize_expr(p.member, p.dataset, p.node, p.node, Some(False), expr) {
-            Folded::Expr(mapped) => mapped,
+        # Keep the abstract input distinct from its physical binding until
+        # specialization has consumed constants, variants and direct fields.
+        let source = `__abstract_\{p.node}`;
+        let input = rewrite_member_node(expr, p.node, source);
+        match specialize_expr(p.member, p.dataset, source, p.node, Some(False), input) {
+            Folded::Expr(mapped) => if expr_references_node(mapped, source) {
+                fail!("unresolved abstract member in relation expression", value)
+            } else { mapped },
             Folded::Const(b) => bool_const_value(b),
         }
     })
@@ -2046,10 +2097,61 @@ fn(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, cata
     }
 };
 
+# L left-join (U1 + ... + Un) = L left-join_K (matches1 + ... + matchesN).
+# K is the full source grain. Match bags retain multiplicity and the outer
+# join introduces the null extension exactly once, after member expansion.
+def optional_union_join: Fn(Scan, Array(Step), Node, Step, abstract_union::UnionSet, Array(typed::Dataset)) -> RelExpr =
+fn(scan, steps, binding, connection, union, catalog) {
+    let checked = check_union_edge(scan, binding, union, catalog, connection);
+    let peer = checked.peer;
+    let source = match find_dataset_by_symbol(catalog, peer.dataset) {
+        Some(ds) => ds, None => fail!("missing source dataset", connection.body)
+    };
+    let grain = match source.grain_keys { Some(keys) => keys, None => [] };
+    if grain == [] || scan.pair != None { fail!("optional join requires a complete source grain", connection.body) } else { () };
+    let boundary = match array::find(array::enumerate(steps), fn(e) { e.1.kind == "project" || e.1.kind == "group_by" }) {
+        Some(e) => e.0, None => fail!("missing projection", connection.body)
+    };
+    let prefix = split_slice(steps, 0, boundary);
+    let post = fn(s: Step) { s.kind == "filter" && step_references_node(s, binding.id) };
+    let left_steps = array::filter(prefix, fn(s) { s.id != connection.id && !post(s) });
+    if array::any(left_steps, fn(s) { step_references_node(s, binding.id) }) {
+        fail!("optional join requires an independent source relation", connection.body)
+    } else { () };
+    let tail = array::concat([array::filter(prefix, post), split_slice(steps, boundary, array::length(steps))]);
+    let ids = array::map(scan.nodes, fn(n) { n.id });
+    let refs = unique_refs(array::flat_map(tail, fn(s) {
+        if s.kind == "filter" || s.kind == "project" || s.kind == "group_by" { collect_all_member_refs(s.body, ids) } else { [] }
+    }));
+    let mapping = array::map(array::enumerate(refs), fn(e) { (e.1, `input_\{e.0}`) });
+    let project = fn(right: Bool) {
+        let prefix = if right { "right_key_" } else { "left_key_" };
+        let keys = array::map(array::enumerate(grain), fn(k) {
+            {name: `\{prefix}\{k.0}`, value: member_value(peer.id, k.1)}.ty!(WireField)
+        });
+        let columns = array::flat_map(mapping, fn(m) {
+            if (m.0.0 == binding.id) == right { [{name: m.1, value: member_value(m.0.0, m.0.1)}.ty!(WireField)] } else { [] }
+        });
+        let record = {kind: "record", fields: array::concat([keys, columns])}.ty!(WireRecord);
+        {id: "__bridge_project", kind: "project", body: codec::encode(record)}.ty!(Step)
+    };
+    let left = scan <~ {nodes: array::filter(scan.nodes, fn(n) { n.id != binding.id })};
+    let right = scan <~ {nodes: [peer, binding], root: peer.id};
+    let inner = codec::decode@[WireConnect](connection.body).unwrap!() <~ {required: Some(True), allow_missing: None};
+    let inputs = [
+        codec::encode({source: codec::encode(left), steps: array::push(left_steps, project(False))}.ty!(PlanNode)),
+        codec::encode({source: codec::encode(right), steps: [connection <~ {body: codec::encode(inner)}, project(True)]}.ty!(PlanNode))
+    ];
+    let join = build_bridge_join(inputs, grain).1;
+    let spec = codec::decode@[WireIdentityJoin](join.body).unwrap!() <~ {mode: "expand_optional"};
+    let rewritten = array::map(tail, fn(s) { rewrite_step_node_refs(s, mapping) });
+    {source: RelSource::Join((inputs[0], inputs[1])), steps: array::concat([[join <~ {body: codec::encode(spec)}], rewritten])}.ty!(RelExpr)
+};
+
 def lower_scan_union: Fn(
     Scan,
     Array(Step),
-    Array(Step),
+    Demand,
     Array(Node),
     uk::Catalog,
     Array(typed::Dataset),
@@ -2069,6 +2171,7 @@ fn(scan, steps, consumers, union_nodes, union_catalog, catalog, relations, casts
     let incoming = incoming_opt != None;
     let reverse = !incoming && scan.root != binding.id;
     let (selected, req_traits, opt_traits) = select_union_members(binding, union, union_catalog.subsets, catalog);
+    let union = union <~ {relations: abstract_union::visible_relations(union, array::concat([req_traits, opt_traits]))};
     let branch_filtered = match binding.union {
         Some(spec) => spec.branch_filters != None,
         None => False,
@@ -2082,14 +2185,7 @@ fn(scan, steps, consumers, union_nodes, union_catalog, catalog, relations, casts
         None => (),
         Some(conn_step) => {
             let conn = codec::decode@[WireConnect](conn_step.body).unwrap!();
-            if partition == None && conn.allow_missing == Some(True) {
-                fail!(diag::format(
-                    "abstract-union",
-                    `Connecting to \{union.id} requires deny_none to expand matching rows`,
-                    `对联合集合 \{union.id} 做左连接（allow_none）会在多个成员分支上重复展开未匹配左行。`,
-                    ""
-                ), conn_step.body)
-            } else if conn.from != binding.id {
+            if conn.from != binding.id {
                 fail!(diag::format(
                     "abstract-union",
                     "The first endpoint of this relation must be the union node",
@@ -2100,7 +2196,9 @@ fn(scan, steps, consumers, union_nodes, union_catalog, catalog, relations, casts
         }
     };
     let unique_opt = match (partition, incoming_opt) {
-        (None, Some(conn_step)) => select_unique_peer_rewrite(scan, steps, binding, conn_step, union, proofs),
+        (None, Some(conn_step)) => if codec::decode@[WireConnect](conn_step.body).unwrap!().allow_missing == Some(True) {
+            Some(optional_union_join(scan, steps, binding, conn_step, union, catalog))
+        } else { select_unique_peer_rewrite(scan, steps, binding, conn_step, union, proofs) },
         _ => partition,
     };
     match unique_opt {
@@ -2126,12 +2224,12 @@ fn(scan, steps, consumers, union_nodes, union_catalog, catalog, relations, casts
 
 pub def lower_plan: Fn(RelExpr, uk::Catalog, Array(typed::Dataset), Array(typed::Relation), Array(CastInfo)) -> RelExpr =
 fn(request, union_catalog, catalog, relations, casts) {
-    lower_with_consumers(request, [], union_catalog, catalog, relations, casts)
+    lower_with_consumers(request, observable_values, union_catalog, catalog, relations, casts)
 };
 
 pub def lower_with_consumers: Fn(
     RelExpr,
-    Array(Step),
+    Demand,
     uk::Catalog,
     Array(typed::Dataset),
     Array(typed::Relation),
