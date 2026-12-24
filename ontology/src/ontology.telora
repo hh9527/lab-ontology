@@ -805,7 +805,7 @@ type BusinessLinkEntry = struct {
 };
 
 type ResolvedIdentity = struct { dimension: String, key_type: String, relations: Array(String),
-    discriminator: String, label_members: Array(String) };
+    discriminator: String, label_members: Array(String), target_tags: Option((String, Array(String))) };
 
 pub def resolved_identity_of: Fn(EntityEntry, String) -> Option(ResolvedIdentity) = fn(owner, dimension) {
     array::find(owner.resolved_identities, fn(spec) { spec.dimension == dimension })
@@ -842,11 +842,11 @@ def unique_reference_of: Fn(EntityEntry, String) -> Option(UniqueReference) = fn
 # Guarded identities derive their tags from the source discriminator.
 pub def lookup_identity_of: Fn(EntityEntry, String) -> Option((ResolvedIdentity, Array(String))) = fn(owner, dimension) {
     match resolved_identity_of(owner, dimension) {
-        Some(spec) => Some((spec, [].ty!(Array(String)))),
+        Some(spec) => Some((spec, match spec.target_tags { Some(tags) => tags.1, None => [] })),
         None => match unique_reference_of(owner, dimension) {
             Some(spec) => if spec.identity != dimension { None } else {
                 let identity = {
-                    dimension, key_type: spec.key_type, discriminator: spec.discriminator,
+                    dimension, key_type: spec.key_type, discriminator: spec.discriminator, target_tags: None,
                     relations: array::map(spec.targets, fn(target) { target.0 }),
                     label_members: array::map(spec.targets, fn(target) { target.2 })
                 }.ty!(ResolvedIdentity);
@@ -856,12 +856,22 @@ pub def lookup_identity_of: Fn(EntityEntry, String) -> Option((ResolvedIdentity,
         }
     }
 };
+def resolved_tag_of: Fn(EntityEntry, String) -> Option(ResolvedIdentity) = fn(owner, name) {
+    array::find(owner.resolved_identities, fn(spec) { spec.target_tags != None && spec.discriminator == name })
+};
+
 pub def resolved_type: Fn(EntityEntry, String) -> Option(String) = fn(owner, dimension) {
     match unique_reference_of(owner, dimension) {
         Some(spec) => if spec.discriminator == dimension { Some(spec.kind) }
             else if spec.resolution == dimension { Some("ReferenceResolution") }
             else { Some(spec.key_type) },
-        None => match resolved_identity_of(owner, dimension) { Some(spec) => Some(spec.key_type), None => None },
+        None => match resolved_identity_of(owner, dimension) {
+            Some(spec) => Some(spec.key_type),
+            None => match resolved_tag_of(owner, dimension) {
+                Some(spec) => match spec.target_tags { Some(tags) => Some(tags.0), None => None },
+                None => None,
+            },
+        },
     }
 };
 
@@ -2778,13 +2788,17 @@ fn(ctx, payload, owner, source, spec) {
                 },
             }
         },
-        None => resolve_by_joins(empty, payload, owner, source, spec),
+        None => {
+            let result = resolve_by_joins(empty, payload, owner, source, spec, None);
+            (result.0, result.1, result.2)
+        },
     }
 };
 
-def resolve_by_joins: Fn((qb::BuildCtx, qb::Expr), PreparedPayload, Int, qb::Source, ResolvedIdentity) -> (qb::BuildCtx, qb::Expr, Array(qb::Join)) =
-fn(empty, payload, owner, source, spec) {
-    array::fold(spec.relations, (empty.0, empty.1, []), fn(state, id) {
+def resolve_by_joins: Fn((qb::BuildCtx, qb::Expr), PreparedPayload, Int, qb::Source, ResolvedIdentity, Option(Array(String))) -> (qb::BuildCtx, qb::Expr, Array(qb::Join), qb::Expr) =
+fn(empty, payload, owner, source, spec, tags) {
+    array::fold(array::enumerate(spec.relations), (empty.0, empty.1, [], empty.1), fn(state, entry) {
+        let id = entry.1;
         let relation = request_relation(payload, id);
         let target = payload.entities[relation.to];
         if relation.from != owner || array::length(target.grain_fields) != 1 {
@@ -2807,7 +2821,12 @@ fn(empty, payload, owner, source, spec) {
         };
         let value = prepared_column(confirmed.1, identity);
         let join = qb::join_on(qb::JoinKind::Left, confirmed.1, confirmed.2);
-        (confirmed.0, qb::scalar_if(qb::is_not_null(value), value, state.1), array::push(state.2, join))
+        let output = match tags {
+            Some(names) => qb::bind(confirmed.0, qb::Val::String(names[entry.0])),
+            None => (confirmed.0, value),
+        };
+        let hit = qb::is_not_null(value);
+        (output.0, qb::scalar_if(hit, value, state.1), array::push(state.2, join), qb::scalar_if(hit, output.1, state.3))
     })
 };
 
@@ -2816,9 +2835,18 @@ fn(ctx, payload, dimension, source) {
     let owner = payload.entities[dimension.entity];
     match resolved_identity_of(owner, dimension.id) {
         Some(spec) => Some(graph_resolved_identity(ctx, payload, dimension.entity, source, spec)),
-        None => match unique_reference_of(owner, dimension.id) {
-            Some(spec) => Some(graph_unique_reference(ctx, payload, dimension, source, spec)),
-            None => None
+        None => match resolved_tag_of(owner, dimension.id) {
+            Some(spec) => match spec.target_tags {
+                Some(tags) => {
+                    let result = resolve_by_joins(qb::bind(ctx, qb::Val::None), payload, dimension.entity, source, spec, Some(tags.1));
+                    Some((result.0, result.3, result.2))
+                },
+                None => None,
+            },
+            None => match unique_reference_of(owner, dimension.id) {
+                Some(spec) => Some(graph_unique_reference(ctx, payload, dimension, source, spec)),
+                None => None,
+            }
         }
     }
 };
@@ -5933,7 +5961,7 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
         } else {
             let selected = array::fold(
                 request.select,
-                (built.0, [], []),
+                (built.0, [], [], [].ty!(Array((GraphSelect, qb::Expr)))),
                 fn(state, item) {
                     let instance = graph_instance(built.1, item.node);
                     let dimension = match array::find(
@@ -5963,11 +5991,32 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
                         )
                     } else {
                         let entity = payload.entities[instance.entity];
-                        let (next, output, joins) = match graph_identity_output(state.0, payload, dimension, instance.source) {
-                            Some(result) => result,
-                            None => {
-                                let value = dimension_output_with_context(state.0, payload, dimension);
-                                (value.0, retarget_inner_expr(value.1, entity.alias, instance.source.alias), [])
+                        # Share the matched row between a discriminator and its identity.
+                        let pair = array::find(entity.resolved_identities, fn(spec) {
+                            spec.target_tags != None && (item.dimension == spec.dimension || item.dimension == spec.discriminator) &&
+                                array::any(request.select, fn(other) {
+                                    other.node == item.node && other.dimension != item.dimension &&
+                                        (other.dimension == spec.dimension || other.dimension == spec.discriminator)
+                                })
+                        });
+                        let (next, output, joins, cached) = match array::find(state.3, fn(entry) { entry.0 == item }) {
+                            Some(entry) => (state.0, entry.1, [], state.3),
+                            None => match pair {
+                                Some(spec) => {
+                                    let tags = match spec.target_tags { Some(t) => t.1, None => fail!("missing identity tags") };
+                                    let result = resolve_by_joins(qb::bind(state.0, qb::Val::None), payload, instance.entity, instance.source, spec, Some(tags));
+                                    let (value, name, other) = if item.dimension == spec.dimension {
+                                        (result.1, spec.discriminator, result.3)
+                                    } else { (result.3, spec.dimension, result.1) };
+                                    (result.0, value, result.2, array::push(state.3, (item <~ {dimension:name}, other)))
+                                },
+                                None => match graph_identity_output(state.0, payload, dimension, instance.source) {
+                                    Some(result) => (result.0, result.1, result.2, state.3),
+                                    None => {
+                                        let value = dimension_output_with_context(state.0, payload, dimension);
+                                        (value.0, retarget_inner_expr(value.1, entity.alias, instance.source.alias), [], state.3)
+                                    },
+                                },
                             },
                         };
                         let projection = array::push(state.1,
@@ -5984,10 +6033,10 @@ def lower_graph: Fn(qb::BuildCtx, PreparedPayload, GraphRequest) -> (qb::BuildCt
                                         `\{item.node}_\{item.dimension}__kind`
                                     )
                                 ),
-                                all_joins
+                                all_joins, cached
                             )
                         } else {
-                            (next, projection, all_joins)
+                            (next, projection, all_joins, cached)
                         }
                     }
                 }

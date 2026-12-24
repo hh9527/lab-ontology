@@ -435,6 +435,17 @@ try {
     { csn: 104, id: 'net-dev-1' }, { csn: 105, id: 'pon-dev-1' }, { csn: 106, id: 'pon-dev-2' },
     { csn: 112, id: 'srv-dev-1' },
   ]);
+  const identities = await evaluate(`
+    from(ic::CURRENT_ALARM as a)
+    |> project({csn:a.alarm_sequence_number,id:a.main_device_id,domain:a.main_resource_domain})
+    |> order_by(asc($.csn)) |> top(20)
+  `);
+  assert.deepEqual(identities.rows.map(row => row.domain?.tag ?? null), [
+    'Storage', 'Storage', 'Collaboration', 'NetworkDevice', 'PonElement', 'PonElement',
+    null, null, null, null, null, 'Server',
+  ]);
+  assert.deepEqual(identities.rows.filter(row => row.id != null).map(({csn, id}) => ({csn, id})), resolved.rows);
+
   // Compare physical plans across backends. Invalid references belong only to the lookup fixture above.
   db.exec(`DELETE FROM T_CURRENT_ALARM WHERE CSN IN (107,108);
            ALTER TABLE T_CURRENT_ALARM ADD COLUMN CLEARED INTEGER DEFAULT 0;
@@ -486,6 +497,9 @@ try {
         const grouped = plans[4];
         assert.deepEqual(db.prepare(grouped.sql).all(...grouped.bindings).map(row => row.n).sort(), [0, expected]);
       }
+      const pair = compile(`${alarms} |> project({id:a.main_device_id,domain:a.main_resource_domain})
+        |> order_by(asc($.id)) |> top(10)`, true);
+      assert.equal(pair.text.match(/JOIN EntCollaborationElement/g)?.length, 1, pair.sql);
       const all = compile(`${alarms} |> ${connect} |> ${display}`, true);
       assert.match(all.text, /JOIN EntCollaborationElement AS node_1 ON .*MEDN = node_1.sn/);
       const network = compile(`${alarms} |> ${connect}
