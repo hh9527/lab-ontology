@@ -319,12 +319,6 @@ try {
     assert.equal(rows.length, expected.length, key);
     assert.deepEqual(new Map(rows.map(row => [row.k?.tag ?? row.k, row.n])), new Map(expected), key);
   }
-  const fcAlarms = await evaluate(`
-    from(ic::FC_SWITCH as f) |> connect(deny_none(f->main_alarms) as a)
-    |> project({csn: a.alarm_sequence_number, id: f.id}) |> order_by(asc($.csn)) |> top(20)
-  `);
-  assert.deepEqual(fcAlarms.rows, [{ csn: 101, id: 'dev-1' }]);
-
   const unionDevices = await evaluate(`
     from(ic::ALL_DEVICES as d) |> filter(d.device_id == ic::DeviceById("dev-1"))
     |> project({id: d.device_id, kind: d.resource_domain, name: d.name, ip: d.ip_address, mac: d.mac_address})
@@ -408,6 +402,39 @@ try {
   `);
   assert.deepEqual(linkSites.rows, [{ site: 'site-1', links: 3 }]);
 
+  // The link fixtures deliberately reuse IDs. Restore global uniqueness before resolving alarm references.
+  db.exec(`
+    UPDATE EntNetworkElementView SET id='net-' || id;
+    UPDATE EntPonElement SET id='pon-' || id;
+    UPDATE PhysicalServerView SET id='srv-' || id;
+    UPDATE EntCollaborationElement SET id='col-' || id;
+    INSERT INTO EntPonElement (id, name, classification) VALUES ('split', 'Splitter', 'ne.category.pon.spl');
+    INSERT INTO T_CURRENT_ALARM VALUES
+      (104, 'net-dev-1', 'tenant-2', 'PhysicalServer'),
+      (105, 'pon-dev-1', 'tenant-2', 'EntPonElement'),
+      (106, 'pon-dev-2', 'tenant-2', 'EntPonElement'),
+      (107, 'split', 'tenant-1', 'EntPonElement'),
+      (108, 'SN-N1', 'tenant-1', 'NetworkElement'),
+      (109, 'net-dev-1', 'tenant-1', 'SystemService'),
+      (110, '', 'tenant-1', 'NetworkElement'),
+      (111, NULL, 'tenant-1', 'system'),
+      (112, 'srv-dev-1', NULL, NULL);
+  `);
+  const fcAlarms = await evaluate(`
+    from(ic::FC_SWITCH as f) |> connect(deny_none(f->main_alarms) as a)
+    |> project({csn: a.alarm_sequence_number, id: f.id}) |> order_by(asc($.csn)) |> top(20)
+  `);
+  assert.deepEqual(fcAlarms.rows, [{ csn: 101, id: 'dev-1' }, { csn: 102, id: 'dev-1' }]);
+
+  const resolved = await evaluate(`
+    from(ic::CURRENT_ALARM as a) |> connect(deny_none(a->main_device) as d)
+    |> project({csn: a.alarm_sequence_number, id: d.device_id}) |> order_by(asc($.csn)) |> top(20)
+  `);
+  assert.deepEqual(resolved.rows, [
+    { csn: 101, id: 'dev-1' }, { csn: 102, id: 'dev-1' }, { csn: 103, id: 'col-dev-1' },
+    { csn: 104, id: 'net-dev-1' }, { csn: 105, id: 'pon-dev-1' }, { csn: 106, id: 'pon-dev-2' },
+    { csn: 112, id: 'srv-dev-1' },
+  ]);
   console.log(
     'Passed: all 6 managed device families verified for identity filtering, manufacturer grouping, A/Z/attached links, direction preservation, FC & collaboration alarms, ALL_DEVICES, DEVICE_ATTACHED_LINK, and link endpoint sites',
   );
