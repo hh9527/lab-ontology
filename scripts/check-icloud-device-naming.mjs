@@ -497,6 +497,10 @@ try {
         const grouped = plans[4];
         assert.deepEqual(db.prepare(grouped.sql).all(...grouped.bindings).map(row => row.n).sort(), [0, expected]);
       }
+      const groupedCount = compile(`${alarms} |> filter(${active})
+        |> group_by({id:deny_none(a.main_device_id)}) |> project({id:$.id}) |> count()`);
+      assert.doesNotMatch(groupedCount.text, /JOIN/);
+      assert.match(groupedCount.text, /COUNT\(DISTINCT/);
       const major = compile(`${alarms} |> filter(${active} && a.severity == ic::AlarmSeverity::Major)
         |> project({id:a.main_device_id}) |> count_distinct($.id)`);
       assert.doesNotMatch(major.text, /JOIN/);
