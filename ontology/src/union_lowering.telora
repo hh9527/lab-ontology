@@ -916,7 +916,7 @@ fn(scan, binding, union, catalog, step) {
     };
     let peer_ok = match find_dataset_by_symbol(catalog, peer.dataset) {
         Some(d) => d.id == relation.peer,
-        None => False
+        None => peer.dataset == relation.peer
     };
     if !peer_ok {
         fail!(diag::format(
@@ -942,11 +942,19 @@ fn(members, union, catalog, relation, site) {
         else { [dataset_symbol_by_id(catalog, m.dataset)] }
     });
     if uncovered != [] {
+        let providers = array::flat_map(union.members, fn(m) {
+            array::filter(m.traits, fn(t) { Some(t.1) == relation.from_role })
+        });
+        let suggestion = if providers == [] {
+            `请查看 \{union.id} 的关系覆盖范围。题意允许缩小范围时，在 from 中显式选择已有映射的成员。`
+        } else {
+            `若仅查询支持该关系的成员，请在 from_union! 的行类型中添加 + \{providers[0].0}。`
+        };
         fail!(diag::format(
             "abstract-union-relation-coverage",
             `Relation \{relation.symbol} is not modeled for \{string::join(uncovered, ", ")}`,
             `所选成员中，\{string::join(uncovered, "、")} 尚未发布该关系的映射。`,
-            `请查看 \{union.id} 的关系覆盖范围。题意允许缩小范围时，在 from 中显式选择已有映射的成员。`
+            suggestion
         ), site)
     } else { () }
 };
@@ -1641,6 +1649,61 @@ fn(scan, binding, union, req_traits, opt_traits, incoming, filters, checked_edge
     (b_scan, b_steps)
 };
 
+# A relation out of one concrete row selects its peer through the same
+# implementation. This keeps the two collections correlated by construction.
+type PeerBinding = struct {
+    node: String,
+    member: abstract_union::UnionSetMember,
+    dataset: typed::Dataset,
+};
+
+def specialize_peer: Fn(CheckedEdge, String, Array(abstract_union::UnionSet), Array(typed::Relation), Array(typed::Dataset)) -> Option(PeerBinding) =
+fn(edge, dataset, unions, relations, catalog) {
+    match array::find(unions, fn(u) { u.id == edge.relation.peer }) {
+        None => None,
+        Some(target) => {
+            let mapping = match array::find(edge.relation.members, fn(m) { m.dataset == dataset }) {
+                Some(m) => m,
+                None => fail!("missing relation implementation", dataset, edge.relation.symbol),
+            };
+            let relation = match array::find(relations, fn(r) { Some(r.symbol) == mapping.relation }) {
+                Some(r) => r,
+                None => fail!("missing concrete relation", mapping.relation),
+            };
+            let id = if mapping.reversed { relation.from } else { relation.to };
+            let member = match array::find(target.members, fn(m) { m.dataset == id }) {
+                Some(m) => m,
+                None => fail!("relation endpoint outside target collection", id, target.id),
+            };
+            let peer = match find_dataset_by_id(catalog, id) {
+                Some(d) => d,
+                None => fail!("unknown relation endpoint", id),
+            };
+            Some({node: edge.peer.id, member, dataset: peer}.ty!(PeerBinding))
+        },
+    }
+};
+
+def bind_peer_expr: Fn(Array(PeerBinding), Value) -> Value = fn(peers, value) {
+    let refs = if peers == [] { [] } else { collect_all_member_refs(value, array::map(peers, fn(p) { p.node })) };
+    let used = array::filter(peers, fn(p) { array::any(refs, fn(r) { r.0 == p.node }) });
+    array::fold(used, value, fn(expr, p) {
+        match array::find(refs, fn(r) { r.0 == p.node && field_mapping(p.member, r.1) == None }) {
+            Some(r) => fail!(diag::format(
+                "abstract-union",
+                `No direct relation endpoint mapping for \{r.1}`,
+                `关联目标的字段 \{r.1} 需要通过完整的行映射计算。`,
+                "请从目标集合查询计算字段。"
+            ), value),
+            None => (),
+        };
+        match specialize_expr(p.member, p.dataset, p.node, p.node, Some(False), expr) {
+            Folded::Expr(mapped) => mapped,
+            Folded::Const(b) => bool_const_value(b),
+        }
+    })
+};
+
 def lower_forward_union: Fn(
     Scan,
     Array(Step),
@@ -1652,9 +1715,10 @@ def lower_forward_union: Fn(
     Bool,
     Array(typed::Dataset),
     Array(typed::Relation),
-    Array(CastInfo)
+    Array(CastInfo),
+    Array(abstract_union::UnionSet)
 ) -> RelExpr =
-fn(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, catalog, relations, casts) {
+fn(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, catalog, relations, casts, unions) {
     let proj_idx = match array::find(array::enumerate(steps), fn(e) { e.1.kind == "project" }) {
         Some(e) => e.0,
         None => fail!(diag::format(
@@ -1839,9 +1903,36 @@ fn(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, cata
     } else { [] };
     let next_tail = array::concat([aligned_tail_filters, outer_restore, tail]);
     let branches = array::map(array::enumerate(emit_list), fn(be) {
+        let peers = array::flat_map(checked_edges, fn(edge) {
+            match specialize_peer(edge, be.1.member.dataset, unions, relations, catalog) {
+                Some(p) => [p],
+                None => [],
+            }
+        });
+        let lookup = fn(id: String) { array::find(peers, fn(p) { p.node == id }) };
+        let edges = array::map(checked_edges, fn(edge) {
+            match lookup(edge.peer.id) {
+                None => edge,
+                Some(p) => {
+                    let step = if edge.step.kind == "exists" {
+                        let ex = codec::decode@[WireExists](edge.step.body).unwrap!();
+                        edge.step <~ {body: codec::encode(ex <~ {predicate: bind_peer_expr(peers, ex.predicate)})}
+                    } else { edge.step };
+                    edge <~ {step, relation: edge.relation <~ {peer: p.dataset.id}}
+                },
+            }
+        });
+        let nodes = array::map(scan.nodes, fn(n) {
+            match lookup(n.id) {
+                Some(p) => n <~ {dataset: p.dataset.symbol, union: None},
+                None => n,
+            }
+        });
+        let fields = array::map(branch_proj_fields, fn(f) { f <~ {value: bind_peer_expr(peers, f.value)} });
+        let conditions = array::map(be.1.filters, fn(s) { s <~ {body: bind_peer_expr(peers, s.body)} });
         build_forward_branch(
-            scan, binding, union, req_traits, opt_traits, incoming, filters,
-            checked_edges, concrete_edges, branch_proj_fields, catalog, relations, be.1, be.0, force_empty
+            scan <~ {nodes}, binding, union, req_traits, opt_traits, incoming, filters,
+            edges, concrete_edges, fields, catalog, relations, be.1 <~ {filters: conditions}, be.0, force_empty
         )
     });
     if array::length(branches) == 1 {
@@ -1927,7 +2018,7 @@ fn(scan, steps, union_nodes, union_catalog, catalog, relations, casts) {
             let expanded = lower_reverse_exists(scan, steps, binding, union, selected, checked, proofs, catalog);
             lower_plan(expanded, union_catalog, catalog, relations, casts)
         } else {
-            lower_forward_union(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, catalog, relations, casts)
+            lower_forward_union(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, catalog, relations, casts, union_catalog.unions)
         }
     }
 };
