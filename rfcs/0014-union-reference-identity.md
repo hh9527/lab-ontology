@@ -10,6 +10,31 @@
 
 ## 决议提案
 
+### 先按能力筛选，再确定默认成员
+
+一个 UnionSet 声明可选实现 `members` 和默认入口 `datasets`。当前 [成员选择](../ontology/src/union_lowering.telora) 先取默认入口再检查 Trait。若父集缺少能力，已被默认入口遮住的子集就没有机会参与筛选。[设备模型](../model_ic/src/lib.telora) 目前通过构造第二个集合解决这个问题。
+
+提议保留一份集合声明，调整默认选择的顺序。以默认入口及其已发布子集为候选，先筛出满足全部必需 Trait 的成员，再沿用父集优先的覆盖规则。可选 Trait 只影响可用属性。显式成员列表限定候选范围，沿用原有的重复和重叠检查。
+
+| 默认入口 | 具备 `IsManaged` 的实现 | 默认查询 | 要求 `IsManaged` |
+| --- | --- | --- | --- |
+| 存储 | 存储、FC | 存储 | 存储 |
+| 光接入 | OLT、ONU | 光接入 | OLT、ONU |
+| 网络、服务器、协作 | 各自的父集 | 各自的父集 | 各自的父集 |
+
+设候选成员集合为 M，必需能力集合为 T。默认选择先求 E = {m ∈ M | T ⊆ traits(m)}，再按已声明的子集包含关系取 E 的极大元。互斥性仍由现有子集检查证明。
+
+| 构造结果 | 依据 |
+| --- | --- |
+| 成员集合 | UnionSet 的候选范围与必需 Trait |
+| 行粒度 | AbstractDataset 的身份键 |
+| 字段与关系 | AbstractDataset 的公共投影及所要求 Trait 提供的能力 |
+
+成员选择输出普通的成员列表和各成员已有的投影。装配期验证并集键和查询期选择成员共用这一规则。后续裁剪、关联和证明只消费选定的成员及其作用域。显式列出同一组成员与使用 Trait 选择应得到等价的逻辑计划。
+
+第一步只验证成员选择。验收时直接比较默认集合、能力限定集合、显式六成员集合，核对 FC 只出现一次、光接入父集覆盖分光器、受管范围只有 OLT 和 ONU。第二步验证键投影及正反向关系。第三步独立评审关联消除。
+
+
 ### 实体与候选键
 
 实体集合 T 有一个主键 P 和零个或多个具名候选键 K。键由有序字段组构成，在声明的集合和快照内非空且唯一。每行恰有一个 K，因此 P 与 K 互相函数决定。若唯一性仅在租户内成立，租户必须进入键，或由查询证明其为同一常量。
@@ -64,6 +89,10 @@ type Item = struct {
 
 在 [UnionSet 展开](../ontology/src/union_lowering.telora) 前保留目标集合、键映射、有效条件与证明作用域。先分析查询对目标的依赖，再尝试消除关联，剩余关联沿用成员裁剪与关系映射。类型检查仍按原查询的逻辑字段执行。优化失败时走原计划。
 
+### 优化边界
+
+关联消除的输入是经过类型检查、保留字段来源的逻辑关系。优化器需要知道引用的有效条件、当前可见目标范围，以及下游是否只观察身份的相等性。仅凭查询出现某个 Trait 或某段固定的操作序列无法证明这些条件。若现有计划缺少这些信息，先补齐计划表达，保留原关联。改写规则在逻辑计划层验证，各 SQL 后端消费同一结果。
+
 ### 去重计数
 
 设 r 为来源的可选引用，t 为命中目标，P 为目标主键。对任意两条有效来源记录，若 r 相等，唯一性保证命中同一行。若 t.P 相等，目标行唯一且 K 为单值，两个 r 必然相等。因此在每个保留的来源分组内，按 r 和按 t.P 划分的等价类一一对应。
@@ -94,7 +123,7 @@ GROUP BY s.bucket
 
 ## IC 迁移
 
-[设备集合](../model_ic/src/lib.telora) 中，`AbstractDevice` 的 `device_id` 表示统一身份。仅 `MANAGED_DEVICES` 声明内部候选键 `alarm_reference_key`。`ALL_DEVICES` 还含分光器，不能继承这一保证。
+[设备集合](../model_ic/src/lib.telora) 中，`AbstractDevice` 的 `device_id` 表示统一身份。受管范围由 `from_union!(ic::AbstractDevice + ic::IsManaged, ic::ALL_DEVICES as d)` 选出，取代单独的 `MANAGED_DEVICES`。每个 `IsManaged` 实现提供 `alarm_reference_key` 投影。模型在选出的成员范围上声明全局唯一性。全量集合还含分光器。
 
 | 受管成员 | 统一身份 | 告警引用键 |
 | --- | --- | --- |
@@ -104,7 +133,7 @@ GROUP BY s.bucket
 
 [协作设备](../model_ic/src/typed/collaboration.telora) 的序列号已确认非空且唯一。将 `sn` 和 `_serial_identity` 合并为 `serial_number: CollaborationBySerial`，映射到物理列 `sn`。在该字段上标注唯一性并保留序列号搜索授权。正反向告警关系都使用该字段。
 
-`AbstractDevice.serial_number` 继续提供 `Option(String)`，以兼容其他成员缺失序列号的情况。`MANAGED_DEVICES.alarm_reference_key` 从协作设备原字段取得非空候选键证明。其他成员从各自的主键取得证明。
+`AbstractDevice.serial_number` 继续提供 `Option(String)`，以兼容其他成员缺失序列号的情况。`IsManaged` 提供的 `alarm_reference_key` 从协作设备原字段取得非空候选键证明。其他成员从各自的主键取得证明。
 
 FC 扩展与存储主表共享设备身份，只纳入一次。协作设备的其他关系可继续通过 id 引用。受管集合显式声明统一身份和告警引用键分别全局唯一，核验协作设备序列号与其他成员 ID 之间的冲突。
 
