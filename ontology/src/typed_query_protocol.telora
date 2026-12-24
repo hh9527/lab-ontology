@@ -1,3 +1,4 @@
+use crate::union_keys as uk;
 use crate::virtual_subdatasets as virtual;
 use crate::abstract_union as abstract_union;
 use crate::union_lowering as union_lowering;
@@ -313,7 +314,7 @@ def check_operation: Fn(BoundMember, edsl::FilterOp, String, Value) -> () = fn(f
     if field.kind != "dimension" || !typed::supports_filter_operation(field.filters, op) {
         let ty = display_member_type(field);
         if op == edsl::FilterOp::InSubnet || op == edsl::FilterOp::NotInSubnet {
-            let hint = field.hint(op);
+            let hint = (field.hint)(op);
             let supported = typed::format_filter_ops(field.filters);
             let suggestion = if array::length(field.filters) == 0 {
                 "请对类型为 IPv4 且支持子网过滤的字段使用 in_subnet / not_in_subnet，或改用其他可过滤字段"
@@ -474,7 +475,14 @@ def row_predicate: Fn(RowOperand, Value) -> typed::RowPredicate = fn(operand, su
         RowOperand::Predicate(predicate) => predicate,
         RowOperand::Having(_) => fail!("aggregate threshold must be a separate filter", subject),
         RowOperand::Measure(_) => fail!("aggregate threshold requires a comparison", subject),
-        RowOperand::Parameter(parameter) => typed::RowPredicate::BoolParameter(parameter.index),
+        RowOperand::Parameter(parameter) => {
+            let literal = parameter.input_type == intent::ResultType::Bool && !parameter.nullable;
+            if literal && (parameter.literal_true == Some(True) || parameter.literal_false == Some(True)) {
+                typed::RowPredicate::BoolConst(parameter.literal_true == Some(True))
+            } else {
+                typed::RowPredicate::BoolParameter(parameter.index)
+            }
+        },
         RowOperand::Dimension(_) => fail!("a Boolean dimension requires a comparison in a row filter", subject),
         RowOperand::ConvertedQuantity(_) => fail!("a converted quantity requires a comparison in a row filter", subject),
     }
@@ -2452,7 +2460,7 @@ pub type CastPath = struct {
     identity: String, label: String, properties: Array((String, String)),
     extra_dataset: String, extra_relation: String, extra: Array(String)
 };
-pub type CollectionTrait = struct { symbol: String, member: String, relation: String };
+pub type CollectionTrait = struct { symbol: String, member: String, relation: String, peer: Option(String) };
 pub type CastTargetField = struct {
     name: String,
     base_logical: String,
@@ -2560,6 +2568,15 @@ def cast_projection_key: Fn(Field, Int) -> String = fn(field, index) {
     else { codec::decode@[Output](field.value).unwrap!().name }
 };
 
+# Direct rows and owner paths use the same projected abstract fields.
+def cast_base_fields: Fn(RowAlignment, String, String, Array((String, String))) -> Array((String, String)) =
+fn(cast, identity, label, properties) {
+    let fields = array::concat([[(cast.identity_name, identity), (cast.label_name, label)], properties]);
+    array::filter(fields, fn(pair) {
+        array::any(cast.target_fields, fn(field) { field.name == pair.0 })
+    })
+};
+
 # 观测始终以采样行为根。单值路径补充主体及其单值属性，不改变采样粒度。
 def cast_paths: Fn(Intent, RowAlignment) -> (Array(Node), Array(Step), Array(Field)) = fn(plan, cast) {
     let field = fn(node: String, name: String, member: String) {
@@ -2577,9 +2594,8 @@ def cast_paths: Fn(Intent, RowAlignment) -> (Array(Node), Array(Step), Array(Fie
         let edges = [if path.reverse { edge(owner, plan.root, path.relation, owner) } else {
             edge(plan.root, owner, path.relation, owner)
         }, edge(owner, extra, path.extra_relation, extra)];
-        let fields = array::map(array::concat([[
-            (cast.identity_name, path.identity), (cast.label_name, path.label)
-        ], path.properties]), fn(pair) { field(owner, `\{owner}_\{pair.0}`, pair.1) });
+        let base = cast_base_fields(cast, path.identity, path.label, path.properties);
+        let fields = array::map(base, fn(pair) { field(owner, `\{owner}_\{pair.0}`, pair.1) });
         let attrs = array::flat_map(cast.attributes, fn(attr) {
             match attr.member {
                 Some(_) => [],
@@ -2649,9 +2665,14 @@ def lower_cast: Fn(Intent, Array(RowAlignment)) -> (Intent, Option(RowAlignment)
                             [codec::decode@[Output](output.value).unwrap!().name]
                         } else { [] }
                     });
-                    mapping <~ {attributes: array::filter(mapping.attributes, fn(attribute) {
-                        array::any(names, fn(name) { name == attribute.name })
-                    })}
+                    let needed = fn(name: String) {
+                        name == mapping.identity_name || array::any(mapping.identity_keys, fn(key) { key == name }) ||
+                            array::any(names, fn(output) { output == name })
+                    };
+                    mapping <~ {
+                        target_fields: array::filter(mapping.target_fields, fn(f) { needed(f.name) }),
+                        attributes: array::filter(mapping.attributes, fn(a) { needed(a.name) }),
+                    }
                 },
                 None => mapping,
             };
@@ -2663,8 +2684,8 @@ def lower_cast: Fn(Intent, Array(RowAlignment)) -> (Intent, Option(RowAlignment)
             });
             let paths = cast_paths(plan <~ {root: node.id}, materialized);
             let base_fields = if mapping.paths == [] {
-                array::map(array::concat([[(mapping.identity_name, mapping.identity),
-                    (mapping.label_name, mapping.label)], mapping.properties]), fn(pair) { field(pair.0, pair.1) })
+                let base = cast_base_fields(materialized, mapping.identity, mapping.label, mapping.properties);
+                array::map(base, fn(pair) { field(pair.0, pair.1) })
             } else { paths.2 };
             let peers = match projection {
                 None => [],
@@ -2789,8 +2810,10 @@ fn(checked, cast, dialect, published_types) {
         let expr = cases(fn(i) { quote(src(i)) });
         (column <~ {name, logical, nullable, order_strategy, origin, entity:if key { aligned_entity(cast) } else { None }}, `\{expr} AS \{quote(name)}`)
     };
-    let base = array::concat([[choice(cast.identity_name,cast.identity_type),choice(cast.label_name,"String")],
-        array::map(cast.paths[0].properties, fn(pair) { choice(pair.0, "String") })]);
+    let first = cast.paths[0];
+    let base = array::map(cast_base_fields(cast, first.identity, first.label, first.properties), fn(pair) {
+        choice(pair.0, if pair.0 == cast.identity_name { cast.identity_type } else { "String" })
+    });
     let variants = array::map(cast.paths, fn(path) {
         if !qb::is_sql_identifier(path.variant) || !array::any(cast.variant_names, fn(v) { v == path.variant }) {
             fail!("unpublished observation subject", path.variant)
@@ -2988,64 +3011,55 @@ def cast_result: Fn(CheckedLeaf, Option(RowAlignment), typed::Dialect, Bool, Arr
 
 type CastNull = struct { kind: String, dataset: String, member: String };
 # Count each collection independently. A second collection must never multiply the first.
-def collection_count: Fn(edsl::PreparedPayload, RowAlignment, typed::Dialect, String) -> String = fn(payload, cast, dialect, member) {
-    let capability = match array::find(cast.traits, fn(t) { t.member == member }) {
-        Some(t) => t, None => fail!("collection requires a declared trait", member)
-    };
-    let edge = match array::find(payload.relations, fn(r) { r.id == capability.relation }) {
-        Some(r) => r, None => fail!("missing collection relation", capability.relation)
-    };
-    let forward = payload.entities[edge.from].id == cast.dataset;
-    let owner = payload.entities[if forward { edge.from } else { edge.to }];
-    let child = payload.entities[if forward { edge.to } else { edge.from }];
-    let many = if forward { edge.cardinality.to } else { edge.cardinality.from };
-    let one = if forward { edge.cardinality.from } else { edge.cardinality.to };
-    # The projected key already comes from the scoped owner. Rejoining it on
-    # its complete unique grain cannot introduce a different owner.
-    if owner.id != cast.dataset || edge.guard != None ||
-        (many != edsl::Cardinality::Many0 && many != edsl::Cardinality::Many1) ||
-        (one != edsl::Cardinality::Optional && one != edsl::Cardinality::One) ||
-        array::length(owner.grain_fields) != 1 || array::length(child.grain_fields) == 0 {
-        fail!("collection count requires an unguarded one-to-many identity relation", capability.relation)
-    } else { () };
-    let quote = fn(name: String) { typed::quote(dialect, name) };
-    let id = owner.fields[owner.grain_fields[0]];
-    let keys = match edge.key {
-        edsl::RelationKey::Eq(pair) => if forward { (pair.from, pair.to) } else { (pair.to, pair.from) },
-        _ => fail!("collection count requires a single equality", capability.relation)
-    };
-    let cast_col = fn(field: edsl::FieldEntry, qual: String) {
-        let col = `\{qual}.\{quote(field.column)}`;
-        if field.storage_encoding == Some("Uuid") {
-            match dialect {
-                typed::Dialect::Uql => `CAST(\{col} AS varchar)`,
-                typed::Dialect::Postgres => `CAST(\{col} AS text)`,
-                typed::Dialect::Sqlite => col,
-            }
-        } else {
-            col
-        }
-    };
-    let fk = cast_col(child.fields[keys.1], "c");
-    let key = cast_col(owner.fields[keys.0], "o");
-    let identity = cast_col(id, "o");
-    let outer = quote(cast.identity_name);
-    let scope = if child.scope == [] && child.source_scope.expression == None { "" } else {
-        match equality_scope(child) {
-            Some((column, value)) => match codec::decode@[qb::Val](value).unwrap!() {
-                qb::Val::String(text) => {
-                    let escaped = string::replace(text, "'", "''");
-                    ` AND c.\{quote(column)} = '\{escaped}'`
-                },
-                _ => fail!("collection scope requires a text equality", member)
-            },
-            None => fail!("unsupported collection scope", member)
-        }
-    };
-    `(SELECT COUNT(*) FROM \{quote(child.table)} c JOIN \{quote(owner.table)} o ON \{fk} = \{key} WHERE \{identity} = __cast_projection.\{outer}\{scope})`
+# Both navigation and collection aggregation consume the checked bag of
+# relation rows. Scope, guards, encodings and bindings belong to the scan.
+def relation_rows: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(typed::TypeRef), Envelope,
+    String, String, Bool, String, String, Record) -> CheckedLeaf =
+fn(payload, catalog, relations, types, envelope, contract, symbol, forward, left, right, record) {
+    let connection = {required:Some(True), allow_missing:None, relation:symbol,
+        from:if forward { "l" } else { "r" }, to:if forward { "r" } else { "l" }}.ty!(Connect);
+    let plan = {root:"l", pair:None,
+        nodes:[{id:"l",dataset:left,union:None}.ty!(Node), {id:"r",dataset:right,union:None}.ty!(Node)],
+        steps:[{id:"edge",kind:"connect",body:codec::encode(connection)}.ty!(Step),
+            {id:"keys",kind:"project",body:codec::encode(record)}.ty!(Step)]}.ty!(Intent);
+    check_leaf(payload, catalog, relations, [], contract, types, envelope <~ {intent:codec::encode(plan)}, plan, True, None)
 };
 
-def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlignment), CheckedLeaf, Intent, typed::Dialect, Array(typed::Dataset), Array(typed::TypeRef)) -> CheckedLeaf = fn(payload, casts, cast, checked, plan, dialect, catalog, published_types) {
+def collection_rows: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(typed::TypeRef), Envelope,
+    String, RowAlignment, CollectionTrait) -> UnionLeaf =
+fn(payload, catalog, relations, types, envelope, contract, cast, capability) {
+    let edge = match array::find(relations, fn(r) { r.id == capability.relation }) {
+        Some(r) => r, None => fail!("missing collection relation", capability.relation)
+    };
+    let forward = edge.from == cast.dataset;
+    let peer = if forward { edge.to } else { edge.from };
+    let dataset = match array::find(catalog, fn(ds) { ds.id == peer }) {
+        Some(ds) => ds, None => fail!("unknown collection target", peer)
+    };
+    let owner = match array::find(catalog, fn(ds) { ds.id == cast.dataset }) {
+        Some(ds) => ds, None => fail!("unknown collection owner", cast.dataset)
+    };
+    let fields = array::map(cast.identity_keys, fn(name) {
+        let key = if name == cast.identity_name { cast.identity } else {
+            match array::find(cast.attributes, fn(a) { a.name == name }) {
+                Some(a) => match a.member { Some(k) => k, None => fail!("missing key", name) }, None => fail!("missing identity projection", name)
+            }
+        };
+        {name, value: codec::encode({kind:"member", node:"l", member:key}.ty!(Member))}.ty!(Field)
+    });
+    let keys = array::map(fields, fn(f) { codec::decode@[Member](f.value).unwrap!().member });
+    if !array::any(owner.candidate_keys, fn(key) {
+        key != [] && array::all(key, fn(component) {
+            array::any(component, fn(alias) { array::any(keys, fn(k) { k == alias }) })
+        })
+    }) && owner.grain_keys != Some(keys) { fail!("collection owner requires a complete key", keys) } else { () };
+    let record = {kind:"record", fields}.ty!(Record);
+    relation_rows(payload, catalog, relations, types, envelope, contract, edge.symbol, forward, cast.symbol, dataset.symbol, record).leaf
+};
+
+def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlignment), CheckedLeaf, Intent, typed::Dialect,
+    Array(typed::Dataset), Array(typed::TypeRef), Array(typed::Relation), Envelope, String) -> CheckedLeaf =
+fn(payload, casts, cast, checked, plan, dialect, catalog, published_types, relations, envelope, scope) {
     match cast_projection(plan) {
         None => checked,
         Some(step) => {
@@ -3067,6 +3081,19 @@ def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlign
             let cols = checked.summary.columns;
             let fields = codec::decode@[Record](step.body).unwrap!().fields;
             if fields == [] { fail!("cast projection requires fields", step.body) } else { () };
+            let collections = array::flat_map(fields, fn(field) {
+                if wire_kind(field.value) != "collection_count" { [] } else {
+                    let spec = codec::decode@[CollectionCount](field.value).unwrap!();
+                    let owner = match cast { Some(c) => c, None => fail!("collection requires alignment", field.value) };
+                    match array::find(owner.traits, fn(t) { t.member == spec.member }) {
+                        Some(t) => [(field.name, collection_rows(payload, catalog, relations, published_types, envelope,
+                            result.receipt.contractId, owner, t))],
+                        None => if array::any(optional_members, fn(name) { name == spec.member }) { [] }
+                            else { fail!("collection requires a declared trait", field.value) }
+                    }
+                }
+            });
+            let child_scope = `\{scope}_collection`;
             let selected = array::map(array::enumerate(fields), fn(entry) {
                 let field = entry.1;
                 if !qb::is_sql_identifier(field.name) ||
@@ -3077,11 +3104,10 @@ def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlign
                 if wire_kind(field.value) == "collection_count" {
                     let spec = codec::decode@[CollectionCount](field.value).unwrap!();
                     let nullable = array::any(optional_members, fn(name) { name == spec.member });
-                    let sql = match cast {
-                        Some(owner) => if nullable && !array::any(owner.traits, fn(t) { t.member == spec.member }) {
-                            "CAST(NULL AS BIGINT)"
-                        } else { collection_count(payload, owner, dialect, spec.member) },
-                        None => fail!("collection count requires an aligned owner", field.value)
+                    let sql = match array::find(array::enumerate(collections), fn(c) { c.1.0 == field.name }) {
+                        None => "CAST(NULL AS BIGINT)",
+                        Some(c) => rel::correlated_count(rel::input_name(child_scope, c.0), "__cast_projection",
+                            array::map(match cast { Some(owner) => owner.identity_keys, None => fail!("missing owner", field.value) }, fn(key) { typed::quote(dialect, key) }))
                     };
                     let summary: ps::ColumnSummary = {
                         name: field.name, storage: intent::ResultType::Int, logical: "Int", nullable,
@@ -3149,6 +3175,10 @@ def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlign
             {
                 leaf: result <~ {
                     columns: array::map(next_cols, to_wire_column),
+                    prefix: if collections == [] { result.prefix } else {
+                        Some(array::concat([match result.prefix { Some(items) => items, None => [] },
+                            compose_inputs(child_scope, array::map(collections, fn(c) { c.1 }), dialect == typed::Dialect::Sqlite)]))
+                    },
                     sql: rel::project(result.sql, projection, "__cast_projection"),
                     receipt: result.receipt <~ {consumedStepIds: array::map(plan.steps, fn(s) { s.id })}
                 },
@@ -5773,13 +5803,7 @@ fn(payload, catalog, relations, types, envelope, contract, symbol, left, right, 
     let right_parts = parts("r", b.1);
     let fields = array::concat([left_parts, right_parts]);
     let record = {kind:"record", fields:array::map(fields, fn(f) { f.1 })}.ty!(Record);
-    let connection = {required:Some(True), allow_missing:None, relation:symbol,
-        from:if forward { "l" } else { "r" }, to:if forward { "r" } else { "l" }}.ty!(Connect);
-    let plan = {root:"l", pair:None,
-        nodes:[{id:"l",dataset:a.0,union:None}.ty!(Node), {id:"r",dataset:b.0,union:None}.ty!(Node)],
-        steps:[{id:"edge",kind:"connect",body:codec::encode(connection)}.ty!(Step),
-            {id:"keys",kind:"project",body:codec::encode(record)}.ty!(Step)]}.ty!(Intent);
-    let checked = check_leaf(payload, catalog, relations, [], contract, types, envelope <~ {intent:codec::encode(plan)}, plan, True, None);
+    let checked = relation_rows(payload, catalog, relations, types, envelope, contract, symbol, forward, a.0, b.0, record);
     let _ = array::map(fields, fn(f) {
         let bridge_col = match array::find(checked.summary.columns, fn(c) { c.name == f.1.name }) {
             Some(c) => c, None => fail!("缺少关系桥接键列", site)
@@ -6400,7 +6424,7 @@ def lower_relation_path_connects: Fn(
     }
 };
 
-def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Array(abstract_union::UnionSet), Array(virtual::Subset), Envelope, RelExpr) -> CheckedLeaf = fn(scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, unions, subsets, envelope, authored) {
+def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), uk::Catalog, Envelope, RelExpr, union_lowering::Demand) -> CheckedLeaf = fn(scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, union_catalog, envelope, authored, consumers) {
     array::fold(authored.steps, [].ty!(Array(String)), fn(ids, step) {
         if step.id == "" || array::any(ids, fn(id) { id == step.id }) {
             fail!("query step identities must be nonempty and unique", step.body)
@@ -6409,8 +6433,8 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     let authored_ids = array::map(authored.steps, fn(step) { step.id });
     # Lower AbstractDataset unions before deriving scan boundaries so viewport,
     # pivot, distinct and all post-projection operators share one legality path.
-    let after_unions = if unions == [] { authored } else {
-        union_lowering::lower_plan(authored, unions, subsets, catalog, relations, cast_info_list(casts))
+    let after_unions = if union_catalog.unions == [] { authored } else {
+        union_lowering::lower_with_consumers(authored, consumers, union_catalog, catalog, relations, cast_info_list(casts))
     };
     let lowered_unions = lower_relation_path_connects(after_unions, catalog, relations, relation_paths);
     # A scan binds model members. Once columns have names, positional
@@ -6488,8 +6512,12 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
         fn(name) { `"\{name}"` }
     };
     let child = fn(index: Int, branch: Value) {
+        let consumers = match request.source {
+            RelSource::Derived(_) => union_lowering::input_demand(request.steps, consumers),
+            _ => union_lowering::observable_values
+        };
         let input = check_plan_internal(rel::input_name(scope, index), payload, catalog, relations, relation_paths, contract_id,
-            casts, alignments, published_types, unions, subsets, envelope <~ {intent:branch}, decode_plan(branch));
+            casts, alignments, published_types, union_catalog, envelope <~ {intent:branch}, decode_plan(branch), consumers);
         if input.leaf.pivot != None || input.leaf.container == "viewport" {
             fail!("continued query requires a table input", branch)
         } else { input }
@@ -6527,7 +6555,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             } else {
                 let projected = match mapping {
                     None => checked,
-                    Some(_) => project_cast(payload, casts, mapping, cast_result(checked, mapping, dialect, cast_projection(source) != None, published_types), source, dialect, catalog, published_types),
+                    Some(_) => project_cast(payload, casts, mapping, cast_result(checked, mapping, dialect, cast_projection(source) != None, published_types), source, dialect, catalog, published_types, relations, envelope, scope),
                 };
                 let receipt = {contractId: contract_id, inputDigest: hash::sha256(json::stringify(envelope.intent)),
                     consumedStepIds: authored_ids}.ty!(Receipt);
@@ -6764,12 +6792,12 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     checked_plan
 };
 
-pub def check_with_casts_paths_and_unions: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Array(abstract_union::UnionSet), Array(virtual::Subset), Value) -> Value =
-    fn(payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, unions, subsets, input) {
+pub def check_with_union_catalog: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), uk::Catalog, Value) -> Value =
+    fn(payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, union_catalog, input) {
         let envelope = codec::decode@[Envelope](input).unwrap!();
         let row_budget = envelope_row_budget(envelope);
         let authored = decode_plan(envelope.intent);
-        let checked = check_plan_internal(rel::root_scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, unions, subsets, envelope, authored);
+        let checked = check_plan_internal(rel::root_scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, union_catalog, envelope, authored, union_lowering::observable_values);
         match checked.summary.row_bound {
             ps::RowBound::Zero => encode_checked_plan(checked),
             ps::RowBound::AtMost(rows) => if rows >= 0 && rows <= row_budget {
@@ -6797,6 +6825,12 @@ pub def check_with_casts_paths_and_unions: Fn(edsl::PreparedPayload, Array(typed
                 envelope.intent
             ),
         }
+    };
+
+pub def check_with_casts_paths_and_unions: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Array(abstract_union::UnionSet), Array(virtual::Subset), Value) -> Value =
+    fn(payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, unions, subsets, input) {
+        check_with_union_catalog(payload, catalog, relations, relation_paths, contract_id, casts, alignments,
+            published_types, {unions, subsets, proofs: []}, input)
     };
 
 pub def check_with_casts_and_paths: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Value) -> Value =
