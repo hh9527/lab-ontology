@@ -1201,32 +1201,57 @@ fn(scan, steps, boundary, prefix, bridge_node, grain, cut_edges, unions) {
 # same partition. Unknown consumers and intermediate row limits observe values.
 type DistinctColumn = struct { column: String };
 
-def partition_projection: Fn(Array(Step), String, String) -> Option((Step, String)) = fn(steps, node, identity) {
-    let size = array::length(steps);
-    if size < 2 || steps[size - 1].kind != "count_distinct" || steps[size - 2].kind != "project" { None } else {
-        let projection = steps[size - 2];
-        let fields = codec::decode@[WireRecord](projection.body).unwrap!().fields;
-        let observed = codec::decode@[DistinctColumn](steps[size - 1].body).unwrap!().column;
-        let field = array::find(fields, fn(f) { f.name == observed });
-        match field {
-            Some(f) => if f.value == member_value(node, identity) && array::length(fields) == 1 {
-                Some((projection, observed))
-            } else { None },
-            None => None,
-        }
+# Only the aggregate argument may observe the replacement. Group keys and
+# exposed values must all be independent of it. Ordering after aggregation
+# observes the result of the aggregate, not the original representative.
+def partition_only: Fn(Array(Step), String) -> Bool = fn(consumers, name) {
+    if consumers == [] { False }
+    else if consumers[0].kind == "count_distinct" {
+        codec::decode@[DistinctColumn](consumers[0].body).unwrap!().column == name
+    } else if array::length(consumers) >= 2 && consumers[0].kind == "group_by" && consumers[1].kind == "project" {
+        let keys = codec::decode@[WireRecord](consumers[0].body).unwrap!().fields;
+        let outputs = codec::decode@[WireRecord](consumers[1].body).unwrap!().fields;
+        let independent = fn(f: WireField) { tex::wire_kind(f.value) == "output" && f.value != output_value(name) };
+        let observes_partition = fn(f: WireField) {
+            if tex::wire_kind(f.value) != "call" { False } else {
+                let call = codec::decode@[tex::Call](f.value).unwrap!();
+                call.name == "count_distinct" && call.args == [output_value(name)]
+            }
+        };
+        array::all(keys, independent) && array::any(outputs, observes_partition) &&
+            array::all(outputs, fn(f) { independent(f) || observes_partition(f) })
+    } else { False }
+};
+
+def partition_projection: Fn(Array(Step), Array(Step), String, String) -> Option((Step, String)) =
+fn(steps, consumers, node, identity) {
+    match array::find(steps, fn(s) { s.kind == "project" }) {
+        None => None,
+        Some(projection) => {
+            let fields = codec::decode@[WireRecord](projection.body).unwrap!().fields;
+            let observed = array::filter(fields, fn(f) { expr_references_node(f.value, node) });
+            if array::all(fields, fn(f) { tex::wire_kind(f.value) == "member" }) &&
+                array::length(observed) == 1 && observed[0].value == member_value(node, identity) &&
+                partition_only(consumers, observed[0].name) {
+                Some((projection, observed[0].name))
+            } else { None }
+        },
     }
 };
 
-def substitute_partition: Fn(Scan, Array(Step), Node, Step, abstract_union::UnionSet, Array(uk::EdgeProof), Array(typed::Dataset)) -> Option(RelExpr) =
-fn(scan, steps, binding, connection, union, proofs, catalog) {
+def substitute_partition: Fn(Scan, Array(Step), Array(Step), Node, Step, abstract_union::UnionSet, Array(uk::EdgeProof), Array(typed::Dataset)) -> Option(RelExpr) =
+fn(scan, steps, consumers, binding, connection, union, proofs, catalog) {
     let conn = codec::decode@[WireConnect](connection.body).unwrap!();
     let evidence = array::find(proofs, fn(p) {
         p.relation == conn.relation && p.coverage != uk::Coverage::Unproven && p.identity_partition != None
     });
     let valid_scope = scan.pair == None && conn.from == binding.id && conn.to == scan.root &&
         array::length(scan.nodes) == 2 && array::length(union.identityKeys) == 1;
+    let size = array::length(steps);
+    let terminal = size > 0 && steps[size - 1].kind == "count_distinct";
+    let consumers = if terminal { [steps[size - 1]] } else { consumers };
     let observed = if valid_scope && evidence != None {
-        partition_projection(steps, binding.id, union.identityKeys[0])
+        partition_projection(steps, consumers, binding.id, union.identityKeys[0])
     } else { None };
     match (evidence, observed) {
         (Some(proof), Some((projection, name))) => {
@@ -1237,14 +1262,18 @@ fn(scan, steps, binding, connection, union, proofs, catalog) {
                     m.kind == "dimension" && m.projectable && Some(m.id) == proof.identity_partition
                 }),
             };
+            let project_index = if terminal { size - 2 } else { size - 1 };
             let safe = array::all(array::enumerate(steps), fn(e) {
-                e.0 >= array::length(steps) - 2 || e.1.id == connection.id ||
+                (terminal && e.0 == size - 1) || e.1.id == connection.id ||
+                    (e.0 == project_index && e.1.id == projection.id) ||
                     (e.1.kind == "filter" && !step_references_node(e.1, binding.id))
             });
             match column {
                 Some(m) => if safe {
                     let value = member_value(scan.root, m.symbol);
-                    let fields = [{name, value}.ty!(WireField)];
+                    let fields = array::map(codec::decode@[WireRecord](projection.body).unwrap!().fields, fn(f) {
+                        if f.name == name { f <~ {value} } else { f }
+                    });
                     let project = projection <~ {body: codec::encode({kind: "record", fields}.ty!(WireRecord))};
                     let rewritten = array::flat_map(steps, fn(s) {
                         if s.id == projection.id { [project] }
@@ -2020,13 +2049,14 @@ fn(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, cata
 def lower_scan_union: Fn(
     Scan,
     Array(Step),
+    Array(Step),
     Array(Node),
     uk::Catalog,
     Array(typed::Dataset),
     Array(typed::Relation),
     Array(CastInfo)
 ) -> RelExpr =
-fn(scan, steps, union_nodes, union_catalog, catalog, relations, casts) {
+fn(scan, steps, consumers, union_nodes, union_catalog, catalog, relations, casts) {
     let binding = union_nodes[0];
     let union = match find_union_for_node(union_catalog.unions, binding) {
         Some(u) => u,
@@ -2045,7 +2075,7 @@ fn(scan, steps, union_nodes, union_catalog, catalog, relations, casts) {
     };
     let proofs = uk::restrict(union_catalog.proofs, union.id, selected, branch_filtered);
     let partition = match incoming_opt {
-        Some(step) => substitute_partition(scan, steps, binding, step, union, proofs, catalog),
+        Some(step) => substitute_partition(scan, steps, consumers, binding, step, union, proofs, catalog),
         None => None,
     };
     match incoming_opt {
@@ -2094,14 +2124,20 @@ fn(scan, steps, union_nodes, union_catalog, catalog, relations, casts) {
     }
 };
 
-pub def lower_plan: Fn(
+pub def lower_plan: Fn(RelExpr, uk::Catalog, Array(typed::Dataset), Array(typed::Relation), Array(CastInfo)) -> RelExpr =
+fn(request, union_catalog, catalog, relations, casts) {
+    lower_with_consumers(request, [], union_catalog, catalog, relations, casts)
+};
+
+pub def lower_with_consumers: Fn(
     RelExpr,
+    Array(Step),
     uk::Catalog,
     Array(typed::Dataset),
     Array(typed::Relation),
     Array(CastInfo)
 ) -> RelExpr =
-fn(request, union_catalog, catalog, relations, casts) {
+fn(request, consumers, union_catalog, catalog, relations, casts) {
     match request.source {
         RelSource::Scan(scan) => {
             let union_nodes = array::filter(scan.nodes, fn(n) { find_union_for_node(union_catalog.unions, n) != None });
@@ -2111,7 +2147,7 @@ fn(request, union_catalog, catalog, relations, casts) {
                 } else { None };
                 match bridged {
                     Some(joined) => joined,
-                    None => lower_scan_union(scan, request.steps, union_nodes, union_catalog, catalog, relations, casts)
+                    None => lower_scan_union(scan, request.steps, consumers, union_nodes, union_catalog, catalog, relations, casts)
                 }
             }
         },
