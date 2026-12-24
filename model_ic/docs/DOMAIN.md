@@ -14,9 +14,11 @@
 
 ## 资源范围与接入身份
 
-`ic::AbstractDevice` 是抽象设备类型，每台设备一行，`device_id` 全局唯一，`resource_kind` 表示设备大类。`ic::WithFan` 和 `ic::WithPower` 为设备提供附加能力，保留设备粒度。
+`ic::AbstractDevice` 是抽象设备类型，每台设备一行，`device_id` 全局唯一，`resource_domain` 表示设备所属的资源域。`ic::WithFan` 和 `ic::WithPower` 为设备提供附加能力，保留设备粒度。
 
-`ic::CurrentAlarm::SOURCE` 的 `reported_resource_kind` 表示告警登记的资源域，由告警的网元大类原值归一得到。按设备台账口径统计时，关联设备并使用设备侧的 `resource_kind`。两处分类共用 `ic::ResourceKind`。
+`ic::CurrentAlarm::SOURCE` 的 `reported_resource_domain` 表示告警登记的资源域，由告警的网元大类原值归一得到。按设备台账口径统计时，关联设备并使用设备侧的 `resource_domain`。两处分类共用 `ic::ResourceDomain`。
+
+告警上报的网元类型和来源系统类型分别保存在 `original_resource_type` 和 `original_source_system_type`，可按原文筛选和分组。来源系统分类 `classified_source_system_type` 使用 `ic::AlarmOriginSystemKind`。告警登记的设备类型 `classified_resource_type` 使用 `ic::AlarmResourceClass`，台账设备类型 `resource_class` 使用 `ic::ResourceClass`。告警登记的产品型号取 `reported_product_name`，查询当前型号时取对应设备台账的 `product_name`。
 
 `ic::AbstractDevice::ALL` 覆盖网络、服务器、存储、光接入和协作五个域。存储设备包含 FC 交换机，单独查询时使用 `ic::StorageDevice::FC_SWITCH`。光接入全集包含无源分光器，`ic::AbstractDevice::MANAGED` 将光接入范围限定为 OLT 和 ONU。接入终端独立计数。
 

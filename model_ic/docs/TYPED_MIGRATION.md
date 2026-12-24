@@ -4,7 +4,7 @@
 
 `src/typed.telora` 声明 revision、roots、plan_profile，并从 `ontology::semantic` 准备模型。`src/typed/` 按源数据集组织声明，身份和分类共享 inventory、classifications 等模块。设备清单与设备采样通过同一个 device_class_domain 绑定来源映射。
 
-业务身份使用 newtype 或具名 struct，字段使用 Reference 表达指代，外置 Relation 声明连接键、方向及基数。联合定位可用 `@domain::role(name, Identity.type, {part: "field"})` 将多个现有字段映射到完整身份，而不增加物理列或声明唯一粒度。字段的物理映射、查询能力和统计含义由 Property 声明。封闭值域字段直接使用 enum；非封闭来源通过类型级 `values::computed` 声明平行计算分类字段，原始字段仍独立发布。排序由 enum 的 `order_by_itag` 与互异整数标签共同授权。
+业务身份使用 newtype 或具名 struct，字段使用 Reference 表达指代，外置 Relation 声明连接键、方向及基数。联合定位可用 `@domain::role(name, Identity.type, {part: "field"})` 将多个现有字段映射到完整身份，而不增加物理列或声明唯一粒度。字段的物理映射、查询能力和统计含义由 Property 声明。封闭值域字段直接使用 enum；开放来源通过 `ComputedDomainSpec` 声明分类映射。原值具有独立分析价值时，以 `original_` 和 `classified_` 成对发布原值与分类。排序由 enum 的 `order_by_itag` 与互异整数标签共同授权。
 
 字段视图使用 `g::view` 从字段类型推导类型与可空性；业务类型继承单位，主体由明确的身份绑定派生。查询授权、记录 grain 与业务身份保持独立。来源同义关系合并为一个可正反向遍历的符号，原始名称保留在 `relations::sources`。
 

@@ -317,7 +317,7 @@ try {
 
   const unionDevices = await evaluate(`
     from(ic::ALL_DEVICES as d) |> filter(d.device_id == ic::DeviceById("dev-1"))
-    |> project({id: d.device_id, kind: d.resource_kind, name: d.name, ip: d.ip_address, mac: d.mac_address})
+    |> project({id: d.device_id, kind: d.resource_domain, name: d.name, ip: d.ip_address, mac: d.mac_address})
     |> order_by(asc($.name), asc($.id)) |> top(20)
   `);
   assert.equal(unionDevices.rows.length, 5);
@@ -343,8 +343,8 @@ try {
 
   const managedPonRoles = await evaluate(`
     from(ic::MANAGED_DEVICES as d)
-    |> project({kind: d.resource_kind, name: d.name, class: d.resource_class, ip: d.ip_address, mac: d.mac_address})
-    |> filter($.kind == ic::ResourceKind::PonElement)
+    |> project({kind: d.resource_domain, name: d.name, class: d.resource_class, ip: d.ip_address, mac: d.mac_address})
+    |> filter($.kind == ic::ResourceDomain::PonElement)
     |> order_by(asc($.name)) |> top(20)
   `);
   assert.deepEqual(
@@ -359,7 +359,7 @@ try {
   const unionByMacEq = await evaluate(`
     from(ic::ALL_DEVICES as d)
     |> filter((d.mac_address == "00:11:22:33:04:01") |> unwrap_or(False))
-    |> project({kind: d.resource_kind, name: d.name, mac: d.mac_address})
+    |> project({kind: d.resource_domain, name: d.name, mac: d.mac_address})
     |> order_by(asc($.name)) |> top(20)
   `);
   assert.deepEqual(
@@ -384,7 +384,7 @@ try {
   const unionAttachedLinks = await evaluate(`
     from(ic::ALL_DEVICES as d)
     |> filter(exists(d->links as l, l.id == ic::PhysicalLinkById("link-a")))
-    |> project({id: d.device_id, kind: d.resource_kind, name: d.name})
+    |> project({id: d.device_id, kind: d.resource_domain, name: d.name})
     |> order_by(asc($.name), asc($.id)) |> top(20)
   `);
   assert.equal(unionAttachedLinks.rows.length, 4);

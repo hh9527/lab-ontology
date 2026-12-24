@@ -97,7 +97,7 @@ try {
     assert.equal(dimTypes.mac, 'Option(String)');
     assert.equal(dimTypes.name, 'String');
     assert.equal(dimTypes.device_id, 'ic::DeviceById');
-    assert.equal(dimTypes.resource_kind, 'ic::ResourceKind');
+    assert.equal(dimTypes.resource_domain, 'ic::ResourceDomain');
     assert.equal(dimTypes.resource_class, 'Option(ic::ResourceClass)');
   }
   const serverDevice = host.model.datasets['ic::ServerDevice::SOURCE'];
@@ -118,7 +118,7 @@ try {
             name: { kind: 'output', name: 'name' },
             ip: { kind: 'output', name: 'ip' },
             mac: { kind: 'output', name: 'mac' },
-            kind: { kind: 'output', name: 'resource_kind' },
+            kind: { kind: 'output', name: 'resource_domain' },
             class: { kind: 'output', name: 'resource_class' },
           },
         },
@@ -152,10 +152,10 @@ try {
   assert.equal(unionFields.mac.inner.kind, 'scalar');
   assert.equal(unionFields.mac.inner.name, 'String');
   assert.equal(unionFields.kind.kind, 'nominal');
-  assert.equal(unionFields.kind.displayName, 'ic::ResourceKind');
+  assert.equal(unionFields.kind.displayName, 'ic::ResourceDomain');
   assert.equal(unionFields.class.kind, 'option');
   assert.equal(unionFields.class.inner.displayName, 'ic::ResourceClass');
-  assert.equal(alarm.members.resource_kind.type.inner.displayName, 'ic::ResourceKind');
+  assert.equal(alarm.members.reported_resource_domain.type.inner.displayName, 'ic::ResourceDomain');
   plans++;
   const requests = host.stats.requests;
   await host.close(); closed = true;
