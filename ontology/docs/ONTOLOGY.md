@@ -106,3 +106,9 @@ Percent 与 Ratio 分别保留百分数和归一比例的存储尺度，显示�
 ## 受检派生字段
 
 `@g::checked_parse_view(id, Input.type, Output.type, kind)` 由输出类型推导筛选能力，结果保留输出名义类型，解析失败返回空。当前的 `non_negative_int_view` 对应 `CheckedParseKind::NonNegativeInt`，输入底层为 String，输出底层为 Int。知识导出保留 `checked_parse`、`kind` 和原始输入表达式，模型须在 `allowed_scalars` 中按解析种类逐一授权。
+
+## 节点排名后的连接
+
+扫描中的 `rank_input` 用 `projection` 命名排名和后续步骤读取的列，紧随其后的 `top_per` 使用这些列名。按节点分区时，`rank_input.node` 指定节点，由模型展开身份键。此时 `top_per.keys` 为空，不能同时指定 `by_identity`。
+
+排名后的每个 `connect` 保留原始端点和缺失策略，随后可用 `cast_as` 对齐新端点，再用 `project` 命名明细列。模型按锚点完整粒度键回连排名结果与匹配明细。`allow_none` 对无匹配的排名行补空一次。公共实体对齐要求端点存在，允许缺失时可以投影可空成员。`truncate_per` 的计数不能跨越这类连接。
