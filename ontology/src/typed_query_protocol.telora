@@ -6764,12 +6764,139 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     checked_plan
 };
 
+type ReferenceCount = Option((edsl::CompleteUnion, RelExpr));
+type CountCall = struct { kind: String, name: String, args: Array(Value) };
+
+def reference_scope: Fn(Node, edsl::CompleteUnion, Option(Array(String))) -> Bool = fn(node, proof, traits) {
+    node.dataset == proof.collection && match node.union {
+        Some(u) => u.id == proof.collection && u.datasets == None && u.traits == traits &&
+            u.optional_traits == None && u.branch_filters == None,
+        None => False,
+    }
+};
+
+# Only a direct comparison on another source field survives substitution.
+def source_predicate: Fn(Value, String, String) -> Bool = fn(predicate, node, identity) {
+    if wire_kind(predicate) != "mapped_comparison" { False } else {
+        let input = codec::decode@[Membership](predicate).unwrap!().value;
+        if wire_kind(input) != "member" { False } else {
+            let field = codec::decode@[Member](input).unwrap!();
+            field.node == node && field.member != identity
+        }
+    }
+};
+
+def scalar_reference_count: Fn(edsl::CompleteUnion, Node, Scan, RelExpr) -> ReferenceCount = fn(proof, source, scan, plan) {
+    let n = array::length(plan.steps);
+    if n < 2 || plan.steps[n-1].kind != "count_distinct" || plan.steps[n-2].kind != "project" { None } else {
+        let projection = plan.steps[n-2];
+        let record = codec::decode@[Record](projection.body).unwrap!();
+        let column = codec::decode@[CountDistinct](plan.steps[n-1].body).unwrap!().column;
+        let filters = array::filter(plan.steps, fn(step) { step.kind == "filter" });
+        let connects = array::filter(plan.steps, fn(step) { step.kind == "connect" });
+        if source.id != scan.root || array::length(record.fields) != 1 || record.fields[0].name != column ||
+            wire_kind(record.fields[0].value) != "member" || n != 2 + array::length(filters) + array::length(connects) ||
+            !array::all(filters, fn(step) { source_predicate(step.body, source.id, proof.identity) }) { None } else {
+            let value = codec::decode@[Member](record.fields[0].value).unwrap!();
+            if scan.nodes == [source] && connects == [] && value.node == source.id && value.member == proof.identity {
+                Some((proof, plan))
+            } else if array::length(scan.nodes) == 2 && array::length(connects) == 1 && value.member == proof.primary {
+                let edge = codec::decode@[Connect](connects[0].body).unwrap!();
+                let exact = array::any(scan.nodes, fn(node) { node.id == value.node && reference_scope(node, proof, None) });
+                if !exact || edge.relation != proof.relation || edge.from != value.node || edge.to != source.id { None } else {
+                    let field = record.fields[0] <~ {value: codec::encode(value <~ {node: source.id, member: proof.identity})};
+                    let project = projection <~ {body: codec::encode(record <~ {fields: [field]})};
+                    let steps = array::concat([filters, [project, plan.steps[n-1]]]);
+                    Some((proof, plan <~ {source: RelSource::Scan(scan <~ {nodes: [source]}), steps}))
+                }
+            } else { None }
+        }
+    }
+};
+
+# A semi-join counts each matching target once, even with repeated references.
+def reverse_reference_count: Fn(edsl::CompleteUnion, Node, Scan, RelExpr, RelExpr) -> ReferenceCount = fn(proof, source, scan, inner, plan) {
+    let traits = match proof.required_trait { Some(t) => Some([t]), None => None };
+    if array::length(scan.nodes) != 2 || !array::any(scan.nodes, fn(node) { node.id == scan.root && reference_scope(node, proof, traits) }) ||
+        array::map(inner.steps, fn(s) { s.kind }) != ["exists", "filter", "project"] ||
+        array::map(plan.steps, fn(s) { s.kind }) != ["group_by", "project"] { None } else {
+        let edge = codec::decode@[ExistsStep](inner.steps[0].body).unwrap!();
+        let groups = codec::decode@[Record](plan.steps[0].body).unwrap!();
+        let outputs = codec::decode@[Record](plan.steps[1].body).unwrap!();
+        if edge.from != scan.root || edge.to != source.id || edge.relation != proof.relation || edge.parent != None ||
+            edge.negated == Some(True) || edge.min_count != None || edge.any_group != None ||
+            !source_predicate(edge.predicate, source.id, proof.identity) ||
+            inner.steps[1].body != codec::encode({kind:"exists_ref", index:0}.ty!(ExistsRef)) || groups.fields != [] ||
+            array::length(outputs.fields) != 1 || outputs.fields[0].name != "count" ||
+            outputs.fields[0].value != codec::encode({kind:"call", name:"count", args:[]}.ty!(CountCall)) { None } else {
+            let field = {name:"reference", value:codec::encode({kind:"member", node:source.id, member:proof.identity}.ty!(Member))}.ty!(Field);
+            let steps = [inner.steps[1] <~ {body:edge.predicate},
+                inner.steps[2] <~ {body:codec::encode({kind:"record", fields:[field]}.ty!(Record))},
+                inner.steps[0] <~ {kind:"count_distinct", body:codec::encode({column:field.name}.ty!(CountDistinct))}];
+            Some((proof, plan <~ {source:RelSource::Scan(scan <~ {root:source.id, nodes:[source]}), steps}))
+        }
+    }
+};
+
+def grouped_reference_count: Fn(edsl::CompleteUnion, Node, Scan, RelExpr, RelExpr) -> ReferenceCount = fn(proof, source, scan, inner, plan) {
+    if scan.nodes != [source] || array::map(inner.steps, fn(s) { s.kind }) != ["project"] ||
+        array::length(plan.steps) < 2 || plan.steps[0].kind != "group_by" || plan.steps[1].kind != "project" ||
+        !array::all(plan.steps, fn(s) { s.kind == "group_by" || s.kind == "project" || s.kind == "order_by" || s.kind == "take" }) { None } else {
+        let fields = codec::decode@[Record](inner.steps[0].body).unwrap!().fields;
+        let groups = codec::decode@[Record](plan.steps[0].body).unwrap!().fields;
+        let outputs = codec::decode@[Record](plan.steps[1].body).unwrap!().fields;
+        let identity = codec::encode({kind:"member", node:source.id, member:proof.identity}.ty!(Member));
+        let keys = array::filter(fields, fn(f) { f.value == identity });
+        if array::length(keys) != 1 || !array::all(fields, fn(f) { wire_kind(f.value) == "member" }) { None } else {
+            let key = codec::encode({kind:"output", name:keys[0].name}.ty!(Output));
+            let count = codec::encode({kind:"call", name:"count_distinct", args:[key]}.ty!(CountCall));
+            if array::all(groups, fn(g) { wire_kind(g.value) == "output" && g.value != key }) &&
+                array::any(outputs, fn(f) { f.value == count }) && array::all(outputs, fn(f) {
+                    f.value == count || array::any(groups, fn(g) { f.value == codec::encode({kind:"output", name:g.name}.ty!(Output)) })
+                }) { Some((proof, plan)) } else { None }
+        }
+    }
+};
+
+def counted_reference: Fn(edsl::PreparedPayload, Array(typed::Dataset), RelExpr) -> ReferenceCount =
+fn(payload, catalog, plan) {
+    let inner = match plan.source { RelSource::Derived(input) => decode_plan(input), _ => plan };
+    match inner.source {
+        RelSource::Scan(scan) => {
+            let matches = array::flat_map(payload.complete_unions, fn(p) {
+                array::map(array::filter(scan.nodes, fn(node) {
+                    node.union == None && array::any(catalog, fn(ds) { ds.id == p.source && node.dataset == ds.symbol })
+                }), fn(node) { (p, node) })
+            });
+            if scan.pair != None || array::length(matches) != 1 { None } else {
+                let (proof, source) = matches[0];
+                match plan.source {
+                    RelSource::Scan(_) => scalar_reference_count(proof, source, scan, plan),
+                    _ => if source.id == scan.root { grouped_reference_count(proof, source, scan, inner, plan) }
+                        else { reverse_reference_count(proof, source, scan, inner, plan) },
+                }
+            }
+        },
+        _ => None,
+    }
+};
+
 pub def check_with_casts_paths_and_unions: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), Array(abstract_union::UnionSet), Array(virtual::Subset), Value) -> Value =
     fn(payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, unions, subsets, input) {
         let envelope = codec::decode@[Envelope](input).unwrap!();
         let row_budget = envelope_row_budget(envelope);
         let authored = decode_plan(envelope.intent);
         let checked = check_plan_internal(rel::root_scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, unions, subsets, envelope, authored);
+        let checked = if payload.complete_unions == [] { checked } else {
+            match counted_reference(payload, catalog, authored) {
+                None => checked,
+                Some((proof, plan)) => {
+                    let local = payload <~ {complete_unions: [proof <~ {count_only: True}]};
+                    let optimized = check_plan_internal(rel::root_scope, local, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, unions, subsets, envelope, plan);
+                    optimized <~ {leaf:optimized.leaf <~ {receipt:checked.leaf.receipt}}
+                },
+            }
+        };
         match checked.summary.row_bound {
             ps::RowBound::Zero => encode_checked_plan(checked),
             ps::RowBound::AtMost(rows) => if rows >= 0 && rows <= row_budget {

@@ -435,6 +435,70 @@ try {
     { csn: 104, id: 'net-dev-1' }, { csn: 105, id: 'pon-dev-1' }, { csn: 106, id: 'pon-dev-2' },
     { csn: 112, id: 'srv-dev-1' },
   ]);
+  // Compare physical plans across backends. Invalid references belong only to the lookup fixture above.
+  db.exec(`DELETE FROM T_CURRENT_ALARM WHERE CSN IN (107,108);
+           ALTER TABLE T_CURRENT_ALARM ADD COLUMN CLEARED INTEGER DEFAULT 0;
+           ALTER TABLE T_CURRENT_ALARM ADD COLUMN SEVERITY INTEGER DEFAULT 1;
+           UPDATE T_CURRENT_ALARM SET SEVERITY=2 WHERE CSN >= 109 AND CSN <= 111;`);
+  const expected = new Set(resolved.rows.map(row => row.id)).size;
+  for (const dialect of ['Sqlite', 'Postgres', 'Uql']) {
+    const backend = await openModel(artifact, dialect);
+    try {
+      function compile(query, table = false, parameters = []) {
+        let plan;
+        const view = table ? 'Table(data=rows)' : 'UseValue(ref=rows)';
+        check(`data rows=query!{${query}}; answer tree! {Answer [${view}]};`, {
+          ...backend.model,
+          check_type(intent, input) {
+            const result = backend.model.check_type(intent, input);
+            plan = result.plan;
+            return result;
+          },
+        });
+        const bound = backend.bind(plan, parameters);
+        return { ...bound, text: bound.sql.replace(/["`]/g, '') };
+      }
+      const alarms = 'from(ic::CURRENT_ALARM as a)';
+      const active = 'a.cleared == ic::AlarmCleared::Uncleared';
+      const connect = 'connect(deny_none(a->main_device) as d)';
+      const count = 'project({id:d.device_id}) |> count_distinct($.id)';
+      const display = 'project({id:d.device_id,name:d.name}) |> order_by(asc($.id)) |> top(10)';
+      const plans = [
+        compile(`${alarms} |> ${connect} |> ${count}`),
+        compile(`${alarms} |> project({id:a.main_device_id}) |> count_distinct($.id)`),
+        compile(`${alarms} |> filter(${active}) |> ${connect} |> ${count}`),
+        compile(`from_union!(ic::AbstractDevice + ic::IsManaged, ic::ALL_DEVICES as d)
+          |> filter(exists(d->main_alarms as a, ${active})) |> count()`),
+        compile(`${alarms} |> group_by({s:a.severity}) |> project({s:$.s,n:count_distinct(a.main_device_id)})
+          |> order_by(asc($.s)) |> top(10)`, true),
+      ];
+      for (const stmt of plans) {
+        assert.equal(stmt.text.match(/FROM T_CURRENT_ALARM/g)?.length, 1, stmt.sql);
+        assert.doesNotMatch(stmt.text, /\bJOIN\b|UNION ALL/i);
+        assert.match(stmt.text, /COUNT\(DISTINCT/i);
+        assert.match(stmt.text, /CASE WHEN .*MECATEGORY.* THEN .*MEDN/s);
+      }
+      for (const stmt of plans.slice(2, 4)) assert.match(stmt.text, /WHERE .*CLEARED/);
+      if (dialect === 'Sqlite') {
+        for (const stmt of plans.slice(0, 4)) {
+          assert.equal(db.prepare(stmt.sql).get(...stmt.bindings).count, expected);
+        }
+        const grouped = plans[4];
+        assert.deepEqual(db.prepare(grouped.sql).all(...grouped.bindings).map(row => row.n).sort(), [0, expected]);
+      }
+      const all = compile(`${alarms} |> ${connect} |> ${display}`, true);
+      assert.match(all.text, /JOIN EntCollaborationElement AS node_1 ON .*MEDN = node_1.sn/);
+      const network = compile(`${alarms} |> ${connect}
+        |> filter(d.resource_domain == ic::ResourceDomain::NetworkDevice && contains(d.name,"xxx"))
+        |> ${display}`, true, ['xxx']);
+      assert.deepEqual([...network.text.matchAll(/JOIN (\w+)/g)].map(m => m[1]), ['EntNetworkElementView']);
+      assert.ok(network.bindings.some(value => String(value).includes('xxx')));
+      const filtered = compile(`${alarms} |> ${connect} |> filter(contains(d.name,"xxx")) |> ${count}`, false, ['xxx']);
+      assert.match(filtered.text, /JOIN EntCollaborationElement/);
+    } finally {
+      await backend.close();
+    }
+  }
   console.log(
     'Passed: all 6 managed device families verified for identity filtering, manufacturer grouping, A/Z/attached links, direction preservation, FC & collaboration alarms, ALL_DEVICES, DEVICE_ATTACHED_LINK, and link endpoint sites',
   );
