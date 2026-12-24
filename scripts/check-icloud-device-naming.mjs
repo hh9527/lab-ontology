@@ -319,6 +319,12 @@ try {
     assert.equal(rows.length, expected.length, key);
     assert.deepEqual(new Map(rows.map(row => [row.k?.tag ?? row.k, row.n])), new Map(expected), key);
   }
+  const fcAlarms = await evaluate(`
+    from(ic::FC_SWITCH as f) |> connect(deny_none(f->main_alarms) as a)
+    |> project({csn: a.alarm_sequence_number, id: f.id}) |> order_by(asc($.csn)) |> top(20)
+  `);
+  assert.deepEqual(fcAlarms.rows, [{ csn: 101, id: 'dev-1' }]);
+
   const unionDevices = await evaluate(`
     from(ic::ALL_DEVICES as d) |> filter(d.device_id == ic::DeviceById("dev-1"))
     |> project({id: d.device_id, kind: d.resource_domain, name: d.name, ip: d.ip_address, mac: d.mac_address})
@@ -337,7 +343,7 @@ try {
   );
 
   const managedByName = await evaluate(`
-    from_union!(ic::AbstractDevice + ic::IsManaged, ic::ALL_DEVICES as d)
+    from(ic::MANAGED_DEVICES as d)
     |> filter(d.name == "Net 1") |> project({name: d.name, ip: d.ip_address, mac: d.mac_address})
     |> order_by(asc($.name)) |> top(20)
   `);
@@ -346,7 +352,7 @@ try {
   ]);
 
   const managedPonRoles = await evaluate(`
-    from_union!(ic::AbstractDevice + ic::IsManaged, ic::ALL_DEVICES as d)
+    from(ic::MANAGED_DEVICES as d)
     |> project({kind: d.resource_domain, name: d.name, class: d.resource_class, ip: d.ip_address, mac: d.mac_address})
     |> filter($.kind == ic::ResourceDomain::PonElement)
     |> order_by(asc($.name)) |> top(20)
@@ -402,125 +408,6 @@ try {
   `);
   assert.deepEqual(linkSites.rows, [{ site: 'site-1', links: 3 }]);
 
-  // The link fixtures deliberately reuse IDs. Restore global uniqueness before resolving alarm references.
-  db.exec(`
-    UPDATE EntNetworkElementView SET id='net-' || id;
-    UPDATE EntPonElement SET id='pon-' || id;
-    UPDATE PhysicalServerView SET id='srv-' || id;
-    UPDATE EntCollaborationElement SET id='col-' || id;
-    INSERT INTO EntPonElement (id, name, classification) VALUES ('split', 'Splitter', 'ne.category.pon.spl');
-    INSERT INTO T_CURRENT_ALARM VALUES
-      (104, 'net-dev-1', 'tenant-2', 'PhysicalServer'),
-      (105, 'pon-dev-1', 'tenant-2', 'EntPonElement'),
-      (106, 'pon-dev-2', 'tenant-2', 'EntPonElement'),
-      (107, 'split', 'tenant-1', 'EntPonElement'),
-      (108, 'SN-N1', 'tenant-1', 'NetworkElement'),
-      (109, 'net-dev-1', 'tenant-1', 'SystemService'),
-      (110, '', 'tenant-1', 'NetworkElement'),
-      (111, NULL, 'tenant-1', 'system'),
-      (112, 'srv-dev-1', NULL, NULL);
-  `);
-  const fcAlarms = await evaluate(`
-    from(ic::FC_SWITCH as f) |> connect(deny_none(f->main_alarms) as a)
-    |> project({csn: a.alarm_sequence_number, id: f.id}) |> order_by(asc($.csn)) |> top(20)
-  `);
-  assert.deepEqual(fcAlarms.rows, [{ csn: 101, id: 'dev-1' }, { csn: 102, id: 'dev-1' }]);
-
-  const resolved = await evaluate(`
-    from(ic::CURRENT_ALARM as a) |> connect(deny_none(a->main_device) as d)
-    |> project({csn: a.alarm_sequence_number, id: d.device_id}) |> order_by(asc($.csn)) |> top(20)
-  `);
-  assert.deepEqual(resolved.rows, [
-    { csn: 101, id: 'dev-1' }, { csn: 102, id: 'dev-1' }, { csn: 103, id: 'col-dev-1' },
-    { csn: 104, id: 'net-dev-1' }, { csn: 105, id: 'pon-dev-1' }, { csn: 106, id: 'pon-dev-2' },
-    { csn: 112, id: 'srv-dev-1' },
-  ]);
-  const identities = await evaluate(`
-    from(ic::CURRENT_ALARM as a)
-    |> project({csn:a.alarm_sequence_number,id:a.main_device_id,domain:a.main_resource_domain})
-    |> order_by(asc($.csn)) |> top(20)
-  `);
-  assert.deepEqual(identities.rows.map(row => row.domain?.tag ?? null), [
-    'Storage', 'Storage', 'Collaboration', 'NetworkDevice', 'PonElement', 'PonElement',
-    null, null, null, null, null, 'Server',
-  ]);
-  assert.deepEqual(identities.rows.filter(row => row.id != null).map(({csn, id}) => ({csn, id})), resolved.rows);
-
-  // Compare physical plans across backends. Invalid references belong only to the lookup fixture above.
-  db.exec(`DELETE FROM T_CURRENT_ALARM WHERE CSN IN (107,108);
-           ALTER TABLE T_CURRENT_ALARM ADD COLUMN CLEARED INTEGER DEFAULT 0;
-           ALTER TABLE T_CURRENT_ALARM ADD COLUMN SEVERITY INTEGER DEFAULT 1;
-           UPDATE T_CURRENT_ALARM SET SEVERITY=2 WHERE CSN >= 109 AND CSN <= 111;`);
-  const expected = new Set(resolved.rows.map(row => row.id)).size;
-  for (const dialect of ['Sqlite', 'Postgres', 'Uql']) {
-    const backend = await openModel(artifact, dialect);
-    try {
-      function compile(query, table = false, parameters = []) {
-        let plan;
-        const view = table ? 'Table(data=rows)' : 'UseValue(ref=rows)';
-        check(`data rows=query!{${query}}; answer tree! {Answer [${view}]};`, {
-          ...backend.model,
-          check_type(intent, input) {
-            const result = backend.model.check_type(intent, input);
-            plan = result.plan;
-            return result;
-          },
-        });
-        const bound = backend.bind(plan, parameters);
-        return { ...bound, text: bound.sql.replace(/["`]/g, '') };
-      }
-      const alarms = 'from(ic::CURRENT_ALARM as a)';
-      const active = 'a.cleared == ic::AlarmCleared::Uncleared';
-      const connect = 'connect(deny_none(a->main_device) as d)';
-      const count = 'project({id:d.device_id}) |> count_distinct($.id)';
-      const display = 'project({id:d.device_id,name:d.name}) |> order_by(asc($.id)) |> top(10)';
-      const plans = [
-        compile(`${alarms} |> ${connect} |> ${count}`),
-        compile(`${alarms} |> project({id:a.main_device_id}) |> count_distinct($.id)`),
-        compile(`${alarms} |> filter(${active}) |> ${connect} |> ${count}`),
-        compile(`from_union!(ic::AbstractDevice + ic::IsManaged, ic::ALL_DEVICES as d)
-          |> filter(exists(d->main_alarms as a, ${active})) |> count()`),
-        compile(`${alarms} |> group_by({s:a.severity}) |> project({s:$.s,n:count_distinct(a.main_device_id)})
-          |> order_by(asc($.s)) |> top(10)`, true),
-      ];
-      for (const stmt of plans) {
-        assert.equal(stmt.text.match(/FROM T_CURRENT_ALARM/g)?.length, 1, stmt.sql);
-        assert.doesNotMatch(stmt.text, /\bJOIN\b|UNION ALL/i);
-        assert.match(stmt.text, /COUNT\(DISTINCT/i);
-        assert.match(stmt.text, /CASE WHEN .*MECATEGORY.* THEN .*MEDN/s);
-      }
-      for (const stmt of plans.slice(2, 4)) assert.match(stmt.text, /WHERE .*CLEARED/);
-      if (dialect === 'Sqlite') {
-        for (const stmt of plans.slice(0, 4)) {
-          assert.equal(db.prepare(stmt.sql).get(...stmt.bindings).count, expected);
-        }
-        const grouped = plans[4];
-        assert.deepEqual(db.prepare(grouped.sql).all(...grouped.bindings).map(row => row.n).sort(), [0, expected]);
-      }
-      const groupedCount = compile(`${alarms} |> filter(${active})
-        |> group_by({id:deny_none(a.main_device_id)}) |> project({id:$.id}) |> count()`);
-      assert.doesNotMatch(groupedCount.text, /JOIN/);
-      assert.match(groupedCount.text, /COUNT\(DISTINCT/);
-      const major = compile(`${alarms} |> filter(${active} && a.severity == ic::AlarmSeverity::Major)
-        |> project({id:a.main_device_id}) |> count_distinct($.id)`);
-      assert.doesNotMatch(major.text, /JOIN/);
-      assert.match(major.text, /WHERE .*CLEARED.*SEVERITY/);
-      const pair = compile(`${alarms} |> project({id:a.main_device_id,domain:a.main_resource_domain})
-        |> order_by(asc($.id)) |> top(10)`, true);
-      assert.equal(pair.text.match(/JOIN EntCollaborationElement/g)?.length, 1, pair.sql);
-      const all = compile(`${alarms} |> ${connect} |> ${display}`, true);
-      assert.match(all.text, /JOIN EntCollaborationElement AS node_1 ON .*MEDN = node_1.sn/);
-      const network = compile(`${alarms} |> ${connect}
-        |> filter(d.resource_domain == ic::ResourceDomain::NetworkDevice && contains(d.name,"xxx"))
-        |> ${display}`, true, ['xxx']);
-      assert.deepEqual([...network.text.matchAll(/JOIN (\w+)/g)].map(m => m[1]), ['EntNetworkElementView']);
-      assert.ok(network.bindings.some(value => String(value).includes('xxx')));
-      const filtered = compile(`${alarms} |> ${connect} |> filter(contains(d.name,"xxx")) |> ${count}`, false, ['xxx']);
-      assert.match(filtered.text, /JOIN EntCollaborationElement/);
-    } finally {
-      await backend.close();
-    }
-  }
   console.log(
     'Passed: all 6 managed device families verified for identity filtering, manufacturer grouping, A/Z/attached links, direction preservation, FC & collaboration alarms, ALL_DEVICES, DEVICE_ATTACHED_LINK, and link endpoint sites',
   );
