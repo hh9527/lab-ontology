@@ -94,7 +94,9 @@ GROUP BY s.bucket
 
 ## IC 迁移
 
-[设备集合](../model_ic/src/lib.telora) 中，`AbstractDevice` 的 `device_id` 表示统一身份。仅 `MANAGED_DEVICES` 声明内部候选键 `alarm_reference_key`。`ALL_DEVICES` 还含分光器，不能继承这一保证。
+[设备集合](../model_ic/src/lib.telora) 中，`AbstractDevice` 的 `device_id` 表示统一身份。`ALL_DEVICES` 包含分光器。受管设备通过 `from_union!(ic::AbstractDevice + ic::IsManaged, ic::ALL_DEVICES as d)` 选取。`IsManaged` 的实现提供内部候选键投影 `alarm_reference_key`，模型在这个能力限定的范围内单独声明全局唯一性。
+
+选择成员时先检查默认成员的能力。父集实现能力时只取父集，避免重复纳入 FC 交换机。父集缺少能力时，检查其互斥子集。因此光接入台账只取 OLT 和 ONU。告警引用指向这一能力限定的范围。设备侧可选关联应保留未命中的设备。
 
 | 受管成员 | 统一身份 | 告警引用键 |
 | --- | --- | --- |
@@ -104,7 +106,7 @@ GROUP BY s.bucket
 
 [协作设备](../model_ic/src/typed/collaboration.telora) 的序列号已确认非空且唯一。将 `sn` 和 `_serial_identity` 合并为 `serial_number: CollaborationBySerial`，映射到物理列 `sn`。在该字段上标注唯一性并保留序列号搜索授权。正反向告警关系都使用该字段。
 
-`AbstractDevice.serial_number` 继续提供 `Option(String)`，以兼容其他成员缺失序列号的情况。`MANAGED_DEVICES.alarm_reference_key` 从协作设备原字段取得非空候选键证明。其他成员从各自的主键取得证明。
+`AbstractDevice.serial_number` 继续提供 `Option(String)`，以兼容其他成员缺失序列号的情况。`IsManaged.alarm_reference_key` 从协作设备原字段取得非空候选键证明。其他成员从各自的主键取得证明。
 
 FC 扩展与存储主表共享设备身份，只纳入一次。协作设备的其他关系可继续通过 id 引用。受管集合显式声明统一身份和告警引用键分别全局唯一，核验协作设备序列号与其他成员 ID 之间的冲突。
 
