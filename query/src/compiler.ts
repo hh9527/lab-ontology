@@ -1,5 +1,4 @@
 import {surfaceInput} from './surface.ts';
-import {resolvePlanNames} from './bindings.ts';
 import {windowFunctions} from './windows.ts';
 import {parseQuery} from './parser.ts';
 import {isCalendarPart} from './calendar.ts';
@@ -10,7 +9,7 @@ import {SourceOffsets,type SourceEvidence} from './source.ts';
 import {calendarTypes,calendarFunctions} from './calendar.ts';
 import {sharedTypes,semantic,timeType} from './shared-types.ts';
 import {instantWireCodec,scaleDuration} from './time-values.ts';
-import {aggregateNames,displayBinding,type Selection,selectMember,hasPlanBindings,lowerPlanBindings,composeRemotePlans} from './bindings.ts';
+import {aggregateNames,displayBinding,type Selection,selectMember,hasPlanBindings,lowerPlanBindings,composeRemotePlans,resolvePlanNames} from './bindings.ts';
 import {collectionCount} from './union-traits.ts';
 import {lowerNodeBindings,resolvePublicEndpoints,relationForEndpoints,virtualEndpointSuggestion,datasetNavRoles} from './node-bindings.ts';
 import {DiagnosticFailure,UpstreamTypeUnavailable,modelErrorText,type WarnReporter} from './diagnostics.ts';
@@ -658,6 +657,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   const resume=surfaceWitnesses.get(binding.type);
   if(resume){
    const checked=resume(site,kind);
+   if(checked.resultKind!==kind)err(site,'Model returned a different row conversion');
    if(!same(checked.element,binding.type.inner!))err(site,'Model conversion changed the bound table schema');
    return refined(kind==='into_opt'?optional(checked.element):checked.element,checked);
   }
@@ -2495,6 +2495,12 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   }
   if(shape.maxRows===undefined||shape.maxRows>MAX_RESULT_ROWS)err(ast,'Missing model result bound');
   const {element,resultKind,viewport,container}=shape;
+  const terminal=ast.steps.at(-1)?.name;
+  const expected=terminal==='count'||terminal==='count_distinct'?'into_scalar':
+   terminal==='into_one'||terminal==='into_opt'?terminal:undefined;
+  if((resultKind??undefined)!==expected)err(ast,'Model returned an inconsistent result conversion');
+  if(resultKind==='into_scalar'&&(Object.keys(element.fields??{}).length!==1||!element.fields?.count||!same(element.fields.count,scalar('Int'))))
+   err(ast,'Model result must be a single exact count column');
   const type=refined(resultKind==='into_scalar'?scalar('Int'):resultKind==='into_one'?element:resultKind==='into_opt'?optional(element):{kind:container,inner:element},shape);
   surfaceWitnesses.set(type,(site,kind)=>{
    const step={k:'call',name:kind,args:[],at:site.at,end:site.end};
@@ -2515,7 +2521,14 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   if(declaration.surface&&model?.compileSurface){
    const compiled=compileSurface(declaration,model.compileSurface);
    if(compiled)return compiled;
-   declaration={...declaration,value:resolvePlanNames(declaration.value)};
+   // An external type outside v1 was detected before calling the model.
+   // Rebuild the complete graph, including any captured relation source.
+   const {relations,...value}=declaration.value;
+   if(relations){
+    const inputs=relations.map((r:Node)=>({k:'declaration',declarationKind:'data',name:r.name,value:r.ast,at:r.ast.at}));
+    const graph=structuredClone([...inputs,{...declaration,surface:false,value}]);
+    declaration=composeRemotePlans(graph,(_,d)=>warn(d)).at(-1)!;
+   }else declaration={...declaration,value:resolvePlanNames(value)};
   }
   const definitions=expand(declaration)??[declaration];
   const dependencies=new Map<string,Binding>();

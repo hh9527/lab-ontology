@@ -186,9 +186,35 @@ export function composeRemotePlans(declarations:Node[],warn:(name:string,d:Diagn
   if('k' in value&&value.k==='ref'){reference(value as Node);return;}
   for(const child of Object.values(value))visit(child,reference);
  }
- // Only route independent blocks here. The legacy DAG still expands shared relation plans.
+ // Transfer a shared source as syntax only when every consumer can use it.
+ // Keep mixed graphs together on the original path so a value use is never lost.
  const relationRefs=new Set<string>();
- if(surface)for(const d of declarations)if(d.value?.k==='query')visit(d.value,n=>relationRefs.add(n.path[0]));
+ const directInputs=new Map<Node,Node>();
+ if(surface){
+  const uses=new Map<string,Set<Node>>();
+  const queries=new Set(declarations.filter(d=>d.value?.k==='query').map(d=>d.name));
+  for(const d of declarations)visit(d.value,n=>{
+   const name=n.path[0];
+   if(!queries.has(name))return;
+   if(d.value.k==='query')relationRefs.add(name);
+   if(!uses.has(name))uses.set(name,new Set());
+   uses.get(name)!.add(d);
+  });
+  for(const [index,d] of declarations.entries()){
+   const consumers=uses.get(d.name);
+   if(d.value?.k!=='query'||d.declarationKind!=='data'||d.annotation||!consumers?.size||
+      !surfaceGrammar(d.value,undefined,true)||declarations.filter(x=>x.name===d.name).length!==1)continue;
+   const independent=(node:Node,allow?:string)=>{
+    let ok=true;
+    visit(node,n=>{if(queries.has(n.path[0])&&n.path[0]!==allow)ok=false;});
+    return ok;
+   };
+   if(!independent(d.value)||![...consumers].every(c=>declarations.indexOf(c)>index&&c.value.k==='query'&&
+      !relationRefs.has(c.name)&&independent(c.value,d.name)&&surfaceGrammar(c.value,d.name)))continue;
+   for(const c of consumers)directInputs.set(c,d);
+   consumed.add(d);
+  }
+ }
  for(const declaration of declarations){
   const {name,value}=declaration;
   const duplicate=declared.has(name);
@@ -196,6 +222,13 @@ export function composeRemotePlans(declarations:Node[],warn:(name:string,d:Diagn
   if(duplicate&&plans.has(name))materialized.add(plans.get(name)!);
   if(declaration.k!=='declaration')continue;
   const query=value.k==='query';
+  if(consumed.has(declaration))continue;
+  const input=directInputs.get(declaration);
+  if(input){
+   declaration.surface=true;
+   declaration.value={...value,relations:[{name:input.name,ast:input.value}]};
+   continue;
+  }
   if(surface&&query&&!relationRefs.has(name)&&surfaceGrammar(value)){
    let shared=false;
    visit(value,n=>{if(plans.has(n.path[0])||relationTerminals.has(n.path[0]))shared=true;});
