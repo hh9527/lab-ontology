@@ -327,7 +327,9 @@ pub type PlanSummary = struct {
     factors: Array(Factor),
     # Tuple bounds witnessed once across all alternatives.
     shared_bounds: Array(CardinalityBound),
-    ordered: Bool
+    ordered: Bool,
+    # 非空时表示上游经过多路径扇出展开，记录对应关系符号；依赖重复次数的聚合必须拒绝。
+    duplicate_multiplicity: Option(String)
 };
 
 pub type Constraint = enum {
@@ -394,6 +396,7 @@ pub type TopPerSummary = struct {
 
 pub type SummaryOp = enum {
     UnionAll,
+    FanoutUnion(String),
     IdentityJoin(IdentityJoinSummary),
     GroupProject(GroupProjectSummary),
     Filter,
@@ -651,19 +654,23 @@ def contributors: Fn(Factor, Array(String)) -> Array(fd::Attribute) = fn(part, n
 };
 
 pub def aggregate_safe: Fn(PlanSummary, Array(String), String) -> Bool = fn(summary, grouping, name) {
-    let input = refine(summary, [Constraint::NotNull(name)]);
-    let basis = columns_of(grouping);
-    let indexed = array::enumerate(input.factors);
-    let partitioned = is_unique(input, grouping) || array::all(indexed, fn(a) {
-        array::all(indexed, fn(b) { a.0 >= b.0 || separated(a.1, b.1, basis) })
-    });
-    let basis = if partitioned { basis } else { [] };
-    array::all(input.factors, fn(part) {
-        let determines = proves(part,input.row_bound);
-        array::all(contributors(part,[name]), fn(record) {
-            determines(array::push(basis,record), [fd::Attribute::Row])
+    if summary.duplicate_multiplicity != None {
+        False
+    } else {
+        let input = refine(summary, [Constraint::NotNull(name)]);
+        let basis = columns_of(grouping);
+        let indexed = array::enumerate(input.factors);
+        let partitioned = is_unique(input, grouping) || array::all(indexed, fn(a) {
+            array::all(indexed, fn(b) { a.0 >= b.0 || separated(a.1, b.1, basis) })
+        });
+        let basis = if partitioned { basis } else { [] };
+        array::all(input.factors, fn(part) {
+            let determines = proves(part,input.row_bound);
+            array::all(contributors(part,[name]), fn(record) {
+                determines(array::push(basis,record), [fd::Attribute::Row])
+            })
         })
-    })
+    }
 };
 
 def cardinality: Fn(Array(fd::Attribute), RowBound, Array(fd::Attribute)) -> CardinalityBound = fn(attributes, bound, guards) {
@@ -1072,7 +1079,13 @@ def union_summary: Fn(Array(PlanSummary)) -> PlanSummary = fn(inputs) {
             })
         }
     });
-    reduce_factors(first <~ {columns, row_bound, min_rows, shared_bounds:[], ordered:False}, factors)
+    let duplicate_multiplicity = array::fold(inputs, None.ty!(Option(String)), fn(acc, input) {
+        match acc {
+            Some(_) => acc,
+            None => input.duplicate_multiplicity,
+        }
+    });
+    reduce_factors(first <~ {columns, row_bound, min_rows, shared_bounds:[], ordered:False, duplicate_multiplicity}, factors)
 };
 
 def identity_join: Fn(PlanSummary, PlanSummary, IdentityJoinSummary) -> PlanSummary = fn(left, right, spec) {
@@ -1212,8 +1225,12 @@ def identity_join: Fn(PlanSummary, PlanSummary, IdentityJoinSummary) -> PlanSumm
         let shared_bounds = array::concat([array::map(left.shared_bounds, fn(proof) {
             proof <~ {attributes:array::map(proof.attributes,rename_left),guards:array::map(proof.guards,rename_left)}
         }), if spec.left_join { array::map(matched, fn(proof) { proof <~ {guards} }) } else { matched }]);
+        let duplicate_multiplicity = match left.duplicate_multiplicity {
+            Some(r) => Some(r),
+            None => right.duplicate_multiplicity,
+        };
         let min_rows = if spec.left_join { clamp_min_rows(left.min_rows, row_bound) } else { 0 };
-        close_bounds(reduce_factors(left <~ {columns, row_bound, min_rows, shared_bounds, ordered:False}, parts))
+        close_bounds(reduce_factors(left <~ {columns, row_bound, min_rows, shared_bounds, ordered:False, duplicate_multiplicity}, parts))
     }
 };
 
@@ -1306,13 +1323,14 @@ pub def partition_bound: Fn(PlanSummary, Array(String), Int) -> RowBound = fn(in
 pub def new_grain: Fn(PlanSummary, Array(ColumnSummary), Int, RowBound, Option(Array(String))) -> PlanSummary = fn(input, columns, min_rows, bound, keys) {
     let unique = match keys { Some(names) => [{keys:names,tags:[]}.ty!(UniqueKey)], None => [] };
     input <~ {columns, row_bound:bound, min_rows:clamp_min_rows(min_rows, bound), shared_bounds:[], factors:[factor(columns,bound,unique,[],None,[])],
-        ordered:False}
+        ordered:False, duplicate_multiplicity:None}
 };
 
 pub def infer_summary: Fn(SummaryOp, Array(PlanSummary)) -> PlanSummary = fn(op, inputs) {
     let input = inputs[0];
     match op {
         SummaryOp::UnionAll => union_summary(inputs),
+        SummaryOp::FanoutUnion(relation) => union_summary(inputs) <~ {duplicate_multiplicity:Some(relation)},
         SummaryOp::IdentityJoin(spec) => identity_join(input, inputs[1], spec),
         SummaryOp::GroupProject(spec) => {
             let bound = if spec.empty_group { RowBound::AtMost(1) } else { group_domain_bound(input, spec.key_refs, MAX_FINITE_BOUND) };
@@ -1329,7 +1347,7 @@ pub def infer_summary: Fn(SummaryOp, Array(PlanSummary)) -> PlanSummary = fn(op,
                 # Grouping changes the row identity. Translate it together with
                 # projection rather than traversing every proof twice.
                 let projected = project_grain(input, outputs, spec.expressions, spec.masks, Some(grouped_key));
-                let grouped = projected <~ {row_bound:bound, min_rows:clamp_min_rows(if input.min_rows >= 1 { 1 } else { 0 }, bound)};
+                let grouped = projected <~ {row_bound:bound, min_rows:clamp_min_rows(if input.min_rows >= 1 { 1 } else { 0 }, bound), duplicate_multiplicity:None};
                 match spec.projected_keys {
                     Some(keys) => global_key(grouped, keys),
                     None => close_bounds(grouped)
@@ -1375,7 +1393,7 @@ pub def infer_summary: Fn(SummaryOp, Array(PlanSummary)) -> PlanSummary = fn(op,
                 proof <~ {attributes:array::map(proof.attributes,rename),guards:array::map(proof.guards,rename)}
             });
             let min_rows = clamp_min_rows(if input.min_rows >= 1 { 1 } else { 0 }, input.row_bound);
-            global_key(input <~ {factors, shared_bounds, ordered:False, min_rows}, array::map(input.columns,fn(c) { c.name }))
+            global_key(input <~ {factors, shared_bounds, ordered:False, min_rows, duplicate_multiplicity:None}, array::map(input.columns,fn(c) { c.name }))
         },
         SummaryOp::CountDistinct(col) => new_grain(input,[col],1,RowBound::AtMost(1),Some([])),
         SummaryOp::Take(limit) => {

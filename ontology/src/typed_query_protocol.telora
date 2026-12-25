@@ -639,8 +639,8 @@ def contracts: Fn(ps::Factor, Array(RowAlignment), Array(ProjectionAlignment)) -
     }
 };
 
-def compose_tables: Fn(String, Array(Value), Array(CheckedLeaf), Array(RowAlignment), Array(ProjectionAlignment), Receipt, typed::Dialect) -> CheckedTemplate =
-    fn(scope, branches, checked, casts, alignments, receipt, dialect) {
+def compose_tables: Fn(String, Array(Value), Array(CheckedLeaf), Array(RowAlignment), Array(ProjectionAlignment), Receipt, typed::Dialect, Option(String)) -> CheckedTemplate =
+    fn(scope, branches, checked, casts, alignments, receipt, dialect, fanout_relation) {
     let first = checked[0];
     let union_summary = if array::length(checked) == 1 { first.summary } else {
         array::fold(array::enumerate(checked), None.ty!(Option(Array(ps::Contract))), fn(shared, entry) {
@@ -696,7 +696,11 @@ def compose_tables: Fn(String, Array(Value), Array(CheckedLeaf), Array(RowAlignm
                 )
             } else { () }
         });
-        ps::infer_summary(ps::SummaryOp::UnionAll, array::map(checked, fn(branch) { branch.summary }))
+        let union_op = match fanout_relation {
+            Some(relation) => ps::SummaryOp::FanoutUnion(relation),
+            None => ps::SummaryOp::UnionAll,
+        };
+        ps::infer_summary(union_op, array::map(checked, fn(branch) { branch.summary }))
     };
     let names = array::map(array::enumerate(checked), fn(entry) { rel::input_name(scope, entry.0) });
     {
@@ -729,38 +733,7 @@ def cast_info_list: Fn(Array(RowAlignment)) -> Array(union_lowering::CastInfo) =
     })
 };
 
-def check_multipath_expr: Fn(String, Value) -> () = fn(relation, node) {
-    match wire_kind(node) {
-        "call" => {
-            let call = codec::decode@[Call](node).unwrap!();
-            if call.name == "count" || call.name == "count_if" ||
-                call.name == "sum" || call.name == "avg" {
-                fail!(
-                    diag::format_with_params(
-                        "multipath-connect-usage",
-                        "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
-                        `组合多路径关系 \{relation} 会沿多条路径扇出，聚合仅支持 count_distinct、min 或 max，不能使用 \{call.name}。`,
-                        "请改用 count_distinct(...) 统计唯一实体，或改用 min/max。",
-                        codec::encode({relation}.ty!(DiagRelationParam))
-                    ),
-                    node
-                )
-            } else {
-                array::fold(call.args, (), fn(unused, arg) { check_multipath_expr(relation, arg) })
-            }
-        },
-        "binary" => {
-            let b = codec::decode@[Binary](node).unwrap!();
-            check_multipath_expr(relation, b.left);
-            check_multipath_expr(relation, b.right)
-        },
-        "unary" => {
-            let u = codec::decode@[Unary](node).unwrap!();
-            check_multipath_expr(relation, u.value)
-        },
-        _ => ()
-    }
-};
+type FanoutInputs = struct { kind: String, relation: String, inputs: Array(Value) };
 
 def lower_relation_path_connects: Fn(
     RelExpr,
@@ -777,6 +750,7 @@ def lower_relation_path_connects: Fn(
                     RelSource::Scan(s) => codec::encode(s),
                     RelSource::Derived(v) => codec::encode({kind: "regroup", inputs: [v]}.ty!(Inputs)),
                     RelSource::UnionAll(vs) => codec::encode({kind: "union_all", inputs: vs}.ty!(Inputs)),
+                    RelSource::FanoutUnion((rel, vs)) => codec::encode({kind: "fanout_union_all", relation: rel, inputs: vs}.ty!(FanoutInputs)),
                     RelSource::Join(pair) => codec::encode({kind: "identity_join", inputs: [pair.0, pair.1]}.ty!(Inputs)),
                     RelSource::Lookup(v) => codec::encode({kind: "lookup_identity", inputs: [v]}.ty!(Inputs)),
                 };
@@ -826,18 +800,6 @@ def lower_relation_path_connects: Fn(
                                         Some(item) => item,
                                         None => fail!("unknown relation path", c.relation),
                                     };
-                                    if array::length(rp.paths) > 1 {
-                                        match array::get(expr.steps, 1) {
-                                            Some(proj_step) => if proj_step.kind == "project" && wire_kind(proj_step.body) == "record" {
-                                                let proj = codec::decode@[Record](proj_step.body).unwrap!();
-                                                array::fold(proj.fields, (), fn(unused, field) {
-                                                    let _ = check_multipath_expr(c.relation, field.value);
-                                                    ()
-                                                })
-                                            } else { () },
-                                            None => ()
-                                        }
-                                    } else { () };
                                     let new_branches = array::map(
                                         rp.paths,
                                         fn(pair) {
@@ -893,7 +855,8 @@ def lower_relation_path_connects: Fn(
                                     if array::length(new_branches) == 1 {
                                         expr <~ {source: RelSource::Derived(new_branches[0])}
                                     } else {
-                                        expr <~ {source: RelSource::UnionAll(new_branches)}
+                                        # 将多路径扇出语义写入 RelSource，由 PlanSummary::duplicate_multiplicity 统一传递至聚合安全性校验。
+                                        expr <~ {source: RelSource::FanoutUnion((rp.symbol, new_branches))}
                                     }
                                 },
                             }
@@ -903,6 +866,7 @@ def lower_relation_path_connects: Fn(
                 }
             },
             RelSource::UnionAll(branches) => expr <~ {source: RelSource::UnionAll(array::map(branches, lower_branch))},
+            RelSource::FanoutUnion((rel, branches)) => expr <~ {source: RelSource::FanoutUnion((rel, array::map(branches, lower_branch)))},
             RelSource::Join(pair) => expr <~ {source: RelSource::Join((lower_branch(pair.0), lower_branch(pair.1)))},
             RelSource::Lookup(inner) => expr <~ {source: RelSource::Lookup(lower_branch(inner))},
             RelSource::Scan(_) => expr,
@@ -1248,7 +1212,8 @@ def navigation_nodes: Fn(Value) -> Array(Node) = fn(input) {
         RelSource::Derived(value) => navigation_nodes(value),
         RelSource::Join(pair) => array::concat([navigation_nodes(pair.0), navigation_nodes(pair.1)]),
         RelSource::Lookup(value) => navigation_nodes(value),
-        RelSource::UnionAll(_) => []
+        RelSource::UnionAll(_) => [],
+        RelSource::FanoutUnion(_) => []
     }
 };
 
@@ -1678,8 +1643,8 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             };
             let receipt = {contractId: contract_id, inputDigest: hash::sha256(json::stringify(envelope.intent)),
                 consumedStepIds: authored_ids}.ty!(Receipt);
-            let tables = fn(branches: Array(Value), inputs: Array(CheckedLeaf)) {
-                let result = compose_tables(scope, branches, inputs, casts, alignments, receipt, dialect);
+            let tables = fn(branches: Array(Value), inputs: Array(CheckedLeaf), fanout_relation: Option(String)) {
+                let result = compose_tables(scope, branches, inputs, casts, alignments, receipt, dialect, fanout_relation);
                 let tail = if array::length(inputs) == 1 {
                     Some({source:rel::input_name(scope, 0), predicates:[]}.ty!(rel::Tail))
                 } else { None };
@@ -1743,13 +1708,17 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                             let template = stage.result.template <~ {receipt};
                             stage <~ {result:stage.result <~ {template}}
                         },
-                        None => tables([input], [checked])
+                        None => tables([input], [checked], None)
                     };
                     (stage, request.steps)
                 },
                 RelSource::UnionAll(branches) => {
                     let inputs = array::map(array::enumerate(branches), fn(entry) { child(entry.0,entry.1) });
-                    (tables(branches, inputs) <~ {union_rows:True}, request.steps)
+                    (tables(branches, inputs, None) <~ {union_rows:True}, request.steps)
+                },
+                RelSource::FanoutUnion((relation, branches)) => {
+                    let inputs = array::map(array::enumerate(branches), fn(entry) { child(entry.0,entry.1) });
+                    (tables(branches, inputs, Some(relation)) <~ {union_rows:True}, request.steps)
                 }
             };
             finish(finish_projected(scope, initial, steps, payload.profile, dialect, published_types, row_budget, quote, catalog, casts))
