@@ -1,0 +1,816 @@
+# 查询协议的抽象视图对齐、行映射与集合投影降级。
+use crate::union_keys as uk;
+use crate::virtual_subdatasets as virtual;
+use crate::abstract_union as abstract_union;
+use crate::union_lowering as union_lowering;
+use crate::predicate_facts as predicates;
+use crate::pivot_sql as pivot_sql;
+use crate::functional_dependencies as fd;
+use crate::sqlite as sqlite;
+use crate::postgres as postgres;
+use crate::uql as uql;
+# The model owns complete step consumption. The host only serializes IntentType.
+use crate::typed_query as typed;
+use crate::typed_query_pair as pair;
+use crate::plan_summary as ps;
+use crate::rel_plan as rel;
+use crate::rel_plan::{RelPlan};
+use crate::ontology as edsl;
+use crate::intent as intent;
+use crate::query as qb;
+use crate::quantity as quantity;
+use crate::diagnostics as diag;
+use crate::type_capabilities as capabilities;
+use crate::typed_expression::{
+    instant_millis, is_literal_false, is_literal_true,
+    Parameter, read_parameter, Binary, Call, Unary, decode_conversion, source_quant, wire_kind, comparison_filter_op, filter_sql_operator, CheckedExpression,
+    ExpressionOperator, Phase, check_expression, check_filter, boolean_expression, operator_expression, scalar_sql,
+    numeric_storage, measure_matches_unit_literal
+};
+use crate::scalars as scalars;
+use std::array as array;
+use std::dict as dict;
+use std::codec as codec;
+use std::json as json;
+use std::string as string;
+use std::hash as hash;
+use std::value::{Value};
+
+use crate::protocol_wire::{CheckedLeaf, Connect, Envelope, Field, Intent, Member, Node, Ordering, Output, Record, RelationPathSpec, Step, UnionLeaf, check_leaf, compose_inputs, require_alignment, to_wire_column};
+
+pub type CastAttribute = struct {
+    name: String, member: Option(String), logical: String, nullable: Bool,
+    mapping: Array((String, String)), constant: Option(String)
+};
+pub type CastPath = struct {
+    dataset: String, relation: String, reverse: Bool, variant: String,
+    identity: String, label: String, properties: Array((String, String)),
+    extra_dataset: String, extra_relation: String, extra: Array(String)
+};
+pub type CollectionTrait = struct { symbol: String, member: String, relation: String, peer: Option(String) };
+pub type CastTargetField = struct {
+    name: String,
+    base_logical: String,
+    nullable: Bool,
+};
+pub type RowAlignment = struct {
+    identity_name: String, label_name: String, identity_keys: Array(String),
+    traits: Array(CollectionTrait),
+    paths: Array(CastPath),
+    dataset: String, symbol: String, target: String, target_fields: Array(CastTargetField), identity: String, label: String, properties: Array((String, String)),
+    identity_type: String, variant_type: String, variant_names: Array(String), variant: String, variant_name: String,
+    attributes: Array(CastAttribute)
+};
+# A subset implements the same row and collection traits as its parent.
+# A refinement supplies constants for attributes narrowed by the subset scope.
+pub def implementations: Fn(Array(RowAlignment), Array(virtual::Subset), Array((String, CastAttribute))) -> Array(RowAlignment) =
+    fn(roots, subsets, refinements) {
+        implementations_with_exclusions(roots, subsets, refinements, [])
+    };
+pub def implementations_with_exclusions: Fn(Array(RowAlignment), Array(virtual::Subset), Array((String, CastAttribute)), Array((String, String))) -> Array(RowAlignment) =
+    fn(roots, subsets, refinements, excluded_relations) {
+        let inherited = array::flat_map(subsets, fn(subset) {
+            let parents = array::filter(roots, fn(root) { root.dataset == subset.parent });
+            array::map(parents, fn(parent) {
+                let attributes = array::map(parent.attributes, fn(attribute) {
+                    match array::find(refinements, fn(pair) {
+                        pair.0 == subset.dataset && pair.1.name == attribute.name
+                    }) {
+                        Some(pair) => pair.1,
+                        None => attribute
+                    }
+                });
+                let traits = array::filter(parent.traits, fn(trait) {
+                    !array::any(excluded_relations, fn(pair) {
+                        pair.0 == subset.dataset && pair.1 == trait.relation
+                    })
+                });
+                parent <~ {dataset: subset.dataset, attributes, traits}
+            })
+        });
+        array::concat([roots, inherited])
+    };
+pub def cast_fingerprint: Fn(RowAlignment) -> (String, String, String, (String, String), (String, String), Array((String, String)), String, String, String, String, Array(String), Array(CastAttribute), Array(CastPath), Array(CollectionTrait)) = fn(c) {
+    (c.dataset, c.symbol, c.target, (c.identity_name, c.identity), (c.label_name, c.label), c.properties, c.identity_type, c.variant_type, c.variant, c.variant_name, c.identity_keys, c.attributes, c.paths, c.traits)
+};
+pub type CastMember = struct { name: String, type_name: String };
+pub type CastContract = struct { target: String, source: String, dimensions: Array(CastMember), measures: Array(CastMember) };
+pub def cast_target_nullable: Fn(Array(CastTargetField), String) -> Bool = fn(target_fields, name) {
+    match array::find(target_fields, fn(field) { field.name == name }) {
+        Some(field) => field.nullable,
+        None => fail!("unknown cast target field", name),
+    }
+};
+
+pub def cast_contract: Fn(RowAlignment, Array(typed::PublishedType)) -> CastContract = fn(cast, public_types) {
+    let dimension = fn(name: String, base_logical: String, nullable: Bool) {
+        let base_name = if typed::primary(base_logical) { base_logical } else {
+            let logical = typed::type_ref(base_logical, intent::ResultType::String).logical;
+            match array::find(public_types, fn(item) { item.logical == logical && item.preferred }) {
+                Some(item) => item.name,
+                None => fail!("cast dimension requires a published type", name),
+            }
+        };
+        let type_name = if nullable { `Option(\{base_name})` } else { base_name };
+        {name, type_name}.ty!(CastMember)
+    };
+    let base = array::map(cast.target_fields, fn(field) {
+        dimension(field.name, field.base_logical, field.nullable)
+    });
+    let extra = array::flat_map(cast.attributes, fn(attribute) {
+        if array::any(base, fn(field) { field.name == attribute.name }) { [] }
+        else {
+            let base_name = if typed::primary(attribute.logical) { attribute.logical } else {
+                match array::find(public_types, fn(item) { item.logical == attribute.logical && item.preferred }) {
+                    Some(item) => item.name,
+                    None => fail!("cast dimension requires a published type", attribute.name),
+                }
+            };
+            [{name: attribute.name, type_name: if attribute.nullable || attribute.member == None { `Option(\{base_name})` } else { base_name }}.ty!(CastMember)]
+        }
+    });
+    let dimensions = array::concat([base, extra]);
+    {target: cast.target, source: cast.symbol, dimensions,
+        measures: []}.ty!(CastContract)
+};
+pub type CastTarget = struct { target: String, prefer_root:Option(Bool), node: Option(String), traits: Option(Array(String)), optional_traits: Option(Array(String)), keep_keys: Option(Array(Field)) };
+type CollectionCount = struct { kind: String, member: String };
+
+def trait_names: Fn(Option(Array(String))) -> Array(String) = fn(names) {
+    match names { Some(values) => values, None => [] }
+};
+
+pub def cast_projection: Fn(Intent) -> Option(Step) = fn(plan) {
+    match array::find(array::enumerate(plan.steps), fn(entry) { entry.1.kind == "cast_as" }) {
+        Some(entry) => if entry.0 + 1 < array::length(plan.steps) && plan.steps[entry.0 + 1].kind == "project" {
+            Some(plan.steps[entry.0 + 1])
+        } else { None },
+        None => None,
+    }
+};
+
+# Project connected members through a cast using private column aliases.
+def cast_projection_key: Fn(Field, Int) -> String = fn(field, index) {
+    if wire_kind(field.value) == "member" { `dari_cast_peer_\{index}` }
+    else { codec::decode@[Output](field.value).unwrap!().name }
+};
+
+# Direct rows and owner paths use the same projected abstract fields.
+def cast_base_fields: Fn(RowAlignment, String, String, Array((String, String))) -> Array((String, String)) =
+fn(cast, identity, label, properties) {
+    let fields = array::concat([[(cast.identity_name, identity), (cast.label_name, label)], properties]);
+    array::filter(fields, fn(pair) {
+        array::any(cast.target_fields, fn(field) { field.name == pair.0 })
+    })
+};
+
+# 观测始终以采样行为根。单值路径补充主体及其单值属性，不改变采样粒度。
+def cast_paths: Fn(Intent, RowAlignment) -> (Array(Node), Array(Step), Array(Field)) = fn(plan, cast) {
+    let field = fn(node: String, name: String, member: String) {
+        {name, value: codec::encode({kind: "member", node, member}.ty!(Member))}.ty!(Field)
+    };
+    let edge = fn(from: String, to: String, relation: String, id: String) {
+        let body = {required: None, allow_missing: Some(True), relation, from, to}.ty!(Connect);
+        {id, kind: "connect", body: codec::encode(body)}.ty!(Step)
+    };
+    array::fold(array::enumerate(cast.paths), ([], [], []), fn(state, item) {
+        let path = item.1;
+        let owner = `cast_owner_\{item.0}`;
+        let extra = `cast_extra_\{item.0}`;
+        let nodes = [{id:owner,dataset:path.dataset,union:None}.ty!(Node), {id:extra,dataset:path.extra_dataset,union:None}.ty!(Node)];
+        let edges = [if path.reverse { edge(owner, plan.root, path.relation, owner) } else {
+            edge(plan.root, owner, path.relation, owner)
+        }, edge(owner, extra, path.extra_relation, extra)];
+        let base = cast_base_fields(cast, path.identity, path.label, path.properties);
+        let fields = array::map(base, fn(pair) { field(owner, `\{owner}_\{pair.0}`, pair.1) });
+        let attrs = array::flat_map(cast.attributes, fn(attr) {
+            match attr.member {
+                Some(_) => [],
+                None => {
+                    let node = if array::any(path.extra, fn(key) { key == attr.name }) { extra } else { owner };
+                    [field(node, `\{owner}_\{attr.name}`, attr.name)]
+                }
+            }
+        });
+        (array::concat([state.0,nodes]), array::concat([state.1,edges]), array::concat([state.2,fields,attrs]))
+    })
+};
+
+pub def lower_cast: Fn(Intent, Array(RowAlignment), Array(typed::Relation), Array(RelationPathSpec)) -> (Intent, Option(RowAlignment)) = fn(plan, casts, relations, paths) {
+    match array::find(plan.steps, fn(step) { step.kind == "cast_as" }) {
+        None => (plan, None),
+        Some(step) => {
+            let projection = cast_projection(plan);
+            let target = codec::decode@[CastTarget](step.body).unwrap!();
+            if plan.pair != None ||
+                array::any(plan.steps, fn(s) {
+                    s.kind != "filter" && s.kind != "exists" && s.kind != "connect" &&
+                    s.kind != "order_by" && s.kind != "take" &&
+                    s.id != step.id && Some(s) != projection
+                }) {
+                fail!("Union alignment requires an ungrouped source", step.body)
+            } else { () };
+            # Alignment selects the current row without changing the join root.
+            let root_aligned = target.prefer_root == Some(True) && array::any(plan.nodes, fn(n) {
+                n.id == plan.root && array::any(casts, fn(c) { c.symbol == n.dataset && c.target == target.target })
+            });
+            let selected = if root_aligned { plan.root } else { match target.node { Some(id) => id, None => plan.root } };
+            let node = match array::find(plan.nodes, fn(n) { n.id == selected }) {
+                Some(n) => n,
+                None => fail!("Union alignment requires a declared node", step.body),
+            };
+            if selected != plan.root { require_alignment(plan, selected, relations, paths, step.body) } else { () };
+            let mapping = match array::find(casts, fn(c) {
+                c.symbol == node.dataset && c.target == target.target
+            }) {
+                Some(mapping) => mapping,
+                None => fail!(diag::format("union-alignment", `Dataset \{node.dataset} cannot align to \{target.target}`,
+                    "该数据集未发布到目标公共类型的映射。", "核对当前分支与目标集合的成员范围。"), step.body),
+            };
+            let requested = trait_names(target.traits);
+            let optional = trait_names(target.optional_traits);
+            if !array::all(optional, fn(name) {
+                !array::any(requested, fn(required) { required == name }) &&
+                array::any(casts, fn(c) { c.target == target.target && array::any(c.traits, fn(t) { t.symbol == name }) })
+            }) { fail!("invalid optional trait for union target", step.body) } else { () };
+            if !array::all(requested, fn(name) { array::any(mapping.traits, fn(t) { t.symbol == name }) }) {
+                fail!("source does not implement every requested trait", step.body)
+            } else { () };
+            let mapping = mapping <~ {traits: array::filter(mapping.traits, fn(t) {
+                array::any(requested, fn(name) { t.symbol == name }) || array::any(optional, fn(name) { t.symbol == name })
+            })};
+            let field = fn(name: String, member: String) {
+                {name, value: codec::encode({kind: "member", node: node.id, member}.ty!(Member))}.ty!(Field)
+            };
+            # An explicit projection already includes any deferred filter fields
+            # introduced by union lowering. Keep the base identity and peer keys below.
+            let materialized = match projection {
+                Some(p) => {
+                    let names = array::flat_map(codec::decode@[Record](p.body).unwrap!().fields, fn(output) {
+                        if wire_kind(output.value) == "output" {
+                            [codec::decode@[Output](output.value).unwrap!().name]
+                        } else { [] }
+                    });
+                    let needed = fn(name: String) {
+                        name == mapping.identity_name || array::any(mapping.identity_keys, fn(key) { key == name }) ||
+                            array::any(names, fn(output) { output == name })
+                    };
+                    mapping <~ {
+                        target_fields: array::filter(mapping.target_fields, fn(f) { needed(f.name) }),
+                        attributes: array::filter(mapping.attributes, fn(a) { needed(a.name) }),
+                    }
+                },
+                None => mapping,
+            };
+            let attributes = array::flat_map(materialized.attributes, fn(attribute) {
+                match attribute.member {
+                    Some(member) => [field(attribute.name, member)],
+                    None => [],
+                }
+            });
+            let paths = cast_paths(plan <~ {root: node.id}, materialized);
+            let base_fields = if mapping.paths == [] {
+                let base = cast_base_fields(materialized, mapping.identity, mapping.label, mapping.properties);
+                array::map(base, fn(pair) { field(pair.0, pair.1) })
+            } else { paths.2 };
+            let peers = match projection {
+                None => [],
+                Some(p) => array::flat_map(array::enumerate(codec::decode@[Record](p.body).unwrap!().fields), fn(entry) {
+                    let output = entry.1;
+                    if wire_kind(output.value) != "member" { [] } else {
+                        let member = codec::decode@[Member](output.value).unwrap!();
+                        let name = cast_projection_key(output, entry.0);
+                        if member.node == node.id || !array::any(plan.steps, fn(edge) {
+                            if edge.kind != "connect" { False } else {
+                                let connection = codec::decode@[Connect](edge.body).unwrap!();
+                                connection.from == member.node || connection.to == member.node
+                            }
+                        }) {
+                            fail!("cast peer projection requires a connected member", output.value)
+                        } else if array::any(mapping.attributes, fn(attribute) { attribute.name == name }) ||
+                            name == mapping.variant_name {
+                            fail!("cast peer column conflicts with a cast attribute", output.value)
+                        } else { [{name, value: output.value}.ty!(Field)] }
+                    }
+                }),
+            };
+            let kept_peers = match target.keep_keys {
+                None => [],
+                Some(kept) => array::flat_map(kept, fn(output) {
+                    if wire_kind(output.value) != "member" {
+                        fail!("cast keep_keys requires a model member", output.value)
+                    } else {
+                        let member = codec::decode@[Member](output.value).unwrap!();
+                        let connected = member.node == node.id || array::any(plan.steps, fn(edge) {
+                            if edge.kind != "connect" { False } else {
+                                let connection = codec::decode@[Connect](edge.body).unwrap!();
+                                connection.from == member.node || connection.to == member.node
+                            }
+                        });
+                        if !connected {
+                            fail!("cast keep_keys requires a bound model member", output.value)
+                        } else if !string::starts_with(output.name, "dari_cast_peer_") ||
+                            array::any(mapping.attributes, fn(attribute) { attribute.name == output.name }) ||
+                            output.name == mapping.variant_name {
+                            fail!("cast keep_keys column conflicts with cast schema", output.value)
+                        } else { [{name: output.name, value: output.value}.ty!(Field)] }
+                    }
+                }),
+            };
+            let peers = array::concat([peers, kept_peers]);
+            let record = {kind: "record", fields: array::concat([base_fields, attributes, peers])}.ty!(Record);
+            let input = plan <~ {nodes: array::concat([plan.nodes, paths.0]), steps: array::concat([paths.1, plan.steps])};
+            (input <~ {steps: array::map(array::filter(input.steps, fn(s) { Some(s) != projection }), fn(s) {
+                if s.id == step.id { s <~ {kind: "project", body: codec::encode(record)} }
+                else if s.kind == "order_by" {
+                    match projection {
+                        None => s,
+                        Some(p) => {
+                            let fields = codec::decode@[Record](p.body).unwrap!().fields;
+                            let order = codec::decode@[Ordering](s.body).unwrap!();
+                            let terms = array::map(order.terms, fn(term) {
+                                let key = codec::decode@[Output](term.value).unwrap!();
+                                match array::find(array::enumerate(fields), fn(entry) { entry.1.name == key.name }) {
+                                    Some(entry) => if wire_kind(entry.1.value) == "member" {
+                                        term <~ {value: codec::encode({kind: "output", name: cast_projection_key(entry.1, entry.0)}.ty!(Output))}
+                                    } else { term <~ {value: entry.1.value} },
+                                    None => fail!("order must reference a projected cast column", term.value),
+                                }
+                            });
+                            s <~ {body: codec::encode(order <~ {terms})}
+                        },
+                    }
+                } else { s }
+            })}, Some(materialized))
+        },
+    }
+};
+
+# 候选互斥。拒绝把同一采样归到多个主体，也不将其作为某域的缺失样本。
+def aligned_summary: Fn(ps::PlanSummary, RowAlignment) -> ps::PlanSummary = fn(summary, cast) {
+    let aligned = ps::implement(summary, ps::Contract::Published(cast.target));
+    if cast.identity_keys == [cast.identity_name] {
+        ps::global_subject(aligned, cast.identity_name, cast.variant_name)
+    } else { aligned }
+};
+
+def aligned_entity: Fn(RowAlignment) -> Option(ps::EntityKey) = fn(cast) {
+    if cast.identity_keys == [cast.identity_name] { Some({logical:cast.identity_type, primary:True}.ty!(ps::EntityKey)) }
+    else { None }
+};
+
+def align_observation: Fn(CheckedLeaf, RowAlignment, typed::Dialect, Array(typed::TypeRef), Array(typed::Dataset)) -> CheckedLeaf =
+fn(checked, cast, dialect, published_types, catalog) {
+    let quote = fn(name: String) { typed::quote(dialect, name) };
+    let raw = fn(name: String) {
+        match array::find(checked.summary.columns, fn(column) { column.name == name }) {
+            Some(column) => column,
+            None => fail!("observation projection requires a published column", name)
+        }
+    };
+    let paths = array::enumerate(cast.paths);
+    # A nullable owner preserves the original row even when its sole owner is missing.
+    let optional_owner = cast_target_nullable(cast.target_fields, cast.identity_name);
+    if optional_owner && array::length(paths) != 1 { fail!("optional owner requires one declared path") } else { () };
+    let matched = fn(i: Int) { string::join(array::map(paths, fn(item) {
+        let field = quote(`cast_owner_\{item.0}_\{cast.identity_name}`);
+        if item.0 == i { `\{field} IS NOT NULL` } else { `\{field} IS NULL` }
+    }), " AND ") };
+    let cases = fn(value: Fn(Int) -> String) {
+        let arms = string::join(array::map(paths, fn(item) {
+            `WHEN \{matched(item.0)} THEN \{value(item.0)}`
+        }), " ");
+        `CASE \{arms} END`
+    };
+    let choice = fn(name: String, logical: String) {
+        let src = fn(i: Int) { `cast_owner_\{i}_\{name}` };
+        let column = raw(src(0));
+        let key = name == cast.identity_name;
+        if !array::all(paths, fn(item) {
+            let other = raw(src(item.0));
+            other.storage == intent::ResultType::String && (key || other.logical == logical)
+        }) { fail!("incompatible subject projection", name) } else { () };
+        let domain = array::fold(paths, ps::ValueDomain::Empty, fn(acc, item) {
+            ps::value_domain_join(acc, raw(src(item.0)).domain)
+        });
+        let target_nullable = cast_target_nullable(cast.target_fields, name);
+        let is_extra = array::any(paths, fn(item) {
+            array::any(item.1.extra, fn(field_name) { field_name == name })
+        });
+        let any_owner_member_nullable = array::any(paths, fn(item) {
+            let path = item.1;
+            let src_member = if name == cast.identity_name {
+                path.identity
+            } else if name == cast.label_name {
+                path.label
+            } else {
+                match array::find(path.properties, fn(pair) { pair.0 == name }) {
+                    Some(pair) => pair.1,
+                    None => name,
+                }
+            };
+            match array::find(catalog, fn(ds) { ds.symbol == path.dataset || ds.id == path.dataset }) {
+                Some(ds) => match array::find(ds.members, fn(m) { m.id == src_member }) {
+                    Some(m) => m.nullable,
+                    None => True,
+                },
+                None => True,
+            }
+        });
+        # 非 optional_owner 下 output 行受 matched(i) 守卫约束，命中分支的 owner 行必存在；
+        # 仅 optional_owner、未守卫的 extra LEFT JOIN、目标声明可空或 owner 源成员本身可空时标记为 nullable。
+        let nullable = if key { optional_owner } else { target_nullable || optional_owner || is_extra || any_owner_member_nullable };
+        let origin = ps::ColumnOrigin::CastField({unmatched:False,source:"",target:cast.target, field:name}.ty!(ps::CastFieldOrigin));
+        let order_strategy = ps::order_strategy_for(logical, column.storage, published_types);
+        let expr = cases(fn(i) { quote(src(i)) });
+        (column <~ {name, logical, nullable, domain, order_strategy, origin, entity:if key { aligned_entity(cast) } else { None }}, `\{expr} AS \{quote(name)}`)
+    };
+    let first = cast.paths[0];
+    let base = array::map(cast_base_fields(cast, first.identity, first.label, first.properties), fn(pair) {
+        choice(pair.0, if pair.0 == cast.identity_name { cast.identity_type } else { "String" })
+    });
+    let variants = array::map(cast.paths, fn(path) {
+        if !qb::is_sql_identifier(path.variant) || !array::any(cast.variant_names, fn(v) { v == path.variant }) {
+            fail!("unpublished observation subject", path.variant)
+        } else { path.variant }
+    });
+    let kind = base[0].0 <~ {
+        name:cast.variant_name, entity:None, nullable:False, logical:cast.variant_type, domain:ps::value_domain_finite(variants),
+        order_strategy:ps::order_strategy_for(cast.variant_type,intent::ResultType::String,published_types),
+        origin:ps::ColumnOrigin::CastField({unmatched:False,source:"",target:cast.target,field:cast.variant_name}.ty!(ps::CastFieldOrigin))
+    };
+    let tag = if optional_owner { `'\{variants[0]}'` } else { cases(fn(i) { `'\{variants[i]}'` }) };
+    let attrs = array::map(cast.attributes, fn(attr) {
+        match attr.member {
+            None => choice(attr.name, attr.logical),
+            Some(_) => {
+                let column = raw(attr.name);
+                if (column.logical != attr.logical && attr.mapping == []) || (column.nullable && !attr.nullable) {
+                    fail!("incompatible observation type", attr.name)
+                } else { () };
+                let origin = ps::ColumnOrigin::CastField({unmatched:False,source:"",target:cast.target,field:attr.name}.ty!(ps::CastFieldOrigin));
+                if attr.mapping == [] { (column <~ {origin}, quote(attr.name)) } else {
+                    if column.storage != intent::ResultType::String || !array::all(attr.mapping, fn(pair) {
+                        qb::is_sql_identifier(pair.0) && qb::is_sql_identifier(pair.1)
+                    }) { fail!("invalid enum alignment", attr.name) } else { () };
+                    let arms = string::join(array::map(attr.mapping, fn(pair) { `WHEN '\{pair.0}' THEN '\{pair.1}'` }), " ");
+                    let field = quote(attr.name);
+                    let domain = ps::value_domain_finite(array::map(attr.mapping, fn(pair) {pair.1}));
+                    let order_strategy = ps::order_strategy_for(attr.logical,column.storage,published_types);
+                    (column <~ {origin,logical:attr.logical,nullable:column.nullable || attr.nullable,domain,order_strategy}, `CASE \{field} \{arms} END AS \{field}`)
+                }
+            }
+        }
+    });
+    let peers = array::flat_map(checked.summary.columns, fn(column) {
+        if string::starts_with(column.name, "dari_cast_peer_") && !array::any(cast.attributes, fn(a) { a.name == column.name }) {
+            [(column, quote(column.name))]
+        } else { [] }
+    });
+    let outputs = array::concat([base, [(kind, `\{tag} AS \{quote(cast.variant_name)}`)], attrs, peers]);
+    let columns = array::map(outputs, fn(item) { item.0 });
+    let select = string::join(array::map(outputs, fn(item) { item.1 }), ", ");
+    let guard = string::join(array::map(paths, fn(item) { `(\{matched(item.0)})` }), " OR ");
+    let rows = if optional_owner { checked.leaf.sql } else { rel::render(checked.leaf.sql, RelPlan::Filter(guard)) };
+    let sql = rel::project(rows, select, "__observations");
+    let projected = array::map(columns, fn(c) {
+        let direct = array::any(peers, fn(peer) { peer.0.name == c.name }) ||
+            array::any(cast.attributes, fn(attr) { attr.name == c.name && attr.member != None && attr.mapping == [] });
+        (c, if direct { Some(c.name) } else { None })
+    });
+    let owners = array::map(paths, fn(item) { `cast_owner_\{item.0}_\{cast.identity_name}` });
+    let derived = array::flat_map(projected, fn(item) {
+        let name = item.0.name;
+        if item.1 != None { [] }
+        else if name == cast.variant_name { [(name, if optional_owner { [] } else { owners })] }
+        else if array::any(cast.attributes, fn(attr) { attr.name == name && attr.member != None }) { [(name,[name])] }
+        else { [(name,array::concat([owners,array::map(paths, fn(path) { `cast_owner_\{path.0}_\{name}` })]))] }
+    });
+    checked <~ {
+        leaf:checked.leaf <~ {sql,columns:array::map(columns,to_wire_column)},
+        summary:aligned_summary(ps::project_expressions(checked.summary, projected, derived), cast)
+    }
+};
+
+pub def cast_result: Fn(CheckedLeaf, Option(RowAlignment), typed::Dialect, Bool, Array(typed::TypeRef), Array(typed::Dataset)) -> CheckedLeaf = fn(checked, mapping, dialect, explicit_projection, published_types, catalog) {
+    match mapping {
+        None => checked,
+        Some(cast) => if cast.paths != [] { align_observation(checked, cast, dialect, published_types, catalog) } else {
+            let leaf = checked.leaf;
+            let cols = checked.summary.columns;
+            let base = array::filter(cols, fn(column) {
+                column.name == cast.identity_name || column.name == cast.label_name ||
+                    array::any(cast.properties, fn(pair) { pair.0 == column.name })
+            });
+            let peers = array::filter(cols, fn(column) {
+                string::starts_with(column.name, "dari_cast_peer_") &&
+                    !array::any(cast.attributes, fn(attribute) { attribute.name == column.name })
+            });
+            if base[0].nullable || !array::all(base, fn(column) { column.storage == intent::ResultType::String })
+                || !qb::is_sql_identifier(cast.variant) || !array::any(cast.variant_names, fn(v) { v == cast.variant }) {
+                fail!("alignment requires a nonnullable string identity and text properties")
+            } else { () };
+            if !array::all(base, fn(c) { !c.nullable || cast_target_nullable(cast.target_fields, c.name) }) {
+                fail!("row alignment requires string columns compatible with target nullability")
+            } else { () };
+            let base_columns = array::map(base, fn(c) {
+                let nullable = cast_target_nullable(cast.target_fields, c.name);
+                let origin = ps::ColumnOrigin::CastField({unmatched:False,source:"",target: cast.target, field: c.name}.ty!(ps::CastFieldOrigin));
+                if c.name == cast.identity_name {
+                    let order_strategy = ps::order_strategy_for(cast.identity_type, c.storage, published_types);
+                    c <~ {logical: cast.identity_type, nullable, order_strategy, origin, entity:aligned_entity(cast)}
+                } else {
+                    c <~ {nullable, origin}
+                }
+            });
+            let selected = array::filter(cast.attributes, fn(attribute) {
+                explicit_projection || array::any(cast.target_fields, fn(field) { field.name == attribute.name })
+            });
+            let attributes = array::map(selected, fn(attribute) {
+                let logical = attribute.logical;
+                let field = typed::quote(dialect, attribute.name);
+                let order_strategy = ps::order_strategy_for(logical, intent::ResultType::String, published_types);
+                let origin = ps::ColumnOrigin::CastField({unmatched:False,source:"",target: cast.target, field: attribute.name}.ty!(ps::CastFieldOrigin));
+                let output: ps::ColumnSummary = {
+                    entity:None, name: attribute.name,
+                    storage: intent::ResultType::String,
+                    logical,
+                    wire_encoding: None,
+                    nullable: attribute.nullable,
+                    measure: None,
+                    domain: ps::ValueDomain::Infinite,
+                    order_strategy,
+                    origin
+                };
+                let literal = fn(value: String) {
+                    let escaped = string::replace(value, "'", "''");
+                    `'\{escaped}'`
+                };
+                match attribute.member {
+                    Some(_) => {
+                        let column = match array::find(cols, fn(c) { c.name == attribute.name }) {
+                            Some(column) => column,
+                            None => fail!("missing checked cast column", attribute.name),
+                        };
+                        if column.storage != intent::ResultType::String {
+                            fail!("row alignment attribute requires text storage", attribute.name)
+                        } else { () };
+                        if attribute.mapping != [] {
+                            let cases = string::join(array::map(attribute.mapping, fn(pair) {
+                                `WHEN \{literal(pair.0)} THEN \{literal(pair.1)}`
+                            }), " ");
+                            let domain = ps::value_domain_finite(array::map(attribute.mapping, fn(pair) { pair.1 }));
+                            (output <~ {nullable: True, domain}, `CASE \{field} \{cases} END AS \{field}`)
+                        } else if logical == "String" && (!column.nullable || attribute.nullable)
+                            && array::any(published_types, fn(t) {
+                                t.logical == column.logical && t.storage == column.storage && t.identity_domain != None
+                            }) {
+                            # 显式对齐到公共文本属性时只投影标量，身份依据留在成员字段上。
+                            (output, field)
+                        } else if column.logical != logical || (column.nullable && !attribute.nullable) {
+                            fail!("row alignment attribute has an incompatible type", attribute.name)
+                        } else { (column <~ {origin}, field) }
+                    },
+                    None => match attribute.constant {
+                        Some(value) => (output <~ {nullable: False, domain: ps::value_domain_finite([value])}, `\{literal(value)} AS \{field}`),
+                        None => (output <~ {nullable: True, domain: ps::ValueDomain::Empty}, `CAST(NULL AS TEXT) AS \{field}`),
+                    },
+                }
+            });
+            let kind: ps::ColumnSummary = {
+                entity:None, name: cast.variant_name,
+                storage: intent::ResultType::String,
+                logical: cast.variant_type,
+                wire_encoding: None,
+                nullable: False,
+                measure: None,
+                domain: ps::value_domain_finite([cast.variant]),
+                order_strategy: ps::order_strategy_for(cast.variant_type, intent::ResultType::String, published_types),
+                origin: ps::ColumnOrigin::CastField({unmatched:False,source:"",target: cast.target, field: cast.variant_name}.ty!(ps::CastFieldOrigin))
+            };
+            let columns = array::concat([base_columns, [kind], array::map(attributes, fn(item) { item.0 }), peers]);
+            let select = string::join(array::concat([
+                array::map(base_columns, fn(column) { typed::quote(dialect, column.name) }),
+                [`'\{cast.variant}' AS \{typed::quote(dialect, cast.variant_name)}`],
+                array::map(attributes, fn(item) { item.1 }),
+                array::map(peers, fn(column) { typed::quote(dialect, column.name) })
+            ]), ", ");
+            let outputs = array::map(columns, fn(c) {
+                let direct = array::any(base_columns, fn(b) { b.name == c.name }) ||
+                    array::any(peers, fn(peer) { peer.name == c.name }) ||
+                    array::any(selected, fn(a) { a.name == c.name && a.member != None && a.mapping == [] });
+                (c, if direct { Some(c.name) } else { None })
+            });
+            let derived = array::flat_map(selected, fn(a) {
+                if a.member == None { [(a.name, [])] }
+                else if a.mapping != [] { [(a.name, [a.name])] }
+                else { [] }
+            });
+            let aligned = ps::project_expressions(checked.summary, outputs, array::push(derived, (cast.variant_name, [])));
+            {
+                leaf: leaf <~ {
+                    columns: array::map(columns, to_wire_column),
+                    sql: rel::project(leaf.sql, select, "__union_cast")
+                },
+                continuation:None,
+                pivot_rank: checked.pivot_rank,
+                pivot_packed: checked.pivot_packed,
+                viewport: None,
+                overview: None,
+                top_probe: None,
+                summary: aligned_summary(aligned, cast)
+            }
+        },
+    }
+};
+
+type CastNull = struct { kind: String, dataset: String, member: String };
+# Count each collection independently. A second collection must never multiply the first.
+# Both navigation and collection aggregation consume the checked bag of
+# relation rows. Scope, guards, encodings and bindings belong to the scan.
+pub def relation_rows: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(typed::TypeRef), Envelope,
+    String, String, Bool, String, String, Record) -> CheckedLeaf =
+fn(payload, catalog, relations, types, envelope, contract, symbol, forward, left, right, record) {
+    let connection = {required:Some(True), allow_missing:None, relation:symbol,
+        from:if forward { "l" } else { "r" }, to:if forward { "r" } else { "l" }}.ty!(Connect);
+    let plan = {root:"l", pair:None,
+        nodes:[{id:"l",dataset:left,union:None}.ty!(Node), {id:"r",dataset:right,union:None}.ty!(Node)],
+        steps:[{id:"edge",kind:"connect",body:codec::encode(connection)}.ty!(Step),
+            {id:"keys",kind:"project",body:codec::encode(record)}.ty!(Step)]}.ty!(Intent);
+    check_leaf(payload, catalog, relations, [], contract, types, envelope <~ {intent:codec::encode(plan)}, plan, True, None)
+};
+
+def collection_rows: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(typed::TypeRef), Envelope,
+    String, RowAlignment, CollectionTrait) -> UnionLeaf =
+fn(payload, catalog, relations, types, envelope, contract, cast, capability) {
+    let edge = match array::find(relations, fn(r) { r.id == capability.relation }) {
+        Some(r) => r, None => fail!("missing collection relation", capability.relation)
+    };
+    let forward = edge.from == cast.dataset;
+    let peer = if forward { edge.to } else { edge.from };
+    let dataset = match array::find(catalog, fn(ds) { ds.id == peer }) {
+        Some(ds) => ds, None => fail!("unknown collection target", peer)
+    };
+    let owner = match array::find(catalog, fn(ds) { ds.id == cast.dataset }) {
+        Some(ds) => ds, None => fail!("unknown collection owner", cast.dataset)
+    };
+    let fields = array::map(cast.identity_keys, fn(name) {
+        let key = if name == cast.identity_name { cast.identity } else {
+            match array::find(cast.attributes, fn(a) { a.name == name }) {
+                Some(a) => match a.member { Some(k) => k, None => fail!("missing key", name) }, None => fail!("missing identity projection", name)
+            }
+        };
+        {name, value: codec::encode({kind:"member", node:"l", member:key}.ty!(Member))}.ty!(Field)
+    });
+    let keys = array::map(fields, fn(f) { codec::decode@[Member](f.value).unwrap!().member });
+    if !array::any(owner.candidate_keys, fn(key) {
+        key != [] && array::all(key, fn(component) {
+            array::any(component, fn(alias) { array::any(keys, fn(k) { k == alias }) })
+        })
+    }) && owner.grain_keys != Some(keys) { fail!("collection owner requires a complete key", keys) } else { () };
+    let record = {kind:"record", fields}.ty!(Record);
+    relation_rows(payload, catalog, relations, types, envelope, contract, edge.symbol, forward, cast.symbol, dataset.symbol, record).leaf
+};
+
+pub def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlignment), CheckedLeaf, Intent, typed::Dialect,
+    Array(typed::Dataset), Array(typed::TypeRef), Array(typed::Relation), Envelope, String) -> CheckedLeaf =
+fn(payload, casts, cast, checked, plan, dialect, catalog, published_types, relations, envelope, scope) {
+    match cast_projection(plan) {
+        None => checked,
+        Some(step) => {
+            let optional_members = match array::find(plan.steps, fn(s) { s.kind == "cast_as" }) {
+                None => [],
+                Some(s) => {
+                    let target = codec::decode@[CastTarget](s.body).unwrap!();
+                    let optional = trait_names(target.optional_traits);
+                    array::flat_map(casts, fn(c) {
+                        if c.target != target.target { [] } else {
+                            array::flat_map(c.traits, fn(t) {
+                                if array::any(optional, fn(name) { name == t.symbol }) { [t.member] } else { [] }
+                            })
+                        }
+                    })
+                }
+            };
+            let result = checked.leaf;
+            let cols = checked.summary.columns;
+            let fields = codec::decode@[Record](step.body).unwrap!().fields;
+            if fields == [] { fail!("cast projection requires fields", step.body) } else { () };
+            let collections = array::flat_map(fields, fn(field) {
+                if wire_kind(field.value) != "collection_count" { [] } else {
+                    let spec = codec::decode@[CollectionCount](field.value).unwrap!();
+                    let owner = match cast { Some(c) => c, None => fail!("collection requires alignment", field.value) };
+                    match array::find(owner.traits, fn(t) { t.member == spec.member }) {
+                        Some(t) => [(field.name, collection_rows(payload, catalog, relations, published_types, envelope,
+                            result.receipt.contractId, owner, t))],
+                        None => if array::any(optional_members, fn(name) { name == spec.member }) { [] }
+                            else { fail!("collection requires a declared trait", field.value) }
+                    }
+                }
+            });
+            let child_scope = `\{scope}_collection`;
+            let selected = array::map(array::enumerate(fields), fn(entry) {
+                let field = entry.1;
+                if !qb::is_sql_identifier(field.name) ||
+                    array::length(array::filter(fields, fn(other) { other.name == field.name })) != 1 {
+                    fail!("cast projection requires unique output names", field.value)
+                } else { () };
+                let alias = typed::quote(dialect, field.name);
+                if wire_kind(field.value) == "collection_count" {
+                    let spec = codec::decode@[CollectionCount](field.value).unwrap!();
+                    let nullable = array::any(optional_members, fn(name) { name == spec.member });
+                    let sql = match array::find(array::enumerate(collections), fn(c) { c.1.0 == field.name }) {
+                        None => "CAST(NULL AS BIGINT)",
+                        Some(c) => rel::correlated_count(rel::input_name(child_scope, c.0), "__cast_projection",
+                            array::map(match cast { Some(owner) => owner.identity_keys, None => fail!("missing owner", field.value) }, fn(key) { typed::quote(dialect, key) }))
+                    };
+                    let summary: ps::ColumnSummary = {
+                        name: field.name, storage: intent::ResultType::Int, logical: "Int", nullable,
+                        wire_encoding: None, measure: None, domain: ps::ValueDomain::Infinite,
+                        order_strategy: ps::OrderStrategy::Direct, entity:None, origin: ps::ColumnOrigin::None
+                    };
+                    (`\{sql} AS \{alias}`, summary)
+                } else if wire_kind(field.value) == "cast_null" {
+                    let missing = codec::decode@[CastNull](field.value).unwrap!();
+                    let members = array::flat_map(catalog, fn(dataset) {
+                        if dataset.symbol == missing.dataset { dataset.members } else { [] }
+                    });
+                    let member = match array::find(members, fn(m) {
+                        m.symbol == missing.member && m.kind == "dimension" && m.projectable
+                    }) {
+                        Some(m) => m,
+                        None => fail!("cast null requires a published dimension", field.value),
+                    };
+                    let sql_type = match member.storage {
+                        intent::ResultType::Int => "BIGINT",
+                        intent::ResultType::EpochMillis => "BIGINT",
+                        intent::ResultType::Float => "DOUBLE PRECISION",
+                        intent::ResultType::Bool => "BOOLEAN",
+                        _ => if dialect == typed::Dialect::Uql { "varchar" } else { "TEXT" },
+                    };
+                    let summary: ps::ColumnSummary = {
+                        name: field.name,
+                        storage: member.storage,
+                        logical: member.logical,
+                        wire_encoding: None,
+                        nullable: True,
+                        measure: member.measure,
+                        domain: ps::ValueDomain::Empty,
+                        order_strategy: ps::order_strategy_for(member.logical, member.storage, published_types),
+                        entity:None, origin: ps::ColumnOrigin::None
+                    };
+                    (`CAST(NULL AS \{sql_type}) AS \{alias}`, summary)
+                } else {
+                    let key = cast_projection_key(field, entry.0);
+                    let column = match array::find(cols, fn(c) { c.name == key }) {
+                        Some(c) => c,
+                        None => fail!("unknown cast attribute", field.value),
+                    };
+                    (`\{typed::quote(dialect, key)} AS \{alias}`, column <~ {name: field.name})
+                }
+            });
+            let projection = string::join(array::map(selected, fn(item) { item.0 }), ", ");
+            let next_cols = array::map(selected, fn(item) { item.1 });
+            let derived = array::flat_map(fields, fn(field) {
+                match (wire_kind(field.value), cast) {
+                    ("collection_count", Some(owner)) => [(field.name, owner.identity_keys)],
+                    ("cast_null", _) => [(field.name, [])],
+                    _ => []
+                }
+            });
+            let summary = ps::project_expressions(checked.summary, array::map(array::enumerate(fields), fn(entry) {
+                let field = entry.1;
+                let source = match wire_kind(field.value) {
+                    "member" => Some(cast_projection_key(field, entry.0)),
+                    "output" => Some(cast_projection_key(field, entry.0)),
+                    _ => None
+                };
+                (next_cols[entry.0], source)
+            }), derived);
+            {
+                leaf: result <~ {
+                    columns: array::map(next_cols, to_wire_column),
+                    prefix: if collections == [] { result.prefix } else {
+                        let existing = match result.prefix { Some(items) => items, None => [] };
+                        let added = compose_inputs(child_scope, array::map(collections, fn(c) { c.1 }), dialect == typed::Dialect::Sqlite);
+                        if existing == [] {
+                            Some(added)
+                        } else {
+                            let stripped = pivot_sql::strip_leading_with(added);
+                            Some(array::concat([existing, [{sql: ", ", bindings: None}.ty!(rel::Fragment)], stripped]))
+                        }
+                    },
+                    sql: rel::project(result.sql, projection, "__cast_projection"),
+                    receipt: result.receipt <~ {consumedStepIds: array::map(plan.steps, fn(s) { s.id })}
+                },
+                continuation:None,
+                pivot_rank: checked.pivot_rank,
+                pivot_packed: checked.pivot_packed,
+                viewport: None,
+                overview: None,
+                top_probe: None,
+                summary
+            }
+        },
+    }
+};

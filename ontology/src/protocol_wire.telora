@@ -1,0 +1,2595 @@
+# 查询协议的线格式类型、叶子检查与执行计划编码。
+use crate::union_keys as uk;
+use crate::virtual_subdatasets as virtual;
+use crate::abstract_union as abstract_union;
+use crate::union_lowering as union_lowering;
+use crate::predicate_facts as predicates;
+use crate::pivot_sql as pivot_sql;
+use crate::functional_dependencies as fd;
+use crate::sqlite as sqlite;
+use crate::postgres as postgres;
+use crate::uql as uql;
+# The model owns complete step consumption. The host only serializes IntentType.
+use crate::typed_query as typed;
+use crate::typed_query_pair as pair;
+use crate::plan_summary as ps;
+use crate::rel_plan as rel;
+use crate::rel_plan::{RelPlan};
+use crate::ontology as edsl;
+use crate::intent as intent;
+use crate::query as qb;
+use crate::quantity as quantity;
+use crate::diagnostics as diag;
+use crate::type_capabilities as capabilities;
+use crate::typed_expression::{
+    instant_millis, is_literal_false, is_literal_true,
+    Parameter, read_parameter, Binary, Call, Unary, decode_conversion, source_quant, wire_kind, comparison_filter_op, filter_sql_operator, CheckedExpression,
+    ExpressionOperator, Phase, check_expression, check_filter, boolean_expression, operator_expression, scalar_sql,
+    numeric_storage, measure_matches_unit_literal
+};
+use crate::scalars as scalars;
+use std::array as array;
+use std::dict as dict;
+use std::codec as codec;
+use std::json as json;
+use std::string as string;
+use std::hash as hash;
+use std::value::{Value};
+
+
+pub type Envelope = struct {
+    intent: Value,
+    dialect: Option(typed::Dialect),
+    max_rows: Option(Int),
+};
+pub type DiagRelationParam = struct { relation: String };
+pub type DiagRowBoundParam = struct { max_rows: Int, actual_rows: Option(Int) };
+pub def envelope_row_budget: Fn(Envelope) -> Int = fn(e) {
+    match e.max_rows {
+        Some(n) => if n > 0 { n } else { 400 },
+        None => 400,
+    }
+};
+pub type Node = union_lowering::Node;
+pub type Step = union_lowering::Step;
+type PairRoots = union_lowering::PairRoots;
+pub type Intent = struct {
+    root: String,
+    pair: Option(PairRoots),
+    nodes: Array(Node),
+    steps: Array(Step)
+};
+# A source owns its inputs. Each child is evaluated once in its own role scope.
+pub type RelSource = union_lowering::RelSource;
+pub type RelExpr = union_lowering::RelExpr;
+pub type PlanNode = union_lowering::PlanNode;
+pub type Scan = union_lowering::Scan;
+pub type Inputs = struct {kind: String, inputs: Array(Value)};
+def require_source: Fn(Value) -> () = fn(value) {
+    match value {
+        Value::Object(fields) => match dict::get(fields, "source") {
+            Some(_) => (),
+            None => fail!("v4 query requires a source", value)
+        },
+        _ => fail!("expected a query plan", value)
+    }
+};
+pub def require_v4: Fn(Value) -> () = fn(input) {
+    require_source(codec::decode@[Envelope](input).unwrap!().intent)
+};
+pub def decode_plan: Fn(Value) -> RelExpr = fn(value) {
+    let plan = codec::decode@[PlanNode](value).unwrap!();
+    let body = plan.source;
+    let source = if wire_kind(body) == "scan" {
+        RelSource::Scan(codec::decode@[Scan](body).unwrap!())
+    } else {
+        let input = codec::decode@[Inputs](body).unwrap!();
+        let inputs = input.inputs;
+        let n = array::length(inputs);
+        let first = match array::get(plan.steps, 0) { Some(step) => step.kind, None => "" };
+        if input.kind == "regroup" && n == 1 { RelSource::Derived(inputs[0]) }
+        else if input.kind == "union_all" && n >= 2 { RelSource::UnionAll(inputs) }
+        else if input.kind == "identity_join" && first == input.kind && n == 2 { RelSource::Join((inputs[0], inputs[1])) }
+        else if input.kind == "lookup_identity" && first == input.kind && n == 1 { RelSource::Lookup(inputs[0]) }
+        else { fail!("source kind does not match its inputs and first operator", body) }
+    };
+    {source, steps:plan.steps}.ty!(RelExpr)
+};
+
+pub type Member = struct {
+    kind: String,
+    node: String,
+    member: String
+};
+pub type Output = struct {
+    kind: String,
+    name: String
+};
+pub type Field = struct {
+    name: String,
+    value: Value
+};
+pub type Record = struct {
+    kind: String,
+    fields: Array(Field)
+};
+# Look up only published, authorized, same-source views at the point of failure.
+def subnet_hint: Fn(edsl::PreparedPayload, typed::Dataset, typed::Member, edsl::FilterOp) -> String =
+fn(payload, dataset, member, op) {
+    let source = match array::find(payload.entities, fn(e) { e.id == dataset.id }) {
+        None => None,
+        Some(e) => array::find(payload.dimensions, fn(d) {
+            d.entity == e.index && d.id == member.id && !d.computed
+        })
+    };
+    match source {
+        None => "",
+        Some(origin) => {
+            let candidates = array::filter(dataset.members, fn(candidate) {
+                candidate.kind == "dimension" && candidate.id != member.id &&
+                    typed::supports_filter_operation(candidate.filters, op) &&
+                    array::any(payload.dimensions, fn(d) {
+                        d.entity == origin.entity && d.field == origin.field && d.id == candidate.id &&
+                            d.computed && d.ty == "Ipv4" && d.authorized && d.filterable &&
+                            typed::supports_filter_operation(d.ops, op)
+                    })
+            });
+            if array::length(candidates) == 1 {
+                let view = candidates[0].symbol;
+                `. Same-source IPv4 view: \{view}`
+            } else { "" }
+        }
+    }
+};
+
+type BoundMember = struct {
+    hint: Fn(edsl::FilterOp) -> String,
+    filters: Array(edsl::FilterOp),
+    node: String,
+    id: String,
+    symbol: String,
+    kind: String,
+    logical: String,
+    storage: intent::ResultType,
+    nullable: Bool,
+    measure: Option(quantity::MetricMeasure)
+};
+type SubnetExpression = struct { kind: String, value: Value, cidr: String, negate: Bool };
+pub type Membership = struct {
+    kind: String,
+    value: Value,
+    logical: String,
+    member: String,
+    op: edsl::FilterOp
+};
+pub type Term = struct {
+    direction: qb::Ordering,
+    value: Value
+};
+pub type Ordering = struct {
+    terms: Array(Term)
+};
+pub type Group = struct {
+    node: String
+};
+pub type Pivot = struct {
+    index: String,
+    columns: String,
+    values: String,
+    max_rows: Option(Int),
+    max_columns: Int,
+    rank_columns: Option(String)
+};
+pub type Take = struct {
+    count: Int,
+    check_tie: Option(Bool),
+    tie_break: Option(Array(Term))
+};
+pub type Connect = struct {
+    required: Option(Bool),
+    allow_missing: Option(Bool),
+    relation: String,
+    from: String,
+    to: String
+};
+pub type RelationPathSpec = struct {
+    symbol: String,
+    from: String,
+    to: String,
+    paths: Array((String, String))
+};
+type ExistenceBinding = struct {
+    embedded: Bool,
+    nested: Bool,
+    anchor: String,
+    predicate: typed::RowPredicate
+};
+type ExistsRef = struct { kind: String, index: Int };
+type ExistsStep = struct { parent: Option(String), embedded: Option(Bool), relation: String, from: String, to: String, predicate: Value, min_count: Option(Int), negated: Option(Bool), any_group: Option(String) };
+type State = struct {
+    required_edges: Array(edsl::GraphEdge),
+    optional_edges: Array(edsl::GraphEdge),
+    include_empty: Bool,
+    existence: Array(typed::Existence),
+    existence_slots: Array(ExistenceBinding),
+    identity: Array(String),
+    edges: Array(edsl::GraphEdge),
+    projected: Bool,
+    ordered: Bool,
+    take: Option(Int),
+    check_tie: Bool,
+    pivot: Option(Pivot),
+    projections: Array(typed::Projection),
+    order_by: Array(typed::Order),
+    rank: Option(pair::Rank),
+    predicate: Array(typed::Threshold),
+    row_predicates: Array(typed::RowPredicate),
+    consumed: Array(String)
+};
+pub type Receipt = struct {
+    contractId: String,
+    inputDigest: String,
+    consumedStepIds: Array(String)
+};
+
+
+def check_parameter: Fn(Array(typed::Dataset), BoundMember, Parameter, Value, edsl::FilterOp) -> () = fn(catalog, field, parameter, subject, op) {
+    let actual = match parameter.logical {
+        Some(logical) => logical, None => typed::storage_name(parameter.input_type)
+    };
+    let widened = field.storage == intent::ResultType::Float && parameter.input_type == intent::ResultType::Int;
+    match field.measure {
+        Some(fm) => if fm.quant != quantity::Quant::Scalar {
+            if !numeric_storage(parameter.input_type) || quantity::parse_quant(actual) != Some(fm.quant) {
+                fail!(
+                    diag::format(
+                        "model-parameter-type",
+                        `filter parameter unit does not match member \{field.symbol}: expected \{quantity::quant_name(fm.quant)}, got \{actual}`,
+                        `成员 \{field.symbol} 需要量纲 \{quantity::quant_name(fm.quant)}，不能直接与 \{actual} 比较`,
+                        `改用 \{quantity::quant_name(fm.quant)} 单位字面量或通过 convert!(..., "目标单位") 统一单位后比较`
+                    ),
+                    subject
+                )
+            } else { () }
+        } else {
+            if parameter.input_type != field.storage && !widened {
+                fail!(
+                    diag::format(
+                        "model-parameter-type",
+                        `filter parameter type does not match member \{field.symbol}: expected \{field.logical}, got \{actual}`,
+                        `成员 \{field.symbol} 需要语义类型 \{field.logical}，不能与 \{actual} 比较`,
+                        `请传入 \{field.logical} 类型参数（如使用枚举变体或带类型前缀的业务值，而不是裸基础值）`
+                    ),
+                    subject
+                )
+            } else if !typed::comparable_logical(catalog, op, field.logical, actual) &&
+                !(widened && parameter.logical == None && field.logical == "Float") &&
+                !(edsl::is_text_op(op) && field.storage == intent::ResultType::String && parameter.input_type == intent::ResultType::String && actual == "String") {
+                fail!(
+                    diag::format(
+                        "model-parameter-type",
+                        `filter parameter business type does not match member \{field.symbol}: expected \{field.logical}, got \{actual}`,
+                        `成员 \{field.symbol} 的业务类型为 \{field.logical}，与参数的业务类型 \{actual} 不兼容`,
+                        `使用 \{field.logical} 类型的成员、枚举常量或入参进行等值/区间比较`
+                    ),
+                    subject
+                )
+            } else { () }
+        },
+        None => {
+            if parameter.input_type != field.storage && !widened {
+                fail!(
+                    diag::format(
+                        "model-parameter-type",
+                        `filter parameter type does not match member \{field.symbol}: expected \{field.logical}, got \{actual}`,
+                        `成员 \{field.symbol} 需要语义类型 \{field.logical}，不能与 \{actual} 比较`,
+                        `请传入 \{field.logical} 类型参数（如使用枚举变体或带类型前缀的业务值，而不是裸基础值）`
+                    ),
+                    subject
+                )
+            } else if !typed::comparable_logical(catalog, op, field.logical, actual) &&
+                !(widened && parameter.logical == None && field.logical == "Float") &&
+                !(edsl::is_text_op(op) && field.storage == intent::ResultType::String && parameter.input_type == intent::ResultType::String && actual == "String") {
+                fail!(
+                    diag::format(
+                        "model-parameter-type",
+                        `filter parameter business type does not match member \{field.symbol}: expected \{field.logical}, got \{actual}`,
+                        `成员 \{field.symbol} 的业务类型为 \{field.logical}，与参数的业务类型 \{actual} 不兼容`,
+                        `使用 \{field.logical} 类型的成员、枚举常量或入参进行等值/区间比较`
+                    ),
+                    subject
+                )
+            } else { () }
+        }
+    }
+};
+
+def display_member_type: Fn(BoundMember) -> String = fn(field) {
+    if field.nullable {
+        `Option(\{field.logical})`
+    } else {
+        field.logical
+    }
+};
+
+# Keep the original wire operand while the source span is still available.
+def check_operation: Fn(BoundMember, edsl::FilterOp, String, Value) -> () = fn(field, op, name, subject) {
+    if field.kind != "dimension" || !typed::supports_filter_operation(field.filters, op) {
+        let ty = display_member_type(field);
+        if op == edsl::FilterOp::InSubnet || op == edsl::FilterOp::NotInSubnet {
+            let hint = (field.hint)(op);
+            let supported = typed::format_filter_ops(field.filters);
+            let suggestion = if array::length(field.filters) == 0 {
+                "请对类型为 IPv4 且支持子网过滤的字段使用 in_subnet / not_in_subnet，或改用其他可过滤字段"
+            } else {
+                `请对类型为 IPv4 且支持子网过滤的字段使用 in_subnet / not_in_subnet，或改用该成员支持的操作符（\{supported}）`
+            };
+            fail!(
+                diag::format(
+                    "model-filter-operation",
+                    `\{name} requires an IPv4 dimension supporting subnet filters; got \{field.symbol} (\{ty})\{hint}`,
+                    `子网过滤 \{name} 仅适用于支持 IPv4 子网匹配的维度，而 \{field.symbol} 的类型为 \{ty}`,
+                    suggestion
+                ),
+                subject
+            )
+        } else if field.kind != "dimension" || array::length(field.filters) == 0 {
+            fail!(
+                diag::format(
+                    "model-filter-operation",
+                    `\{field.symbol} (\{ty}) does not support filter \{name} (no filter operations published)`,
+                    `成员 \{field.symbol}（类型 \{ty}）未发布任何过滤操作，不支持 \{name}`,
+                    "该成员不支持在 filter 中筛选，请改用其他可过滤字段"
+                ),
+                subject
+            )
+        } else {
+            let supported = typed::format_filter_ops(field.filters);
+            fail!(
+                diag::format(
+                    "model-filter-operation",
+                    `\{field.symbol} (\{ty}) does not support filter \{name} (supported: \{supported})`,
+                    `成员 \{field.symbol}（类型 \{ty}）仅支持过滤操作 \{supported}，不支持 \{name}`,
+                    `改用该成员支持的操作符（\{supported}），或改查其他支持 \{name} 的文本/数值维度`
+                ),
+                subject
+            )
+        }
+    } else { () }
+};
+
+type RowOperand = enum {
+    Parameter(Parameter),
+    Dimension(BoundMember),
+    ConvertedQuantity(typed::QuantityOperand),
+    Measure(BoundMember),
+    Having(typed::Threshold),
+    Predicate(typed::RowPredicate)
+};
+
+pub def parameter_logical: Fn(Parameter) -> String = fn(parameter) {
+    match parameter.logical {
+        Some(logical) => logical,
+        None => typed::storage_name(parameter.input_type),
+    }
+};
+
+def row_atom: Fn(Value, Fn(Value) -> BoundMember) -> CheckedExpression(RowOperand) = fn(value, member) {
+    let kind = wire_kind(value);
+    if kind == "bool_const" {
+        let constant = codec::decode@[union_lowering::BoolConstExpr](value).unwrap!();
+        boolean_expression(RowOperand::Predicate(typed::RowPredicate::BoolConst(constant.value)), False)
+    } else if kind == "parameter" {
+        let parameter = read_parameter(value);
+        {plan: RowOperand::Parameter(parameter), encoding: None, logical: parameter_logical(parameter),
+            storage: parameter.input_type, nullable: parameter.nullable, measure: None}
+    } else if kind == "member" {
+        let field = member(value);
+        let plan = match field.kind {
+            "measure" => RowOperand::Measure(field),
+            "dimension" => RowOperand::Dimension(field),
+            _ => fail!("filter requires a dimension or measure", value)
+        };
+        {plan, encoding: None, logical: field.logical, storage: field.storage, nullable: field.nullable, measure: field.measure}
+    } else if kind == "mapped_comparison" {
+        let predicate = codec::decode@[Membership](value).unwrap!();
+        let field = member(predicate.value);
+        if field.kind != "dimension" || field.logical != predicate.logical {
+            fail!(
+                "semantic comparison requires a dimension of the same business type",
+                predicate.value
+            )
+        } else {
+            ()
+        };
+        if predicate.op != edsl::FilterOp::Eq && predicate.op != edsl::FilterOp::Ne {
+            fail!("semantic member comparison requires Eq or Ne", value)
+        } else {
+            ()
+        };
+        check_operation(field, predicate.op, if predicate.op == edsl::FilterOp::Eq { "==" } else { "!=" }, value);
+        boolean_expression(RowOperand::Predicate(typed::RowPredicate::MappedComparison({
+            node: field.node,
+            dimension: field.id,
+            member: predicate.member,
+            op: predicate.op
+        }.ty!(typed::MemberPredicate))), field.nullable)
+    } else if kind == "subnet" {
+        let expression = codec::decode@[SubnetExpression](value).unwrap!();
+        let field = member(expression.value);
+        let op = if expression.negate { edsl::FilterOp::NotInSubnet } else { edsl::FilterOp::InSubnet };
+        check_operation(field, op, if expression.negate { "not_in_subnet" } else { "in_subnet" }, expression.value);
+        boolean_expression(RowOperand::Predicate(typed::RowPredicate::Comparison({
+            node: field.node,
+            dimension: field.id,
+            op,
+            parameter: 0,
+            input_type: intent::ResultType::String,
+            subnet: Some(expression.cidr)
+        }.ty!(typed::ComparisonPredicate))), field.nullable)
+    } else if kind == "call" {
+        let call = codec::decode@[Call](value).unwrap!();
+        if array::length(call.args) != 2 {
+            fail!("text filter requires a member and a String parameter", value)
+        } else {
+            ()
+        };
+        let field = member(call.args[0]);
+        let parameter = codec::decode@[Parameter](call.args[1]).unwrap!();
+        check_parameter([], field, parameter, call.args[1], edsl::FilterOp::Contains);
+        if field.kind != "dimension" || parameter.index < 0 || parameter.input_type != intent::ResultType::String {
+            fail!("text filter requires a dimension and a String parameter", call.args[1])
+        } else {
+            ()
+        };
+        let op = match call.name {
+            "contains" => edsl::FilterOp::Contains,
+            "not_contains" => edsl::FilterOp::NotContains,
+            "starts_with" => edsl::FilterOp::StartsWith,
+            "ends_with" => edsl::FilterOp::EndsWith,
+            "contains_exact" => edsl::FilterOp::ContainsExact,
+            "starts_with_exact" => edsl::FilterOp::StartsWithExact,
+            "ends_with_exact" => edsl::FilterOp::EndsWithExact,
+            _ => fail!("unsupported row filter function", value)
+        };
+        check_operation(field, op, call.name, call.args[0]);
+        boolean_expression(RowOperand::Predicate(typed::RowPredicate::Comparison({
+            node: field.node,
+            dimension: field.id,
+            op,
+            parameter: parameter.index,
+            input_type: parameter.input_type,
+            subnet: None
+        }.ty!(typed::ComparisonPredicate))), field.nullable || parameter.nullable)
+    } else { fail!("unsupported row filter expression", value) }
+};
+
+def quantity_operand: Fn(RowOperand, Value) -> typed::QuantityOperand = fn(operand, subject) {
+    match operand {
+        RowOperand::ConvertedQuantity(quantity) => quantity,
+        RowOperand::Dimension(field) => {scalar:typed::QuantityScalar::Dimension((field.node, field.id)), scales:[]},
+        RowOperand::Parameter(parameter) => {scalar:typed::QuantityScalar::Parameter(parameter.index), scales:[]},
+        _ => fail!("convert_unit requires a scalar dimension or parameter", subject)
+    }
+};
+
+def row_predicate: Fn(RowOperand, Value) -> typed::RowPredicate = fn(operand, subject) {
+    match operand {
+        RowOperand::Predicate(predicate) => predicate,
+        RowOperand::Having(_) => fail!("aggregate threshold must be a separate filter", subject),
+        RowOperand::Measure(_) => fail!("aggregate threshold requires a comparison", subject),
+        RowOperand::Parameter(parameter) => {
+            let literal = parameter.input_type == intent::ResultType::Bool && !parameter.nullable;
+            if literal && (parameter.literal_true == Some(True) || parameter.literal_false == Some(True)) {
+                typed::RowPredicate::BoolConst(parameter.literal_true == Some(True))
+            } else {
+                typed::RowPredicate::BoolParameter(parameter.index)
+            }
+        },
+        RowOperand::Dimension(_) => fail!("a Boolean dimension requires a comparison in a row filter", subject),
+        RowOperand::ConvertedQuantity(_) => fail!("a converted quantity requires a comparison in a row filter", subject),
+    }
+};
+
+def source_filter: Fn(Value, Fn(Value) -> BoundMember, Array(typed::TypeRef), Array(ExistenceBinding), Option(String), Array(typed::Dataset)) -> RowOperand = fn(value, member, published_types, bindings, parent, catalog) {
+    let expression = check_expression(Phase::Source, value, published_types, fn(body) {
+        if wire_kind(body) == "exists_ref" {
+            let i = codec::decode@[ExistsRef](body).unwrap!().index;
+            if i < 0 || i >= array::length(bindings) || !bindings[i].embedded {
+                fail!("unbound existence predicate", body)
+            } else if bindings[i].nested && parent == Some(bindings[i].anchor) {
+                boolean_expression(RowOperand::Predicate(bindings[i].predicate), False)
+            } else if bindings[i].nested || parent != None {
+                fail!("exists reference outside its parent predicate", body)
+            } else {
+                boolean_expression(RowOperand::Predicate(bindings[i].predicate), False)
+            }
+        } else { row_atom(body, member) }
+    },
+        fn(operator, operands, subject) {
+            let predicate = fn(operand: Int) { row_predicate(operands[operand].plan, subject) };
+            match (operator, operands[0].plan) {
+                (ExpressionOperator::ConvertUnit(target_unit), input) => {
+                    let qty_op = quantity_operand(input, subject);
+                    let src_q = match source_quant(operands[0].measure, operands[0].logical, operands[0].storage) {
+                        Some(q) => q,
+                        None => fail!("convert! requires a numeric column or quantity with unit", subject)
+                    };
+                    let target_q = match quantity::parse_quant(target_unit) {
+                        Some(q) => q,
+                        None => fail!(`unknown target unit '\{target_unit}'`, subject)
+                    };
+                    let factor = match quantity::conversion_factor(src_q, target_q) {
+                        Some(f) => f,
+                        None => fail!(`cannot convert unit \{quantity::quant_name(src_q)} to \{target_unit}`, subject)
+                    };
+                    let scales = if factor == 1.0 { qty_op.scales } else { array::push(qty_op.scales, factor) };
+                    RowOperand::ConvertedQuantity(qty_op <~ {scales})
+                },
+                (ExpressionOperator::Compare(op), RowOperand::Measure(field)) => {
+                    let expr = codec::decode@[Binary](subject).unwrap!();
+                    let parameter = match operands[1].plan {
+                        RowOperand::Parameter(p) => p,
+                        _ => fail!("aggregate threshold requires a parameter on the right", expr.right)
+                    };
+                    check_parameter(catalog, field, parameter, expr.right, op);
+                    if parameter.nullable {
+                        fail!("aggregate thresholds require a nonnullable typed parameter", expr.right)
+                    } else { () };
+                    RowOperand::Having({node:field.node, measure:field.id, op, parameter:parameter.index,
+                        input_type:parameter.input_type})
+                },
+                (ExpressionOperator::Default, RowOperand::Having(_)) =>
+                    fail!("aggregate threshold unwrap_or requires False fallback", codec::decode@[Call](subject).unwrap!().args[1]),
+                _ => RowOperand::Predicate(match operator {
+                    ExpressionOperator::Not => typed::RowPredicate::Not(predicate(0)),
+                    ExpressionOperator::And => typed::RowPredicate::And({left: predicate(0), right: predicate(1)}),
+                    ExpressionOperator::Or => typed::RowPredicate::Or({left: predicate(0), right: predicate(1)}),
+                    ExpressionOperator::Default => typed::RowPredicate::Default({left: predicate(0), right: predicate(1)}),
+                    ExpressionOperator::Alternative => typed::RowPredicate::Default({left: predicate(0), right: predicate(1)}),
+                    ExpressionOperator::NullTest(present) => match operands[0].plan {
+                        RowOperand::Dimension(field) => typed::RowPredicate::Null({
+                            node: field.node, dimension: field.id, present
+                        }),
+                        RowOperand::ConvertedQuantity(quantity) => match quantity.scalar {
+                            typed::QuantityScalar::Dimension((node, dimension)) => typed::RowPredicate::Null({node, dimension, present}),
+                            _ => fail!("row filter null test requires a dimension", subject)
+                        },
+                        _ => fail!("row filter null test requires a dimension", subject)
+                    },
+                    ExpressionOperator::TextMatch(op) => match (operands[0].plan, operands[1].plan) {
+                        (RowOperand::Dimension(field), RowOperand::Parameter(parameter)) => {
+                            let call = codec::decode@[Call](subject).unwrap!();
+                            check_parameter([], field, parameter, call.args[1], edsl::FilterOp::Contains);
+                            if field.kind != "dimension" || parameter.index < 0 || parameter.input_type != intent::ResultType::String {
+                                fail!("text filter requires a dimension and a String parameter", call.args[1])
+                            } else { () };
+                            check_operation(field, op, call.name, call.args[0]);
+                            typed::RowPredicate::Comparison({
+                                node: field.node,
+                                dimension: field.id,
+                                op,
+                                parameter: parameter.index,
+                                input_type: parameter.input_type,
+                                subnet: None
+                            }.ty!(typed::ComparisonPredicate))
+                        },
+                        _ => fail!("text filter requires a member and a String parameter", subject)
+                    },
+                    ExpressionOperator::Compare(op) => if array::any(operands, fn(operand) {
+                        match operand.plan { RowOperand::ConvertedQuantity(_) => True, _ => False }
+                    }) {
+                        let left = operands[0];
+                        let right = operands[1];
+                        let lq = source_quant(left.measure, left.logical, left.storage);
+                        let rq = source_quant(right.measure, right.logical, right.storage);
+                        let widened_param = left.measure == None && right.measure == None && match (left.plan, right.plan) {
+                            (_, RowOperand::Parameter(_)) => left.storage == intent::ResultType::Float && right.storage == intent::ResultType::Int && right.logical == "Int",
+                            (RowOperand::Parameter(_), _) => right.storage == intent::ResultType::Float && left.storage == intent::ResultType::Int && left.logical == "Int",
+                            _ => False,
+                        };
+                        let unit_factor = match (lq, rq) {
+                            (Some(a), Some(b)) => match quantity::conversion_factor(a, b) {
+                                Some(f) => Some(f),
+                                None => fail!(`cannot compare \{quantity::quant_name(a)} with \{quantity::quant_name(b)}: incompatible dimensional families`, subject),
+                            },
+                            _ => None,
+                        };
+                        if left.encoding != right.encoding || (unit_factor == None && !widened_param &&
+                            (!typed::comparable_logical(catalog, op, left.logical, right.logical) || left.storage != right.storage)) {
+                            fail!("quantity comparison requires operands of the same business type and encoding", subject)
+                        } else { () };
+                        let lhs_op = quantity_operand(left.plan, subject);
+                        let rhs_op = quantity_operand(right.plan, subject);
+                        let scaled_lhs = match unit_factor {
+                            Some(f) => if f == 1.0 { lhs_op } else { lhs_op <~ {scales: array::push(lhs_op.scales, f)} },
+                            None => lhs_op,
+                        };
+                        typed::RowPredicate::CompareQuantities({left: scaled_lhs, right: rhs_op, op})
+                    } else { match (operands[0].plan, operands[1].plan) {
+                        (RowOperand::Dimension(field), RowOperand::Parameter(parameter)) => {
+                            let expr = codec::decode@[Binary](subject).unwrap!();
+                            check_operation(field, op, expr.op, expr.left);
+                            let lq = source_quant(field.measure, field.logical, field.storage);
+                            let rq = source_quant(None, parameter_logical(parameter), parameter.input_type);
+                            match (lq, rq) {
+                                (Some(a), Some(b)) => if a != b {
+                                    let param_factor = match quantity::conversion_factor(b, a) {
+                                        Some(f) => f,
+                                        None => fail!(`cannot compare \{quantity::quant_name(a)} with \{quantity::quant_name(b)}: incompatible dimensional families`, subject),
+                                    };
+                                    typed::RowPredicate::CompareQuantities({
+                                        left: {scalar: typed::QuantityScalar::Dimension((field.node, field.id)), scales: []},
+                                        right: {scalar: typed::QuantityScalar::Parameter(parameter.index), scales: if param_factor == 1.0 { [] } else { [param_factor] }},
+                                        op
+                                    })
+                                } else {
+                                    check_parameter(catalog, field, parameter, expr.right, op);
+                                    typed::RowPredicate::Comparison({node: field.node, dimension: field.id,
+                                        op, parameter: parameter.index, input_type: parameter.input_type, subnet: None})
+                                },
+                                _ => {
+                                    check_parameter(catalog, field, parameter, expr.right, op);
+                                    typed::RowPredicate::Comparison({node: field.node, dimension: field.id,
+                                        op, parameter: parameter.index, input_type: parameter.input_type, subnet: None})
+                                }
+                            }
+                        },
+                        (RowOperand::Parameter(parameter), RowOperand::Dimension(field)) => {
+                            let expr = codec::decode@[Binary](subject).unwrap!();
+                            # 反向比较 Parameter <op> Dimension 需翻转操作符后再做能力校验与降级。
+                            let flipped = match op {
+                                edsl::FilterOp::Lt => edsl::FilterOp::Gt,
+                                edsl::FilterOp::Le => edsl::FilterOp::Ge,
+                                edsl::FilterOp::Gt => edsl::FilterOp::Lt,
+                                edsl::FilterOp::Ge => edsl::FilterOp::Le,
+                                other => other,
+                            };
+                            check_operation(field, flipped, expr.op, expr.right);
+                            let lq = source_quant(None, parameter_logical(parameter), parameter.input_type);
+                            let rq = source_quant(field.measure, field.logical, field.storage);
+                            match (lq, rq) {
+                                (Some(a), Some(b)) => if a != b {
+                                    let param_factor = match quantity::conversion_factor(a, b) {
+                                        Some(f) => f,
+                                        None => fail!(`cannot compare \{quantity::quant_name(a)} with \{quantity::quant_name(b)}: incompatible dimensional families`, subject),
+                                    };
+                                    typed::RowPredicate::CompareQuantities({
+                                        left: {scalar: typed::QuantityScalar::Dimension((field.node, field.id)), scales: []},
+                                        right: {scalar: typed::QuantityScalar::Parameter(parameter.index), scales: if param_factor == 1.0 { [] } else { [param_factor] }},
+                                        op: flipped
+                                    })
+                                } else {
+                                    check_parameter(catalog, field, parameter, expr.left, flipped);
+                                    typed::RowPredicate::Comparison({node: field.node, dimension: field.id,
+                                        op: flipped, parameter: parameter.index, input_type: parameter.input_type, subnet: None})
+                                },
+                                _ => {
+                                    check_parameter(catalog, field, parameter, expr.left, flipped);
+                                    typed::RowPredicate::Comparison({node: field.node, dimension: field.id,
+                                        op: flipped, parameter: parameter.index, input_type: parameter.input_type, subnet: None})
+                                }
+                            }
+                        },
+                        (RowOperand::Dimension(left), RowOperand::Dimension(right)) => {
+                            let expr = codec::decode@[Binary](subject).unwrap!();
+                            check_operation(left, op, expr.op, expr.left);
+                            check_operation(right, op, expr.op, expr.right);
+                            let lq = source_quant(left.measure, left.logical, left.storage);
+                            let rq = source_quant(right.measure, right.logical, right.storage);
+                            match (lq, rq) {
+                                (Some(a), Some(b)) => {
+                                    let factor = match quantity::conversion_factor(a, b) {
+                                        Some(f) => f,
+                                        None => fail!(`cannot compare \{quantity::quant_name(a)} with \{quantity::quant_name(b)}: incompatible dimensional families`, subject),
+                                    };
+                                    typed::RowPredicate::CompareQuantities({
+                                        left: {scalar: typed::QuantityScalar::Dimension((left.node, left.id)), scales: if factor == 1.0 { [] } else { [factor] }},
+                                        right: {scalar: typed::QuantityScalar::Dimension((right.node, right.id)), scales: []},
+                                        op
+                                    })
+                                },
+                                _ => {
+                                    let instant_pair = (left.logical == "EpochMillis" || left.logical == "DateTimeUtc") &&
+                                        (right.logical == "EpochMillis" || right.logical == "DateTimeUtc");
+                                    if !instant_pair && (!typed::comparable_logical(catalog, op, left.logical, right.logical) || (
+                                        left.storage != right.storage && !typed::quant_numeric_match(left.measure, left.storage, right.storage)
+                                    )) {
+                                        fail!("dimension comparison requires operands of the same business type", subject)
+                                    } else { () };
+                                    typed::RowPredicate::CompareDimensions({
+                                        left: (left.node, left.id), right: (right.node, right.id), op
+                                    })
+                                }
+                            }
+                        },
+                        _ => fail!("row comparison requires a dimension and a dimension or parameter", subject)
+                    } },
+                    _ => fail!("row scalar expression requires projected columns", subject),
+                })
+            }
+        });
+    check_filter(expression, value)
+};
+
+# UTC conversions and buckets are model-owned derived dimensions. Reuse Graph grouping,
+# authorization and measure aggregation; no raw timestamp is selected as a key.
+type BucketState = struct {
+    payload: edsl::PreparedPayload,
+    catalog: Array(typed::Dataset),
+    steps: Array(Step)
+};
+type BucketFields = struct {
+    payload: edsl::PreparedPayload,
+    catalog: Array(typed::Dataset),
+    fields: Array(Field)
+};
+pub type CalendarPart = enum { HourOfDay, DayOfWeek, MonthOfYear };
+pub type PartKey = struct {kind:String, value:Value, unit:CalendarPart, timeZone:Option(Value)};
+pub type UtcBucket = struct {
+    kind: String,
+    value: Value,
+    unit: qb::UtcBucketUnit
+};
+pub type ZonedUtcBucket = struct {
+    kind: String,
+    value: Value,
+    unit: qb::UtcBucketUnit,
+    timeZone: Value
+};
+type ZoneParameter = struct {
+    kind: String,
+    index: Int,
+    input_type: intent::ResultType,
+    nullable: Bool,
+    logical: String
+};
+type UtcConversion = struct {
+    kind: String,
+    value: Value
+};
+def prepare_projection: Fn(BucketFields, Array(Node), Field) -> BucketFields = fn(current, nodes, field) {
+    let expr = field.value;
+    if wire_kind(expr) == "call" {
+        let call = codec::decode@[Call](expr).unwrap!();
+        if call.name == "deny_none" && array::length(call.args) == 1 {
+            let inner = prepare_projection(current <~ {fields: []}, nodes, field <~ {value: call.args[0]});
+            inner <~ {
+                fields: array::push(current.fields, field <~ {
+                    value: codec::encode(call <~ {args: [inner.fields[0].value]})
+                })
+            }
+        } else {
+            prepare_time_projection(current, nodes, field)
+        }
+    } else {
+        prepare_time_projection(current, nodes, field)
+    }
+};
+
+def prepare_time_projection: Fn(BucketFields, Array(Node), Field) -> BucketFields = fn(current, nodes, field) {
+    let expr = field.value;
+    if wire_kind(expr) != "utc_bucket" && wire_kind(expr) != "calendar_bucket" && wire_kind(
+        expr
+    ) != "to_datetime_utc" {
+        current <~ {fields: array::push(current.fields, field)}
+    } else {
+        let zoned = wire_kind(expr) == "calendar_bucket";
+        let region = if zoned {
+            Some(codec::decode@[ZonedUtcBucket](expr).unwrap!())
+        } else {
+            None
+        };
+        let zone = match region {
+            Some(r) => {
+                if wire_kind(r.timeZone) != "parameter" {
+                    fail!("calendar_bucket requires a typed TimeZone parameter")
+                } else {
+                    ()
+                };
+                let p = codec::decode@[ZoneParameter](r.timeZone).unwrap!();
+                if p.index < 0 || p.input_type != intent::ResultType::String || p.nullable || p.logical != "TimeZone" {
+                    fail!(
+                        "calendar_bucket requires a nonnullable TimeZone parameter"
+                    )
+                } else {
+                    ()
+                };
+                Some(p)
+            },
+            None => None
+        };
+        let bucket = match region {
+            Some(r) => Some(
+                {kind: "utc_bucket", value: r.value, unit: r.unit}.ty!(
+                    UtcBucket
+                )
+            ),
+            None => if wire_kind(expr) == "utc_bucket" {
+                Some(codec::decode@[UtcBucket](expr).unwrap!())
+            } else {
+                None
+            }
+        };
+        let input = match bucket {
+            Some(b) => b.value,
+            None => expr
+        };
+        let converted = wire_kind(input) == "to_datetime_utc";
+        let original = if converted {
+            codec::decode@[UtcConversion](input).unwrap!().value
+        } else {
+            input
+        };
+        if wire_kind(original) != "member" {
+            fail!(
+                "UTC projection requires a direct time dimension; only one explicit to_datetime_utc conversion is supported"
+            )
+        } else {
+            ()
+        };
+        let source = codec::decode@[Member](original).unwrap!();
+        let spec = match bucket {
+            Some(b) => {
+                Some(
+                    {unit: b.unit, encoding: qb::UtcBucketEncoding::DateTimeUtc}.ty!(
+                        qb::UtcBucketSpec
+                    )
+                )
+            },
+            None => None,
+        };
+        let node = match array::find(
+            nodes,
+            fn(n) {
+                n.id == source.node
+            }
+        ) {
+            Some(n) => n,
+            None => fail!("utc_bucket references an unknown node", source.node)
+        };
+        let dataset = match array::find(
+            current.catalog,
+            fn(d) {
+                d.symbol == node.dataset
+            }
+        ) {
+            Some(d) => d,
+            None => fail!(
+                "utc_bucket references an unpublished Dataset",
+                node.dataset
+            )
+        };
+        let member = match array::find(
+            dataset.members,
+            fn(m) {
+                m.symbol == source.member && m.kind == "dimension"
+            }
+        ) {
+            Some(m) => m,
+            None => fail!(
+                "utc_bucket requires a published DateTimeUtc dimension",
+                source.member
+            )
+        };
+        if !(
+            member.storage == intent::ResultType::DateTimeUtc || converted && member.storage == intent::ResultType::EpochMillis
+        ) {
+            fail!(
+                "UTC projection requires DateTimeUtc or explicit to_datetime_utc(EpochMillis)",
+                source.member
+            )
+        } else {
+            ()
+        };
+        let epoch = converted && member.storage == intent::ResultType::EpochMillis;
+        let owner = match array::find(
+            current.payload.entities,
+            fn(e) {
+                e.id == dataset.id
+            }
+        ) {
+            Some(e) => e.index,
+            None => fail!("unknown bucket Dataset", dataset.id)
+        };
+        let dimension = match array::find(
+            current.payload.dimensions,
+            fn(d) {
+                d.entity == owner && d.id == member.id
+            }
+        ) {
+            Some(d) => d,
+            None => fail!("unknown bucket dimension", member.id)
+        };
+        if !dimension.authorized || !dimension.projectable {
+            fail!("dimension does not support bucket projection", member.id)
+        } else {
+            ()
+        };
+        let epoch_tag = if epoch { "e" } else { "u" };
+        let spec_tag = match spec {
+            Some(s) => {
+                let unit_tag = match s.unit {
+                    qb::UtcBucketUnit::Year => "Year",
+                    qb::UtcBucketUnit::Quarter => "Quarter",
+                    qb::UtcBucketUnit::Month => "Month",
+                    qb::UtcBucketUnit::Week => "Week",
+                    qb::UtcBucketUnit::Day => "Day",
+                    qb::UtcBucketUnit::Hour => "Hour",
+                };
+                let enc_tag = match s.encoding {
+                    qb::UtcBucketEncoding::DateTimeUtc => "DateTimeUtc",
+                    qb::UtcBucketEncoding::Date => "Date",
+                    qb::UtcBucketEncoding::EpochMillis => "EpochMillis",
+                };
+                `\{unit_tag}_\{enc_tag}`
+            },
+            None => "Raw",
+        };
+        let id = match zone {
+            Some(z) => `__dari_utc_z_\{member.id}_\{epoch_tag}_\{spec_tag}_\{z.index}_\{array::length(current.payload.dimensions)}`,
+            None => `__dari_utc_\{member.id}_\{epoch_tag}_\{spec_tag}`,
+        };
+        let already_defined = zone == None && array::any(
+            current.payload.dimensions,
+            fn(d) {
+                d.entity == owner && d.id == id
+            }
+        );
+        if already_defined {
+            let member_ref = codec::encode(
+                {kind: "member", node: source.node, member: id}.ty!(Member)
+            );
+            {
+                payload: current.payload,
+                catalog: current.catalog,
+                fields: array::push(current.fields, field <~ {value: member_ref})
+            }
+        } else {
+        if array::any(
+            current.payload.dimensions,
+            fn(d) {
+                d.id == id
+            }
+        ) {
+            fail!("internal bucket identifier conflict", id)
+        } else {
+            ()
+        };
+        let scalars = array::concat(
+            [
+                if epoch {
+                    [qb::ScalarFunction::EpochMillisToUtc]
+                } else {
+                    []
+                },
+                match spec {
+                    Some(s) => [
+                        if zoned {
+                            qb::ScalarFunction::ZonedTimeBucket(s.unit)
+                        } else {
+                            qb::ScalarFunction::UtcTimeBucket(s)
+                        }
+                    ],
+                    None => []
+                }
+            ]
+        );
+        # This closed expression preserves source nullability; it has
+        # no nullable lookup, canonical mapping or partial conversion.
+        let derived = dimension <~ {
+            groupable: spec != None || dimension.groupable,
+            id,
+            ty: "DateTimeUtc",
+            output_type: edsl::OutputType::Text,
+            utc_bucket: None,
+            value_type: None,
+            computed: dimension.computed,
+            filterable: False,
+            ops: [],
+            input_kinds: [],
+            canonical_values: [],
+            canonical_order: [],
+            canonical_aliases: [],
+            fallback: None,
+            half_open: False,
+            expr: {
+                let utc = if epoch {
+                    edsl::ExprNode::EpochMillisToUtc(dimension.expr)
+                } else {
+                    dimension.expr
+                };
+                match spec {
+                    Some(s) => match zone {
+                        Some(z) => edsl::ExprNode::ZonedTimeBucket({
+                            input: utc,
+                            unit: s.unit,
+                            zone_param: z.index
+                        }),
+                        None => edsl::ExprNode::UtcBucket({
+                            input: utc,
+                            unit: s.unit,
+                            encoding: s.encoding
+                        })
+                    },
+                    None => utc
+                }
+            }
+        };
+        let published = {
+            id,
+            symbol: id,
+            kind: "dimension",
+            sum_source: None, observation: False,
+            logical: "DateTimeUtc",
+            projectable: True,
+            groupable: True,
+            filters: [],
+            orderable: True,
+            storage: intent::ResultType::DateTimeUtc,
+            nullable: member.nullable,
+            measure: None
+        }.ty!(typed::Member);
+        let member_ref = codec::encode(
+            {kind: "member", node: source.node, member: id}.ty!(
+                Member
+            )
+        );
+        {
+            payload: current.payload <~ {
+                dimensions: array::push(current.payload.dimensions, derived),
+                profile: current.payload.profile <~ {
+                    allowed_scalars: qb::capability_union(
+                        current.payload.profile.allowed_scalars,
+                        scalars
+                    ),
+                    allowed_operators: qb::capability_union(
+                        current.payload.profile.allowed_operators,
+                        [qb::Operator::Scalar]
+                    )
+                }
+            },
+            catalog: array::map(
+                current.catalog,
+                fn(d) {
+                    if d.id == dataset.id {
+                        d <~ {members: array::push(d.members, published)}
+                    } else {
+                        d
+                    }
+                }
+            ),
+            fields: array::push(
+                current.fields,
+                field <~ {value: member_ref}
+            )
+        }
+        }
+    }
+};
+
+pub def scalar_aggregate: Fn(String) -> Option((qb::AggregateFunction, quantity::Calculation)) = fn(name) {
+    match name {
+        "sum" => Some((qb::AggregateFunction::Sum, quantity::Calculation::Sum)),
+        "avg" => Some((qb::AggregateFunction::Avg, quantity::Calculation::Mean)),
+        "min" => Some((qb::AggregateFunction::Min, quantity::Calculation::Min)),
+        "max" => Some((qb::AggregateFunction::Max, quantity::Calculation::Max)),
+        _ => None,
+    }
+};
+
+def prepare_pair_projection: Fn(BucketFields, Array(Node), Field, Array(typed::TypeRef)) -> BucketFields = fn(current, nodes, field, published_types) {
+    if wire_kind(field.value) != "call" {
+        current <~ {fields: array::push(current.fields, field)}
+    } else {
+        let call = codec::decode@[Call](field.value).unwrap!();
+        let operation = scalar_aggregate(call.name);
+        match operation {
+            None => current <~ {fields: array::push(current.fields, field)},
+            Some((aggregate, capability)) => {
+                if array::length(call.args) != 1 || wire_kind(call.args[0]) != "member" ||
+                    !array::any(current.payload.profile.allowed_aggregates, fn(op) { op == aggregate }) {
+                    fail!("invalid explicit pair aggregate", field.value)
+                } else { () };
+                let source = codec::decode@[Member](call.args[0]).unwrap!();
+                let node = match array::find(nodes, fn(node) { node.id == source.node }) {
+                    Some(node) => node, None => fail!("unknown pair aggregate source node", call.args[0])
+                };
+                let dataset = match array::find(current.catalog, fn(dataset) { dataset.symbol == node.dataset }) {
+                    Some(dataset) => dataset, None => fail!("unknown pair aggregate dataset", call.args[0])
+                };
+                let member = match array::find(dataset.members, fn(member) {
+                    member.symbol == source.member && member.kind == "dimension" && member.projectable
+                }) {
+                    Some(member) => member, None => fail!("pair aggregate requires a projectable row-level member", call.args[0])
+                };
+                let entity = match array::find(current.payload.entities, fn(entity) { entity.id == dataset.id }) {
+                    Some(entity) => entity, None => fail!("unknown pair aggregate source", call.args[0])
+                };
+                let dimension = match array::find(current.payload.dimensions, fn(d) {
+                    d.entity == entity.index && d.id == member.id && !d.computed &&
+                    d.value_type == None && d.utc_bucket == None && d.fallback == None &&
+                    edsl::resolved_identity_of(entity, d.id) == None
+                }) {
+                    Some(dimension) => dimension, None => fail!("pair aggregate requires a direct sample or attribute", call.args[0])
+                };
+                let caps = capabilities::infer_for_measure(member.measure, member.logical, member.storage, published_types);
+                if !caps.numeric || !capabilities::permits(caps, capability) {
+                    fail!("pair aggregate exceeds the source type's calculation capabilities", field.value)
+                } else { () };
+                let storage = if aggregate == qb::AggregateFunction::Avg { intent::ResultType::Float } else { member.storage };
+                let logical = if aggregate == qb::AggregateFunction::Avg {
+                    match caps.mean { Some(value) => value, None => fail!("pair avg requires a declared mean result type", field.value) }
+                } else { member.logical };
+                let id = `dari_pair_\{hash::sha256(json::stringify(codec::encode((dataset.id, dimension.field, call.name))))}`;
+                let measure = {
+                    id, alias: id, aggregate, entity: entity.index, field: dimension.field, distinct: False,
+                    output_type: if storage == intent::ResultType::Float { edsl::OutputType::Number }
+                        else { edsl::OutputType::Integer },
+                    latest: None, predicate: None, computed: None, row_expression: None
+                }.ty!(edsl::MeasureEntry);
+                let published = member <~ {
+                    id, symbol: id, kind: "measure", logical, storage, nullable: True,
+                    measure: member.measure,
+                    filters: [], groupable: False, sum_source: None, observation: False, orderable: True
+                };
+                {
+                    payload: if array::any(current.payload.measures, fn(m) { m.id == id }) { current.payload }
+                        else { current.payload <~ {measures: array::push(current.payload.measures, measure)} },
+                    catalog: array::map(current.catalog, fn(d) {
+                        if d.id == dataset.id && !array::any(d.members, fn(m) { m.id == id }) {
+                            d <~ {members: array::push(d.members, published)}
+                        } else { d }
+                    }),
+                    fields: array::push(current.fields, field <~ {
+                        value: codec::encode({kind: "member", node: node.id, member: id}.ty!(Member))
+                    })
+                }
+            },
+        }
+    }
+};
+
+def prepare_time_projections: Fn(
+    edsl::PreparedPayload,
+    Array(typed::Dataset),
+    Intent,
+    Array(typed::TypeRef)
+) -> (edsl::PreparedPayload, Array(typed::Dataset), Intent) = fn(payload, catalog, request, published_types) {
+    let prepared = array::fold(
+        request.steps,
+        {payload, catalog, steps: []}.ty!(BucketState),
+        fn(state, step) {
+            if step.kind != "project" || wire_kind(step.body) != "record" {
+                state <~ {steps: array::push(state.steps, step)}
+            } else {
+                let record = codec::decode@[Record](step.body).unwrap!();
+                if array::all(record.fields, fn(field) { wire_kind(field.value) == "member" }) {
+                    state <~ {steps: array::push(state.steps, step)}
+                } else {
+                    let selected = array::fold(
+                        record.fields,
+                        {payload: state.payload, catalog: state.catalog, fields: []}.ty!(BucketFields),
+                        fn(current, field) {
+                            let selected = if request.pair != None {
+                                prepare_pair_projection(current, request.nodes, field, published_types)
+                            } else { current <~ {fields: array::push(current.fields, field)} };
+                            let prepared_field = selected.fields[array::length(selected.fields) - 1];
+                            prepare_projection(selected <~ {fields: current.fields}, request.nodes, prepared_field)
+                        }
+                    );
+                    {
+                        payload: selected.payload,
+                        catalog: selected.catalog,
+                        steps: array::push(
+                            state.steps,
+                            if selected.fields == record.fields { step } else { step <~ {body: codec::encode(record <~ {fields: selected.fields})} }
+                        )
+                    }
+                }
+            }
+        }
+    );
+    (prepared.payload, prepared.catalog, request <~ {steps: prepared.steps})
+};
+
+pub type CountDistinct = struct { column: String };
+type UnionColumn = struct {
+    name: String,
+    type: intent::ResultType,
+    logical: String,
+    nullable: Bool,
+    wire_encoding: Option(String),
+    measure: Option(quantity::MetricMeasure)
+};
+pub type UnionTemplate = struct {
+    receipt: Receipt,
+    prefix: Array(rel::Fragment), sql: String, total_sql: Option(String),
+    order_clause: Option(String)
+};
+pub type UnionLeaf = struct {
+    container: String,
+    receipt: Receipt,
+    pivot: Option(Pivot),
+    max_rows: Option(Int),
+    total_sql: Option(String),
+    total_bindings: Option(Value),
+    sql: String,
+    bindings: Option(Value),
+    columns: Array(UnionColumn),
+    key_columns: Option(Array(String)),
+    prefix: Option(Array(rel::Fragment)),
+    order_clause: Option(String)
+};
+pub def compose_inputs: Fn(String, Array(UnionLeaf), Bool) -> Array(rel::Fragment) = fn(scope, inputs, materialize) {
+    rel::inputs_with_hint(scope, array::map(inputs, fn(leaf) {
+        {prefix: leaf.prefix, statement: {sql: leaf.sql, bindings: leaf.bindings}.ty!(rel::Fragment)}.ty!(rel::Input)
+    }), materialize)
+};
+# A unary plan boundary changes the naming scope, not the relation.
+# Keep the continuation private to the checker, outside the wire receipt.
+pub type ViewportContract = struct { default_limit: Int, max_limit: Int, has_overview: Bool };
+type BoundaryTieContract = struct { limit: Int, keys: Array(String), display_keys: Array(String) };
+pub type TopProbe = struct { limit: Int, keys: Array(String), display_keys: Array(String), probe_sql: String };
+pub type OverviewSpec = struct {
+    prefix: Option(Array(rel::Fragment)),
+    sql: String,
+    numeric_cols: Array(String),
+    axis_cols: Array(String),
+    pivot_packed: Bool
+};
+pub def VIEWPORT_DEFAULT_LIMIT: Int = 20;
+pub def VIEWPORT_MAX_LIMIT: Int = 100;
+pub def available_rank_name: Fn(String, Array(ps::ColumnSummary)) -> String = fn(name, columns) {
+    if array::any(columns, fn(column) { column.name == name }) {
+        available_rank_name(`\{name}_`, columns)
+    } else { name }
+};
+
+
+pub def infer_facts_for_columns: Fn(Value, Fn(Value) -> Option(String), Array(ps::ColumnSummary)) -> Array(ps::Constraint) =
+fn(value, resolve, columns) {
+    let find_col = fn(name: String) { array::find(columns, fn(c) { c.name == name }) };
+    let allow_fixed = fn(name: String) {
+        match find_col(name) {
+            Some(c) => c.logical != "DateTimeTz",
+            None => False,
+        }
+    };
+    let allow_eq_cols = fn(a: String, b: String) {
+        match (find_col(a), find_col(b)) {
+            (Some(ca), Some(cb)) =>
+                ca.logical != "DateTimeTz" && cb.logical != "DateTimeTz" &&
+                ca.storage == cb.storage,
+            _ => False,
+        }
+    };
+    predicates::infer_with_equality(value, resolve, allow_fixed, allow_eq_cols)
+};
+
+
+pub type Aggregation = struct {source: Option(CheckedTemplate), group: Step, projection: Step};
+pub type ProjectedStage = struct {
+    result: CheckedTemplate,
+    counted_partition: Option(Step),
+    ranked_order: Option(Ordering),
+    aggregation: Option(Aggregation),
+    pivot: Option(Step),
+    viewport: Option(ViewportContract),
+    overview: Option(OverviewSpec),
+    top_probe: Option(TopProbe),
+    order_input: Option(String),
+    tail: Option(rel::Tail),
+    union_rows: Bool
+};
+
+pub type CheckedLeaf = struct {
+    continuation: Option(ProjectedStage),
+    leaf: UnionLeaf,
+    pivot_rank: Option(Value),
+    pivot_packed: Option(Bool),
+    viewport: Option(ViewportContract),
+    overview: Option(OverviewSpec),
+    top_probe: Option(TopProbe),
+    summary: ps::PlanSummary
+};
+pub type CheckedTemplate = struct {
+    template: UnionTemplate,
+    pivot: Option(Pivot),
+    pivot_rank: Option(Value),
+    summary: ps::PlanSummary
+};
+pub def to_wire_column: Fn(ps::ColumnSummary) -> UnionColumn = fn(column) {
+    {
+        name: column.name,
+        type: column.storage,
+        logical: column.logical,
+        nullable: column.nullable,
+        wire_encoding: column.wire_encoding,
+        measure: column.measure
+    }.ty!(UnionColumn)
+};
+
+pub def finish_template: Fn(CheckedTemplate) -> CheckedLeaf = fn(checked) {
+    let t = checked.template;
+    let leaf: UnionLeaf = {
+        container: "table",
+        receipt: t.receipt,
+        pivot: checked.pivot,
+        max_rows: ps::row_bound_to_option(checked.summary.row_bound),
+        total_sql: t.total_sql,
+        total_bindings: None,
+        sql: t.sql,
+        bindings: None,
+        columns: array::map(checked.summary.columns, to_wire_column),
+        # Nested plans consume the complete summary. The published result carries a witnessed key.
+        key_columns: None,
+        prefix: Some(t.prefix),
+        order_clause: t.order_clause
+    };
+    {continuation:None, leaf, pivot_rank: checked.pivot_rank, pivot_packed: None, viewport: None, overview: None, top_probe: None, summary: checked.summary}
+};
+
+pub def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
+    let pivot_rank = checked.pivot_rank;
+    let result_keys = match checked.leaf.key_columns {
+        Some(names) => Some(names),
+        None => ps::result_key(checked.summary)
+    };
+    let encoded = match codec::encode(checked.leaf <~ {key_columns:result_keys}) {
+        Value::Object(fields) => Value::Object(dict::merge(fields, {min_rows: codec::encode(checked.summary.min_rows)})),
+        other => other
+    };
+    let encoded = match (checked.leaf.pivot, encoded) {
+        (Some(p), Value::Object(fields)) => {
+            let bound = match array::find(checked.summary.columns, fn(c) { c.name == p.columns }) {
+                Some(c) => ps::value_domain_cardinality(c.domain, c.nullable),
+                None => None
+            };
+            let index_bound = match array::find(checked.summary.columns, fn(c) { c.name == p.index }) {
+                Some(c) => ps::value_domain_cardinality(c.domain, c.nullable),
+                None => None
+            };
+            Value::Object(dict::merge(fields, {
+                pivot_column_bound: codec::encode(bound),
+                pivot_index_bound: codec::encode(index_bound)
+            }))
+        },
+        _ => encoded
+    };
+    let encoded = match checked.viewport {
+        Some(v) => match encoded {
+            Value::Object(fields) => Value::Object(dict::merge(fields, {
+                container: Value::String("viewport"),
+                viewport: codec::encode(v)
+            })),
+            _ => fail!("invalid plan result")
+        },
+        None => match (checked.leaf.pivot, checked.top_probe, encoded) {
+            (None, Some(probe), Value::Object(fields)) => {
+                let contract: BoundaryTieContract = { limit: probe.limit, keys: probe.keys, display_keys: probe.display_keys };
+                Value::Object(dict::merge(fields, {
+                    sql: Value::String(probe.probe_sql),
+                    boundary_tie: codec::encode(contract)
+                }))
+            },
+            _ => encoded
+        }
+    };
+    let encoded = match checked.overview {
+        Some(ov) => match encoded {
+            Value::Object(fields) => Value::Object(dict::merge(fields, {
+                overview_prefix: codec::encode(ov.prefix),
+                overview_sql: Value::String(ov.sql),
+                overview_numeric_cols: codec::encode(ov.numeric_cols),
+                overview_axis_cols: codec::encode(ov.axis_cols),
+                overview_pivot_packed: codec::encode(ov.pivot_packed)
+            })),
+            _ => fail!("invalid plan result")
+        },
+        None => encoded
+    };
+    let encoded = match checked.pivot_packed {
+        Some(True) => match encoded {
+            Value::Object(fields) => Value::Object(dict::merge(fields, {pivot_packed: codec::encode(True)})),
+            _ => fail!("invalid plan result")
+        },
+        _ => encoded
+    };
+    match pivot_rank {
+        Some(rank) => match encoded {
+            Value::Object(fields) => Value::Object(dict::merge(fields, {pivot_rank: rank})),
+            _ => fail!("invalid plan result")
+        },
+        None => encoded
+    }
+};
+
+# Compare resolved source scopes rather than enum names in metadata. An
+# equality on the same physical column with different stored values proves
+# the two subsets of a table cannot share its identity.
+def equality_scope: Fn(edsl::EntityEntry) -> Option((String, Value)) = fn(entity) {
+    match entity.source_scope.expression {
+        Some(qb::Expr::Scalar(call)) => {
+            if call.function != qb::ScalarFunction::Eq || array::length(call.args) != 2 {
+                None
+            } else {
+                match (call.args[0], call.args[1]) {
+                    (qb::Expr::Column(column), qb::Expr::AllocatedBind(binding)) =>
+                        match array::get(entity.source_scope.bindings, binding.index - 1) {
+                            Some(value) => Some((column.column, codec::encode(value))),
+                            None => None,
+                        },
+                    _ => None,
+                }
+            }
+        },
+        _ => None,
+    }
+};
+
+def connection_presence: Fn(Intent, Array(typed::Relation), Array(RelationPathSpec)) -> (Array((Connect, typed::Relation)), Array((String, Bool))) =
+fn(request, relations, relation_paths) {
+    # Compute the contextual type of each node in the query forest. Field
+    # declarations remain unchanged; optional traversal changes the reference type.
+    let connections = array::map(
+        array::filter(
+            request.steps,
+            fn(step) {
+                step.kind == "connect"
+            }
+        ),
+        fn(step) {
+            let edge = codec::decode@[Connect](step.body).unwrap!();
+            let relation = match array::find(
+                relations,
+                fn(r) {
+                    r.symbol == edge.relation
+                }
+            ) {
+                Some(r) => r,
+                None => match array::find(relation_paths, fn(rp) { rp.symbol == edge.relation }) {
+                    Some(_) => fail!(
+                        diag::format_with_params(
+                            "multipath-connect-usage",
+                            "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
+                            `组合多路径关系 \{edge.relation} 会沿多条路径扇出，不能直接作为普通 connect 使用。`,
+                            "",
+                            codec::encode({relation: edge.relation}.ty!(DiagRelationParam))
+                        ),
+                        step.body
+                    ),
+                    None => fail!("unknown published Relation symbol", edge.relation),
+                }
+            };
+            (edge, relation)
+        }
+    );
+    let roots = match request.pair {
+        Some(pair) => [(pair.left, False), (pair.right, False)],
+        None => [(request.root, False)]
+    };
+    let has_include_empty = array::any(request.steps, fn(s) { s.kind == "include_empty" });
+    let presence = array::fold(
+        request.nodes,
+        roots,
+        fn(known, unused) {
+            array::fold(
+                connections,
+                known,
+                fn(known, connection) {
+                    let edge = connection.0;
+                    let relation = connection.1;
+                    let from = array::find(
+                        known,
+                        fn(item) {
+                            item.0 == edge.from
+                        }
+                    );
+                    let to = array::find(
+                        known,
+                        fn(item) {
+                            item.0 == edge.to
+                        }
+                    );
+                    match (from, to) {
+                        (Some(origin), None) => array::push(
+                            known,
+                            (
+                                edge.to,
+                                edge.required != Some(True) && (edge.allow_missing == Some(True) || has_include_empty || relation.toCardinality == edsl::Cardinality::Optional || origin.1 && relation.toCardinality == edsl::Cardinality::One)
+                            )
+                        ),
+                        (None, Some(origin)) => array::push(
+                            known,
+                            (
+                                edge.from,
+                                edge.required != Some(True) && (edge.allow_missing == Some(True) || has_include_empty || relation.fromCardinality == edsl::Cardinality::Optional || origin.1 && relation.fromCardinality == edsl::Cardinality::One)
+                            )
+                        ),
+                        _ => known
+                    }
+                }
+            )
+        }
+    );
+    (connections, presence)
+};
+
+pub def require_alignment: Fn(Intent, String, Array(typed::Relation), Array(RelationPathSpec), Value) -> () =
+fn(plan, selected, relations, paths, site) {
+    let presence = connection_presence(plan, relations, paths).1;
+    if !array::any(presence, fn(item) { item.0 == selected && !item.1 }) {
+        fail!(diag::format("union-alignment", "Union alignment requires a matched endpoint",
+            "对齐节点可能未匹配，无法提供完整的公共实体。", "使用 deny_none 排除未匹配行，或改为投影可空成员。"), site)
+    } else { () }
+};
+
+pub def check_leaf: Fn(
+    edsl::PreparedPayload,
+    Array(typed::Dataset),
+    Array(typed::Relation),
+    Array(RelationPathSpec),
+    String,
+    Array(typed::TypeRef),
+    Envelope,
+    Intent,
+    Bool,
+    Option(String)
+) -> CheckedLeaf = fn(payload, catalog, relations, relation_paths, contract_id, published_types, envelope, raw, encode_result, distinct_column) {
+    let dialect = match envelope.dialect { Some(value) => value, None => typed::Dialect::Sqlite };
+    let prepared = prepare_time_projections(payload, catalog, raw, published_types);
+    let payload = prepared.0;
+    let catalog = prepared.1;
+    let request = prepared.2;
+    let require_explicit_count = fn(id: String, value: Value) {
+        if array::any(payload.measures, fn(measure) {
+            measure.id == id && measure.aggregate == qb::AggregateFunction::Count
+        }) {
+            fail!(`计数度量 \{id} 会隐式改变结果粒度。请先用 group_by 明确分组键，再按口径使用 count()、count(列) 或 count_distinct(列)。条件计数先筛选输入行。`, value)
+        } else { () }
+    };
+    let nodes = array::fold(
+        request.nodes,
+        [].ty!(Array(edsl::GraphNode)),
+        fn(nodes, n) {
+            if !qb::is_sql_identifier(n.id) || array::any(
+                nodes,
+                fn(other) {
+                    other.id == n.id
+                }
+            ) {
+                fail!("query node aliases must be unique identifiers", n.id)
+            } else {
+                ()
+            };
+            let dataset = match array::find(
+                catalog,
+                fn(d) {
+                    d.symbol == n.dataset
+                }
+            ) {
+                Some(d) => d,
+                None => fail!("unknown published Dataset symbol", n.dataset)
+            };
+            array::push(nodes, {id: n.id, entity: dataset.id}.ty!(edsl::GraphNode))
+        }
+    );
+    let node = match array::find(
+        nodes,
+        fn(n) {
+            n.id == request.root
+        }
+    ) {
+        Some(n) => n,
+        None => fail!("query root must name a declared node", request.root)
+    };
+    if !qb::is_sql_identifier(node.id) {
+        fail!("typed query root must name the declared node", request.root)
+    } else {
+        ()
+    };
+    let expression_kind = fn(value: Value) {
+        match value {
+            Value::Object(fields) => match dict::get(fields, "kind") {
+                Some(Value::String(kind)) => kind,
+                _ => fail!("typed expression requires a kind"),
+            },
+            _ => fail!("typed expression requires an object"),
+        }
+    };
+    let (connections, presence) = connection_presence(request, relations, relation_paths);
+    let member = fn(value: Value) {
+        if expression_kind(value) != "member" {
+            fail!(
+                "model expression requires a direct member reference here",
+                value
+            )
+        } else {
+            ()
+        };
+        let expr = codec::decode@[Member](value).unwrap!();
+        let source = match array::find(
+            nodes,
+            fn(n) {
+                n.id == expr.node
+            }
+        ) {
+            Some(n) => n,
+            None => fail!("member must belong to a declared query node", expr.node)
+        };
+        let source_dataset = match array::find(
+            catalog,
+            fn(d) {
+                d.id == source.entity
+            }
+        ) {
+            Some(d) => d,
+            None => fail!("unpublished Dataset", source.entity)
+        };
+        match array::find(
+            source_dataset.members,
+            fn(m) {
+                m.symbol == expr.member
+            }
+        ) {
+            Some(m) => {
+                node: expr.node,
+                id: m.id,
+                symbol: m.symbol,
+                hint: fn(op) { subnet_hint(payload, source_dataset, m, op) },
+                filters: m.filters,
+                kind: m.kind,
+                logical: m.logical,
+                storage: m.storage,
+                measure: m.measure,
+                nullable: m.nullable || array::any(
+                    presence,
+                    fn(item) {
+                        item.0 == expr.node && item.1
+                    }
+                )
+            }.ty!(BoundMember),
+            None => fail!("unknown published model member", expr.member),
+        }
+    };
+    let initial = {
+        required_edges: [],
+        optional_edges: [],
+        include_empty: False,
+        identity: [],
+        edges: [],
+        existence: [],
+        existence_slots: [],
+        projected: False,
+        pivot: None,
+        ordered: False,
+        take: None,
+        check_tie: False,
+        projections: [],
+        order_by: [],
+        rank: None,
+        predicate: [],
+        row_predicates: [],
+        consumed: []
+    }.ty!(State);
+    let state = array::fold(
+        request.steps,
+        initial,
+        fn(state, step) {
+            if state.pivot != None {
+                fail!("pivot is terminal in a model query", step.kind)
+            } else if state.take != None {
+                fail!("take is terminal in a model query", step.kind)
+            } else {
+                ()
+            };
+            if step.id == "" || array::any(
+                state.consumed,
+                fn(id) {
+                    id == step.id
+                }
+            ) {
+                fail!("step identity must be nonempty and unique", step.id)
+            } else {
+                ()
+            };
+            let next = if step.kind == "include_empty" {
+                if state.projected || state.include_empty || request.pair != None {
+                    fail!("include_empty must appear once before project in a non-paired query", step.body)
+                } else { state <~ {include_empty: True} }
+            } else if step.kind == "connect" {
+                if state.projected {
+                    fail!("connect must precede project")
+                } else {
+                    ()
+                };
+                let edge = codec::decode@[Connect](step.body).unwrap!();
+                let relation = match array::find(
+                    relations,
+                    fn(r) {
+                        r.symbol == edge.relation
+                    }
+                ) {
+                    Some(r) => r,
+                    None => match array::find(relation_paths, fn(rp) { rp.symbol == edge.relation }) {
+                        Some(_) => fail!(
+                            diag::format_with_params(
+                                "multipath-connect-usage",
+                                "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
+                                `组合多路径关系 \{edge.relation} 会沿多条路径扇出，不能直接作为普通 connect 使用。`,
+                                "",
+                                codec::encode({relation: edge.relation}.ty!(DiagRelationParam))
+                            ),
+                            step.body
+                        ),
+                        None => fail!("unknown published Relation symbol", edge.relation),
+                    }
+                };
+                let graph_edge = {relation: relation.id, from: edge.from, to: edge.to}.ty!(edsl::GraphEdge);
+                state <~ {
+                    edges: array::push(state.edges, graph_edge),
+                    required_edges: if edge.required == Some(True) {
+                        array::push(state.required_edges, graph_edge)
+                    } else { state.required_edges },
+                    optional_edges: if edge.allow_missing == Some(True) {
+                        array::push(state.optional_edges, graph_edge)
+                    } else { state.optional_edges }
+                }
+            } else if step.kind == "exists" {
+                let spec = codec::decode@[ExistsStep](step.body).unwrap!();
+                if spec.negated == Some(True) && spec.min_count != None {
+                    fail!("not_exists does not accept a minimum match count", step.body)
+                } else { () };
+                let from_bound = spec.parent == Some(spec.from) || array::any(presence, fn(item) { item.0 == spec.from });
+                let to_bound = spec.parent == Some(spec.to) || array::any(presence, fn(item) { item.0 == spec.to });
+                let anchor = if from_bound { spec.from } else { spec.to };
+                let peer = if from_bound { spec.to } else { spec.from };
+                match array::find(relations, fn(r) { r.symbol == spec.relation }) {
+                    Some(relation) => {
+                        if state.projected || request.pair != None || from_bound == to_bound ||
+                            (spec.parent != Some(anchor) && anchor != node.id && !array::any(state.edges, fn(edge) { edge.from == anchor || edge.to == anchor })) ||
+                            array::any(connections, fn(edge) { edge.0.from == peer || edge.0.to == peer }) {
+                            fail!("exists requires a joined input node and an independent peer before projection")
+                        } else {
+                            ()
+                        };
+                        let peer_node = match array::find(nodes, fn(n) { n.id == peer }) {
+                            Some(n) => n,
+                            None => fail!("exists peer must name a declared node", peer)
+                        };
+                        let parsed_pred = row_predicate(source_filter(spec.predicate, member, published_types, state.existence_slots, Some(peer), catalog), spec.predicate);
+                        let ex = {
+                            anchor, nested: spec.parent != None,
+                            peer: peer_node,
+                            edge: {relation: relation.id, from: spec.from, to: spec.to}.ty!(edsl::GraphEdge),
+                            predicate: parsed_pred, min_count: spec.min_count,
+                            negated: spec.negated == Some(True), any_group: spec.any_group, embedded: spec.embedded
+                        }.ty!(typed::Existence);
+                        let non_nested_idx = array::length(array::filter(state.existence, fn(item) { !item.nested }));
+                        let slot_pred = if ex.nested { typed::RowPredicate::Nested(ex) } else { typed::RowPredicate::Exists(non_nested_idx) };
+                        let binding: ExistenceBinding = {
+                            embedded: spec.embedded == Some(True),
+                            nested: ex.nested,
+                            anchor,
+                            predicate: slot_pred
+                        };
+                        state <~ {
+                            existence: array::push(state.existence, ex),
+                            existence_slots: array::push(state.existence_slots, binding)
+                        }
+                    },
+                    None => match array::find(relation_paths, fn(rp) { rp.symbol == spec.relation }) {
+                        None => fail!("unknown published Relation symbol", spec.relation),
+                        Some(rp) => {
+                            if spec.min_count != None {
+                                fail!(
+                                    diag::format(
+                                        "model-exists-multipath-count",
+                                        "multi-path exists does not support a minimum match count",
+                                        `组合多路径关系 \{rp.symbol} 的 exists 不支持最小匹配条数约束`,
+                                        "去掉最小条数参数仅判断是否存在，或改用单路径关系分别约束"
+                                    ),
+                                    step.body
+                                )
+                            } else { () };
+                            if state.projected || request.pair != None || from_bound == to_bound ||
+                                (spec.parent != Some(anchor) && anchor != node.id && !array::any(state.edges, fn(edge) { edge.from == anchor || edge.to == anchor })) ||
+                                array::any(connections, fn(edge) { edge.0.from == peer || edge.0.to == peer }) {
+                                fail!("exists requires a joined input node and an independent peer before projection")
+                            } else {
+                                ()
+                            };
+                            let anchor_node = match array::find(nodes, fn(n) { n.id == anchor }) {
+                                Some(n) => n,
+                                None => fail!("exists anchor must name a declared node", anchor)
+                            };
+                            let peer_node = match array::find(nodes, fn(n) { n.id == peer }) {
+                                Some(n) => n,
+                                None => fail!("exists peer must name a declared node", peer)
+                            };
+                            let forward = if anchor_node.entity == rp.from && peer_node.entity == rp.to {
+                                True
+                            } else if anchor_node.entity == rp.to && peer_node.entity == rp.from {
+                                False
+                            } else {
+                                fail!("multi-path exists endpoints do not match published RelationPaths", spec.relation)
+                            };
+                            if rp.paths == [] {
+                                fail!("multi-path exists requires at least one path", spec.relation)
+                            } else { () };
+                            let parsed_pred = row_predicate(source_filter(spec.predicate, member, published_types, state.existence_slots, Some(peer), catalog), spec.predicate);
+                            let slot_id = array::length(state.existence_slots);
+                            let folded = array::fold(
+                                array::enumerate(rp.paths),
+                                (state.existence, [].ty!(Array(typed::RowPredicate))),
+                                fn(acc, entry) {
+                                    let j = entry.0;
+                                    let pair = entry.1;
+                                    let left_rel = match array::find(relations, fn(r) { r.symbol == pair.0 }) {
+                                        Some(r) => r,
+                                        None => fail!("unknown relation path step", pair.0)
+                                    };
+                                    let right_rel = match array::find(relations, fn(r) { r.symbol == pair.1 }) {
+                                        Some(r) => r,
+                                        None => fail!("unknown relation path step", pair.1)
+                                    };
+                                    let (first_rel, second_rel, mid_entity) = if forward {
+                                        if left_rel.from != rp.from || left_rel.to != right_rel.from || right_rel.to != rp.to {
+                                            fail!("invalid relation path composition", rp.symbol)
+                                        } else { (left_rel, right_rel, left_rel.to) }
+                                    } else {
+                                        if left_rel.from != rp.from || left_rel.to != right_rel.from || right_rel.to != rp.to {
+                                            fail!("invalid relation path composition", rp.symbol)
+                                        } else { (right_rel, left_rel, right_rel.from) }
+                                    };
+                                    let mid_node = {id: `__rp_mid_\{slot_id}_\{j}`, entity: mid_entity}.ty!(edsl::GraphNode);
+                                    let inner_ex = {
+                                        anchor: mid_node.id,
+                                        nested: True,
+                                        peer: peer_node,
+                                        edge: if forward {
+                                            {relation: second_rel.id, from: mid_node.id, to: peer_node.id}.ty!(edsl::GraphEdge)
+                                        } else {
+                                            {relation: second_rel.id, from: peer_node.id, to: mid_node.id}.ty!(edsl::GraphEdge)
+                                        },
+                                        predicate: parsed_pred,
+                                        min_count: None,
+                                        negated: False,
+                                        any_group: None,
+                                        embedded: Some(True)
+                                    }.ty!(typed::Existence);
+                                    let outer_ex = {
+                                        anchor,
+                                        nested: spec.parent != None,
+                                        peer: mid_node,
+                                        edge: if forward {
+                                            {relation: first_rel.id, from: anchor, to: mid_node.id}.ty!(edsl::GraphEdge)
+                                        } else {
+                                            {relation: first_rel.id, from: mid_node.id, to: anchor}.ty!(edsl::GraphEdge)
+                                        },
+                                        predicate: typed::RowPredicate::Nested(inner_ex),
+                                        min_count: None,
+                                        negated: False,
+                                        any_group: spec.any_group,
+                                        embedded: Some(True)
+                                    }.ty!(typed::Existence);
+                                    let non_nested_idx = array::length(array::filter(acc.0, fn(item) { !item.nested }));
+                                    let next_ex = array::concat([acc.0, [inner_ex, outer_ex]]);
+                                    let branch_pred = if outer_ex.nested {
+                                        typed::RowPredicate::Nested(outer_ex)
+                                    } else {
+                                        typed::RowPredicate::Exists(non_nested_idx)
+                                    };
+                                    (next_ex, array::push(acc.1, branch_pred))
+                                }
+                            );
+                            let preds = folded.1;
+                            let disjunction = array::fold(
+                                array::enumerate(preds),
+                                preds[0],
+                                fn(acc, entry) {
+                                    if entry.0 == 0 { acc } else {
+                                        typed::RowPredicate::Or({left: acc, right: entry.1}.ty!(typed::BooleanPredicate))
+                                    }
+                                }
+                            );
+                            let final_pred = if spec.negated == Some(True) {
+                                typed::RowPredicate::Not(disjunction)
+                            } else {
+                                disjunction
+                            };
+                            let binding: ExistenceBinding = {
+                                embedded: spec.embedded == Some(True),
+                                nested: spec.parent != None,
+                                anchor,
+                                predicate: final_pred
+                            };
+                            let next_rows = if spec.embedded == Some(True) {
+                                state.row_predicates
+                            } else {
+                                array::push(state.row_predicates, final_pred)
+                            };
+                            state <~ {
+                                existence: folded.0,
+                                existence_slots: array::push(state.existence_slots, binding),
+                                row_predicates: next_rows
+                            }
+                        }
+                    }
+                }
+            } else if step.kind == "group_by_identity" {
+                let group = codec::decode@[Group](step.body).unwrap!();
+                if array::any(
+                    state.identity,
+                    fn(id) {
+                        id == group.node
+                    }
+                ) || state.projected || !array::any(
+                    nodes,
+                    fn(n) {
+                        n.id == group.node
+                    }
+                ) {
+                    fail!("identity grouping requires a unique declared node before projection")
+                } else {
+                    state <~ {identity: array::push(state.identity, group.node)}
+                }
+            } else if step.kind == "filter" {
+                if state.projected {
+                    fail!("model filters must precede projection")
+                } else {
+                    ()
+                };
+                match source_filter(step.body, member, published_types, state.existence_slots, None, catalog) {
+                    RowOperand::Having(threshold) => {
+                        require_explicit_count(threshold.measure, step.body);
+                        state <~ {predicate: array::push(state.predicate, threshold)}
+                    },
+                    operand => state <~ {
+                        row_predicates: array::push(state.row_predicates, row_predicate(operand, step.body))
+                    }
+                }
+            } else if step.kind == "project" {
+                if state.projected {
+                    fail!("typed query supports one model projection")
+                } else {
+                    ()
+                };
+                if expression_kind(step.body) != "record" {
+                    fail!(
+                        "model projection requires a record of direct member references",
+                        step.body
+                    )
+                } else {
+                    ()
+                };
+                let record = codec::decode@[Record](step.body).unwrap!();
+                if record.kind != "record" || record.fields == [] {
+                    fail!("projection requires a nonempty record")
+                } else {
+                    ()
+                };
+                let projections = array::fold(
+                    record.fields,
+                    [].ty!(Array(typed::Projection)),
+                    fn(fields, field) {
+                        if !qb::is_sql_identifier(field.name) || array::any(
+                            fields,
+                            fn(other) {
+                                other.name == field.name
+                            }
+                        ) {
+                            fail!("output field must have a unique identifier", field.name)
+                        } else {
+                            ()
+                        };
+                        let required = wire_kind(field.value) == "call";
+                        let value = if required {
+                            let call = codec::decode@[Call](field.value).unwrap!();
+                            if call.name != "deny_none" || array::length(call.args) != 1 {
+                                fail!(
+                                    "model projection accepts direct members or outermost deny_none(member)",
+                                    field.value
+                                )
+                            } else {
+                                ()
+                            };
+                            call.args[0]
+                        } else {
+                            field.value
+                        };
+                        let m = member(value);
+                        if m.kind == "measure" { require_explicit_count(m.id, value) } else { () };
+                        if required && !m.nullable {
+                            fail!(diag::format("deny-none-member", `deny_none requires Option(T); \{m.symbol} is already nonnullable`,
+                                "该成员在当前连接中已经非空。", "直接投影该成员。"), field.value)
+                        } else { () };
+                        # Relation optionality is resolved by graph lowering, not member metadata.
+                        # Required projections filter NULL in the final result, including LEFT JOIN gaps.
+                        array::push(
+                            fields,
+                            {
+                                name: field.name,
+                                node: m.node,
+                                kind: m.kind,
+                                id: m.id,
+                                deny_none: required
+                            }.ty!(typed::Projection)
+                        )
+                    }
+                );
+                state <~ {projected: True, projections}
+            } else if step.kind == "order_by" {
+                if !state.projected || state.ordered {
+                    fail!("ordering requires one preceding projection")
+                } else {
+                    ()
+                };
+                let ordering = codec::decode@[Ordering](step.body).unwrap!();
+                if ordering.terms == [] {
+                    fail!("ordering requires at least one term")
+                } else {
+                    ()
+                };
+                if request.pair != None && array::length(ordering.terms) == 1 && wire_kind(
+                    ordering.terms[0].value
+                ) == "call" {
+                    let term = ordering.terms[0];
+                    let call = codec::decode@[Call](term.value).unwrap!();
+                    if array::length(call.args) != 2 {
+                        fail!("pair ranking requires two projected measure operands")
+                    } else {
+                        ()
+                    };
+                    let measure = fn(value: Value) {
+                        if wire_kind(value) == "output" {
+                            let output = codec::decode@[Output](value).unwrap!();
+                            match array::find(
+                                state.projections,
+                                fn(p) {
+                                    p.name == output.name && p.kind == "measure"
+                                }
+                            ) {
+                                Some(p) => p,
+                                None => fail!(
+                                    "pair ranking requires projected model measures",
+                                    output.name
+                                )
+                            }
+                        } else {
+                            let m = member(value);
+                            match array::find(
+                                state.projections,
+                                fn(p) {
+                                    p.kind == "measure" && p.node == m.node && p.id == m.id
+                                }
+                            ) {
+                                Some(p) => p,
+                                None => fail!("pair ranking member must be projected", m.id)
+                            }
+                        }
+                    };
+                    let op = match call.name {
+                        "difference" => qb::PairRankOp::Subtract,
+                        "ratio" => qb::PairRankOp::Ratio,
+                        "growth_rate" => qb::PairRankOp::GrowthRate,
+                        _ => fail!("unsupported pair ranking function", call.name)
+                    };
+                    state <~ {
+                        ordered: True,
+                        rank: Some(
+                            {
+                                op,
+                                first: measure(call.args[0]).node,
+                                second: measure(call.args[1]).node,
+                                direction: term.direction
+                            }.ty!(pair::Rank)
+                        )
+                    }
+                } else {
+                    let lower_order_term = fn(term: Term) {
+                        let kind = match term.value {
+                            Value::Object(fields) => match dict::get(fields, "kind") {
+                                Some(Value::String(kind)) => kind,
+                                _ => fail!("order expression requires a kind"),
+                            },
+                            _ => fail!("order expression requires an object"),
+                        };
+                        let selected = if kind == "output" {
+                            let expr = codec::decode@[Output](term.value).unwrap!();
+                            match array::find(
+                                state.projections,
+                                fn(p) {
+                                    p.name == expr.name
+                                }
+                            ) {
+                                Some(p) => p,
+                                None => fail!("unknown projected order member", expr.name),
+                            }
+                        } else {
+                            let m = member(term.value);
+                            if m.kind == "measure" { require_explicit_count(m.id, term.value) } else { () };
+                            {name: "", node: m.node, kind: m.kind, id: m.id, deny_none: False}.ty!(
+                                typed::Projection
+                            )
+                        };
+                        {
+                            node: selected.node,
+                            kind: selected.kind,
+                            id: selected.id,
+                            direction: term.direction
+                        }.ty!(typed::Order)
+                    };
+                    let terms = array::map(ordering.terms, lower_order_term);
+                    state <~ {ordered: True, order_by: terms}
+                }
+            } else if step.kind == "pivot" {
+                let pivot = codec::decode@[Pivot](step.body).unwrap!();
+                let row_budget = envelope_row_budget(envelope);
+                if request.pair != None {
+                    fail!("pivot requires one remote root", step.body)
+                } else if !state.projected {
+                    fail!("pivot requires a preceding projection", step.body)
+                } else if state.identity != [] && pivot.rank_columns != Some("WindowMeasureDescKeyAsc") && pivot.rank_columns != Some("FirstLastDeclineDescKeyAsc") {
+                    fail!("pivot over identity grouping requires window_measure or first_last_decline ranking", step.body)
+                } else if match pivot.max_rows { Some(mr) => mr < 1 || mr > row_budget, None => True } {
+                    fail!(`pivot max_rows must be within 1..\{row_budget}`, pivot.max_rows)
+                } else if pivot.max_columns < 1 || pivot.max_columns > row_budget {
+                    fail!(`pivot max_columns must be within 1..\{row_budget}`, pivot.max_columns)
+                } else if pivot.rank_columns != None && pivot.rank_columns != Some("SumDescKeyAsc") && pivot.rank_columns != Some("WindowMeasureDescKeyAsc") && pivot.rank_columns != Some("FirstLastDeclineDescKeyAsc") {
+                    fail!("unsupported pivot column ranking", pivot.rank_columns)
+                } else if pivot.index == pivot.columns {
+                    fail!(`pivot index and columns both select \{pivot.columns}`, pivot.columns)
+                } else if !array::any(state.projections, fn(p) { p.name == pivot.index && p.kind == "dimension" }) {
+                    fail!(`pivot index \{pivot.index} must select a projected dimension`, pivot.index)
+                } else if !array::any(state.projections, fn(p) { p.name == pivot.columns && p.kind == "dimension" }) {
+                    fail!(`pivot columns \{pivot.columns} must select a projected dimension`, pivot.columns)
+                } else if !array::any(state.projections, fn(p) { p.name == pivot.values && p.kind == "measure" }) {
+                    fail!(
+                        diag::format(
+                            "pivot-aggregate",
+                            `pivot values \{pivot.values} must select a projected aggregate measure`,
+                            `透视表的值字段 \{pivot.values} 必须是 project({...}) 中经聚合计算生成的度量列，不能是普通维度列`,
+                            `在 pivot 之前的 project({...}) 中使用 count(...) / sum(...) 等聚合函数生成 \{pivot.values}，或选择已投影的聚合度量列作为 values`
+                        ),
+                        pivot.values
+                    )
+                } else if array::length(state.projections) != 3 {
+                    fail!(`pivot requires exactly three projected fields, got \{array::length(state.projections)}`, step.body)
+                } else {
+                    state <~ {pivot: Some(pivot), ordered: False, order_by: []}
+                }
+            } else if step.kind == "take" {
+                if !state.projected {
+                    fail!("selection requires a projection")
+                } else {
+                    ()
+                };
+                let take = codec::decode@[Take](step.body).unwrap!();
+                let extra_order = match take.tie_break {
+                    Some(tie_terms) => array::map(tie_terms, fn(term) {
+                        let kind = match term.value {
+                            Value::Object(fields) => match dict::get(fields, "kind") {
+                                Some(Value::String(kind)) => kind,
+                                _ => fail!("order expression requires a kind"),
+                            },
+                            _ => fail!("order expression requires an object"),
+                        };
+                        let selected = if kind == "output" {
+                            let expr = codec::decode@[Output](term.value).unwrap!();
+                            match array::find(state.projections, fn(p) { p.name == expr.name }) {
+                                Some(p) => p,
+                                None => fail!("unknown projected order member", expr.name),
+                            }
+                        } else {
+                            let m = member(term.value);
+                            if m.kind == "measure" { require_explicit_count(m.id, term.value) } else { () };
+                            {name: "", node: m.node, kind: m.kind, id: m.id, deny_none: False}.ty!(typed::Projection)
+                        };
+                        {node: selected.node, kind: selected.kind, id: selected.id, direction: term.direction}.ty!(typed::Order)
+                    }),
+                    None => []
+                };
+                let next_order = if extra_order == [] { state.order_by } else { array::concat([state.order_by, extra_order]) };
+                let take_ceiling = if envelope_row_budget(envelope) > ps::MAX_FINITE_BOUND { envelope_row_budget(envelope) } else { ps::MAX_FINITE_BOUND };
+                state <~ {take: Some(qb::public_take_within(take.count, take_ceiling)), check_tie: take.check_tie == Some(True), order_by: next_order}
+            } else {
+                fail!("unsupported model operation", step.kind)
+            };
+            next <~ {consumed: array::push(next.consumed, step.id)}
+        }
+    );
+    let take = state.take;
+    let lowered_request = {
+        include_empty: state.include_empty,
+        required_edges: state.required_edges,
+        optional_edges: state.optional_edges,
+        node: node.id,
+        projections: state.projections,
+        nodes: array::filter(nodes, fn(n) { !array::any(state.existence, fn(item) { item.nested && item.peer.id == n.id }) }),
+        edges: state.edges,
+        existence: Some(array::filter(state.existence, fn(item) { !item.nested })),
+        predicate: state.predicate,
+        row_predicates: state.row_predicates,
+        order_by: state.order_by,
+        take,
+        identity: state.identity
+    }.ty!(typed::Request);
+    let payload = typed::with_quantity_scales(payload, lowered_request);
+    let (lowered, dependencies) = match request.pair {
+        None => typed::check_type_with_result_encoding(payload, catalog, published_types, lowered_request, dialect, encode_result, distinct_column),
+        Some(roots) => (pair::check_type_with_types(
+            payload,
+            catalog,
+            published_types,
+            {request: lowered_request, left: roots.left, right: roots.right, rank: state.rank}.ty!(pair::Input),
+            dialect
+        ), []),
+    };
+    let pivot_rank = match state.pivot {
+        Some(pivot) => if pivot.rank_columns == Some("WindowMeasureDescKeyAsc") {
+            let projections = array::filter(state.projections, fn(p) { p.name == pivot.columns || p.name == pivot.values });
+            let key = match array::find(projections, fn(p) { p.name == pivot.columns }) {
+                Some(field) => field,
+                None => fail!("missing pivot ranking projection", pivot.columns)
+            };
+            let measure = match array::find(projections, fn(p) { p.name == pivot.values }) {
+                Some(field) => field,
+                None => fail!("missing pivot ranking projection", pivot.values)
+            };
+            if state.identity != [] && state.identity != [key.node] {
+                fail!("pivot window ranking requires identity grouping on its series node", pivot.columns)
+            } else { () };
+            let rank_request = lowered_request <~ {
+                projections,
+                identity: state.identity,
+                order_by: [
+                    {node: measure.node, kind: measure.kind, id: measure.id, direction: qb::Ordering::Desc}.ty!(typed::Order),
+                    {node: key.node, kind: key.kind, id: key.id, direction: qb::Ordering::Asc}.ty!(typed::Order)
+                ],
+                take: Some(pivot.max_columns)
+            };
+            Some(typed::check_type_with_result_encoding(payload, catalog, published_types, rank_request, dialect, True, None).0)
+        } else { None },
+        None => None
+    };
+    let receipt = {
+        contractId: contract_id,
+        inputDigest: hash::sha256(json::stringify(envelope.intent)),
+        consumedStepIds: state.consumed
+    }.ty!(Receipt);
+    let raw_cols = match lowered {
+        Value::Object(fields) => match dict::get(fields, "columns") {
+            Some(Value::Array(items)) => items,
+            _ => fail!("model lowering must return columns")
+        },
+        _ => fail!("model lowering must return a result template")
+    };
+    let leaf_value = match lowered {
+        Value::Object(fields) => Value::Object(dict::merge(fields, {
+            container: Value::String("table"),
+            receipt: codec::encode(receipt),
+            pivot: codec::encode(state.pivot)
+        })),
+        _ => fail!("model lowering must return a result template")
+    };
+    let leaf = codec::decode@[UnionLeaf](leaf_value).unwrap!();
+    let decode_storage = fn(col_value: Value) {
+        match col_value {
+            Value::Object(fields) => match dict::get(fields, "type") {
+                Some(v) => codec::decode@[intent::ResultType](v).unwrap!(),
+                None => fail!("missing leaf column storage type")
+            },
+            _ => fail!("invalid leaf column")
+        }
+    };
+    let column_summary = fn(idx: Int, col: UnionColumn) {
+        let storage = decode_storage(raw_cols[idx]);
+        let order_strategy = ps::order_strategy_for_measure(col.measure, col.logical, storage, published_types);
+        match array::find(state.projections, fn(p) { p.name == col.name }) {
+            None => {
+                name: col.name,
+                storage,
+                logical: col.logical,
+                wire_encoding: col.wire_encoding,
+                nullable: col.nullable,
+                measure: col.measure,
+                domain: ps::ValueDomain::Infinite,
+                order_strategy,
+                entity:None, origin: ps::ColumnOrigin::None
+            }.ty!(ps::ColumnSummary),
+            Some(p) => {
+                let req_node = match array::find(request.nodes, fn(n) { n.id == p.node }) {
+                    Some(n) => n,
+                    None => fail!("missing projection node in leaf summary", p.node)
+                };
+                let ds = match array::find(catalog, fn(d) { d.symbol == req_node.dataset }) {
+                    Some(d) => d,
+                    None => fail!("missing projection dataset in leaf summary", req_node.dataset)
+                };
+                let decl = match array::find(ds.members, fn(m) { m.kind == p.kind && m.id == p.id }) {
+                    Some(m) => m,
+                    None => fail!("missing projection member in leaf summary", p.id)
+                };
+                let domain = if col.logical == "Bool" {
+                    ps::ValueDomain::Finite(["True", "False"])
+                } else if p.kind == "dimension" {
+                    match array::find(payload.entities, fn(e) { e.id == ds.id }) {
+                        Some(owner) => match array::find(payload.dimensions, fn(d) { d.entity == owner.index && d.id == decl.id }) {
+                            Some(dim) => if dim.half_open || dim.canonical_values == [] || dim.value_type == None {
+                                ps::ValueDomain::Infinite
+                            } else {
+                                let values = array::map(dim.canonical_values, fn(v) { v.id });
+                                ps::value_domain_finite(match dim.fallback {
+                                    Some(value) => array::push(values, value),
+                                    None => values
+                                })
+                            },
+                            None => ps::ValueDomain::Infinite
+                        },
+                        None => ps::ValueDomain::Infinite
+                    }
+                } else {
+                    ps::ValueDomain::Infinite
+                };
+                let origin = if p.kind == "dimension" {
+                    ps::ColumnOrigin::Member({
+                        node: p.node,
+                        dataset: req_node.dataset,
+                        member: decl.symbol,
+                        is_root: p.node == request.root,
+                        direct_member: !p.deny_none && !string::starts_with(decl.id, "__dari_utc_z_"),
+                        required_node: array::any(presence, fn(item) { item.0 == p.node && !item.1 })
+                    }.ty!(ps::MemberOrigin))
+                } else {
+                    ps::ColumnOrigin::None
+                };
+                {
+                    name: col.name,
+                    storage,
+                    logical: col.logical,
+                    entity: match array::find(ds.identity_targets, fn(t) { t.member == decl.symbol }) {
+                        Some(t) => if p.kind == "dimension" { Some({logical:t.logical,primary:t.role != "reference"}.ty!(ps::EntityKey)) } else { None },
+                        None => None
+                    },
+                    wire_encoding: col.wire_encoding,
+                    nullable: col.nullable,
+                    measure: col.measure,
+                    domain,
+                    order_strategy,
+                    origin
+                }.ty!(ps::ColumnSummary)
+            }
+        }
+    };
+    let col_summaries = array::map(array::enumerate(leaf.columns), fn(entry) {
+        column_summary(entry.0, entry.1)
+    });
+    let root_req_node = match array::find(request.nodes, fn(n) { n.id == request.root }) {
+        Some(n) => n,
+        None => fail!("missing query root node in leaf summary", request.root)
+    };
+    let root_ds = match array::find(catalog, fn(d) { d.symbol == root_req_node.dataset }) {
+        Some(d) => d,
+        None => fail!("missing query root dataset in leaf summary", root_req_node.dataset)
+    };
+    let root_entity = array::find(payload.entities, fn(e) { e.id == root_ds.id });
+    let scope_tags = match root_entity {
+        Some(entity) => if array::length(entity.grain_fields) == 1 {
+            match equality_scope(entity) {
+                Some((sc, sv)) => [ps::DisjointTag::ScopeEq({
+                    table: entity.table,
+                    grain_column: entity.fields[entity.grain_fields[0]].column,
+                    scope_column: sc,
+                    scope_value: sv
+                }.ty!(ps::ScopeEquality))],
+                None => []
+            }
+        } else { [] },
+        None => []
+    };
+    let aggregated = state.identity != [] || array::any(state.projections, fn(p) { p.kind == "measure" });
+    # Bind every visible member to its occurrence. A projected grain determines
+    # that occurrence only when the node is present in every contributing row.
+    let fresh = aggregated || request.pair != None;
+    let bindings = array::flat_map(request.nodes, fn(node) {
+        let record = fd::Attribute::Record(node.id);
+        let members = array::flat_map(col_summaries, fn(column) {
+            match column.origin {
+                ps::ColumnOrigin::Member(m) => if m.node == node.id && (!fresh || array::any(state.projections, fn(p) {
+                    p.node == node.id && p.name == column.name && p.kind == "dimension"
+                })) {
+                    [(m, fd::Attribute::Column(column.name))]
+                } else { [] },
+                _ => []
+            }
+        });
+        let grain = match array::find(catalog, fn(ds) { ds.symbol == node.dataset }) {
+            Some(ds) => match ds.grain_keys { Some(keys) => keys, None => [] },
+            None => []
+        };
+        let mapped = array::flat_map(grain, fn(key) {
+            match array::find(members, fn(item) { item.0.member == key && item.0.required_node }) {
+                Some(item) => [item.1], None => []
+            }
+        });
+        let forward = fd::rule([record], array::map(members, fn(item) { item.1 }));
+        if grain != [] && array::length(mapped) == array::length(grain) {
+            [forward, fd::rule(mapped, [record])]
+        } else { [forward] }
+    });
+    let candidates = if fresh { [] } else { array::flat_map(request.nodes, fn(node) {
+        let keys = match array::find(catalog, fn(ds) { ds.symbol == node.dataset }) {
+            Some(ds) => ds.candidate_keys, None => []
+        };
+        array::flat_map(keys, fn(key) {
+            let mapped = array::flat_map(key, fn(names) {
+                let matches = array::filter(col_summaries, fn(c) {
+                    match c.origin {
+                        ps::ColumnOrigin::Member(m) => m.node == node.id && array::any(names, fn(name) { m.member == name }),
+                        _ => False
+                    }
+                });
+                match array::find(matches, fn(c) { !c.nullable }) {
+                    Some(c) => [fd::Attribute::Column(c.name)],
+                    None => if matches == [] { [] } else { [fd::Attribute::Column(matches[0].name)] }
+                }
+            });
+            if array::length(mapped) != array::length(key) { [] } else {
+                let proof = fd::rule(mapped, [fd::Attribute::Record(node.id)]);
+                [{guards:mapped, require_all:True, dependencies:[proof]}.ty!(ps::GuardedEvidence)]
+            }
+        })
+    }) };
+    let bound = ps::row_bound_from_option(leaf.max_rows);
+    let keys = match leaf.key_columns {
+        Some(names) => [{keys:names,tags:scope_tags}.ty!(ps::UniqueKey)], None => []
+    };
+    let part = ps::factor(col_summaries, bound, keys,
+        if fresh { bindings } else { array::concat([dependencies, bindings]) },
+        if fresh { None } else { Some(request.root) }, if fresh { [] } else { scope_tags });
+    # Scalar lowering can materialize one native member under several aliases.
+    let aliases = if fresh { [] } else { array::flat_map(col_summaries, fn(c) {
+        match c.origin {
+            ps::ColumnOrigin::Member(m) => if c.nullable && m.direct_member {
+                let original = array::find(col_summaries, fn(other) { other.origin == c.origin });
+                match original { Some(source) => [(source.name,c.name)], None => [] }
+            } else { [] },
+            _ => []
+        }
+    }) };
+    let summary: ps::PlanSummary = {
+        shared_bounds: [],
+        factors: [part <~ {contract:ps::Contract::Native(root_req_node.dataset), guarded:candidates, null_pairs:ps::project_masks(part,aliases)}],
+        columns: col_summaries,
+        row_bound: bound,
+        min_rows: 0,
+        ordered: state.ordered
+    };
+    let resolve = fn(value: Value) {
+        if wire_kind(value) != "member" { None } else {
+            let member = codec::decode@[Member](value).unwrap!();
+            match array::find(col_summaries, fn(c) {
+                match c.origin {
+                    ps::ColumnOrigin::Member(m) => m.node == member.node && m.member == member.member,
+                    _ => False
+                }
+            }) { Some(c) => Some(c.name), None => None }
+        }
+    };
+    let facts = if fresh { [] } else { array::flat_map(request.steps, fn(step) {
+        if step.kind == "filter" { infer_facts_for_columns(step.body, resolve, col_summaries) } else { [] }
+    }) };
+    let summary = if facts == [] { summary } else { ps::refine(summary, facts) <~ {ordered:state.ordered} };
+    let (leaf, pivot_rank, pivot_packed, summary) = match state.pivot {
+        Some(pivot) => {
+            let nullable_axes = array::filter([pivot.index, pivot.columns], fn(key) {
+                array::any(summary.columns, fn(c) { c.name == key && c.nullable })
+            });
+            if nullable_axes != [] {
+                fail!(`pivot requires nonnullable axes. Nullable: \{string::join(nullable_axes, ", ")}`, pivot.index)
+            } else { () };
+            let text_key = array::any(summary.columns, fn(c) { c.name == pivot.columns && c.storage == intent::ResultType::String });
+            let text_index = array::any(summary.columns, fn(c) { c.name == pivot.index && c.storage == intent::ResultType::String });
+            let rank_parts = match pivot_rank {
+                None => None,
+                Some(rv) => match rv {
+                    Value::Object(rfields) => {
+                        let r_sql = match dict::get(rfields, "sql") { Some(Value::String(s)) => s, _ => fail!("invalid pivot ranking sql") };
+                        let r_bindings = dict::get(rfields, "bindings");
+                        let r_prefix = match dict::get(rfields, "prefix") {
+                            Some(pv) => codec::decode@[Array(rel::Fragment)](pv).unwrap!(),
+                            None => []
+                        };
+                        Some((r_prefix, r_sql, r_bindings))
+                    },
+                    _ => fail!("invalid pivot ranking template")
+                }
+            };
+            let src_prefix = match leaf.prefix { Some(p) => p, None => [] };
+            let leaf_max_rows = match pivot.max_rows {
+                Some(mr) => mr,
+                None => fail!("pivot requires max_rows", pivot.index)
+            };
+            let (packed_prefix, packed_sql, packed_bindings) = pivot_sql::render(
+                src_prefix, leaf.sql, leaf.bindings,
+                pivot.index, pivot.columns, pivot.values,
+                leaf_max_rows, pivot.max_columns, pivot.rank_columns,
+                rank_parts, dialect, text_key, text_index
+            );
+            let next_summary = ps::infer_summary(ps::SummaryOp::Pivot(leaf_max_rows), [summary]);
+            (leaf <~ {
+                prefix: Some(packed_prefix),
+                sql: packed_sql,
+                bindings: packed_bindings,
+                max_rows: ps::row_bound_to_option(next_summary.row_bound)
+            }, None, Some(True), next_summary)
+        },
+        None => (leaf <~ {max_rows: ps::row_bound_to_option(summary.row_bound)}, pivot_rank, None, summary)
+    };
+    # 叶查询带 take + check_tie 且排序键不唯一时，生成 limit + 1 的边界并列探针。
+    let top_probe = match (state.pivot, state.take, state.check_tie) {
+        (None, Some(limit), True) => {
+            let unique_order = array::fold(state.order_by, ([].ty!(Array(String)), [].ty!(Array(typed::Order))), fn(acc, o) {
+                let id_key = `\{o.node}/\{o.kind}/\{o.id}`;
+                if array::any(acc.0, fn(seen) { seen == id_key }) { acc } else { (array::push(acc.0, id_key), array::push(acc.1, o)) }
+            }).1;
+            if unique_order == [] { None } else {
+                let mapped = array::map(array::enumerate(unique_order), fn(entry) {
+                    let o = entry.1;
+                    match array::find(state.projections, fn(p) { p.node == o.node && p.kind == o.kind && p.id == o.id }) {
+                        Some(p) => (p.name, p.name, None),
+                        None => {
+                            let alias = available_rank_name(`__dari_tie_\{entry.0}`, summary.columns);
+                            (alias, o.id, Some({name: alias, node: o.node, kind: o.kind, id: o.id, deny_none: False}.ty!(typed::Projection)))
+                        }
+                    }
+                });
+                let key_names = array::map(mapped, fn(item) { item.0 });
+                let display_names = array::map(mapped, fn(item) { item.1 });
+                let extra_projs = array::flat_map(mapped, fn(item) {
+                    match item.2 { Some(p) => [p], None => [] }
+                });
+                if ps::is_unique(summary, key_names) { None } else {
+                    let probe_request = lowered_request <~ {
+                        take: Some(limit + 1),
+                        projections: array::concat([lowered_request.projections, extra_projs])
+                    };
+                    let probe_lowered = match request.pair {
+                        None => typed::check_type_with_result_encoding(payload, catalog, published_types, probe_request, dialect, encode_result, distinct_column).0,
+                        Some(roots) => pair::check_type_with_types(
+                            payload, catalog, published_types,
+                            {request: probe_request, left: roots.left, right: roots.right, rank: state.rank}.ty!(pair::Input),
+                            dialect
+                        ),
+                    };
+                    let probe_max_rows = match probe_lowered {
+                        Value::Object(fields) => match dict::get(fields, "max_rows") {
+                            Some(Value::Int(n)) => Some(n),
+                            _ => None
+                        },
+                        _ => None
+                    };
+                    let may_have_extra = match probe_max_rows {
+                        Some(n) => n > limit,
+                        None => True
+                    };
+                    if !may_have_extra { None } else {
+                        let probe_sql = match probe_lowered {
+                            Value::Object(fields) => match dict::get(fields, "sql") {
+                                Some(Value::String(s)) => s,
+                                _ => fail!("probe query missing sql")
+                            },
+                            _ => fail!("probe query must return an object")
+                        };
+                        Some({limit, keys: key_names, display_keys: display_names, probe_sql}.ty!(TopProbe))
+                    }
+                }
+            }
+        },
+        _ => None
+    };
+    {continuation:None, leaf, pivot_rank, pivot_packed, viewport:None, overview:None, top_probe, summary}
+};
+
