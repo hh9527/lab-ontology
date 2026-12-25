@@ -85,8 +85,7 @@ test('buildAdversarialSqlite all-null scenario enforces non_null_overrides, null
     assert.equal(stats.rowsInserted, 88);
 
     const overrideKeys = Object.keys(exceptionsJson.non_null_overrides);
-    assert.equal(overrideKeys.length, 1);
-    assert.ok(overrideKeys.includes('T_CURRENT_ALARM.OCCURUTC'));
+    assert.deepEqual(overrideKeys.sort(), ['EntCollaborationElement.sn', 'T_CURRENT_ALARM.OCCURUTC']);
 
     for (const key of overrideKeys) {
       const [table, column] = key.split('.');

@@ -740,7 +740,7 @@ test('regression check on real icloud generation-contract, source_catalog, and s
   assert.equal(result.summary.errorsByCode.UNMODELED_SOURCE_TABLE ?? 0, 0);
   assert.equal(result.summary.errorsByCode.MISSING_SOURCE_COLUMN ?? 0, 0);
   assert.equal(result.summary.errorsByCode.SCALAR_TYPE_MISMATCH ?? 0, 0);
-  assert.equal(result.summary.nonNullOverridesActive, 1);
+  assert.equal(result.summary.nonNullOverridesActive, 2);
   assert.equal(result.summary.staleEntries, 0);
   assert.equal(result.summary.unitColumnsInSource, 84);
   assert.equal(result.summary.unitColumnsMatched, 84);
@@ -828,7 +828,7 @@ test('CLI check-source-link.mjs supports --json, --report-only, and exits 1 on e
   assert.equal(parsed.summary.tablesInModel, 44);
   assert.equal(parsed.summary.nullabilityNarrowing, 0);
   assert.equal(parsed.summary.nullabilityWidening, 0);
-  assert.equal(parsed.summary.nonNullOverridesActive, 1);
+  assert.equal(parsed.summary.nonNullOverridesActive, 2);
   assert.equal(parsed.summary.staleEntries, 0);
   assert.equal(parsed.summary.unitColumnsInSource, 84);
   assert.equal(parsed.summary.unitColumnsMatched, 84);
