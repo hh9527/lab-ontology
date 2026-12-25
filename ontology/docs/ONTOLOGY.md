@@ -120,3 +120,9 @@ Percent 与 Ratio 分别保留百分数和归一比例的存储尺度，显示�
 `identity_join` 的两个输入保留各自计划。`mode` 为 `connect` 时，`policy` 可以是 `default`、`allow_none` 或 `deny_none`，不能同时指定连接键。模型根据匹配证据和关系基数生成连接。`exists` 与 `not_exists` 保留存在性语义。显式值匹配可以传列对。旧版计划的连接模式仍由模型校验。
 
 通过公共关系导航时，模型沿输入计划找到声明该关系的集合范围，保留所选成员和 Trait，在匹配明细中使用原始关系。先展开匹配行，再对未匹配的输入补空一次。没有完整来源、来源不唯一或目标包含无法保留的操作时拒绝导航。模型不会把这些情形退化为同名列匹配。
+
+## 查询结果转换
+
+`into_opt`、`into_one` 和内部计数转换 `into_scalar` 只能作为最外层查询的最后一步，`body` 为空对象。模型先推导完整关系的行数范围，再检查转换。`into_opt` 要求至多一行，`into_one` 要求恰好一行。`into_scalar` 还要求来自 `count` 聚合或 `count_distinct`，唯一输出列为非空的 `count: Int`。透视表和视口不能直接转换。
+
+转换保留原表的 SQL、列和物理容器。模型通过 `result_kind` 返回已证明的转换，`inputDigest` 覆盖完整请求，`consumedStepIds` 包含转换步骤。消费端核对回执后按 `result_kind` 解包。转换不会补行或截断结果。
