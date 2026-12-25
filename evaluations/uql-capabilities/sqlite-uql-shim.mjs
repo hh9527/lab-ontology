@@ -90,6 +90,10 @@ export function registerUqlShims(db) {
         return formatUtcTimestamp(new Date(Math.floor(parseUtcDate(value) / 3600000) * 3600000));
     });
     register('utc_timestamp', () => formatUtcTimestamp(new Date()));
+    register('date_diff', (unit, end, start) => {
+        if (unit !== 'millisecond') throw Error('unsupported date_diff unit');
+        return parseUtcDate(end).getTime() - parseUtcDate(start).getTime();
+    });
     register('unix_timestamp', (...args) => args.length === 0
         ? Math.floor(Date.now() / 1000)
         : Math.floor(parseUtcDate(args[0]).getTime() / 1000));
