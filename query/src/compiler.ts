@@ -1,3 +1,5 @@
+import {surfaceInput} from './surface.ts';
+import {resolvePlanNames} from './bindings.ts';
 import {windowFunctions} from './windows.ts';
 import {parseQuery} from './parser.ts';
 import {isCalendarPart} from './calendar.ts';
@@ -522,6 +524,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
  const intentColumnTypes=new WeakMap<IntentType,Map<string,Type>>();
  // Only this model session can resume a proof. Serialized facts alone carry no authority.
  const witnesses=new WeakMap<Type,{intent:IntentType;origin:Node;template:CheckedIntent['sqlTemplate']}>();
+ const surfaceWitnesses=new WeakMap<Type,(site:Node,kind:'into_one'|'into_opt')=>CheckedIntent>();
  const pivotConsumers=new WeakMap<Type,(ref:Node,component:string)=>void>();
  const modelLocations=new WeakMap<object,Node>();
  const sourceOffsets=new SourceOffsets(source);
@@ -651,6 +654,12 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
    if(kind==='into_opt'&&length>1)err(site,'into_opt requires a proven result bound <= 1',{code:'optional-row-bound',reason:`字面量有 ${length} 行`,suggestion:'请提供至多一行。远端查询可按业务排序后用 top(1)。'});
    if(kind==='into_one'&&length!==1)err(site,'into_one requires a proven exact bound 1..=1',{code:'exact-row-bound',reason:`字面量有 ${length} 行`,suggestion:'请提供恰好一行。'});
    return;
+  }
+  const resume=surfaceWitnesses.get(binding.type);
+  if(resume){
+   const checked=resume(site,kind);
+   if(!same(checked.element,binding.type.inner!))err(site,'Model conversion changed the bound table schema');
+   return refined(kind==='into_opt'?optional(checked.element):checked.element,checked);
   }
   const base=witnesses.get(binding.type);
   if(!base||!model)return err(site,'Missing model intent for '+name);
@@ -2447,12 +2456,67 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   return ref.path[0]===name?undefined:outputs.get(ref.path[0]);
  }
  function keyBound(type:Type,column:string){
+  if(surfaceWitnesses.has(type))return type.evidence?.columns?.find(c=>c.name===column)?.cardinality??Infinity;
   const witness=witnesses.get(type);
   if(!witness)return Infinity;
   const columns=type.evidence?.columns;
   return columns?columns.find(c=>c.name===column)?.cardinality??Infinity:projectedKeyBound(witness.intent,column);
  }
+ function compileSurface(declaration:Node,compile:NonNullable<ModelPort['compileSurface']>){
+  const ast=declaration.value;
+  const input=surfaceInput(ast,p.bindings,sourceOffsets);
+  if(!input)return;
+  function request(query:Node,site:Node){
+   try{return compile(query,input!.environment,input!.origins);}
+   catch(error){
+    const findings=(error as ModelCheckFailure)?.diagnostics??[{message:modelErrorText(error)}];
+    throw new DiagnosticFailure(source,findings.map(d=>{
+     const loc=d.locs?.find(l=>l.source==='<input>');
+     const range=loc&&sourceOffsets.toChars({start:loc.start.offset,end:loc.end.offset});
+     return {...normalizeModelDiagnostic(d),at:range?.start??site.at,end:range?.end??site.end,stage:'model' as const,related:d.locs};
+    }));
+   }
+  }
+  const {shape,dependencies:names,parameters:slots,references:uses}=request(ast,ast);
+  const parameters=slots.map(({name,field})=>{
+   const node=input.refs.find(r=>r.path.length===1&&r.path[0]===name);
+   if(!node)return err(ast,'Unknown query parameter '+name);
+   return field?{k:'field',base:node,field,at:node.at,end:node.end}:node;
+  });
+  for(const node of input.refs)if(node.path.length===1&&names.includes(node.path[0])){
+   const type=p.bindings.get(node.path[0])!.type;
+   references.push({at:node.at,path:node.path,type,rootType:type});
+  }
+  for(const use of uses){
+   const dataset=model!.datasets[use.dataset];if(!dataset)continue;
+   const rootType:Type={kind:'schema',fields:Object.fromEntries(Object.entries(dataset.members).map(([k,m])=>[k,m.type]))};
+   const path=input.refs.find(r=>r.at===use.at)?.path??[use.alias];
+   references.push({at:use.at,path,rootType,type:use.member?rootType.fields![use.member]:rootType});
+  }
+  if(shape.maxRows===undefined||shape.maxRows>MAX_RESULT_ROWS)err(ast,'Missing model result bound');
+  const {element,resultKind,viewport,container}=shape;
+  const type=refined(resultKind==='into_scalar'?scalar('Int'):resultKind==='into_one'?element:resultKind==='into_opt'?optional(element):{kind:container,inner:element},shape);
+  surfaceWitnesses.set(type,(site,kind)=>{
+   const step={k:'call',name:kind,args:[],at:site.at,end:site.end};
+   return request({...ast,steps:[...ast.steps,step]},site).shape;
+  });
+  const first=ast.steps.find((s:Node)=>s.name==='order_by')?.args[0];
+  let key='_dari_remote_order';while(Object.hasOwn(element.fields!,key))key+='_';
+  const binding:Binding={type,kind:'model',ast:{k:'query',at:ast.at,end:ast.end,owner:ast.owner},parameters,
+   modelPlan:shape.plan,resultKind,viewport,includeTotal:!!viewport,hasBoundaryTie:!!shape.boundaryTie,
+   sortHeader:first?{key:first.args[0].path[0],direction:first.name}:undefined,
+   result:{element,container:resultKind==='into_opt'?'option':container,minRows:shape.minRows,maxRows:shape.maxRows,
+    keyColumns:shape.keyColumns,ordering:first?[{key,direction:'asc'}]:[]}};
+  outputs.set(declaration.name,binding);
+  const plan={...shape.sqlTemplate,parameters,executable:shape.plan};
+  return {type,plan,binding,dependencies:new Map<string,Binding>()};
+ }
  function compile(declaration:Node){
+  if(declaration.surface&&model?.compileSurface){
+   const compiled=compileSurface(declaration,model.compileSurface);
+   if(compiled)return compiled;
+   declaration={...declaration,value:resolvePlanNames(declaration.value)};
+  }
   const definitions=expand(declaration)??[declaration];
   const dependencies=new Map<string,Binding>();
   const scope=new Map(environment.bindings);
@@ -2492,7 +2556,7 @@ export function compileQuery(source:string,start:number,model:ModelPort,bindings
  const [declaration]=composeRemotePlans([{k:'declaration',name:'@query',declarationKind:'data',value:node,at:start}],(_,d)=>{
   if(d.severity==='error')throw new DiagnosticFailure(source,[d]);
   warnings.push(d);
- });
+ },!!model.compileSurface);
  return {...session.compile(declaration),references:session.references,warnings,end};
 }
 function projectedKeyBound(intent:IntentType,column:string):number {

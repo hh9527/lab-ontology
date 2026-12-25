@@ -141,7 +141,12 @@ export type PublishedQuantityUnit = {
     operations:readonly string[];
 };
 export type NavigationBinding={anchor:string;peer:string;role:string;symbol:string;forward:boolean};
+export type SurfaceExternal={name:string;logical:string;nullable:boolean;value?:unknown};
+export type SurfaceCheck=(ast:import('./syntax.ts').Node,environment:readonly SurfaceExternal[],origins:InputOrigin[])=>{
+    shape:CheckedIntent;dependencies:string[];parameters:{name:string;field?:'start'|'end'|null;logical:string}[];references:{at:number;alias:string;dataset:string;member?:string|null}[];
+};
 export type ModelCheckPort = {
+    compileSurface?:SurfaceCheck;
     resolveNavigation?(anchors:string[],role:string):NavigationBinding[];
     unionFields?(spec:UnionNodeSpec):{fields:ReadonlyMap<string,boolean|null>;groupKeys:readonly string[];attributes:readonly string[]};
     contractId:string;

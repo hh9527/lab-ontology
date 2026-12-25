@@ -1,3 +1,4 @@
+import {surfaceGrammar} from './surface.ts';
 import {columnDataset,inferDataset,joinDataset,sourceDataset,type Dataset} from './dataset.ts';
 import {type ModelCheckPort} from './model.ts';
 import {Fault,type Node} from './syntax.ts';
@@ -173,7 +174,7 @@ export function resolvePlanNames(block:Node,_report?:(diagnostic:Diagnostic)=>vo
 // A named query used as a relation denotes its plan. Only a value consumer
 // needs a separately materialized result. Resolve local names before sharing
 // plans so that extracting a subquery cannot capture a caller's bindings.
-export function composeRemotePlans(declarations:Node[],warn:(name:string,d:Diagnostic)=>void):Node[]{
+export function composeRemotePlans(declarations:Node[],warn:(name:string,d:Diagnostic)=>void,surface=false):Node[]{
  const plans=new Map<string,Node>();
  const relationTerminals=new Map<string,string>();
  const dependencies=new Map<Node,Set<Node>>();
@@ -185,6 +186,9 @@ export function composeRemotePlans(declarations:Node[],warn:(name:string,d:Diagn
   if('k' in value&&value.k==='ref'){reference(value as Node);return;}
   for(const child of Object.values(value))visit(child,reference);
  }
+ // Only route independent blocks here. The legacy DAG still expands shared relation plans.
+ const relationRefs=new Set<string>();
+ if(surface)for(const d of declarations)if(d.value?.k==='query')visit(d.value,n=>relationRefs.add(n.path[0]));
  for(const declaration of declarations){
   const {name,value}=declaration;
   const duplicate=declared.has(name);
@@ -192,6 +196,11 @@ export function composeRemotePlans(declarations:Node[],warn:(name:string,d:Diagn
   if(duplicate&&plans.has(name))materialized.add(plans.get(name)!);
   if(declaration.k!=='declaration')continue;
   const query=value.k==='query';
+  if(surface&&query&&!relationRefs.has(name)&&surfaceGrammar(value)){
+   let shared=false;
+   visit(value,n=>{if(plans.has(n.path[0])||relationTerminals.has(n.path[0]))shared=true;});
+   if(!shared){declaration.surface=true;continue;}
+  }
   if(query)declaration.value=resolvePlanNames(value,d=>warn(name,d));
   const inputs=new Set<Node>();
   visit(declaration.value,node=>{
