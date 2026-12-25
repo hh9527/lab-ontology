@@ -55,7 +55,7 @@ export type ColumnEvidence = Readonly<{
     entity:Readonly<{logical:string;primary:boolean}>|null;
     member:Readonly<{node:string;dataset:string;member:string;is_root:boolean;direct_member:boolean;required_node:boolean}>|null;
 }>;
-export type ModelShape = {columns?:readonly ColumnEvidence[];element:Type;container:'table'|'option'|'viewport';minRows?:number;maxRows?:number;keyColumns?:readonly string[];pivot?:PivotOptions;pivotColumnBound?:number;pivotIndexBound?:number;viewport?:ViewportContract;boundaryTie?:BoundaryTieContract};
+export type ModelShape = {ordering?:readonly import('./plan.ts').Ordering[];columns?:readonly ColumnEvidence[];element:Type;container:'table'|'option'|'viewport';minRows?:number;maxRows?:number;keyColumns?:readonly string[];pivot?:PivotOptions;pivotColumnBound?:number;pivotIndexBound?:number;viewport?:ViewportContract;boundaryTie?:BoundaryTieContract};
 export type CheckedIntent = ModelShape & {resultKind?:ResultKind;sqlTemplate?:{sql:string;bindings:readonly unknown[]};plan:unknown;receipt:ProofReceipt;hasTotal?:boolean};
 export type ResultColumn = {name:string;type:string;nullable:boolean};
 export type Subset = {
@@ -88,7 +88,9 @@ export type PublishedQuantityUnit = {
 };
 export type NavigationBinding={anchor:string;peer:string;role:string;symbol:string;forward:boolean};
 export type SurfaceExternal={name:string;logical:string;nullable:boolean;value?:unknown};
-export type SurfaceCheck=(ast:import('./syntax.ts').Node,environment:readonly SurfaceExternal[],origins:InputOrigin[])=>{
+export type SurfaceDisplay={component:string;rows:number;columns:number;kind:string;series?:string};
+export type Display=SurfaceDisplay;
+export type SurfaceCheck=(ast:import('./syntax.ts').Node,environment:readonly SurfaceExternal[],origins:InputOrigin[],display?:SurfaceDisplay)=>{
     warnings?:readonly ModelDiagnostic[];
     shape:CheckedIntent;dependencies:string[];parameters:{name:string;field?:'start'|'end'|null;logical:string}[];references:{at:number;alias:string;dataset:string;member?:string|null}[];
 };

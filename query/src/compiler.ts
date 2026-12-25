@@ -7,11 +7,11 @@ import {sharedTypes,semantic,timeType} from './shared-types.ts';
 import {scaleDuration} from './time-values.ts';
 import {DiagnosticFailure,UpstreamTypeUnavailable,modelErrorText,type WarnReporter} from './diagnostics.ts';
 import {storage,ModelCheckFailure,normalizeModelDiagnostic,renderModelDiagnosticSuggestion,type ModelDiagnostic} from './model.ts';
-import type {ModelCheckPort as ModelPort,CheckedIntent,ResultKind} from './model.ts';
+import type {ModelCheckPort as ModelPort,CheckedIntent,ResultKind,Display} from './model.ts';
 import {Fault,type FaultDetails,type Node} from './syntax.ts';
 import {MAX_PIVOT_COLUMNS,MAX_PIVOT_TABLE_COLUMNS,presentationLimit,MAX_RESULT_ROWS,type ResultContract} from './plan.ts';
 import {primaryCodecs} from './primary-codecs.ts';
-export type QueryEvidence=Readonly<Pick<CheckedIntent,'columns'|'minRows'|'maxRows'|'keyColumns'|'pivot'|'pivotIndexBound'|'pivotColumnBound'|'viewport'|'resultKind'> & {
+export type QueryEvidence=Readonly<Pick<CheckedIntent,'ordering'|'boundaryTie'|'columns'|'minRows'|'maxRows'|'keyColumns'|'pivot'|'pivotIndexBound'|'pivotColumnBound'|'viewport'|'resultKind'> & {
  contractId:string;inputDigest:string;
 }>;
 function freezeEvidence<T>(value:T):T {
@@ -22,8 +22,8 @@ function freezeEvidence<T>(value:T):T {
  return value;
 }
 function refined(base:Type,shape:CheckedIntent):Type {
- const {receipt:{contractId,inputDigest},columns,minRows,maxRows,keyColumns,pivot,pivotIndexBound,pivotColumnBound,viewport,resultKind}=shape;
- const evidence=freezeEvidence(structuredClone({contractId,inputDigest,columns,minRows,maxRows,keyColumns,pivot,pivotIndexBound,pivotColumnBound,viewport,resultKind}));
+ const {receipt:{contractId,inputDigest},ordering,boundaryTie,columns,minRows,maxRows,keyColumns,pivot,pivotIndexBound,pivotColumnBound,viewport,resultKind}=shape;
+ const evidence=freezeEvidence(structuredClone({contractId,inputDigest,ordering,boundaryTie,columns,minRows,maxRows,keyColumns,pivot,pivotIndexBound,pivotColumnBound,viewport,resultKind}));
  return Object.freeze({...base,evidence});
 }
 export type Type={readonly evidence?:QueryEvidence;kind:string;name?:string;modelLogical?:string;wireStorage?:string;displayName?:string;semantic?:string;conversionUnit?:{quantity:string;scale:number};measure?:{metric:string;quant:string};presentation?:{multiplier:number;suffix:string;precision?:number};meanResult?:Type;inner?:Type;fields?:Record<string,Type>;input?:Type;output?:Type;codec?:import('./model.ts').ValueCodec};
@@ -481,12 +481,28 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
  finding:(error:unknown)=>void,warn:WarnReporter){
  const references:CheckedReference[]=[];
  const p={bindings:environment.bindings,references};
- const surfaceWitnesses=new WeakMap<Type,(site:Node,kind:'into_one'|'into_opt')=>CheckedIntent>();
+ const surfaceWitnesses=new WeakMap<Type,{
+  row:(site:Node,kind:'into_one'|'into_opt')=>CheckedIntent;
+  display:(site:Node,display:Display)=>CheckedIntent;
+  bind:(ref:Node,checked:CheckedIntent)=>Binding|undefined;
+ }>();
  const sourceOffsets=new SourceOffsets(source);
- const displays=new WeakMap<Type,(ref:Node,component:string)=>Binding|undefined>();
- function consume(ref:Node,component:string){
+ function requireDisplay(ref:Node,display:Display):boolean{
   const type=p.bindings.get(ref.path[0])?.type;
-  if(type)return displays.get(type)?.(ref,component);
+  const resume=type&&surfaceWitnesses.get(type);
+  if(!resume)return false;
+  resume.display(ref,display);
+  return true;
+ }
+ function consume(ref:Node,component:string,display?:Display){
+  const type=p.bindings.get(ref.path[0])?.type;
+  if(!type)return;
+  if(!display&&type.kind==='pivot')display={component,kind:'pivot',rows:presentationLimit(component,true),
+   columns:component==='Table'?MAX_PIVOT_TABLE_COLUMNS:MAX_PIVOT_COLUMNS};
+  if(!display)return;
+  const witness=surfaceWitnesses.get(type);
+  if(!witness)return err(ref,'Missing model intent for display',{code:'model-protocol'});
+  return witness.bind(ref,witness.display(ref,display));
  }
  function checkBoundRow(site:Node,name:string,kind:'into_one'|'into_opt'){
   let binding=p.bindings.get(name)!;
@@ -504,15 +520,12 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   }
   const resume=surfaceWitnesses.get(binding.type);
   if(resume){
-   const checked=resume(site,kind);
+   const checked=resume.row(site,kind);
    if(checked.resultKind!==kind)err(site,'Model returned a different row conversion');
    if(!same(checked.element,binding.type.inner!))err(site,'Model conversion changed the bound table schema');
    return refined(kind==='into_opt'?optional(checked.element):checked.element,checked);
   }
   return err(site,'Missing model intent for '+name);
- }
- function keyBound(type:Type,column:string){
-  return surfaceWitnesses.has(type)?type.evidence?.columns?.find(c=>c.name===column)?.cardinality??Infinity:Infinity;
  }
  function compileSurface(declaration:Node,compile:NonNullable<ModelPort['compileSurface']>){
   const ast=declaration.value;
@@ -554,9 +567,9 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
    }
    return {...diagnostic,asset:owner(ast),at,end,expression:source.slice(at,end),stage:'model' as const,related:d.locs};
   }
-  function request(query:Node,site:Node){
+  function request(query:Node,site:Node,display?:Display){
    try{
-    const result=compile(query,input.environment,input.origins);
+    const result=compile(query,input.environment,input.origins,display);
     const {resultKind,minRows,maxRows}=result.shape;
     const terminal=query.steps.at(-1)?.name;
     const expected=terminal==='count'||terminal==='count_distinct'?'into_scalar':
@@ -610,38 +623,46 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
    if(!fields[axes.index]||!fields[axes.columns]||!fields[axes.values])err(ast,'Missing model pivot field');
   }
   const type=refined(axes?{kind:'pivot',inner:element,fields:{index:fields[axes.index],key:fields[axes.columns],value:fields[axes.values]}}:resultKind==='into_scalar'?scalar('Int'):resultKind==='into_one'?element:resultKind==='into_opt'?optional(element):{kind:container,inner:element},shape);
-  surfaceWitnesses.set(type,(site,kind)=>{
+  function displayShape(site:Node,display:Display){
+   const {shape:checked,parameters,dependencies}=request(ast,site,display);
+   const complete=!!viewport&&!!axes&&display.kind==='pivot'&&display.component==='Table';
+   if(!same(checked.element,element)||checked.receipt.contractId!==shape.receipt.contractId||
+      checked.container!==(complete?'table':container)||!!checked.viewport!==(!complete&&!!viewport)||
+      (!complete&&checked.receipt.inputDigest!==shape.receipt.inputDigest)||
+      dependencies.length!==names.length||dependencies.some((name,i)=>name!==names[i])||
+      parameters.length!==slots.length||parameters.some(({name,field},i)=>name!==slots[i].name||field!==slots[i].field))
+    return err(site,'Inconsistent model display proof',{code:'model-protocol',stage:'model'});
+   const expected=complete?business??axes:axes,actual=checked.pivot;
+   if(!!expected!==!!actual||expected&&actual&&(actual.index!==expected.index||actual.columns!==expected.columns||
+      actual.values!==expected.values||actual.rank_columns!==expected.rank_columns||actual.max_columns!==expected.max_columns||
+      actual.max_rows!==expected.max_rows||checked.maxRows===undefined||checked.maxRows>MAX_RESULT_ROWS))
+    return err(site,'Invalid model display pivot',{code:'model-protocol',stage:'model'});
+   for(const bound of [checked.pivotIndexBound,checked.pivotColumnBound])
+    if(bound!==undefined&&(!Number.isSafeInteger(bound)||bound<0))return err(site,'Invalid model pivot bound');
+   return checked;
+  }
+  function rowShape(site:Node,kind:'into_one'|'into_opt'){
    const step={k:'call',name:kind,args:[],at:site.at,end:site.end};
    return request({...ast,steps:[...ast.steps,step]},site).shape;
-  });
-  const first=ast.steps.find((s:Node)=>s.name==='order_by')?.args[0];
-  let key='_dari_remote_order';while(Object.hasOwn(element.fields!,key))key+='_';
+  }
+  const ordering=shape.ordering??[];
+  if(ordering.some(t=>!Object.hasOwn(fields,t.key)||!['asc','desc'].includes(t.direction)))
+   err(ast,'Invalid model result ordering',{stage:'model',code:'model-protocol'});
   const binding:Binding={type,kind:'model',ast:{k:'query',at:ast.at,end:ast.end,owner:ast.owner},parameters,
    viewPriority:!!business,businessSeriesLimit:business?.rank_columns?business.max_columns:undefined,
    modelPlan:shape.plan,resultKind,pivot:axes,viewport,includeTotal:!!viewport,hasBoundaryTie:!!shape.boundaryTie,
-   sortHeader:first?.args?.[0]?.path?.length===1?{key:first.args[0].path[0],direction:first.name}:undefined,
+   sortHeader:ordering[0],
    result:{element,container:resultKind==='into_opt'?'option':container,minRows:shape.minRows,maxRows:shape.maxRows,
-    keyColumns:shape.keyColumns,ordering:first?[{key,direction:'asc'}]:[]}};
+    keyColumns:shape.keyColumns,ordering:[...ordering]}};
 
-  if(axes)displays.set(type,(ref,component)=>{
-   const table=component==='Table';
-   const display=table&&business?business:axes;
-   const budget=Math.min(display.max_columns,table?MAX_PIVOT_TABLE_COLUMNS:MAX_PIVOT_COLUMNS);
-   const columns=Math.min(shape.pivotColumnBound??Infinity,display.rank_columns?display.max_columns:Infinity);
-   if(columns>budget)return err(ref,'Pivot requires a proven column bound within max_columns ('+budget+')',{code:'pivot-column-bound'});
-   if((table||!viewport)&&(shape.pivotIndexBound??Infinity)>presentationLimit(component,true))
-    return err(ref,'Pivot requires a proven index bound',{code:'pivot-index-bound'});
-   if(!table||!viewport)return;
-   const complete=request({...ast,steps:ast.steps.filter((s:Node)=>s.name!=='fit_to_view')},ref).shape;
-   if(complete.viewport||complete.container!=='table'||!complete.pivot||!same(complete.element,element)||
-      complete.pivot.index!==axes.index||complete.pivot.columns!==axes.columns||complete.pivot.values!==axes.values||
-      complete.pivot.rank_columns!==display.rank_columns||complete.pivot.max_columns!==display.max_columns||
-      (complete.pivotIndexBound??Infinity)>presentationLimit(component,true)||(!display.rank_columns&&(complete.pivotColumnBound??Infinity)>budget))
-    return err(ref,'Model returned an invalid complete Pivot Table plan');
+  function bindDisplay(ref:Node,checked:CheckedIntent):Binding|undefined{
+   if(checked.container===container)return;
    ref.path=[declaration.name+'#table'];
-   return {...binding,internal:true,viewPriority:false,businessSeriesLimit:undefined,type:refined(type,complete),modelPlan:complete.plan,pivot:complete.pivot,viewport:undefined,includeTotal:false,
-    result:{...binding.result!,container:'table',maxRows:complete.maxRows}};
-  });
+   return {...binding,internal:true,viewPriority:false,businessSeriesLimit:undefined,type:refined(type,checked),
+    modelPlan:checked.plan,pivot:checked.pivot,viewport:checked.viewport,includeTotal:false,
+    result:{...binding.result!,container:'table',minRows:checked.minRows,maxRows:checked.maxRows,keyColumns:checked.keyColumns}};
+  }
+  surfaceWitnesses.set(type,{row:rowShape,display:displayShape,bind:bindDisplay});
   const plan={...shape.sqlTemplate,parameters,executable:shape.plan};
   return {type,plan,binding,dependencies:new Map<string,Binding>()};
  }
@@ -650,7 +671,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   if(!model.compileSurface)return err(declaration.value,'query! requires compile_query v1',{stage:'model',code:'model-protocol'});
   return compileSurface(declaration,model.compileSurface);
  }
- return {compile,consume,keyBound,references,checkBoundRow};
+ return {compile,consume,requireDisplay,references,checkBoundRow};
 }
 export {composeRemotePlans};
 

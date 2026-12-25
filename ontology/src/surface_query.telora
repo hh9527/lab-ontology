@@ -16,7 +16,8 @@ use std::dict as dict;
 use std::value::{Value};
 
 type External = struct {name:String, logical:String, nullable:Bool, value:Option(Value)};
-type Request = struct {version:Int, ast:Value, environment:Array(External), dialect:typed::Dialect, max_rows:Option(Int)};
+type Display = struct {component:String,rows:Int,columns:Int,kind:String,series:Option(String)};
+type Request = struct {version:Int, ast:Value, environment:Array(External), dialect:typed::Dialect, max_rows:Option(Int),display:Option(Display)};
 type Scope = struct {name:String, id:String, dataset:String};
 type Constant = struct {index:Int, logical:String, value:Value, factor:Option(Float)};
 type Reference = struct {at:Int, alias:String, dataset:String, member:Option(String)};
@@ -1170,8 +1171,7 @@ def lower_pivot: Fn(State,Value) -> State = fn(s,call) {
         }
     };
     if limit < 1 || limit > 100 { fail!("pivot max_columns must be in 1..100",options) } else { () };
-    let max_columns = if rank_columns == None && limit > 10 { 10 } else { limit };
-    let pivot:wire::Pivot = {index,columns,values,max_columns,max_rows:Some(100),rank_columns};
+    let pivot:wire::Pivot = {index,columns,values,max_columns:limit,max_rows:Some(100),rank_columns};
     # Keep the full input until an ordinary projection removes display-only fields.
     let keys = [index,columns,values];
     let input = if array::length(s.outputs) == 3 { s } else {
@@ -2257,6 +2257,49 @@ def query_warnings: Fn(WarningContext,Value) -> Array(Notice) = fn(ctx,ast) {
     });
     warnings
 };
+def check_display: Fn(Value,Display) -> () = fn(checked,display) {
+    if display.kind != "pivot" {check_regular_display(checked,display)} else {
+        if (display.component != "Table" && display.component != "LineChart") || display.rows < 1 || display.columns < 1 || display.series != None {
+            fail!("invalid pivot display",codec::encode(display))
+        } else { () };
+        let pivot = match codec::decode@[Option(wire::Pivot)](field(checked,"pivot")).unwrap!() {
+            Some(p) => p, None => fail!("pivot display requires a pivot result")
+        };
+        let cap = if display.columns < pivot.max_columns {display.columns} else {pivot.max_columns};
+        let bounded = fn(key:String,limit:Int) {
+            match codec::decode@[Option(Int)](field(checked,key)).unwrap!() {
+                Some(n) => n >= 0 && n <= limit, None => False
+            }
+        };
+        if !(pivot.rank_columns != None && pivot.max_columns <= cap) && !bounded("pivot_column_bound",cap) {
+            fail!(diag::format("pivot-column-bound",`Pivot requires a proven column bound within max_columns (\{cap})`,
+                "透视列可能超过组件容量。","请限制列键范围或使用 rank_columns 明确选列。"))
+        } else { () };
+        if text(checked,"container") != "viewport" && !bounded("pivot_index_bound",display.rows) {
+            fail!(diag::format("pivot-index-bound","Pivot requires a proven index bound",
+                "完整透视结果需要可证明的索引行数上界。","请限制索引范围，或使用有界分桶。"))
+        } else { () }
+    }
+};
+
+type ResultOrder = struct {key:String,direction:String};
+# Publish only the surviving outer sort. An inner order cannot establish
+# presentation order after regrouping, projection or a new relation.
+def result_order: Fn(Value) -> Array(ResultOrder) = fn(plan) {
+    let steps = codec::decode@[wire::PlanNode](plan).unwrap!().steps;
+    array::fold(steps,[].ty!(Array(ResultOrder)),fn(order,step) {
+        if step.kind == "order_by" {
+            let terms = codec::decode@[wire::Ordering](step.body).unwrap!().terms;
+            if array::all(terms,fn(t) {text(t.value,"kind") == "output"}) {
+                array::map(terms,fn(t) {
+                    {key:name(t.value),direction:if t.direction == qb::Ordering::Asc {"asc"} else {"desc"}}.ty!(ResultOrder)
+                })
+            } else {[]}
+        } else if array::any(["filter","take","nth","viewport","into_one","into_opt"],fn(k) {k == step.kind}) {order}
+        else {[]}
+    })
+};
+
 pub def compile: Fn(Value,Array(typed::Dataset),Array(au::UnionSet),Array(typed::PublishedType),Array(quantity::PublishedQuantityUnit),Fn(Value) -> Value,Fn(Value) -> Value,Array(typed::Relation)) -> Value = fn(input,catalog,unions,types,units,resolve,transform,relations) {
     let req = codec::decode@[Request](input).unwrap!();
     if req.version != 1 { fail!("unsupported query AST version",input) } else { () };
@@ -2271,12 +2314,35 @@ pub def compile: Fn(Value,Array(typed::Dataset),Array(au::UnionSet),Array(typed:
     let s = block(ctx,initial,ast);
     if !s.projected { fail!("expected a projection",ast) } else { () };
     if s.group != None { fail!("expected projection after group_by",ast) } else { () };
+    let prove = fn(plan:Value) {transform(codec::encode({intent:plan,dialect:Some(req.dialect),max_rows:req.max_rows}.ty!(wire::Envelope)))};
     let plan = plan_of(s);
-    let checked = transform(codec::encode({intent:plan,dialect:Some(req.dialect),max_rows:req.max_rows}.ty!(wire::Envelope)));
+    let checked = prove(plan);
+    let (plan,checked) = match req.display {
+        None => (plan,checked),
+        Some(display) => {
+            # Only the terminal viewport is removable. Check the authored plan first
+            # so an invalid priority cannot be hidden by a complete table request.
+            let (plan,checked) = if display.kind == "pivot" && display.component == "Table" && text(checked,"container") == "viewport" {
+                let n = array::length(s.steps);
+                if n < 2 || s.steps[n-1].kind != "viewport" || s.steps[n-2].kind != "pivot" {
+                    fail!("expected a terminal pivot viewport",ast)
+                } else { () };
+                let complete = plan_of(s <~ {steps:array::filter(s.steps,fn(step) {step.id != s.steps[n-1].id})});
+                (complete,prove(complete))
+            } else {(plan,checked)};
+            check_display(checked,display);
+            (plan,checked)
+        }
+    };
+    let checked = match checked {
+        Value::Object(fields) => Value::Object(dict::merge(fields,{ordering:codec::encode(result_order(plan))})),
+        _ => fail!("invalid checked plan")
+    };
     let result_type = match checked {
         Value::Object(fields) => Value::Object(dict::from_pairs(array::filter(dict::pairs(fields),fn(entry) {
             let key = entry.0;
-            key == "columns" || key == "container" || key == "result_evidence" || key == "key_columns" || key == "min_rows" || key == "max_rows" || key == "receipt" || key == "result_kind" || key == "viewport"
+            key == "columns" || key == "container" || key == "result_evidence" || key == "key_columns" || key == "min_rows" || key == "max_rows" || key == "receipt" || key == "result_kind" || key == "viewport" ||
+            key == "ordering" || key == "boundary_tie" || key == "pivot" || key == "pivot_index_bound" || key == "pivot_column_bound"
         }))),
         _ => fail!("invalid checked result")
     };
@@ -2288,4 +2354,45 @@ pub def compile: Fn(Value,Array(typed::Dataset),Array(au::UnionSet),Array(typed:
     });
     let warnings = query_warnings({nullable,refs:s.references,relations,catalog,unions}.ty!(WarningContext),ast);
     codec::encode({warnings,type:result_type,plan:checked,intent:plan,parameters:s.parameters,dependencies,constants:s.constants,references:s.references}.ty!(Result))
+};
+
+# Remote display budgets are demands, never new facts about the result.
+def check_regular_display: Fn(Value,Display) -> () = fn(checked,display) {
+    let viewport = text(checked,"container") == "viewport";
+    let labels = display.kind == "labels";
+    if (display.kind != "data" && display.kind != "nodes" && !labels) || display.rows < 1 || display.columns < 1 {
+        fail!("invalid display requirement")
+    } else { () };
+    let bounded = fn(value:Value,limit:Int) {
+        match codec::decode@[Option(Int)](value).unwrap!() {
+            Some(n) => n >= 0 && n <= limit, None => False
+        }
+    };
+    let rows = field(checked,"max_rows");
+    if viewport && labels {
+        fail!(diag::format("label-table-viewport","Display label table must be a bounded Table (use top(N)), not a Viewport (fit_to_view())",
+            "外部视口只包含部分标签，不能保证查找结果完整。","请使用有界 Table，或从组件自身的 data 读取标签。"))
+    } else if (viewport && display.kind != "data") || (!viewport && !bounded(rows,display.rows)) {
+        fail!(diag::format("presentation-bound",`\{display.component} input \{display.kind} requires a proven bound <= \{display.rows}`,
+            "模型未证明结果能完整放入该组件。","请聚合或限制结果行数。可分页的主数据也可以使用 fit_to_view()。"))
+    } else { () };
+    match display.series {
+        None => (),
+        Some(series) => {
+            if display.kind != "data" || (display.component != "LineChart" && display.component != "AreaChart") {
+                fail!("invalid display series")
+            } else { () };
+            let evidence = match array::find(items(checked,"result_evidence"),fn(c) {name(c) == series}) {
+                Some(c) => c, None => fail!(diag::format("unknown-series-column",`Unknown series column \{series}`,
+                    "展示序列必须来自查询输出。","请指定 project 中的列名。"))
+            };
+            if viewport {
+                fail!(diag::format("viewport-long-table-series",`\{display.component} with fit_to_view() does not support long-table series (\{series})`,
+                    "按行切分长表视口会截断部分序列。","请先按时间和序列聚合，再使用 pivot 和 fit_to_view()。"))
+            } else if display.component == "LineChart" && !bounded(rows,display.columns) && !bounded(field(evidence,"cardinality"),display.columns) {
+                fail!(diag::format("line-series-bound",`LineChart requires a proven series bound <= \{display.columns}`,
+                    `长表序列键 $.\{series} 缺少满足图表容量的上界证明。`,"显式限制序列键，或按时间和序列聚合后使用 pivot 和 fit_to_view({columns: ...})。"))
+            } else { () }
+        }
+    }
 };
