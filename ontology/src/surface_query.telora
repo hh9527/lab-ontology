@@ -7,6 +7,7 @@ use crate::typed_expression as tex;
 use crate::query as qb;
 use crate::ontology as edsl;
 use std::array as array;
+use std::diagnostics as reports;
 use std::string as string;
 use crate::quantity as quantity;
 use crate::abstract_union as au;
@@ -28,7 +29,8 @@ type State = struct {
     nodes:Array(wire::Node), scope:Array(Scope), steps:Array(wire::Step),
     parameters:Array(Binding), projected:Bool, outputs:Array(String), relation_alias:Option(String), slots:Int, expired_peers:Array(String)
 };
-type Input = struct {unions:Array(au::UnionSet), types:Array(typed::PublishedType), units:Array(quantity::PublishedQuantityUnit), catalog:Array(typed::Dataset), environment:Array(External), resolve:Fn(Value) -> Value};
+type Prepared = struct {ast:Value,state:State,environment:Array(External)};
+type Input = struct {prepared:Array(Prepared),unions:Array(au::UnionSet), types:Array(typed::PublishedType), units:Array(quantity::PublishedQuantityUnit), catalog:Array(typed::Dataset), environment:Array(External), resolve:Fn(Value) -> Value};
 type Navigation = struct {anchor:String, peer:String, role:String, symbol:String, forward:Bool};
 type NavigationRequest = struct {anchors:Array(String), role:String};
 type Edge = struct {anchor:String, role:String, edge:Value};
@@ -2063,7 +2065,13 @@ def select_inputs: Fn(InputRequest) -> (Array(String),Array(String)) = fn(req) {
     (select(True),select(False))
 };
 
-def block: Fn(Input,State,Value) -> State = fn(ctx,initial,ast) {
+def initial:State = {source:None,group:None,constants:[],references:[],nodes:[],scope:[],steps:[],parameters:[],projected:False,outputs:[],relation_alias:None,slots:0,expired_peers:[]};
+# Only reuse a source at the same slot origin. Correlated joins add bindings.
+def block: Fn(Input,State,Value) -> State = fn(ctx,base,ast) {
+    let cached = if ctx.prepared != [] && base == initial {array::find(ctx.prepared,fn(p) {p.environment == ctx.environment && p.ast == ast})} else {None};
+    match cached {Some(p) => p.state,None => lower_block(ctx,base,ast)}
+};
+def lower_block: Fn(Input,State,Value) -> State = fn(ctx,initial,ast) {
     if kind(ast) != "query" || items(ast,"bindings") != [] { fail!("expected a query without local plans",ast) } else { () };
     let start = field(ast,"start");
     let steps = items(ast,"steps");
@@ -2330,11 +2338,16 @@ pub def compile: Fn(Value,Array(typed::Dataset),Array(au::UnionSet),Array(typed:
     if array::any(array::enumerate(env),fn(entry) { array::any(array::enumerate(env),fn(other) { other.0 < entry.0 && other.1.name == entry.1.name }) }) {
         fail!("duplicate external name",input)
     } else { () };
-    let ctx:Input = {unions,types,units,catalog,environment:env,resolve};
-    let initial:State = {source:None,group:None,constants:[],references:[],nodes:[],scope:[],steps:[],parameters:[],projected:False,outputs:[],relation_alias:None,slots:0,expired_peers:[]};
+    let ctx:Input = {prepared:[],unions,types,units,catalog,environment:env,resolve};
     let s = block(ctx,initial,ast);
     if !s.projected { fail!("expected a projection",ast) } else { () };
     if s.group != None { fail!("expected projection after group_by",ast) } else { () };
+    finish(ctx,req,s,transform,relations)
+};
+def finish: Fn(Input,Request,State,Fn(Value) -> Value,Array(typed::Relation)) -> Value = fn(ctx,req,s,transform,relations) {
+    let ast = req.ast;
+    let catalog = ctx.catalog;
+    let unions = ctx.unions;
     let prove = fn(plan:Value) {transform(codec::encode({intent:plan,dialect:Some(req.dialect),max_rows:req.max_rows}.ty!(wire::Envelope)))};
     let plan = plan_of(s);
     let checked = prove(plan);
@@ -2416,4 +2429,127 @@ def check_regular_display: Fn(Value,Display) -> () = fn(checked,display) {
             } else { () }
         }
     }
+};
+
+# A program carries each source once. Only the model attaches relation edges.
+type Declaration = struct {name:String,ast:Value};
+type Usage = struct {name:String,display:Display};
+type Program = struct {
+    version:Int, dialect:typed::Dialect, max_rows:Option(Int), environment:Array(External),
+    queries:Array(Declaration), outputs:Array(String), displays:Array(Usage)
+};
+type Linked = struct {name:String,ast:Value,inputs:Array(String),values:Array(String)};
+type Links = struct {candidates:Array(Candidate),nodes:Array(Linked)};
+type Outcome = struct {name:String, result:Option(Value),diagnostics:Array(reports::Diagnostic),blocked:Array(String)};
+type Progress = struct {prepared:Array(Prepared),outcomes:Array(Outcome),failed:Array(String)};
+type ProgramResult = struct {accepted:Bool,queries:Array(Outcome),displays:Array(Outcome)};
+
+# Slot numbering belongs to a single execution root. Unrelated externals
+# must not move literal slots or change another root's proof digest.
+def reads_external: Fn(Value,String) -> Bool = fn(v,key) {
+    match v {
+        Value::Array(xs) => array::any(xs,fn(x) {reads_external(x,key)}),
+        Value::Object(o) => if tag_of(v) == "ref" {string::join(path(v),".") == key}
+            else {array::any(dict::pairs(o),fn(p) {reads_external(p.1,key)})},
+        _ => False
+    }
+};
+
+def link: Fn(Links,Declaration) -> Links = fn(graph,d) {
+    if d.name == "" || array::any(graph.candidates,fn(c) {c.name == d.name}) {fail!("duplicate or empty query name",d.name)} else { () };
+    let fields = match d.ast {Value::Object(o) => o,_ => fail!("expected query",d.ast)};
+    if dict::get(fields,"relations") != None {fail!("embedded relations are not program inputs",d.ast)} else { () };
+    let (inputs,values) = select_inputs({ast:d.ast,candidates:graph.candidates}.ty!(InputRequest));
+    let sources = array::flat_map(graph.nodes,fn(n) {
+        if array::any(inputs,fn(key) {key == n.name}) {[{name:n.name,ast:n.ast}.ty!(Relation)]} else {[]}
+    });
+    let ast = if sources == [] {d.ast} else {Value::Object(dict::merge(fields,{relations:codec::encode(sources)}))};
+    let steps = items(ast,"steps");
+    let terminal = if steps == [] {""} else {name(steps[array::length(steps)-1])};
+    {candidates:array::push(graph.candidates,{name:d.name,terminal}.ty!(Candidate)),
+     nodes:array::push(graph.nodes,{name:d.name,ast,inputs,values}.ty!(Linked))}
+};
+
+pub def compile_program: Fn(Value,Array(typed::Dataset),Array(au::UnionSet),Array(typed::PublishedType),Array(quantity::PublishedQuantityUnit),Fn(Value) -> Value,Fn(Value) -> Value,Array(typed::Relation)) -> Value = fn(input,catalog,unions,types,units,resolve,transform,relations) {
+    let program = codec::decode@[Program](input).unwrap!();
+    if program.version != 1 {fail!("unsupported query program version")} else { () };
+    let nodes = array::fold(program.queries,{candidates:[],nodes:[]}.ty!(Links),link).nodes;
+    let outputs = array::concat([program.outputs,array::map(program.displays,fn(u) {u.name})]);
+    if array::any(outputs,fn(key) {!array::any(nodes,fn(n) {n.name == key})}) {fail!("unknown program output")} else { () };
+    let env = program.environment;
+    if array::any(array::enumerate(env),fn(e) {
+        array::any(nodes,fn(n) {n.name == e.1.name}) || array::any(array::enumerate(env),fn(p) {p.0 < e.0 && p.1.name == e.1.name})
+    }) {fail!("duplicate external name")} else { () };
+    let context:Input = {prepared:[],unions,types,units,catalog,environment:env,resolve};
+    let request = fn(ast:Value,display:Option(Display)) {
+        {version:1,ast,environment:env,dialect:program.dialect,max_rows:program.max_rows,display}.ty!(Request)
+    };
+    let progress = array::fold(nodes,{prepared:[],outcomes:[],failed:[]}.ty!(Progress),fn(acc,n) {
+        let blocked = array::filter(array::concat([n.inputs,n.values]),fn(key) {array::any(acc.failed,fn(f) {f == key})});
+        let reject = fn(diagnostics:Array(reports::Diagnostic)) {
+            let outcome:Outcome = {name:n.name,result:None,diagnostics,blocked};
+            acc <~ {outcomes:array::push(acc.outcomes,outcome),failed:array::push(acc.failed,n.name)}
+        };
+        if blocked != [] {reject([])} else {
+            # A materialized result also occupies a binding in later roots. Only
+            # a proven scalar can be used directly as a parameter.
+            let bindings = array::flat_map(acc.outcomes,fn(o) {
+                match o.result {
+                    None => [],
+                    Some(r) => {
+                        let evidence = field(r,"type");
+                        let scalar = match evidence {Value::Object(o) => dict::get(o,"result_kind") == Some(Value::String("into_scalar")),_ => False};
+                        let logical = if scalar {
+                            text(items(evidence,"columns")[0],"logical")
+                        } else {text(evidence,"container")};
+                        [{name:o.name,logical,nullable:False,value:None}.ty!(External)]
+                    }
+                }
+            });
+            let environment = array::filter(array::concat([env,bindings]),fn(e) {reads_external(n.ast,e.name)});
+            let ctx = context <~ {prepared:acc.prepared,environment};
+            let root = array::any(outputs,fn(key) {key == n.name}) || !array::any(nodes,fn(other) {array::any(other.inputs,fn(key) {key == n.name})});
+            let observed = reports::with_diagnostics(fn(ast:Value) {
+                if array::any(n.values,fn(key) {!array::any(bindings,fn(b) {b.name == key && b.logical == "Int"})}) {
+                    fail!("query value requires a typed program binding",ast)
+                } else { () };
+                let state = lower_block(ctx,initial,ast);
+                let result = if root {
+                    if !state.projected {fail!("expected a projection",ast)} else { () };
+                    if state.group != None {fail!("expected projection after group_by",ast)} else { () };
+                    Some(finish(ctx,request(ast,None),state,transform,relations))
+                } else {None};
+                (state,result)
+            })(n.ast);
+            match observed {
+                Err(ds) => reject(ds),
+                Ok(((state,result),ds)) => {
+                    let outcome:Outcome = {name:n.name,result,diagnostics:ds,blocked:[]};
+                    {prepared:array::push(acc.prepared,{ast:n.ast,state,environment}.ty!(Prepared)),outcomes:array::push(acc.outcomes,outcome),failed:acc.failed}.ty!(Progress)
+                }
+            }
+        }
+    });
+    let displays = array::map(program.displays,fn(u) {
+        let query = match array::find(progress.outcomes,fn(o) {o.name == u.name}) {Some(found) => found,None => fail!("unknown program output",u.name)};
+        match query.result {
+            None => {name:u.name,result:None,diagnostics:[],blocked:[u.name]}.ty!(Outcome),
+            Some(result) => {
+                let observed = reports::with_diagnostics(fn(evidence:Value) {
+                    let display = u.display;
+                    if display.kind == "pivot" && display.component == "Table" && text(evidence,"container") == "viewport" {
+                        let node = match array::find(nodes,fn(n) {n.name == u.name}) {Some(found) => found,None => fail!("unknown program output",u.name)};
+                        let state = match array::find(progress.prepared,fn(p) {p.ast == node.ast}) {Some(found) => found.state,None => fail!("unknown program output",u.name)};
+                        finish(context,request(node.ast,Some(display)),state,transform,relations)
+                    } else {check_display(evidence,display);field(evidence,"receipt")}
+                })(field(result,"type"));
+                match observed {
+                    Ok((value,ds)) => {name:u.name,result:Some(value),diagnostics:ds,blocked:[]}.ty!(Outcome),
+                    Err(ds) => {name:u.name,result:None,diagnostics:ds,blocked:[]}.ty!(Outcome)
+                }
+            }
+        }
+    });
+    let accepted = progress.failed == [] && array::all(displays,fn(d) {d.result != None});
+    codec::encode({accepted,queries:progress.outcomes,displays}.ty!(ProgramResult))
 };

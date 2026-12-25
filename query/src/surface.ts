@@ -1,7 +1,7 @@
 import type {Node} from './syntax.ts';
 import type {InputOrigin,SourceOffsets} from './source.ts';
 import type {ExternalData} from './compiler.ts';
-import type {ModelCheckPort,SurfaceExternal} from './model.ts';
+import type {ModelCheckPort,SurfaceDisplay,SurfaceExternal} from './model.ts';
 
 // Multiple callers share the same source node. Keep their diagnostic labels separate.
 export const sharedSources=new WeakSet<Node>();
@@ -101,6 +101,20 @@ export function surfaceInput(ast:Node,bindings:ReadonlyMap<string,ExternalData>,
  }
  walk(ast,['input','ast']);
  return {environment:[...externals.values()],refs,origins};
+}
+
+// One syntax tree per declaration. Do not attach upstream ASTs or select
+// relation edges here. Source locations are relative to the program envelope.
+export function programInput(declarations:readonly Node[],bindings:ReadonlyMap<string,ExternalData>,offsets:SourceOffsets,
+ outputs:string[],displays:{name:string;display:SurfaceDisplay}[]){
+ const environment=new Map<string,SurfaceExternal>(),origins:InputOrigin[]=[];
+ const queries=declarations.filter(d=>d.value?.k==='query').map(({name,value:ast},index)=>{
+  const input=surfaceInput(ast,bindings,offsets);
+  for(const entry of input.environment)environment.set(entry.name,entry);
+  for(const origin of input.origins)origins.push({...origin,path:['input','queries',index,...origin.path.slice(1)]});
+  return {name,ast};
+ });
+ return {program:{queries,environment:[...environment.values()],outputs,displays},origins};
 }
 
 // Catalogue hints for an incomplete source member. This does not produce a plan
