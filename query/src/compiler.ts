@@ -17,7 +17,22 @@ import type {ModelCheckPort as ModelPort,ModelDiagnostic,CheckedIntent,ResultKin
 import {Fault,type FaultDetails,type Node} from './syntax.ts';
 import {presentationLimit,MAX_TOP_ROWS,MAX_RESULT_ROWS,MAX_PIVOT_COLUMNS,MAX_PIVOT_TABLE_COLUMNS,type ResultContract,type Ordering} from './plan.ts';
 import {primaryCodecs} from './primary-codecs.ts';
-export type Type={kind:string;name?:string;modelLogical?:string;wireStorage?:string;displayName?:string;semantic?:string;conversionUnit?:{quantity:string;scale:number};measure?:{metric:string;quant:string};presentation?:{multiplier:number;suffix:string;precision?:number};meanResult?:Type;inner?:Type;fields?:Record<string,Type>;input?:Type;output?:Type;codec?:import('./model.ts').ValueCodec};
+export type QueryEvidence=Readonly<Pick<CheckedIntent,'columns'|'minRows'|'maxRows'|'keyColumns'|'pivot'|'pivotIndexBound'|'pivotColumnBound'|'viewport'|'resultKind'> & {
+ contractId:string;inputDigest:string;
+}>;
+function freezeEvidence<T>(value:T):T {
+ if(value&&typeof value==='object'){
+  for(const child of Object.values(value))freezeEvidence(child);
+  Object.freeze(value);
+ }
+ return value;
+}
+function refined(base:Type,shape:CheckedIntent):Type {
+ const {receipt:{contractId,inputDigest},columns,minRows,maxRows,keyColumns,pivot,pivotIndexBound,pivotColumnBound,viewport,resultKind}=shape;
+ const evidence=freezeEvidence(structuredClone({contractId,inputDigest,columns,minRows,maxRows,keyColumns,pivot,pivotIndexBound,pivotColumnBound,viewport,resultKind}));
+ return Object.freeze({...base,evidence});
+}
+export type Type={readonly evidence?:QueryEvidence;kind:string;name?:string;modelLogical?:string;wireStorage?:string;displayName?:string;semantic?:string;conversionUnit?:{quantity:string;scale:number};measure?:{metric:string;quant:string};presentation?:{multiplier:number;suffix:string;precision?:number};meanResult?:Type;inner?:Type;fields?:Record<string,Type>;input?:Type;output?:Type;codec?:import('./model.ts').ValueCodec};
 export type Binding={sortHeader?:{key:string;direction:string};resultKind?:ResultKind;pivotAt?:number;businessSeriesLimit?:number;viewPriority?:boolean;internal?:boolean;type:Type;ast:Node;kind:string;modelPlan?:unknown;pivot?:import('./model.ts').PivotOptions;viewport?:import('./model.ts').ViewportContract;includeTotal?:boolean;hasBoundaryTie?:boolean;parameters?:Node[];result?:ResultContract};
 export type CheckedReference={at:number;path:string[];type:Type;rootType:Type;symbol?:string};
 export const scalar=(name:string):Type=>sharedTypes[name]??{kind:'scalar',name,codec:primaryCodecs[name]};
@@ -121,7 +136,7 @@ export type Environment={
 };
 export function createExpressions(model:ModelPort|undefined,environment:Environment,
  references:CheckedReference[],finding:(error:unknown)=>void,
- checkBoundRow:(site:Node,name:string,kind:'into_one'|'into_opt')=>void,
+ checkBoundRow:(site:Node,name:string,kind:'into_one'|'into_opt')=>Type|undefined,
  configObject:(n:Node)=>Node=n=>n,functions:Functions=windowFunctions){
  const p={types:environment.types,get bindings(){return environment.bindings;},references,host:{functions}};
  const failed=environment.failed;
@@ -376,8 +391,7 @@ export function createExpressions(model:ModelPort|undefined,environment:Environm
      err(n,'into_opt input is already an optional row',{code:'plan-operator-context',reason:name+': '+show(input)+' 已经是可选单行结果，无需再次取首行',suggestion:'直接引用 '+name+'；读取列用 map_opt('+name+', $.field)，或在 tree! 中用 if let Some(row) 解构'});
     }
     if(!table||table.pivot||input.kind!=='table'||input.inner?.kind!=='schema')err(n,'into_opt requires a bound Table(Schema)');
-    checkBoundRow(n,source.path[0],'into_opt');
-    return n.resolvedType=optional(input.inner!);
+    return n.resolvedType=checkBoundRow(n,source.path[0],'into_opt')??optional(input.inner!);
    }
    if(n.name==='into_one'&&n.args.length===1){
     const [source]=n.args;
@@ -388,8 +402,7 @@ export function createExpressions(model:ModelPort|undefined,environment:Environm
      err(n,'into_one input is already a single row',{code:'plan-operator-context',reason:name+': '+show(input)+' 已经是单行结果，无需再次解包',suggestion:'直接通过 '+name+'.字段 读取列'});
     }
     if(!table||table.pivot||input.kind!=='table'||input.inner?.kind!=='schema')err(n,'into_one requires a bound Table(Schema)');
-    checkBoundRow(n,source.path[0],'into_one');
-    return n.resolvedType=input.inner!;
+    return n.resolvedType=checkBoundRow(n,source.path[0],'into_one')??input.inner!;
    }
    if(n.name==='map_opt'){
     if(n.args.length!==2||n.args[1].k!=='projection')err(n,'map_opt requires an optional row and $.field');
@@ -504,11 +517,12 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
  const references:CheckedReference[]=[];
  const p={bindings:environment.bindings,references};
  const outputs=new Map<string,Binding>();
- const origins=new Map<string,Node>();
+
  const intentNullability=new WeakMap<IntentType,Map<string,boolean>>();
  const intentColumnTypes=new WeakMap<IntentType,Map<string,Type>>();
- const queryIntents=new Map<string,IntentType>();
- const pivotConsumers=new Map<string,(ref:Node,component:string)=>void>();
+ // Only this model session can resume a proof. Serialized facts alone carry no authority.
+ const witnesses=new WeakMap<Type,{intent:IntentType;origin:Node;template:CheckedIntent['sqlTemplate']}>();
+ const pivotConsumers=new WeakMap<Type,(ref:Node,component:string)=>void>();
  const modelLocations=new WeakMap<object,Node>();
  const sourceOffsets=new SourceOffsets(source);
  function sourceEvidence(value:object):SourceEvidence|undefined {
@@ -626,9 +640,11 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
  }
  function checkBoundRow(site:Node,name:string,kind:'into_one'|'into_opt'){
   let binding=p.bindings.get(name)!;
+  const original=binding.type;
   while(binding.alias){
    name=binding.alias;
    binding=p.bindings.get(name)!;
+   if(!binding||binding.type!==original)err(site,'Invalid alias for '+name);
   }
   if(binding.literalRows!==undefined){
    const length=binding.literalRows;
@@ -636,10 +652,11 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
    if(kind==='into_one'&&length!==1)err(site,'into_one requires a proven exact bound 1..=1',{code:'exact-row-bound',reason:`字面量有 ${length} 行`,suggestion:'请提供恰好一行。'});
    return;
   }
-  const base=queryIntents.get(name);
+  const base=witnesses.get(binding.type);
   if(!base||!model)return err(site,'Missing model intent for '+name);
-  const checked=proveQuery(base,origins.get(name)!,site,kind);
+  const checked=proveQuery(base.intent,base.origin,site,kind);
   if(!same(checked.element,binding.type.inner!))err(site,'Model conversion changed the bound table schema');
+  return refined(kind==='into_opt'?optional(checked.element):checked.element,checked);
  }
  function hasAggregate(n:Node):boolean{return n.k==='unary'&&hasAggregate(n.value)||n.k==='call'&&(aggregateNames.has(n.name)||n.args.some(hasAggregate))||n.k==='binary'&&(hasAggregate(n.left)||hasAggregate(n.right));}
  function visitEditorRefs(nodes:Node[],observe:(ref:Node)=>void):void{
@@ -2246,6 +2263,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   }
  }
  function compilePlan(d:Node):Binding{
+  let pivotConsumer:((ref:Node,component:string)=>void)|undefined;
   let t:Type,modelOrdering:Ordering[]=[];const parameters:Node[]=[];
    if(!model)err(d,'query requires a model type/transform adapter');
    const lastStep=d.value.steps.at(-1);
@@ -2338,7 +2356,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
     };
     const indexBound=axisBound(wanted.index,shape.pivotIndexBound);
     const columnBound=Math.min(axisBound(wanted.columns,shape.pivotColumnBound),pivotNode.businessSeriesLimit??Infinity);
-    pivotConsumers.set(d.name,(ref,component)=>{
+    pivotConsumer=(ref,component)=>{
      const table=component==='Table';
      const capacity=table?MAX_PIVOT_TABLE_COLUMNS:MAX_PIVOT_COLUMNS;
      const budget=pivotNode.explicitBudget&&!pivotNode.businessSeriesLimit?Math.min(capacity,pivotNode.explicitBudget):capacity;
@@ -2375,10 +2393,12 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
        err(ref,'Model returned an invalid complete Pivot Table plan');
       }
       const base=outputs.get(d.name)!;
-      outputs.set(name,{...base,internal:true,modelPlan:checked.plan,pivot:actual,viewport:undefined,viewPriority:false,includeTotal:false,result:{...base.result!,container:'table',maxRows:checked.maxRows}});
+      const type=refined(base.type,checked);
+      witnesses.set(type,{intent:complete,origin:d.value,template:checked.sqlTemplate});
+      outputs.set(name,{...base,type,internal:true,modelPlan:checked.plan,pivot:actual,viewport:undefined,viewPriority:false,includeTotal:false,result:{...base.result!,container:'table',maxRows:checked.maxRows}});
      }
      ref.path=[name];
-    });
+    };
    }else if(shape.pivot)err(d,'Model returned an unexpected pivot contract');
    const take=intent.steps.find(s=>s.kind==='take');
    if(viewportStep){
@@ -2408,6 +2428,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
    const pivotStep=shape.pivot?d.value.steps.find((step:Node)=>step.name==='pivot'):undefined;
    // Keep the lowered tree inside this session. The host only needs source locations.
    const {at,end,owner}=d.value;
+   t=refined(t,shape);
    const binding:Binding={type:t,kind:'model',ast:{k:'query',at,end,owner},parameters,internal:!!d.internal,
     sortHeader:sortHeader(d.value),pivotAt:pivotStep?.at,resultKind:shape.resultKind,
     businessSeriesLimit:pivotStep?.businessSeriesLimit,viewPriority:pivotStep?.viewPriority,
@@ -2415,17 +2436,21 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
     hasBoundaryTie:!!shape.boundaryTie||d.value.steps.some((step:Node)=>step.name==='top'),
     result:{element:shape.element,container:t.kind==='option'?'option':t.kind==='viewport'?'viewport':'table',
      minRows:shape.minRows,maxRows:shape.maxRows,keyColumns:shape.keyColumns,ordering:modelOrdering}};
-   queryIntents.set(d.name,intent);
-   origins.set(d.name,d.value);
+   witnesses.set(t,{intent,origin:d.value,template:shape.sqlTemplate});
+   if(pivotConsumer)pivotConsumers.set(t,pivotConsumer);
    outputs.set(d.name,binding);
    return binding;
  }
  function consume(ref:Node,component:string){
-  const name=ref.path[0];pivotConsumers.get(name)?.(ref,component);
+  const name=ref.path[0],type=p.bindings.get(name)?.type;
+  if(type)pivotConsumers.get(type)?.(ref,component);
   return ref.path[0]===name?undefined:outputs.get(ref.path[0]);
  }
- function keyBound(name:string,column:string){
-  const intent=queryIntents.get(name);return intent?projectedKeyBound(intent,column):Infinity;
+ function keyBound(type:Type,column:string){
+  const witness=witnesses.get(type);
+  if(!witness)return Infinity;
+  const columns=type.evidence?.columns;
+  return columns?columns.find(c=>c.name===column)?.cardinality??Infinity:projectedKeyBound(witness.intent,column);
  }
  function compile(declaration:Node){
   const definitions=expand(declaration)??[declaration];
@@ -2445,7 +2470,12 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   // Captured expressions are private to the block and visible only while compiling its plan.
   const saved=p.bindings;
   p.bindings=scope;
-  try{return {binding:compilePlan(definitions.at(-1)!),dependencies};}
+  try{
+   const binding=compilePlan(definitions.at(-1)!);
+   const template=witnesses.get(binding.type)!.template;
+   const plan={...template,parameters:binding.parameters,executable:binding.modelPlan};
+   return {type:binding.type,plan,binding,dependencies};
+  }
   finally{p.bindings=saved;}
  }
  return {compile,consume,keyBound,references,checkBoundRow};

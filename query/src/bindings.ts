@@ -435,6 +435,13 @@ export function lowerPlanBindings(declaration:Node,fresh:()=>string,globals:Read
    fail(op,'Projected connect requires connect(right), connect(deny_none(right)) or connect(allow_none(right))');
   const byValue=!connecting&&op.args.length===2&&(op.args[0]?.k==='ref'&&op.args[0].path.length===2||op.args[0]?.k==='projection'&&op.args[0].path.length===1&&!op.args[0].path[0].endsWith('?'))&&op.args[1]?.k==='ref'&&op.args[1].path.length===2;
   const edge=!byValue&&op.args.length===2?(connecting?(explicitPolicy?explicitPolicy.args[0]:policy):op.args[0]):undefined;
+  if(!connecting&&edge?.k==='bind'&&edge.value.k==='ref'&&edge.value.path.length===2){
+   const [node,role]=edge.value.path;
+   fail(edge,'Expected relation navigation in exists',{
+    code:'exists-member',end:edge.end,reason:`${node}.${role} 是成员引用。`,
+    suggestion:`若 ${role} 是已发布的关系，请写 exists(${node}->${role} as ${edge.name}, ...) 。`
+   });
+  }
   if(edge&&(edge.k!=='ref'||edge.path.length!==1))fail(edge,'Expected a published Relation symbol');
   const peer=byValue?{...op.args[1],path:[op.args[1].path[0]]}:connecting&&!edge?(explicitPolicy?explicitPolicy.args[0]:policy):op.args.at(-1);
   if(connecting&&peer.k==='ref'&&peer.path.length===2){

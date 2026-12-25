@@ -104,8 +104,13 @@ export type InputSource =
     {kind:'union_all';inputs:IntentType[]};
 export type IntentType = {source:ScanSource|InputSource;steps:(QueryOperation&{id:string})[]};
 export type ProofReceipt={contractId:string;inputDigest:string;consumedStepIds:string[]};
-export type ModelShape = {element:Type;container:'table'|'option'|'viewport';minRows?:number;maxRows?:number;keyColumns?:readonly string[];pivot?:PivotOptions;pivotColumnBound?:number;pivotIndexBound?:number;viewport?:ViewportContract;boundaryTie?:BoundaryTieContract};
-export type CheckedIntent = ModelShape & {resultKind?:ResultKind;plan:unknown;receipt:ProofReceipt;hasTotal?:boolean};
+export type ColumnEvidence = Readonly<{
+    name:string; nullable:boolean; cardinality:number|null;
+    entity:Readonly<{logical:string;primary:boolean}>|null;
+    member:Readonly<{node:string;dataset:string;member:string;is_root:boolean;direct_member:boolean;required_node:boolean}>|null;
+}>;
+export type ModelShape = {columns?:readonly ColumnEvidence[];element:Type;container:'table'|'option'|'viewport';minRows?:number;maxRows?:number;keyColumns?:readonly string[];pivot?:PivotOptions;pivotColumnBound?:number;pivotIndexBound?:number;viewport?:ViewportContract;boundaryTie?:BoundaryTieContract};
+export type CheckedIntent = ModelShape & {resultKind?:ResultKind;sqlTemplate?:{sql:string;bindings:readonly unknown[]};plan:unknown;receipt:ProofReceipt;hasTotal?:boolean};
 export type ResultColumn = {name:string;type:string;nullable:boolean};
 export type Subset = {
     dataset:string;
