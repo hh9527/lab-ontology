@@ -166,7 +166,6 @@ export type ModelCheckPort = {
     virtualSubDatasets?:ReadonlyMap<string,Subset>;
     relations?:Record<string,RelationSymbol>;
     inheritedRelations?:readonly RelationSymbol[];
-    check_type(intent:IntentType,encoded:EncodedIntent):CheckedIntent;
 };
 /** Backend rows use the published column encoding; execution never re-plans the query. */
 export type RemoteResult={candidateCount?:number;rows:SqlRow[];columns:ResultColumn[];max_rows?:number;pivot?:{index:unknown;cells:[unknown,unknown][]}[];overview?:OverviewBucket[];total?:number;boundaryTie?:BoundaryTieResult};

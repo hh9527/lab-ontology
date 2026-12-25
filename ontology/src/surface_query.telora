@@ -1,6 +1,7 @@
 # Surface names never become SQL identifiers or proof witnesses. Resolve them
 # against this publication, then send the entire plan through its checker.
 use crate::protocol_wire as wire;
+use crate::diagnostics as diag;
 use crate::typed_query as typed;
 use crate::query as qb;
 use std::array as array;
@@ -31,8 +32,9 @@ type Edge = struct {anchor:String, role:String, edge:Value};
 type Exists = struct {relation:String, from:String, to:String, predicate:Value, embedded:Bool, parent:Option(String)};
 type Slot = struct {kind:String, index:Int};
 type Parameter = struct {kind:String, index:Int, input_type:String, nullable:Bool};
+type Unary = struct {kind:String,op:String,value:Value};
 type Binary = struct {kind:String, op:String, left:Value, right:Value};
-type Result = struct {type:Value, plan:Value, parameters:Array(Binding), dependencies:Array(String),constants:Array(Constant),references:Array(Reference)};
+type Result = struct {type:Value, plan:Value, intent:Value, parameters:Array(Binding), dependencies:Array(String),constants:Array(Constant),references:Array(Reference)};
 type Literal = struct {kind:String,index:Int,input_type:String,nullable:Bool,literal_true:Option(Bool),literal_false:Option(Bool)};
 
 def field: Fn(Value,String) -> Value = fn(node,key) {
@@ -74,20 +76,49 @@ def bind: Fn(State,Value,String,String,Option(ul::UnionNodeSpec)) -> State = fn(
 def union_spec: Fn(String,Option(Array(String))) -> ul::UnionNodeSpec = fn(id,traits) {
     {id,traits,require_all:None,datasets:None,optional_traits:None,branch_filters:None}
 };
+def union_source: Fn(Input,String,Value) -> (au::UnionSet,Option(Array(String))) = fn(ctx,row,target) {
+    let candidates = array::filter(ctx.unions,fn(u) { u.rowType == row });
+    if candidates == [] { fail!(`unknown union row type \{row}`,target) } else { () };
+    if kind(target) == "array" {
+        let symbols = array::map(items(target,"items"),single);
+        if symbols == [] { fail!("expected a nonempty static Dataset list",target) } else { () };
+        let ids = array::map(symbols,fn(symbol) {
+            match array::find(ctx.catalog,fn(d) { d.symbol == symbol }) {
+                Some(d) => d.id, None => fail!(`unknown dataset \{symbol}`,target)
+            }
+        });
+        let selected = array::find(candidates,fn(u) {
+            array::all(ids,fn(id) { array::any(u.members,fn(m) { m.dataset == id }) })
+        });
+        match selected {
+            Some(u) => (u,Some(symbols)),
+            None => fail!(`select concrete members of a single union for \{row}`,target)
+        }
+    } else {
+        let symbol = single(target);
+        match array::find(candidates,fn(u) { match u.all { Some(a) => a == symbol, None => u.id == symbol } }) {
+            Some(u) => (u,None), None => fail!("unknown union or union row type mismatch",target)
+        }
+    }
+};
+type ImplicitAlias = struct {k:String,name:String,nameAt:Int};
+def implicit_alias: Fn(Value,String) -> Value = fn(site,alias) {
+    let at = codec::decode@[Int](field(site,"at")).unwrap!();
+    codec::encode({k:"bind",name:alias,nameAt:at}.ty!(ImplicitAlias))
+};
 def scan: Fn(Input,State,Value) -> State = fn(ctx,s,start) {
     let args = items(start,"args");
     let abstract = name(start) == "from_union!";
     if kind(start) != "call" || (if abstract {array::length(args) != 2} else {name(start) != "from" || array::length(args) != 1}) {
         fail!("expected from or from_union!",start)
     } else { () };
-    let site = if abstract {args[1]} else {args[0]};
-    if kind(site) != "bind" { fail!("expected source as alias",site) } else { () };
-    let target = field(site,"value");
-    let symbol = single(target);
+    let arg = if abstract {args[1]} else {args[0]};
+    let bound = kind(arg) == "bind";
+    let target = if bound { field(arg,"value") } else { arg };
+    let site = if bound {arg} else {implicit_alias(target,"$")};
     if abstract {
         let row = single(args[0]);
-        let u = match array::find(ctx.unions,fn(u) { u.id == symbol }) { Some(u) => u, None => fail!("unknown union",target) };
-        if u.rowType != row { fail!("union row type mismatch",args[0]) } else { () };
+        let (u,datasets) = union_source(ctx,row,target);
         let traits = match args[0] {
             Value::Object(fields) => match dict::get(fields,"traits") {
                 Some(v) => array::map(codec::decode@[Array(Value)](v).unwrap!(),fn(t) {
@@ -95,12 +126,17 @@ def scan: Fn(Input,State,Value) -> State = fn(ctx,s,start) {
                 }), None => []
             }, _ => fail!("invalid union type",args[0])
         };
-        bind(s,site,symbol,u.id,Some(union_spec(u.id,Some(traits))))
+        let spec = union_spec(u.id,Some(traits)) <~ {datasets};
+        bind(s,site,u.id,u.id,Some(spec))
     } else {
-        let ds = match array::find(ctx.catalog,fn(d) { d.symbol == symbol }) {
-            Some(d) => d, None => fail!(`unknown dataset \{symbol}`,target)
-        };
-        bind(s,site,symbol,ds.id,None)
+        let symbol = single(target);
+        match array::find(ctx.catalog,fn(d) { d.symbol == symbol }) {
+            Some(ds) => bind(s,site,symbol,ds.id,None),
+            None => match array::find(ctx.unions,fn(u) { u.id == symbol }) {
+                Some(u) => bind(s,site,u.id,u.id,Some(union_spec(u.id,None))),
+                None => fail!(`unknown dataset \{symbol}`,target)
+            }
+        }
     }
 };
 def lookup: Fn(State,String,Value) -> Scope = fn(s,key,site) {
@@ -120,8 +156,25 @@ def parameter: Fn(State,Binding) -> (State,Int) = fn(s,b) {
     }
 };
 def reference: Fn(Input,State,Value) -> (State,Value) = fn(ctx,s,site) {
-    let parts = path(site);
-    if kind(site) == "projection" {
+    let raw = path(site);
+    let implicit = kind(site) == "projection" && !s.projected && s.group == None && s.outputs == [];
+    let current = if implicit && ranking(s) && array::length(s.scope) == 1 {s.scope[0].name} else {"$"};
+    let named = if kind(site) == "projection" && array::length(raw) == 2 {
+        match s.group {
+            Some(keys) => match array::find(keys,fn(f) {name(f) == raw[0]}) {
+                Some(key) => {
+                    let value = field(key,"value");
+                    let row = if kind(value) == "call" && (name(value) == "allow_none" || name(value) == "deny_none") {one(value)} else {value};
+                    if kind(row) == "ref" && array::length(path(row)) == 1 {Some(single(row))} else {None}
+                }, None => None
+            }, None => None
+        }
+    } else {None};
+    let parts = match named {
+        Some(alias) => [alias,raw[1]],
+        None => if implicit {array::concat([[current],raw])} else {raw}
+    };
+    if kind(site) == "projection" && !implicit && named == None {
         if array::length(parts) != 1 || !array::any(s.outputs,fn(n) { n == parts[0] }) {
             fail!("unknown projected column",site)
         } else { (s,codec::encode({kind:"output",name:parts[0]}.ty!(wire::Output))) }
@@ -135,10 +188,24 @@ def reference: Fn(Input,State,Value) -> (State,Value) = fn(ctx,s,site) {
         };
         let at = codec::decode@[Int](field(site,"at")).unwrap!();
         let use_site:Reference = {at,alias:local.name,dataset:symbol,member:Some(parts[1])};
-        (s <~ {references:array::push(s.references,use_site)},codec::encode({kind:"member",node:local.id,member:parts[1]}.ty!(wire::Member)))
+        let next = s <~ {references:array::push(s.references,use_site)};
+        let value = codec::encode({kind:"member",node:local.id,member:parts[1]}.ty!(wire::Member));
+        if ranking(s) {
+            let (bound,label) = rank_export(next,local.id,Some(parts[1]),value);
+            (bound,output(label))
+        } else {(next,value)}
     } else {
         let key = single(site);
-        if array::any(s.scope,fn(b) { b.name == key }) { fail!(`expected a member of \{key}`,site) } else { () };
+        if array::any(s.scope,fn(b) { b.name == key }) {
+            let row = lookup(s,key,site);
+            let hint = match array::find(ctx.catalog,fn(ds) {ds.id == row.dataset}) {
+                Some(ds) => match ds.identity_keys {
+                    Some(keys) => if array::length(keys) > 0 {`请选择身份列，例如 \{key}.\{keys[0]}。`} else {"请选择具体成员。"},
+                    None => "请选择具体成员。"
+                }, None => "请选择具体成员。"
+            };
+            fail!(diag::format("expected-member",`expected a member of \{key}`,"行不能直接作为标量。",hint),site)
+        } else { () };
         let ext = match array::find(ctx.environment,fn(e) { e.name == key }) {
             Some(e) => e, None => fail!(`unknown external name \{key}`,site)
         };
@@ -151,9 +218,14 @@ def reference: Fn(Input,State,Value) -> (State,Value) = fn(ctx,s,site) {
 
 type BoundEdge = struct {state:State, anchor:String, role:String, relation:String, from:String, to:String};
 def navigate: Fn(Input,State,Value,Value) -> BoundEdge = fn(ctx,s,site,nav) {
+    if kind(nav) == "ref" && array::length(path(nav)) == 2 {
+        let parts = path(nav);
+        let hint = `use \{parts[0]}->\{parts[1]} as \{name(site)}`;
+        fail!(diag::format("navigation-syntax",hint,"关系导航需要指定角色。",hint),nav)
+    } else { () };
     if kind(site) != "bind" || kind(nav) != "nav" { fail!("expected anchor->role as alias",site) } else { () };
     let base = field(nav,"base");
-    let anchor = lookup(s,single(base),base);
+    let anchor = lookup(s,if kind(base) == "current" {"$"} else {single(base)},base);
     let role = text(nav,"role");
     let request:NavigationRequest = {anchors:[anchor.dataset],role};
     let hits = codec::decode@[Array(Navigation)]((ctx.resolve)(codec::encode(request))).unwrap!();
@@ -215,6 +287,19 @@ def member_unit: Fn(Input,State,Value) -> Option(String) = fn(ctx,s,lhs) {
         if names != [] && !array::any(names,fn(n) { n != names[0] }) {Some(names[0])} else {None}
     }
 };
+# Report missing literal units before lowering loses the author's comparison span.
+def check_literal_unit: Fn(Input,State,Value,Value,Value,String) -> () = fn(ctx,s,site,member,literal,side) {
+    if kind(literal) == "literal" && (text(literal,"literal") == "Int" || text(literal,"literal") == "Float") &&
+        kind(member) == "ref" && array::length(path(member)) == 2 {
+        let parts = path(member);
+        match member_unit(ctx,s,member) {
+            Some(unit) => if unit != "Scalar" && array::any(ctx.units,fn(u) {u.name == unit}) {
+                fail!(diag::format("missing-unit",`\{parts[1]} requires unit \{unit}; use \{unit}(...)`,
+                    `\{parts[1]} 的计量单位是 \{unit}。`,`请给\{side}的数值加上单位 \{unit}(...)。`),site)
+            } else { () }, None => ()
+        }
+    } else { () }
+};
 def quantity_literal: Fn(Input,State,Value,Value) -> (State,Value) = fn(ctx,s,lhs,node) {
     let source = name(node);
     let unit = match array::find(ctx.units,fn(u) { u.name == source }) { Some(u) => u, None => fail!("unknown quantity",node) };
@@ -240,6 +325,7 @@ def quantity_literal: Fn(Input,State,Value,Value) -> (State,Value) = fn(ctx,s,lh
     let c:Constant = {index,logical,value,factor};
     (s <~ {constants:array::push(s.constants,c)},codec::encode(param))
 };
+type TruePredicate = struct {k:String,literal:String,value:Bool};
 def expr: Fn(Input,State,Value,Option(String)) -> (State,Value) = fn(ctx,s,node,parent) {
     let tag = kind(node);
     if tag == "ref" || tag == "projection" { reference(ctx,s,node) }
@@ -252,10 +338,17 @@ def expr: Fn(Input,State,Value,Option(String)) -> (State,Value) = fn(ctx,s,node,
             literal_true:if value == codec::encode(True) {Some(True)} else {None},
             literal_false:if value == codec::encode(False) {Some(True)} else {None}};
         (s <~ {constants:array::push(s.constants,constant)},codec::encode(param))
+    } else if tag == "unary" && text(node,"op") == "!" {
+        let (next,value) = expr(ctx,s,field(node,"value"),parent);
+        (next,codec::encode({kind:"unary",op:"!",value}.ty!(Unary)))
     } else if tag == "binary" {
         let (a,left) = expr(ctx,s,field(node,"left"),parent);
         let rhs = field(node,"right");
         let op = text(node,"op");
+        if array::any(["==","!=","<",">","<=",">="],fn(item) {item == op}) {
+            check_literal_unit(ctx,s,node,field(node,"left"),rhs,"右侧");
+            check_literal_unit(ctx,s,node,rhs,field(node,"left"),"左侧")
+        } else { () };
         let parts = if kind(rhs) == "ref" && array::length(path(rhs)) == 1 { string::split(single(rhs),"::") } else { [] };
         if array::length(parts) == 3 && (op == "==" || op == "!=") {
             let symbol = `\{parts[0]}::\{parts[1]}`;
@@ -267,6 +360,27 @@ def expr: Fn(Input,State,Value,Option(String)) -> (State,Value) = fn(ctx,s,node,
             } else {expr(ctx,a,rhs,parent)};
             (b,codec::encode({kind:"binary",op,left,right}.ty!(Binary)))
         }
+    } else if tag == "call" && array::any(["starts_with","contains","ends_with"],fn(op) {op == name(node)}) {
+        let args = items(node,"args");
+        if array::length(args) != 2 { fail!(`expected \{name(node)}(column, text)`,node) } else { () };
+        let (base,lhs) = expr(ctx,s,args[0],parent);
+        let (next,rhs) = expr(ctx,base,args[1],parent);
+        (next,codec::encode({kind:"call",name:name(node),args:[lhs,rhs]}.ty!(Call)))
+    } else if tag == "call" && array::any(ctx.types,fn(t) { t.name == name(node) }) {
+        let target = match array::find(ctx.types,fn(t) { t.name == name(node) }) {
+            Some(t) => t, None => fail!("unknown identity type",node)
+        };
+        let raw = one(node);
+        let storage = typed::storage_name(target.storage);
+        if !array::any(ctx.catalog,fn(d) { array::any(d.identity_targets,fn(t) { t.logical == target.logical }) }) ||
+            kind(raw) != "literal" || text(raw,"literal") != storage {
+            fail!("expected a matching identity literal",node)
+        } else { () };
+        let index = literal_slot(ctx,s);
+        # Bind the literal with its physical codec. The parameter carries the published identity.
+        let c:Constant = {index,logical:storage,value:field(raw,"value"),factor:None};
+        let param:TypedParam = {kind:"parameter",index,input_type:storage,logical:target.logical,nullable:False};
+        (s <~ {constants:array::push(s.constants,c)},codec::encode(param))
     } else if tag == "call" && name(node) == "in_range" { range_filter(ctx,s,node)
     } else if tag == "call" && (name(node) == "deny_none" || name(node) == "allow_none") {
         let (st,predicate) = expr(ctx,s,one(node),parent);
@@ -277,7 +391,7 @@ def expr: Fn(Input,State,Value,Option(String)) -> (State,Value) = fn(ctx,s,node,
             literal_true:if allow {Some(True)} else {None},literal_false:if allow {None} else {Some(True)}};
         let call:Call = {kind:"call",name:"unwrap_or",args:[predicate,codec::encode(fallback)]};
         (st <~ {constants:array::push(st.constants,c)},codec::encode(call))
-    } else if tag == "call" && name(node) == "unwrap_or" {
+    } else if tag == "call" && (name(node) == "unwrap_or" || name(node) == "is_some" || name(node) == "is_none") {
         let (st,args) = array::fold(items(node,"args"),(s,[].ty!(Array(Value))),fn(a,arg) {
             let (next,v) = expr(ctx,a.0,arg,parent);
             (next,array::push(a.1,v))
@@ -285,11 +399,14 @@ def expr: Fn(Input,State,Value,Option(String)) -> (State,Value) = fn(ctx,s,node,
         (st,codec::encode({kind:"call",name:name(node),args}.ty!(Call)))
     } else if tag == "call" && name(node) == "exists" {
         let args = items(node,"args");
-        if array::length(args) != 2 { fail!("expected exists(navigation as peer, predicate)",node) } else { () };
-        let e = navigate(ctx,s,args[0],field(args[0],"value"));
+        let short = array::length(args) == 1 && kind(args[0]) == "nav";
+        if !short && (array::length(args) != 2 || kind(args[0]) != "bind") { fail!("expected exists(navigation) or exists(navigation as peer, predicate)",node) } else { () };
+        let site = if short {implicit_alias(args[0],`#peer_\{array::length(s.nodes)}`)} else {args[0]};
+        let e = navigate(ctx,s,site,if short {args[0]} else {field(site,"value")});
         if parent != None && parent != Some(e.anchor) { fail!("nested exists requires its enclosing peer",args[0]) } else { () };
         let peer = e.state.nodes[array::length(s.nodes)].id;
-        let (inner,predicate) = expr(ctx,e.state,args[1],Some(peer));
+        let condition = if short {codec::encode({k:"literal",literal:"Bool",value:True}.ty!(TruePredicate))} else {args[1]};
+        let (inner,predicate) = expr(ctx,e.state,condition,Some(peer));
         let edge = codec::encode({relation:e.relation,from:e.from,to:e.to,predicate,embedded:True,parent}.ty!(Exists));
         let step = codec::encode({anchor:e.anchor,role:e.role,edge}.ty!(Edge));
         let next = push(inner,"exists",step);
@@ -351,23 +468,46 @@ def group_expr: Fn(Input,Group,Value) -> (Group,Value) = fn(ctx,g,item) {
         (next,codec::encode({kind:"call",name:op,args}.ty!(Call)))
     } else {
         let (st,v) = reference(ctx,g.state,item);
-        if kind(item) == "projection" { (g,v) } else { add_input(g <~ {state:st},v) }
+        if kind(item) == "projection" && array::length(path(item)) == 1 { (g,v) } else { add_input(g <~ {state:st},v) }
     }
 };
 def grouped: Fn(Input,State,Array(Value),Array(Value),Bool) -> State = fn(ctx,s,keys,fields,scalar) {
+    if s.projected && keys == [] {
+        let source = codec::encode({kind:"regroup",inputs:[plan_of(s)]}.ty!(wire::Inputs));
+        let columns = array::map(fields,fn(f) {
+            let item = field(f,"value");
+            if kind(item) != "call" || name(item) != "count" || items(item,"args") != [] {fail!("expected count()",item)} else { () };
+            {name:name(f),value:codec::encode({kind:"call",name:"count",args:[]}.ty!(Call))}.ty!(wire::Field)
+        });
+        let ready = s <~ {source:Some(source),steps:[],group:None,outputs:array::map(columns,fn(f) {f.name})};
+        push(push(ready,"group_by",record([])),"project",record(columns))
+    } else {group_scan(ctx,s,keys,fields,scalar)}
+};
+def group_scan: Fn(Input,State,Array(Value),Array(Value),Bool) -> State = fn(ctx,s,keys,fields,scalar) {
     if s.projected { fail!("expected unprojected group input") } else { () };
     let initial:Group = {state:s,inputs:[],computed:[]};
     let (base,by) = array::fold(keys,(initial,[].ty!(Array(wire::Field))),fn(a,key) {
         if array::any(a.1,fn(f) { f.name == name(key) }) { fail!("duplicate group key",key) } else { () };
         let value = field(key,"value");
         let policy = if kind(value) == "call" {name(value)} else {"default"};
-        let (g,v) = if policy == "allow_none" || policy == "deny_none" || (kind(value) == "ref" && array::length(path(value)) == 1) {
+        if policy == "deny_none" && kind(one(value)) == "object" {
+            let (next,parts) = union_group_keys(ctx,a.0,key);
+            (next,array::concat([a.1,parts]))
+        } else {
+        let (g,v) = if (policy == "allow_none" || policy == "deny_none") && kind(one(value)) == "ref" && array::length(path(one(value))) == 2 {
+            let (next,column) = group_input(ctx,a.0,one(value));
+            (next,if policy == "allow_none" {column} else {codec::encode({kind:"call",name:policy,args:[column]}.ty!(Call))})
+        } else if policy == "allow_none" || policy == "deny_none" || (kind(value) == "ref" && array::length(path(value)) == 1) {
             let site = if policy == "default" {value} else {one(value)};
             let row = lookup(a.0.state,single(site),site);
             (a.0,codec::encode({kind:"identity",node:row.id,policy}.ty!(Identity)))
         } else { group_input(ctx,a.0,value) };
         (g,array::push(a.1,{name:name(key),value:v}.ty!(wire::Field)))
+        }
     });
+    if array::any(by,fn(k) {array::length(array::filter(by,fn(other) {other.name == k.name})) != 1}) {
+        fail!("duplicate composite group key")
+    } else { () };
     let ready = base <~ {state:base.state <~ {outputs:array::map(by,fn(f) { f.name })}};
     let (g,selected) = array::fold(fields,(ready,[].ty!(Array(wire::Field))),fn(a,f) {
         if array::any(a.1,fn(prev) { prev.name == name(f) }) { fail!("duplicate projection",f) } else { () };
@@ -403,6 +543,296 @@ def grouped: Fn(Input,State,Array(Value),Array(Value),Bool) -> State = fn(ctx,s,
     if scalar {push(result,"into_scalar",Value::Object({}))} else {result}
 };
 
+type ProjectedEdge = struct {mode:String,policy:String,keys:Array(KeyPair),relation:String,navigation_role:String};
+type IdentityMembers = struct {kind:String,node:String,purpose:String};
+# The model rechecks that the projected input still owns a complete identity.
+# A role identifies the direction even for a relation to the same dataset.
+def projected_connection: Fn(Input,State,Value,Value) -> State = fn(ctx,s,call,selection) {
+    let site = one(call);
+    let raw = field(site,"value");
+    let policy = if kind(raw) == "call" { name(raw) } else {"default"};
+    let nav = if policy == "default" {raw} else {one(raw)};
+    if kind(nav) != "nav" || kind(field(nav,"base")) != "current" { fail!("expected $->role after projection",nav) } else { () };
+    let role = text(nav,"role");
+    let anchors = array::map(s.nodes,fn(n) {
+        match array::find(ctx.catalog,fn(d) { d.symbol == n.dataset }) { Some(d) => d.id, None => n.dataset }
+    });
+    let request:NavigationRequest = {anchors,role};
+    let hits = codec::decode@[Array(Navigation)]((ctx.resolve)(codec::encode(request))).unwrap!();
+    if array::length(hits) != 1 { fail!(`unknown or ambiguous projected role \{role}`,nav) } else { () };
+    let hit = hits[0];
+    let empty = empty_relation(s);
+    let peer = match array::find(ctx.catalog,fn(d) { d.id == hit.peer }) {
+        Some(ds) => bind(empty,site,ds.symbol,ds.id,None),
+        None => match array::find(ctx.unions,fn(u) {u.id == hit.peer}) {
+            Some(u) => bind(empty,site,u.id,u.id,Some(union_spec(u.id,None))),
+            None => fail!("unknown projected endpoint",nav)
+        }
+    };
+    if name(selection) != "project" { fail!("expected a projection after connection",selection) } else { () };
+    let identity = codec::encode({kind:"identity_members",node:"node_0",purpose:"row"}.ty!(IdentityMembers));
+    # Public navigation exports the anchor identity during specialization.
+    # The peer can be a component without a standalone row identity.
+    let public_edge = array::any(ctx.unions,fn(u) {array::any(u.relations,fn(r) {r.symbol == hit.symbol})});
+    let seed = if public_edge { [].ty!(Array(wire::Field)) } else { [{name:"peer_key_",value:identity}.ty!(wire::Field)] };
+    let (right,inputs,fields) = array::fold(items(one(selection),"fields"),(peer,seed,[].ty!(Array(wire::Field))),fn(a,f) {
+        let value = field(f,"value");
+        if kind(value) == "projection" {
+            let column:wire::Field = {name:name(f),value:reference(ctx,s,value).1};
+            (a.0,a.1,array::push(a.2,column))
+        } else {
+            let (next,v) = reference(ctx,a.0,value);
+            let member = path(value)[1];
+            let label = `peer_key_\{member}`;
+            let column:wire::Field = {name:name(f),value:output(label)};
+            let added = if array::any(a.1,fn(f) { f.name == label }) { a.1 } else { array::push(a.1,{name:label,value:v}.ty!(wire::Field)) };
+            (next,added,array::push(a.2,column))
+        }
+    });
+    let child = plan_of(push(right,"project",record(inputs)));
+    let source = codec::encode({kind:"identity_join",inputs:[plan_of(s),child]}.ty!(wire::Inputs));
+    let edge:ProjectedEdge = {mode:"connect",keys:[],policy,relation:hit.symbol,navigation_role:role};
+    let joined = push(s <~ {source:Some(source),steps:[],references:right.references,outputs:array::map(fields,fn(f) {f.name})},"identity_join",codec::encode(edge));
+    push(joined,"project",record(fields))
+};
+# A ranked scan stays open until project. Each subsequent connection owns
+# one private projection. Bind reads at their producer, before any fan-out.
+type ImplicitEdge = struct {relation:String,from:String,to:String};
+type RankBinding = struct {projection:wire::Record,node:Option(String)};
+type RankTerm = struct {direction:qb::Ordering,column:String};
+type Ranking = struct {keys:Array(String),by_identity:Option(Bool),terms:Array(RankTerm),tie_break:Option(Array(RankTerm)),count:Int,count_rows:Bool};
+type RankIdentity = struct {kind:String,node:String};
+def ranking: Fn(State) -> Bool = fn(s) {array::any(s.steps,fn(step) {step.kind == "rank_input"})};
+def rank_export: Fn(State,String,Option(String),Value) -> (State,String) = fn(s,node,member,value) {
+    let peer = `rank_peer_\{node}`;
+    let producer = match array::find(s.steps,fn(step) {step.id == peer}) {
+        Some(step) => step,
+        None => match array::find(s.steps,fn(step) {step.kind == "rank_input"}) {
+            Some(step) => step, None => fail!("missing rank_input",value)
+        }
+    };
+    let initial = producer.kind == "rank_input";
+    let projection = if initial {field(producer.body,"projection")} else {producer.body};
+    let fields = codec::decode@[wire::Record](projection).unwrap!().fields;
+    # Scoped identity exports and member reads must agree on the same name.
+    # Unscoped rank operands keep the original rank_input_N wire convention.
+    let prefix = `rank_\{node}_`;
+    let label = match member {
+        None => prefix,
+        Some(key) => if array::any(fields,fn(f) {f.name == prefix}) {`\{prefix}\{key}`} else {
+            match array::find(fields,fn(f) {f.value == value}) {
+                Some(f) => f.name,
+                None => if s.steps[array::length(s.steps)-1].kind == "rank_input" {`rank_input_\{array::length(fields)}`}
+                    else {`\{prefix}\{key}`}
+            }
+        }
+    };
+    if array::any(fields,fn(f) {f.name == label}) {(s,label)} else {
+        let added = array::push(fields,{name:label,value}.ty!(wire::Field));
+        let body = if initial {
+            let binding = codec::decode@[RankBinding](producer.body).unwrap!();
+            codec::encode(binding <~ {projection:binding.projection <~ {fields:added}})
+        } else {record(added)};
+        let steps = array::map(s.steps,fn(step) {if step.id == producer.id {step <~ {body}} else {step}});
+        (s <~ {steps},label)
+    }
+};
+def rank_scope: Fn(State,Value) -> (State,String) = fn(s,key) {
+    let node = lookup(s,single(key),key).id;
+    let evidence = codec::encode({kind:"identity_members",node}.ty!(RankIdentity));
+    let (next,prefix) = rank_export(s,node,None,evidence);
+    (next,`@\{prefix}`)
+};
+def rank_column: Fn(Input,State,Value) -> (State,String) = fn(ctx,s,key) {
+    if kind(key) != "projection" && (kind(key) != "ref" || array::length(path(key)) != 2) { fail!("expected a ranking column",key) } else { () };
+    let (next,value) = reference(ctx,s,key);
+    (next,codec::decode@[wire::Output](value).unwrap!().name)
+};
+def lower_rank: Fn(Input,State,Value) -> State = fn(ctx,s,call) {
+    let args = items(call,"args");
+    let limit = match array::find(array::enumerate(args),fn(p) {kind(p.1) == "literal"}) {
+        Some(p) => p, None => fail!("expected top_per count",call)
+    };
+    if limit.0 < 2 || text(limit.1,"literal") != "Int" {fail!("expected top_per(keys, order, count)",call)} else { () };
+    let count = codec::decode@[Int](field(limit.1,"value")).unwrap!();
+    if count <= 0 {fail!("expected positive top_per count",limit.1)} else { () };
+    let key = args[0];
+    let identity = kind(key) == "ref" && array::length(path(key)) == 1;
+    let initial = !s.projected && !ranking(s);
+    let node = if identity && initial {Some(lookup(s,single(key),key).id)} else {None};
+    let binding:RankBinding = {projection:{kind:"record",fields:[]}.ty!(wire::Record),node};
+    let base = if initial {push(s,"rank_input",codec::encode(binding))} else if s.projected {
+        let source = codec::encode({kind:"regroup",inputs:[plan_of(s)]}.ty!(wire::Inputs));
+        s <~ {source:Some(source),steps:[]}
+    } else {s};
+    let (ready,keys) = if identity && initial {(base,[].ty!(Array(String)))} else if identity {
+        let (next,label) = rank_scope(base,key);
+        (next,[label])
+    } else {
+        if kind(key) != "object" || items(key,"fields") == [] {fail!("expected named top_per keys or identity",key)} else { () };
+        array::fold(items(key,"fields"),(base,[].ty!(Array(String))),fn(a,f) {
+            if array::length(array::filter(items(key,"fields"),fn(other) {name(other) == name(f)})) != 1 {
+                fail!("duplicate top_per key",f)
+            } else { () };
+            let (next,label) = rank_column(ctx,a.0,field(f,"value"));
+            (next,array::push(a.1,label))
+        })
+    };
+    let empty:Array(RankTerm) = [];
+    let (next,terms,ties) = array::fold(array::enumerate(args),(ready,empty,empty),fn(a,p) {
+        if p.0 == 0 || p.0 == limit.0 {a} else {
+            let term = p.1;
+            if kind(term) != "call" || (name(term) != "asc" && name(term) != "desc") {fail!("expected asc or desc",term)} else { () };
+            let (st,column) = rank_column(ctx,a.0,one(term));
+            let item:RankTerm = {column,direction:if name(term) == "asc" {qb::Ordering::Asc} else {qb::Ordering::Desc}};
+            if p.0 < limit.0 {(st,array::push(a.1,item),a.2)} else {(st,a.1,array::push(a.2,item))}
+        }
+    });
+    let spec:Ranking = {keys,by_identity:if identity && !initial {Some(True)} else {None},terms,tie_break:if ties == [] {None} else {Some(ties)},count,count_rows:name(call) == "truncate_per"};
+    push(next,"top_per",codec::encode(spec))
+};
+def rank_outer: Fn(State) -> State = fn(next) {
+    let indexed = array::enumerate(next.steps);
+    let end = array::fold(indexed,0,fn(n,p) {if p.1.kind == "rank_input" {p.0+2} else if p.1.kind == "project" {p.0+1} else {n}});
+    let split = fn(before:Bool) {array::flat_map(indexed,fn(p) {if (p.0 < end) == before {[p.1]} else {[]}})};
+    let child = plan_of(next <~ {steps:split(True)});
+    let source = codec::encode({kind:"regroup",inputs:[child]}.ty!(wire::Inputs));
+    let outer = next <~ {source:Some(source),steps:array::map(array::enumerate(split(False)),fn(p) {p.1 <~ {id:`step_\{p.0}`}})};
+    outer
+};
+def ranked_project: Fn(Input,State,Value) -> State = fn(ctx,s,selection) {
+    let ready = match s.group {
+        None => s,
+        Some(keys) => {
+            if array::length(keys) != 1 {fail!("expected ranked group identity",selection)} else { () };
+            let (next,label) = rank_scope(s,field(keys[0],"value"));
+            push(next,"group_by",codec::encode({kind:"call",name:"identity",args:[output(label)]}.ty!(Call)))
+        }
+    };
+    let (next,fields) = array::fold(items(selection,"fields"),(ready,[].ty!(Array(wire::Field))),fn(a,f) {
+        if array::any(a.1,fn(prev) {prev.name == name(f)}) {fail!("duplicate projection",f)} else { () };
+        let item = field(f,"value");
+        let (st,value) = if s.group != None && kind(item) == "call" && name(item) == "count" && items(item,"args") == [] {
+            (a.0,codec::encode({kind:"call",name:"count",args:[]}.ty!(Call)))
+        } else {expr(ctx,a.0,item,None)};
+        (st,array::push(a.1,{name:name(f),value}.ty!(wire::Field)))
+    });
+    let outer = rank_outer(next) <~ {group:None,scope:[],projected:True,outputs:array::map(fields,fn(f) {f.name})};
+    let selected = push(outer,"project",record(fields));
+    let source = codec::encode({kind:"regroup",inputs:[plan_of(selected)]}.ty!(wire::Inputs));
+    selected <~ {source:Some(source),steps:[]}
+};
+def pipeline: Fn(Input,State,Array(Value)) -> State = fn(ctx,root,steps) {
+    let (result,skip) = array::fold(array::enumerate(steps),(root,False),fn(a,p) {
+        if a.1 { (a.0,False) }
+        else if a.0.projected && name(p.1) == "connect" {
+            if p.0+1 >= array::length(steps) {fail!("expected project after connect",p.1)} else { () };
+            (projected_connection(ctx,a.0,p.1,steps[p.0+1]),True)
+        } else { (lower(ctx,a.0,p.1),False) }
+    });
+    result
+};
+def pivot_column: Fn(State,Value) -> String = fn(s,node) {
+    if kind(node) != "projection" || array::length(path(node)) != 1 ||
+        !array::any(s.outputs,fn(key) { key == path(node)[0] }) {
+        fail!("pivot requires a projected column",node)
+    } else { path(node)[0] }
+};
+
+def pivot_rank: Fn(State,Value,String,String) -> String = fn(s,rank,columns,values) {
+    if kind(rank) != "array" || array::length(items(rank,"items")) != 2 {
+        fail!("expected rank_columns: [desc(metric), asc(column)]",rank)
+    } else { () };
+    let terms = items(rank,"items");
+    if kind(terms[0]) != "call" || name(terms[0]) != "desc" ||
+        kind(terms[1]) != "call" || name(terms[1]) != "asc" || pivot_column(s,one(terms[1])) != columns {
+        fail!("rank_columns must break ties by the ascending column key",rank)
+    } else { () };
+    let score = one(terms[0]);
+    if kind(score) != "call" || pivot_column(s,one(score)) != values {
+        fail!("rank_columns must score the pivot value",rank)
+    } else { () };
+    match name(score) {
+        "sum" => "SumDescKeyAsc",
+        "window_measure" => "WindowMeasureDescKeyAsc",
+        "first_last_decline" => "FirstLastDeclineDescKeyAsc",
+        _ => fail!("unsupported pivot rank_columns",rank)
+    }
+};
+
+def lower_pivot: Fn(State,Value) -> State = fn(s,call) {
+    let options = one(call);
+    if !s.projected || kind(options) != "object" { fail!("expected pivot options after project",call) } else { () };
+    let fields = items(options,"fields");
+    let allowed = ["index","columns","values","max_columns","rank_columns"];
+    array::fold(fields,[].ty!(Array(String)),fn(seen,f) {
+        let key = name(f);
+        if key == "value_labels" {
+            fail!(diag::format("pivot-option","Unexpected pivot option value_labels",
+                "标签属于展示组件。","将 value_labels 移到 Table 或 LineChart 的 spec 中。外部标签表应有已证明的行数上界，不能使用 fit_to_view() 生成的视口。"),f)
+        } else if !array::any(allowed,fn(k) { k == key }) || array::any(seen,fn(k) { k == key }) {
+            fail!(`unknown or duplicate pivot option \{key}`,f)
+        } else { array::push(seen,key) }
+    });
+    let option = fn(key:String) { array::find(fields,fn(f) { name(f) == key }) };
+    let axis = fn(key:String) {
+        match option(key) {
+            Some(f) => pivot_column(s,field(f,"value")),
+            None => fail!(`missing pivot option \{key}`,options)
+        }
+    };
+    let index = axis("index");
+    let columns = axis("columns");
+    let values = axis("values");
+    if index == columns || index == values || columns == values { fail!("pivot requires distinct columns",options) } else { () };
+    let rank_columns = match option("rank_columns") {
+        Some(f) => Some(pivot_rank(s,field(f,"value"),columns,values)), None => None
+    };
+    let limit = match option("max_columns") {
+        None => 10,
+        Some(f) => {
+            let n = field(f,"value");
+            if kind(n) != "literal" || text(n,"literal") != "Int" { fail!("expected integer max_columns",n) } else { () };
+            codec::decode@[Int](field(n,"value")).unwrap!()
+        }
+    };
+    if limit < 1 || limit > 100 { fail!("pivot max_columns must be in 1..100",options) } else { () };
+    let max_columns = if rank_columns == None && limit > 10 { 10 } else { limit };
+    let pivot:wire::Pivot = {index,columns,values,max_columns,max_rows:Some(100),rank_columns};
+    # Keep the full input until an ordinary projection removes display-only fields.
+    let keys = [index,columns,values];
+    let input = if array::length(s.outputs) == 3 { s } else {
+        let source = codec::encode({kind:"regroup",inputs:[plan_of(s)]}.ty!(wire::Inputs));
+        let kept = array::map(keys,fn(key) { {name:key,value:output(key)}.ty!(wire::Field) });
+        push(s <~ {source:Some(source),steps:[],outputs:keys},"project",record(kept))
+    };
+    push(input,"pivot",codec::encode(pivot))
+};
+
+def order_term: Fn(Input,State,Value) -> wire::Term = fn(ctx,s,term) {
+    let direction = if kind(term) != "call" {fail!("expected asc/desc",term)} else if name(term) == "asc" {qb::Ordering::Asc} else if name(term) == "desc" {qb::Ordering::Desc} else {fail!("expected asc or desc",term)};
+    let key = one(term);
+    if kind(key) != "projection" { fail!("expected projected order key",key) } else { () };
+    {direction,value:reference(ctx,s,key).1}.ty!(wire::Term)
+};
+type CollectionCount = struct {kind:String,member:String};
+def collection_count: Fn(Input,State,Value) -> (State,Value) = fn(ctx,s,node) {
+    let ref = one(node);
+    if kind(ref) != "ref" || array::length(path(ref)) != 2 {fail!("expected a collection relation",ref)} else { () };
+    let parts = path(ref);
+    let row = lookup(s,parts[0],ref);
+    let spec = match s.nodes[0].union {
+        Some(u) => if s.nodes[0].id == row.id {u} else {fail!("collection requires the root union",ref)},
+        None => fail!("collection requires a declared trait",ref)
+    };
+    let declared = match spec.traits {Some(ts) => ts, None => []};
+    let owner = match array::find(ctx.unions,fn(u) {u.id == row.dataset}) {Some(u) => u, None => fail!("unknown union",ref)};
+    if !array::any(owner.members,fn(m) {array::any(m.traits,fn(t) {
+        t.1 == parts[1] && array::any(declared,fn(d) {d == t.0})
+    })}) {fail!("collection requires a declared trait",ref)} else { () };
+    (s,codec::encode({kind:"collection_count",member:parts[1]}.ty!(CollectionCount)))
+};
+type IdentityLookup = struct {identity:String,domain:String,label:String};
 def lower: Fn(Input,State,Value) -> State = fn(ctx,s,call) {
     let op = name(call);
     if kind(call) != "call" { fail!("expected pipeline operation",call) } else { () };
@@ -425,50 +855,78 @@ def lower: Fn(Input,State,Value) -> State = fn(ctx,s,call) {
         push(push(s,op,codec::encode({column:column[0]}.ty!(wire::CountDistinct))),"into_scalar",Value::Object({}))
     } else if op == "group_by" {
         let keys = one(call);
-        let fields = if kind(keys) == "object" {items(keys,"fields")} else {[codec::encode({name:"identity",value:keys}.ty!(wire::Field))]};
+        let key = if kind(keys) == "call" && (name(keys) == "allow_none" || name(keys) == "deny_none") {one(keys)} else {keys};
+        let alias = if kind(key) == "ref" && array::length(path(key)) == 2 {path(key)[1]} else {"identity"};
+        let fields = if kind(keys) == "object" {items(keys,"fields")} else {[codec::encode({name:alias,value:keys}.ty!(wire::Field))]};
         s <~ {group:Some(fields)}
+    } else if op == "top_per" || op == "truncate_per" { lower_rank(ctx,s,call)
     } else if op == "connect" {
         let site = one(call);
         let raw = field(site,"value");
         let policy = if kind(raw) == "call" {name(raw)} else {""};
         if policy != "" && policy != "allow_none" && policy != "deny_none" { fail!("invalid connection policy",raw) } else { () };
         let e = navigate(ctx,s,site,if policy == "" {raw} else {one(raw)});
-        let edge = codec::encode({relation:e.relation,from:e.from,to:e.to,
+        let edge = if policy == "" && ranking(s) {
+            codec::encode({relation:e.relation,from:e.from,to:e.to}.ty!(ImplicitEdge))
+        } else {codec::encode({relation:e.relation,from:e.from,to:e.to,
             required:if policy == "deny_none" {Some(True)} else {None},
-            allow_missing:if policy == "allow_none" {Some(True)} else {None}}.ty!(wire::Connect));
-        push(e.state,if policy == "" {"connect_default"} else {"connect"},codec::encode({anchor:e.anchor,role:e.role,edge}.ty!(Edge)))
+            allow_missing:if policy == "allow_none" {Some(True)} else {None}}.ty!(wire::Connect))};
+        let connected = push(e.state,if policy == "" {"connect_default"} else {"connect"},codec::encode({anchor:e.anchor,role:e.role,edge}.ty!(Edge)));
+        if ranking(s) {
+            let peer = connected.nodes[array::length(s.nodes)].id;
+            let step:wire::Step = {id:`rank_peer_\{peer}`,kind:"project",body:record([])};
+            connected <~ {steps:array::push(connected.steps,step)}
+        } else {connected}
     } else if op == "filter" {
+        if ranking(s) && array::any(s.steps,fn(step) {step.kind == "top_per" && codec::decode@[Ranking](step.body).unwrap!().count_rows}) {
+            fail!("filter may change truncate_per counts. Use top_per before filter",call)
+        } else { () };
         let (next,predicate) = expr(ctx,s,one(call),None);
         push(next,op,predicate)
     } else if op == "project" {
         let record = one(call);
         if kind(record) != "object" { fail!("expected a projection record",record) } else { () };
-        match s.group {
+        if ranking(s) {ranked_project(ctx,s,record)} else {match s.group {
             Some(keys) => grouped(ctx,s,keys,items(record,"fields"),False),
             None => {
                 let (next,fields) = array::fold(items(record,"fields"),(s,[].ty!(Array(wire::Field))),fn(acc,f) {
                     let key = name(f);
                     if array::any(acc.1,fn(prev) {prev.name == key}) { fail!(`duplicate projection \{key}`,f) } else { () };
-                    let (st,v) = expr(ctx,acc.0,field(f,"value"),None);
+                    let value = field(f,"value");
+                    let (st,v) = if kind(value) == "call" && name(value) == "count" {
+                        collection_count(ctx,acc.0,value)
+                    } else {expr(ctx,acc.0,value,None)};
                     (st,array::push(acc.1,{name:key,value:v}.ty!(wire::Field)))
                 });
                 let out = next <~ {scope:[],projected:True,outputs:array::map(fields,fn(f) { f.name })};
                 push(out,op,codec::encode({kind:"record",fields}.ty!(wire::Record)))
             }
-        }
+        }}
+    } else if op == "lookup_identity" {
+        let args = items(call,"args");
+        if !s.projected || array::length(args) != 3 || kind(args[2]) != "literal" || text(args[2],"literal") != "String" {
+            fail!("expected lookup_identity($.id, $.domain, label)",call)
+        } else { () };
+        let column:Fn(Value) -> String = fn(site) {
+            if kind(site) != "projection" || array::length(path(site)) != 1 {fail!("expected projected column",site)} else {path(site)[0]}
+        };
+        let spec:IdentityLookup = {identity:column(args[0]),domain:column(args[1]),label:text(args[2],"value")};
+        let source = codec::encode({kind:op,inputs:[plan_of(s)]}.ty!(wire::Inputs));
+        push(s <~ {source:Some(source),steps:[],outputs:array::push(s.outputs,spec.label)},op,codec::encode(spec))
+    } else if op == "pivot" { lower_pivot(s,call)
     } else if op == "order_by" {
-        let terms = array::map(items(call,"args"),fn(term) {
-            let direction = if name(term) == "asc" {qb::Ordering::Asc} else if name(term) == "desc" {qb::Ordering::Desc} else {fail!("expected asc or desc",term)};
-            let key = one(term);
-            if kind(key) != "projection" { fail!("expected projected order key",key) } else { () };
-            {direction,value:reference(ctx,s,key).1}.ty!(wire::Term)
-        });
+        let terms = array::map(items(call,"args"),fn(term) {order_term(ctx,s,term)});
         push(s,op,codec::encode({terms}.ty!(wire::Ordering)))
     } else if op == "top" {
-        let arg = one(call);
+        let args = items(call,"args");
+        if args == [] { fail!("expected integer top count",call) } else { () };
+        let arg = args[0];
         if kind(arg) != "literal" || text(arg,"literal") != "Int" { fail!("expected integer top count",arg) } else { () };
         let count = codec::decode@[Int](field(arg,"value")).unwrap!();
-        push(s,"take",codec::encode({count,check_tie:Some(True),tie_break:None}.ty!(wire::Take)))
+        if count <= 0 { fail!("expected positive top count",arg) } else { () };
+        let ties = array::filter(array::enumerate(args),fn(x) {x.0 > 0});
+        let tie_break = if ties == [] {None} else {Some(array::map(ties,fn(x) {order_term(ctx,s,x.1)}))};
+        push(s,"take",codec::encode({count,check_tie:Some(True),tie_break}.ty!(wire::Take)))
     } else if op == "fit_to_view" || op == "into_one" || op == "into_opt" {
         if items(call,"args") != [] { fail!("unexpected result arguments",call) } else { () };
         push(s,if op == "fit_to_view" {"viewport"} else {op},Value::Object({}))
@@ -486,14 +944,28 @@ def scalar_count: Fn(State) -> State = fn(s) {
 };
 # Compile both sides from syntax under this publication. No SQL, identity or
 # result evidence supplied by a caller participates in this proof.
+def external_key: Fn(State,State,String,Value) -> String = fn(s,right,relation,site) {
+    if kind(site) != "ref" {fail!("expected an external projected key",site)} else { () };
+    let peer = path(site);
+    if array::length(peer) != 2 || peer[0] != relation || array::any(s.scope,fn(b) { b.name == relation }) {
+        fail!("expected an external projected key",site)
+    } else { () };
+    if !array::any(right.outputs,fn(n) { n == peer[1] }) { fail!("unknown external column",site) } else {peer[1]}
+};
+def projected_match: Fn(Input,State,State,String,Value) -> State = fn(ctx,s,right,relation,test) {
+    let args = items(test,"args");
+    if !s.projected {fail!("expected projected input",args[0])} else { () };
+    let key = reference(ctx,s,args[0]).1;
+    let peer = external_key(s,right,relation,args[1]);
+    let keys = [{left:text(key,"name"),right:peer}.ty!(KeyPair)];
+    let joined = union_join(s,right,codec::encode({mode:"exists",keys}.ty!(Match)));
+    # The matching source can publish additional roles for the retained identity.
+    joined <~ {nodes:array::concat([s.nodes,right.nodes])}
+};
 def semijoin: Fn(Input,State,State,String,Value,Value) -> State = fn(ctx,s,right,relation,test,selection) {
     let args = items(test,"args");
     if name(test) != "exists" || array::length(args) != 2 { fail!("expected an identity comparison",test) } else { () };
-    let peer = path(args[1]);
-    if kind(args[1]) != "ref" || array::length(peer) != 2 || peer[0] != relation || array::any(s.scope,fn(b) { b.name == relation }) {
-        fail!("expected an external projected key",args[1])
-    } else { () };
-    if !array::any(right.outputs,fn(n) { n == peer[1] }) { fail!("unknown external column",args[1]) } else { () };
+    let peer = external_key(s,right,relation,args[1]);
     let (base,key) = reference(ctx,s,args[0]);
     let count = name(selection) == "count";
     let fields = if count && items(selection,"args") == [] { [] } else if name(selection) == "project" { items(one(selection),"fields") } else { fail!("expected projection or count",selection) };
@@ -505,11 +977,191 @@ def semijoin: Fn(Input,State,State,String,Value,Value) -> State = fn(ctx,s,right
         let projected:wire::Field = {name:name(f),value:output(label)};
         (next,array::push(a.1,input),array::push(a.2,projected))
     });
-    let left = plan_of(push(st,"project",record(cols)));
+    let left = plan_of(push(if ranking(st) {rank_outer(st)} else {st},"project",record(cols)));
     let source = codec::encode({kind:"identity_join",inputs:[left,plan_of(right)]}.ty!(wire::Inputs));
-    let keys = [{left:"match_key",right:peer[1]}.ty!(KeyPair)];
+    let keys = [{left:"match_key",right:peer}.ty!(KeyPair)];
     let joined = push(st <~ {source:Some(source),steps:[],scope:[],projected:True,outputs:array::map(outputs,fn(f) {f.name})},"identity_join",codec::encode({mode:"exists",keys}.ty!(Match)));
     if count {scalar_count(joined)} else {push(joined,"project",record(outputs))}
+};
+def relation_predicate: Fn(Value) -> Option((String,Bool)) = fn(step) {
+    if name(step) != "filter" { None } else {
+        let test = one(step);
+        let negated = kind(test) == "unary" && text(test,"op") == "!";
+        let call = if negated {field(test,"value")} else {test};
+        if kind(call) == "call" && name(call) == "exists" && array::length(items(call,"args")) == 1 && kind(one(call)) == "ref" {
+            Some((single(one(call)),negated))
+        } else {None}
+    }
+};
+def empty_relation: Fn(State) -> State = fn(s) {
+    s <~ {source:None,group:None,nodes:[],scope:[],steps:[],projected:False,outputs:[],slots:0}
+};
+# A referenced union remains a scan until its consumer requests columns.
+# Keep the original selection and filters on the right side of every match.
+def union_identity: Fn(State,String) -> wire::Field = fn(s,prefix) {
+    let node = s.nodes[0].id;
+    {name:prefix,value:codec::encode({kind:"identity_members",node,purpose:"row"}.ty!(IdentityMembers))}
+};
+def union_join: Fn(State,State,Value) -> State = fn(left,right,edge) {
+    let source = codec::encode({kind:"identity_join",inputs:[plan_of(left),plan_of(right)]}.ty!(wire::Inputs));
+    push(left <~ {source:Some(source),steps:[],scope:[],projected:True},"identity_join",edge)
+};
+type UnionEdge = struct {mode:String,policy:Option(String),keys:Array(KeyPair),relation:String,navigation_role:String};
+def union_edge: Fn(Input,State,State,String,Value) -> UnionEdge = fn(ctx,left,right,relation,step) {
+    let connect = name(step) == "connect";
+    let call = if connect {step} else {one(step)};
+    let args = items(call,"args");
+    if array::length(args) != 2 || (!connect && name(call) != "exists") {fail!("expected navigation to a union",step)} else { () };
+    let peer = if connect {field(args[1],"value")} else {args[1]};
+    if single(peer) != relation || array::any(left.scope,fn(b) {b.name == relation || (connect && b.name == name(args[1]))}) {
+        fail!("unknown or shadowed union source",peer)
+    } else { () };
+    let wrapped = connect && kind(args[0]) == "call";
+    let nav = if wrapped {one(args[0])} else {args[0]};
+    if kind(nav) != "nav" {fail!("expected navigation to a union",nav)} else { () };
+    let anchor = lookup(left,single(field(nav,"base")),nav);
+    let role = text(nav,"role");
+    let request:NavigationRequest = {anchors:[anchor.dataset],role};
+    let hits = codec::decode@[Array(Navigation)]((ctx.resolve)(codec::encode(request))).unwrap!();
+    if array::length(hits) != 1 || hits[0].peer != right.nodes[0].dataset {fail!("unknown or incompatible union navigation role",nav)} else { () };
+    let policy = if connect {Some(if wrapped {name(args[0])} else {"default"})} else {None};
+    {mode:if connect {"connect"} else {"exists"},policy,keys:[],relation:hits[0].symbol,navigation_role:role}
+};
+def union_connect: Fn(Input,State,State,Value,Value,UnionEdge) -> State = fn(ctx,left,right,step,selection,edge) {
+    let alias = name(items(step,"args")[1]);
+    let peer = right <~ {references:[],scope:[right.scope[0] <~ {name:alias}]};
+    let seed = ([union_identity(left,"anchor_")],[union_identity(peer,"peer_")],[].ty!(Array(wire::Field)),left,peer);
+    let (lhs,rhs,fields,l,r) = array::fold(items(one(selection),"fields"),seed,fn(a,f) {
+        let ref = field(f,"value");
+        if kind(ref) != "ref" || array::length(path(ref)) != 2 {fail!("expected a connected member",ref)} else { () };
+        let remote = path(ref)[0] == alias;
+        let (next,v) = reference(ctx,if remote {a.4} else {a.3},ref);
+        let key = `column_\{array::length(a.2)}`;
+        let column:wire::Field = {name:key,value:v};
+        let fields = array::push(a.2,{name:name(f),value:output(key)}.ty!(wire::Field));
+        if remote {(a.0,array::push(a.1,column),fields,a.3,next)} else {(array::push(a.0,column),a.1,fields,next,a.4)}
+    });
+    let joined = union_join(push(l,"project",record(lhs)),push(r,"project",record(rhs)),codec::encode(edge));
+    let refs = array::concat([l.references,r.references]);
+    push(joined <~ {outputs:array::map(fields,fn(f) {f.name}),references:refs},"project",record(fields))
+};
+# Flatten a composite key only after proving all members belong to the same
+# published dimension. Apply deny_none only to its nullable components.
+def union_group_keys: Fn(Input,Group,Value) -> (Group,Array(wire::Field)) = fn(ctx,g,key) {
+    let value = field(key,"value");
+    let deny = kind(value) == "call" && name(value) == "deny_none";
+    let body = if deny {one(value)} else {value};
+    if kind(body) != "object" {
+        let (next,v) = group_input(ctx,g,body);
+        let column = if deny {codec::encode({kind:"call",name:"deny_none",args:[v]}.ty!(Call))} else {v};
+        (next,[{name:name(key),value:column}.ty!(wire::Field)])
+    } else {
+        let parts = items(body,"fields");
+        let refs = array::map(parts,fn(f) {
+            let ref = field(f,"value");
+            if kind(ref) != "ref" || array::length(path(ref)) != 2 {fail!("expected a published composite dimension",ref)} else {path(ref)}
+        });
+        if refs == [] {fail!("expected a published composite dimension",body)} else { () };
+        let row = lookup(g.state,refs[0][0],body);
+        let ds = match array::find(ctx.catalog,fn(d) {d.id == row.dataset}) { Some(d) => d, None => fail!("expected a concrete dimension",body) };
+        let dimension = match array::find(ds.dimensions,fn(d) {
+            array::length(d.keys) == array::length(refs) && array::all(d.keys,fn(k) {array::any(refs,fn(r) {r[0] == row.name && r[1] == k})})
+        }) {Some(d) => d, None => fail!("expected a published composite dimension",body)};
+        if !deny && dimension.nullable_keys != [] {fail!("nullable composite dimension requires an explicit policy",body)} else { () };
+        array::fold(parts,(g,[].ty!(Array(wire::Field))),fn(a,f) {
+            let ref = field(f,"value");
+            let (next,v) = group_input(ctx,a.0,ref);
+            let nullable = array::any(dimension.nullable_keys,fn(k) {k == path(ref)[1]});
+            let column = if nullable {codec::encode({kind:"call",name:"deny_none",args:[v]}.ty!(Call))} else {v};
+            (next,array::push(a.1,{name:name(f),value:column}.ty!(wire::Field)))
+        })
+    }
+};
+def union_group: Fn(Input,State,State,Value,Value,UnionEdge) -> State = fn(ctx,left,right,group,selection,edge) {
+    let seed:Group = {state:left,inputs:[union_identity(left,"anchor_")],computed:[]};
+    let (base,keys) = array::fold(items(one(group),"fields"),(seed,[].ty!(Array(wire::Field))),fn(a,key) {
+        let (g,parts) = union_group_keys(ctx,a.0,key);
+        (g,array::concat([a.1,parts]))
+    });
+    if array::any(keys,fn(k) {array::length(array::filter(keys,fn(other) {other.name == k.name})) != 1}) {
+        fail!("duplicate composite group key",group)
+    } else { () };
+    let ready = base <~ {state:base.state <~ {outputs:array::map(keys,fn(k) {k.name})}};
+    let (g,columns) = array::fold(items(one(selection),"fields"),(ready,[].ty!(Array(wire::Field))),fn(a,f) {
+        let (next,v) = group_expr(ctx,a.0,field(f,"value"));
+        (next,array::push(a.1,{name:name(f),value:v}.ty!(wire::Field)))
+    });
+    if g.computed != [] {fail!("unsupported computed union aggregate",selection)} else { () };
+    let lhs = push(g.state,"project",record(g.inputs));
+    let rhs = push(right,"project",record([union_identity(right,"peer_")]));
+    let joined = union_join(lhs,rhs,codec::encode(edge));
+    let grouped = push(joined,"group_by",record(keys));
+    push(grouped <~ {outputs:array::map(columns,fn(f) {f.name})},"project",record(columns))
+};
+def union_consumer: Fn(Input,State,State,String,Array(Value)) -> State = fn(ctx,left,right,relation,steps) {
+    if array::length(right.nodes) != 1 || right.nodes[0].union == None || right.projected || right.source != None {
+        fail!("expected a single union scan with optional filters")
+    } else { () };
+    let pos = match array::find(array::enumerate(steps),fn(p) {
+        let step = p.1;
+        name(step) == "connect" && array::length(items(step,"args")) == 2 ||
+        name(step) == "filter" && kind(one(step)) == "call" && name(one(step)) == "exists" && array::length(items(one(step),"args")) == 2 && kind(items(one(step),"args")[0]) == "nav"
+    }) {Some(p) => p.0, None => fail!("expected union navigation")};
+    let step = steps[pos];
+    let at = if name(step) == "connect" {pos+1} else {pos+2};
+    if at >= array::length(steps) || name(steps[at]) != "project" || (at == pos+2 && name(steps[pos+1]) != "group_by") {fail!("expected projection after union navigation",step)} else { () };
+    array::fold(array::enumerate(steps),left,fn(st,p) {
+        if p.0 == pos {
+            let edge = union_edge(ctx,st,right,relation,step);
+            if edge.mode == "connect" {union_connect(ctx,st,right,step,steps[at],edge)}
+            else {union_group(ctx,st,right,steps[pos+1],steps[at],edge)}
+        } else if p.0 > pos && p.0 <= at {st}
+        else {match relation_predicate(p.1) {
+            Some(test) => {
+                if !st.projected || test.0 != relation {fail!("expected a projected union match",p.1)} else { () };
+                let rhs = push(right,"project",record([union_identity(right,"peer_")]));
+                let mode = if test.1 {"not_exists"} else {"exists"};
+                union_join(st,rhs,codec::encode({mode,keys:[]}.ty!(Match)))
+            }, None => lower(ctx,st,p.1)
+        }}
+    })
+};
+# Alignment must stay beside the edge that introduced the endpoint. The
+# protocol can then prove the endpoint is present before splitting the scan.
+type Alignment = struct {target:String,node:Option(String),prefer_root:Bool,traits:Array(String),optional_traits:Array(String)};
+def aligned_union: Fn(Input,State,Value,Array(Value)) -> State = fn(ctx,initial,start,steps) {
+    let args = items(start,"args");
+    if array::length(args) != 2 || kind(args[1]) != "array" || steps == [] || name(steps[0]) != "project" {
+        fail!("expected union_all! branches and a common projection",start)
+    } else { () };
+    let target = single(args[0]);
+    let traits = fn(optional:Bool) {array::flat_map(items(args[0],"traits"),fn(t) {
+        if codec::decode@[Bool](field(t,"optional")).unwrap!() == optional {[single(t)]} else {[]}
+    })};
+    let fields = array::map(items(one(steps[0]),"fields"),fn(f) {
+        let key = field(f,"value");
+        if kind(key) != "projection" || array::length(path(key)) != 1 {fail!("expected common union member",key)} else { () };
+        {name:name(f),value:output(path(key)[0])}.ty!(wire::Field)
+    });
+    let (state,inputs) = array::fold(items(args[1],"items"),(initial,[].ty!(Array(Value))),fn(a,branch) {
+        let nested = kind(branch) == "pipeline";
+        let root = scan(ctx,empty_relation(a.0),if nested {field(branch,"start")} else {branch});
+        let st = if nested {pipeline(ctx,root,items(branch,"steps"))} else {root};
+        if st.projected || st.group != None {fail!("expected a model endpoint for alignment",branch)} else { () };
+        let endpoint = st.scope[array::length(st.scope)-1].id;
+        let peer = endpoint != st.nodes[0].id;
+        let cast:Alignment = {target,node:if peer {Some(endpoint)} else {None},prefer_root:peer && !ranking(st),traits:traits(False),optional_traits:traits(True)};
+        let prefix = st <~ {steps:array::filter(st.steps,fn(step) {step.id != `rank_peer_\{endpoint}`})};
+        let aligned = push(push(prefix,"cast_as",codec::encode(cast)),"project",record(fields));
+        let result = if ranking(st) {
+            let visible = array::map(fields,fn(f) {f <~ {value:output(f.name)}});
+            push(rank_outer(aligned),"project",record(visible))
+        } else {aligned};
+        (empty_relation(st),array::push(a.1,plan_of(result)))
+    });
+    let source = codec::encode({kind:"union_all",inputs}.ty!(wire::Inputs));
+    let ready = state <~ {source:Some(source),projected:True,outputs:array::map(fields,fn(f) {f.name})};
+    pipeline(ctx,ready,array::flat_map(array::enumerate(steps),fn(p) {if p.0 == 0 {[]} else {[p.1]}}))
 };
 def block: Fn(Input,State,Value) -> State = fn(ctx,initial,ast) {
     if kind(ast) != "query" || items(ast,"bindings") != [] { fail!("expected a query without local plans",ast) } else { () };
@@ -520,8 +1172,33 @@ def block: Fn(Input,State,Value) -> State = fn(ctx,initial,ast) {
             Some(v) => codec::decode@[Array(Relation)](v).unwrap!(), None => [].ty!(Array(Relation))
         }, _ => fail!("expected query",ast)
     };
-    if sources == [] {
-        array::fold(steps,scan(ctx,initial,start),fn(st,step) { lower(ctx,st,step) })
+    if sources == [] && kind(start) == "call" && name(start) == "union_all!" {
+        aligned_union(ctx,initial,start,steps)
+    } else if sources == [] {
+        pipeline(ctx,scan(ctx,initial,start),steps)
+    } else if array::length(sources) == 1 && kind(start) == "call" && kind(field(sources[0].ast,"start")) == "call" &&
+        name(field(sources[0].ast,"start")) == "from_union!" && array::all(items(sources[0].ast,"steps"),fn(step) {name(step) == "filter"}) {
+        let right = block(ctx,initial,sources[0].ast);
+        let root = scan(ctx,empty_relation(right),start);
+        union_consumer(ctx,root,right,sources[0].name,steps)
+    } else if kind(start) == "call" && array::any(steps,fn(step) {relation_predicate(step) != None}) {
+        let root = scan(ctx,initial,start);
+        array::fold(steps,root,fn(st,step) {
+            match relation_predicate(step) {
+                None => lower(ctx,st,step),
+                Some(test) => {
+                    let relation = match array::find(sources,fn(r) {r.name == test.0}) {
+                        Some(r) => r, None => fail!("unknown relation",step)
+                    };
+                    let peer = block(ctx,empty_relation(st),relation.ast);
+                    if !st.projected || !peer.projected {fail!("identity matching requires projected inputs",step)} else { () };
+                    let source = codec::encode({kind:"identity_join",inputs:[plan_of(st),plan_of(peer)]}.ty!(wire::Inputs));
+                    let joined = st <~ {source:Some(source),steps:[],parameters:peer.parameters,constants:peer.constants,references:peer.references};
+                    let mode = if test.1 {"not_exists"} else {"exists"};
+                    push(joined,"identity_join",codec::encode({mode,keys:[]}.ty!(Match)))
+                }
+            }
+        })
     } else {
         if array::length(sources) != 1 { fail!("expected one external relation",ast) } else { () };
         let relation = sources[0];
@@ -529,19 +1206,22 @@ def block: Fn(Input,State,Value) -> State = fn(ctx,initial,ast) {
         if !right.projected || right.group != None { fail!("expected projected source",relation.ast) } else { () };
         if kind(start) == "ref" {
             if single(start) != relation.name { fail!("unknown source relation",start) } else { () };
-            array::fold(steps,right,fn(st,step) {lower(ctx,st,step)})
+            pipeline(ctx,right,steps)
         } else {
             let seed = initial <~ {parameters:right.parameters,constants:right.constants,references:right.references};
             let root = scan(ctx,seed,start);
             let position = match array::find(array::enumerate(steps),fn(p) {
                 let step = p.1;
                 name(step) == "filter" && kind(one(step)) == "call" && name(one(step)) == "exists" &&
-                array::length(items(one(step),"args")) == 2 && kind(items(one(step),"args")[0]) == "ref"
+                array::length(items(one(step),"args")) == 2 && (kind(items(one(step),"args")[0]) == "ref" || kind(items(one(step),"args")[0]) == "projection")
             }) { Some(p) => p.0, None => fail!("expected identity filter",ast) };
-            if position+1 >= array::length(steps) { fail!("missing identity projection",ast) } else { () };
+            let test = one(steps[position]);
+            let projected = kind(items(test,"args")[0]) == "projection";
+            if !projected && position+1 >= array::length(steps) { fail!("missing identity projection",ast) } else { () };
             array::fold(array::enumerate(steps),root,fn(st,p) {
-                if p.0 == position { semijoin(ctx,st,right,relation.name,one(p.1),steps[position+1]) }
-                else if p.0 == position+1 {st} else {lower(ctx,st,p.1)}
+                if p.0 == position {
+                    if projected {projected_match(ctx,st,right,relation.name,test)} else {semijoin(ctx,st,right,relation.name,test,steps[position+1])}
+                } else if !projected && p.0 == position+1 {st} else {lower(ctx,st,p.1)}
             })
         }
     }
@@ -573,5 +1253,5 @@ pub def compile: Fn(Value,Array(typed::Dataset),Array(au::UnionSet),Array(typed:
     let dependencies = array::fold(s.parameters,[].ty!(Array(String)),fn(names,p) {
         if array::any(names,fn(n) { n == p.name }) { names } else { array::push(names,p.name) }
     });
-    codec::encode({type:result_type,plan:checked,parameters:s.parameters,dependencies,constants:s.constants,references:s.references}.ty!(Result))
+    codec::encode({type:result_type,plan:checked,intent:plan,parameters:s.parameters,dependencies,constants:s.constants,references:s.references}.ty!(Result))
 };
