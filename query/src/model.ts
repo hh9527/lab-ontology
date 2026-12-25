@@ -92,10 +92,11 @@ export type SurfaceDisplay={component:string;rows:number;columns:number;kind:str
 export type Display=SurfaceDisplay;
 export type SurfaceCheck=(ast:import('./syntax.ts').Node,environment:readonly SurfaceExternal[],origins:InputOrigin[],display?:SurfaceDisplay)=>{
     warnings?:readonly ModelDiagnostic[];
+    validateDisplay:(display:SurfaceDisplay)=>CheckedIntent;
     shape:CheckedIntent;dependencies:string[];parameters:{name:string;field?:'start'|'end'|null;logical:string}[];references:{at:number;alias:string;dataset:string;member?:string|null}[];
 };
 export type ModelCheckPort = {
-    queryInputs?(ast:import('./syntax.ts').Node,candidates:{name:string;terminal:string}[]):[string[],string[]];
+    queryInputs?(batch:{ast:import('./syntax.ts').Node;candidates:{name:string;terminal:string}[]}[]):[string[],string[]][];
     compileSurface?:SurfaceCheck;
     resolveNavigation?(anchors:string[],role:string):NavigationBinding[];
     unionFields?(spec:UnionNodeSpec):{fields:ReadonlyMap<string,boolean|null>;groupKeys:readonly string[];attributes:readonly string[]};

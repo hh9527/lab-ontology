@@ -586,7 +586,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
     throw new DiagnosticFailure(source,findings.map(d=>located(d,site)));
    }
   }
-  const {shape,dependencies:names,parameters:slots,references:uses,warnings}=request(ast,ast);
+  const {shape,dependencies:names,parameters:slots,references:uses,warnings,validateDisplay}=request(ast,ast);
   for(const notice of warnings??[])warn(located(notice,ast));
   function externalReference(node:Node){
    const rootType=p.bindings.get(node.path[0])?.type;
@@ -624,8 +624,16 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   }
   const type=refined(axes?{kind:'pivot',inner:element,fields:{index:fields[axes.index],key:fields[axes.columns],value:fields[axes.values]}}:resultKind==='into_scalar'?scalar('Int'):resultKind==='into_one'?element:resultKind==='into_opt'?optional(element):{kind:container,inner:element},shape);
   function displayShape(site:Node,display:Display){
-   const {shape:checked,parameters,dependencies}=request(ast,site,display);
    const complete=!!viewport&&!!axes&&display.kind==='pivot'&&display.component==='Table';
+   function validate(){
+    if(!validateDisplay)return err(site,"Missing display proof capability",{code:"model-protocol",stage:"model"});
+    try{return {shape:validateDisplay(display),parameters:slots,dependencies:names};}
+    catch(error){
+     const findings=(error as ModelCheckFailure)?.diagnostics??[{message:modelErrorText(error)}];
+     throw new DiagnosticFailure(source,findings.map(d=>located(d,site)));
+    }
+   }
+   const {shape:checked,parameters,dependencies}=complete?request(ast,site,display):validate();
    if(!same(checked.element,element)||checked.receipt.contractId!==shape.receipt.contractId||
       checked.container!==(complete?'table':container)||!!checked.viewport!==(!complete&&!!viewport)||
       (!complete&&checked.receipt.inputDigest!==shape.receipt.inputDigest)||

@@ -11,6 +11,7 @@ export const sharedSources=new WeakSet<Node>();
 export function composeRemotePlans(declarations:Node[],model?:ModelCheckPort):Node[]{
  const sources=new Map<string,Node>();
  const consumed=new Set<Node>(),materialized=new Set<Node>();
+ const pending:{d:Node;candidates:Set<Node>}[]=[];
  const seen=new Set<string>();
  function visit(value:unknown,ref:(node:Node)=>void){
   if(!value||typeof value!=='object')return;
@@ -19,32 +20,14 @@ export function composeRemotePlans(declarations:Node[],model?:ModelCheckPort):No
  }
  for(const d of declarations){
   const query=d.value?.k==='query';
-  const inputs=new Set<Node>();
   const candidates=new Set<Node>();
   visit(d.value,n=>{
    const source=sources.get(n.path[0]);
    if(source)candidates.add(source);
   });
   if(query&&candidates.size&&model?.queryInputs){
-   const [names,values]=model.queryInputs(d.value,[...candidates].map(({name,value})=>({name,terminal:value.steps.at(-1)?.name??''})));
-   for(const name of values){
-    const source=sources.get(name);
-    if(!source||!candidates.has(source))throw Error('Invalid model value dependency '+name);
-    materialized.add(source);
-   }
-   for(const name of names){
-    const source=sources.get(name);
-    if(!source||!candidates.has(source)||inputs.has(source))throw Error('Invalid model relation dependency '+name);
-    inputs.add(source);
-   }
+   pending.push({d,candidates});
   }else for(const source of candidates)materialized.add(source);
-  if(inputs.size){
-   for(const input of inputs){
-    if(consumed.has(input))sharedSources.add(input.value);
-    consumed.add(input);
-   }
-   d.value={...d.value,relations:[...inputs].map(({name,value})=>({name,ast:value}))};
-  }
   if(seen.has(d.name)){
    const previous=sources.get(d.name);
    if(previous)materialized.add(previous);
@@ -53,6 +36,32 @@ export function composeRemotePlans(declarations:Node[],model?:ModelCheckPort):No
   seen.add(d.name);
   if(!query||d.declarationKind!=='data'||d.annotation)continue;
   sources.set(d.name,d);
+ }
+ if(!pending.length)return declarations;
+ const results=model!.queryInputs!(pending.map(({d,candidates})=>({ast:d.value,
+  candidates:[...candidates].map(({name,value})=>({name,terminal:value.steps.at(-1)?.name??''}))})));
+ if(results.length!==pending.length)throw Error('Invalid model dependency batch length');
+ // Attach earlier relations in declaration order after resolving all lexical scopes.
+ for(const [index,{d,candidates}] of pending.entries()){
+  const inputs=new Set<Node>();
+  const [names,values]=results[index];
+  for(const name of values){
+   const source=sources.get(name);
+   if(!source||!candidates.has(source))throw Error('Invalid model value dependency '+name);
+   materialized.add(source);
+  }
+  for(const name of names){
+   const source=sources.get(name);
+   if(!source||!candidates.has(source)||inputs.has(source))throw Error('Invalid model relation dependency '+name);
+   inputs.add(source);
+  }
+  if(inputs.size){
+   for(const input of inputs){
+    if(consumed.has(input))sharedSources.add(input.value);
+    consumed.add(input);
+   }
+   d.value={...d.value,relations:[...inputs].map(({name,value})=>({name,ast:value}))};
+  }
  }
  return declarations.filter(d=>!consumed.has(d)||materialized.has(d));
 }
