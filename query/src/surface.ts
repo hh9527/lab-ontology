@@ -1,11 +1,14 @@
 import type {Node} from './syntax.ts';
 import type {InputOrigin,SourceOffsets} from './source.ts';
 import type {ExternalData} from './compiler.ts';
-import type {SurfaceExternal} from './model.ts';
+import type {ModelCheckPort,SurfaceExternal} from './model.ts';
+
+// Multiple callers share the same source node. Keep their diagnostic labels separate.
+export const sharedSources=new WeakSet<Node>();
 
 // Package references to earlier query declarations without resolving query-local
 // names or constructing semantic plans. The model owns all query operators.
-export function composeRemotePlans(declarations:Node[]):Node[]{
+export function composeRemotePlans(declarations:Node[],model?:ModelCheckPort):Node[]{
  const sources=new Map<string,Node>();
  const consumed=new Set<Node>(),materialized=new Set<Node>();
  const seen=new Set<string>();
@@ -17,14 +20,29 @@ export function composeRemotePlans(declarations:Node[]):Node[]{
  for(const d of declarations){
   const query=d.value?.k==='query';
   const inputs=new Set<Node>();
+  const candidates=new Set<Node>();
   visit(d.value,n=>{
    const source=sources.get(n.path[0]);
-   if(!source)return;
-   if(!query||typeof n.path[1]==='number'||['total_count','fetched_count','has_boundary_tie'].includes(n.path[1]))materialized.add(source);
-   else inputs.add(source);
+   if(source)candidates.add(source);
   });
+  if(query&&candidates.size&&model?.queryInputs){
+   const [names,values]=model.queryInputs(d.value,[...candidates].map(({name,value})=>({name,terminal:value.steps.at(-1)?.name??''})));
+   for(const name of values){
+    const source=sources.get(name);
+    if(!source||!candidates.has(source))throw Error('Invalid model value dependency '+name);
+    materialized.add(source);
+   }
+   for(const name of names){
+    const source=sources.get(name);
+    if(!source||!candidates.has(source)||inputs.has(source))throw Error('Invalid model relation dependency '+name);
+    inputs.add(source);
+   }
+  }else for(const source of candidates)materialized.add(source);
   if(inputs.size){
-   for(const input of inputs)consumed.add(input);
+   for(const input of inputs){
+    if(consumed.has(input))sharedSources.add(input.value);
+    consumed.add(input);
+   }
    d.value={...d.value,relations:[...inputs].map(({name,value})=>({name,ast:value}))};
   }
   if(seen.has(d.name)){
@@ -34,7 +52,7 @@ export function composeRemotePlans(declarations:Node[]):Node[]{
   }
   seen.add(d.name);
   if(!query||d.declarationKind!=='data'||d.annotation)continue;
-  if(!['into_opt','into_one','fit_to_view','count','count_distinct','pivot'].includes(d.value.steps.at(-1)?.name))sources.set(d.name,d);
+  sources.set(d.name,d);
  }
  return declarations.filter(d=>!consumed.has(d)||materialized.has(d));
 }
@@ -47,12 +65,26 @@ export function surfaceInput(ast:Node,bindings:ReadonlyMap<string,ExternalData>,
   if(Array.isArray(value)){value.forEach((child,index)=>walk(child,[...path,index]));return;}
   const n=value as Node;
   const span=offsets.toBytes(n.sourceStart??n.at,n.end??n.keyEnd??n.at);
-  if(span)origins.push({path,span});
+  if(span){
+   origins.push({path,span});
+   // The tag retains the enclosing source range when Telora rebuilds a record.
+   if(n.k==='nav'){
+    const role=offsets.toBytes(n.roleAt,n.roleAt+n.role.length);
+    if(role)origins.push({path:[...path,'role'],span:role});
+   }
+   if(n.k==='field'){
+    const key=offsets.toBytes(n.at,n.keyEnd);
+    if(key)origins.push({path:[...path,'name'],span:key});
+   }
+   if(typeof n.k==='string')origins.push({path:[...path,'k'],span});
+  }
   if(n.k==='ref'){
    refs.push(n);
-   const name=n.path[0],binding=bindings.get(name);
-   if(binding&&n.path.length===1){
-    const nullable=binding.type.kind==='option',type=nullable?binding.type.inner!:binding.type;
+   const name=n.path.join('.'),binding=bindings.get(n.path[0]);
+   let selected=binding?.type;
+   for(const member of n.path.slice(1))selected=selected?.kind==='schema'?selected.fields?.[member]:undefined;
+   if(selected){
+    const nullable=selected.kind==='option',type=nullable?selected.inner!:selected;
     externals.set(name,{name,logical:type.modelLogical??type.name??type.kind,nullable});
    }
   }
@@ -60,4 +92,31 @@ export function surfaceInput(ast:Node,bindings:ReadonlyMap<string,ExternalData>,
  }
  walk(ast,['input','ast']);
  return {environment:[...externals.values()],refs,origins};
+}
+
+// Catalogue hints for an incomplete source member. This does not produce a plan
+// or a proof. Only the model decides which selected union fields are available.
+export function sourceMemberHints(ast:Node,aliasAt:number,model:import('./model.ts').ModelCheckPort,format:(type:import('./compiler.ts').Type)=>string){
+ const source=ast.start;
+ if(source?.k!=='call')return [];
+ const binding=source.args.at(-1);
+ if(binding?.k!=='bind'||binding.nameAt!==aliasAt)return [];
+ if(source.name==='from'){
+  const table=model.datasets[binding.value.path?.[0]];
+  return Object.entries(table?.members??{}).map(([label,m])=>({label,detail:format(m.type)}));
+ }
+ if(source.name!=='from_union!'||!model.unionFields)return [];
+ const [row]=source.args,selection=binding.value;
+ const datasets=selection.k==='array'?selection.items.map((item:Node)=>item.path[0]):undefined;
+ const owners=[...(model.abstractDatasetUnions?.values()??[])].filter(u=>u.rowType===row.path[0]&&
+  (datasets?datasets.every((name:string)=>u.datasets.includes(model.datasets[name]?.id)):u.id===selection.path[0]||u.all===selection.path[0]));
+ if(owners.length!==1)return [];
+ const traits=(optional:boolean)=>row.traits.filter((t:Node)=>!!t.optional===optional).map((t:Node)=>t.path[0]);
+ const {fields}=model.unionFields({id:owners[0].id,datasets,traits:traits(false),optionalTraits:traits(true)});
+ const target=model.castTargets?.get(row.path[0]);
+ return [...fields].map(([label,nullable])=>{
+  const type=[...target?.dimensions??[],...target?.measures??[]].find(m=>m.name===label)?.type_name;
+  const base=type?.replace(/^Option\((.*)\)$/,'$1');
+  return {label,detail:base&&nullable!==null?nullable?`Option(${base})`:base:type};
+ });
 }

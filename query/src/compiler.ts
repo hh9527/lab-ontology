@@ -1,4 +1,4 @@
-import {surfaceInput,composeRemotePlans} from './surface.ts';
+import {surfaceInput,composeRemotePlans,sharedSources} from './surface.ts';
 import {windowFunctions} from './windows.ts';
 import {parseQuery} from './parser.ts';
 import {isCalendarPart,calendarTypes,calendarFunctions} from './calendar.ts';
@@ -6,7 +6,7 @@ import {SourceOffsets} from './source.ts';
 import {sharedTypes,semantic,timeType} from './shared-types.ts';
 import {scaleDuration} from './time-values.ts';
 import {DiagnosticFailure,UpstreamTypeUnavailable,modelErrorText,type WarnReporter} from './diagnostics.ts';
-import {storage,ModelCheckFailure,normalizeModelDiagnostic} from './model.ts';
+import {storage,ModelCheckFailure,normalizeModelDiagnostic,renderModelDiagnosticSuggestion,type ModelDiagnostic} from './model.ts';
 import type {ModelCheckPort as ModelPort,CheckedIntent,ResultKind} from './model.ts';
 import {Fault,type FaultDetails,type Node} from './syntax.ts';
 import {MAX_PIVOT_COLUMNS,MAX_PIVOT_TABLE_COLUMNS,presentationLimit,MAX_RESULT_ROWS,type ResultContract} from './plan.ts';
@@ -518,6 +518,42 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   const ast=declaration.value;
   const input=surfaceInput(ast,p.bindings,sourceOffsets);
 
+  function located(d:ModelDiagnostic,site:Node){
+   const loc=d.locs?.find(l=>l.source==='<input>');
+   const range=loc&&sourceOffsets.toChars({start:loc.start.offset,end:loc.end.offset});
+   const at=range?.start??site.at,end=range?.end??site.end;
+   function owner(query:Node):string|undefined{
+    for(const relation of query.relations??[]){
+     const nested=owner(relation.ast);
+     if(nested)return nested;
+     if(!sharedSources.has(relation.ast)&&at>=relation.ast.at&&(end??at)<=relation.ast.end)return relation.name;
+    }
+   }
+   const diagnostic=normalizeModelDiagnostic(d);
+   if(!diagnostic.code){
+    const field=/^(\$\.[^:]+): unknown field$/.exec(diagnostic.message);
+    diagnostic.code=field?'model-protocol':'model-capability';
+    if(field)diagnostic.reason??=`模型与调用方的解码契约不一致，未识别字段 ${field[1]}。`;
+   }
+   // Render model identifiers only in diagnostics. Never rebuild a plan from them.
+   const root=ast.start?.args?.[0];
+   function display(text:string){
+    return text.replace(/(?:@local\/\d+\/\d+\/)?node_0(?:_(\w+))?\b|[\w/]+/g,(token,member,offset)=>{
+     if(root?.k==='bind'&&/^(?:@local\/\d+\/\d+\/)?node_0(?:_|$)/.test(token))return member?`${root.name}.${member}`:root.name;
+     if(text.slice(0,offset).endsWith('::'))return token;
+     if(diagnostic.code?.startsWith('relation-')){
+      const relation=Object.values(model?.relations??{}).find(r=>r.id===token);
+      if(relation)return relation.symbol;
+     }
+     return Object.entries(model?.types??{}).find(([,type])=>type.modelLogical===token&&type.kind==='nominal')?.[0]??token;
+    });
+   }
+   for(const key of ['message','reason','suggestion'] as const){
+    const value=diagnostic[key];
+    if(value)diagnostic[key]=display(value);
+   }
+   return {...diagnostic,asset:owner(ast),at,end,expression:source.slice(at,end),stage:'model' as const,related:d.locs};
+  }
   function request(query:Node,site:Node){
    try{
     const result=compile(query,input.environment,input.origins);
@@ -534,31 +570,46 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
    }
    catch(error){
     const findings=(error as ModelCheckFailure)?.diagnostics??[{message:modelErrorText(error)}];
-    throw new DiagnosticFailure(source,findings.map(d=>{
-     const loc=d.locs?.find(l=>l.source==='<input>');
-     const range=loc&&sourceOffsets.toChars({start:loc.start.offset,end:loc.end.offset});
-     const at=range?.start??site.at,end=range?.end??site.end;
-     return {...normalizeModelDiagnostic(d),at,end,expression:source.slice(at,end),stage:'model' as const,related:d.locs};
-    }));
+    throw new DiagnosticFailure(source,findings.map(d=>located(d,site)));
    }
   }
-  const {shape,dependencies:names,parameters:slots,references:uses}=request(ast,ast);
-  const parameters=slots.map(({name,field})=>{
-   const node=input.refs.find(r=>r.path.length===1&&r.path[0]===name);
-   if(!node)return err(ast,'Unknown query parameter '+name);
-   return field?{k:'field',base:node,field,at:node.at,end:node.end}:node;
-  });
-  for(const node of input.refs)if(node.path.length===1&&names.includes(node.path[0])){
-   const type=p.bindings.get(node.path[0])!.type;
-   references.push({at:node.at,path:node.path,type,rootType:type});
+  const {shape,dependencies:names,parameters:slots,references:uses,warnings}=request(ast,ast);
+  for(const notice of warnings??[])warn(located(notice,ast));
+  // Use the resolved member at each occurrence, including shadowed peer aliases.
+  if(!warnings){
+   const nullable=new Set(uses.filter(u=>u.member&&model?.datasets[u.dataset]?.members[u.member]?.type.kind==='option').map(u=>u.at));
+   function lint(value:unknown){
+    if(!value||typeof value!=='object')return;
+    const n=value as Node;
+    if(n.k==='call'&&['allow_none','deny_none','unwrap_or'].includes(n.name))return;
+    if(n.k==='binary'&&n.op==='!='&&[n.left,n.right].some(v=>nullable.has(v.at)))
+     warn({at:n.at,end:n.end,code:'nullable-negation-predicate',message:'可空列的否定比较会排除空值。',suggestion:'请使用 allow_none 或 deny_none 明确空值处理方式。'});
+    for(const child of Object.values(value))lint(child);
+   }
+   if(nullable.size)lint(ast);
   }
+  function externalReference(node:Node){
+   const rootType=p.bindings.get(node.path[0])?.type;
+   if(!rootType)return err(node,'Unknown external binding '+node.path[0]);
+   const type=node.path.slice(1).reduce((t:Type,key:string)=>t.fields?.[key]??err(node,'Unknown external field '+key),rootType);
+   return {at:node.at,path:node.path,type,rootType};
+  }
+  const parameters=slots.map(({name,field})=>{
+   const node=input.refs.find(r=>r.path.join('.')===name);
+   if(!node)return err(ast,'Unknown query parameter '+name);
+   const ref={...node,resolvedType:externalReference(node).type};
+   return field?{k:'field',base:ref,field,at:node.at,end:node.end}:ref;
+  });
+  for(const node of input.refs)if(names.includes(node.path.join('.')))references.push(externalReference(node));
   for(const use of uses){
    const dataset=model!.datasets[use.dataset];if(!dataset)continue;
    const rootType:Type={kind:'schema',fields:Object.fromEntries(Object.entries(dataset.members).map(([k,m])=>[k,m.type]))};
    const path=input.refs.find(r=>r.at===use.at)?.path??[use.alias];
-   references.push({at:use.at,path,rootType,type:use.member?rootType.fields![use.member]:rootType});
+   references.push({at:use.at,path,rootType,symbol:use.member?use.dataset+'.'+use.member:use.dataset,type:use.member?rootType.fields![use.member]:rootType});
   }
-  if(shape.maxRows===undefined||shape.maxRows>MAX_RESULT_ROWS)err(ast,'Missing model result bound');
+  if(shape.maxRows===undefined||shape.maxRows>MAX_RESULT_ROWS)err(ast,
+   `Remote execution requires a proven result bound (${shape.maxRows??'unbounded'})`,
+   {stage:'model',code:'remote-row-bound',suggestion:renderModelDiagnosticSuggestion('remote-row-bound',undefined)});
   const {element,resultKind,viewport,container}=shape;
   if(resultKind==='into_scalar'&&(Object.keys(element.fields??{}).length!==1||!element.fields?.count||!same(element.fields.count,scalar('Int'))))
    err(ast,'Model result must be a single exact count column');
@@ -576,7 +627,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   let key='_dari_remote_order';while(Object.hasOwn(element.fields!,key))key+='_';
   const binding:Binding={type,kind:'model',ast:{k:'query',at:ast.at,end:ast.end,owner:ast.owner},parameters,
    modelPlan:shape.plan,resultKind,pivot:axes,viewport,includeTotal:!!viewport,hasBoundaryTie:!!shape.boundaryTie,
-   sortHeader:first?{key:first.args[0].path[0],direction:first.name}:undefined,
+   sortHeader:first?.args?.[0]?.path?.length===1?{key:first.args[0].path[0],direction:first.name}:undefined,
    result:{element,container:resultKind==='into_opt'?'option':container,minRows:shape.minRows,maxRows:shape.maxRows,
     keyColumns:shape.keyColumns,ordering:first?[{key,direction:'asc'}]:[]}};
 
@@ -602,7 +653,8 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   return {type,plan,binding,dependencies:new Map<string,Binding>()};
  }
  function compile(declaration:Node){
-  if(!model?.compileSurface)return err(declaration.value,'query! requires compile_query v1',{stage:'model',code:'model-protocol'});
+  if(!model)return err(declaration.value,'query! requires a model',{stage:'model',code:'model-unavailable'});
+  if(!model.compileSurface)return err(declaration.value,'query! requires compile_query v1',{stage:'model',code:'model-protocol'});
   return compileSurface(declaration,model.compileSurface);
  }
  return {compile,consume,keyBound,references,checkBoundRow};
