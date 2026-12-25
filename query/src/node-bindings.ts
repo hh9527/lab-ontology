@@ -261,6 +261,9 @@ export function lowerNodeBindings(block:Node,model:ModelPort|undefined,report:(e
  // A filtered or projected endpoint denotes its entire plan. Resolve the
  // ordered roles before reducing to the peer form, which is bidirectional.
  const derived=new Set<string>();
+ // A bare union is a reusable exists target, but connect can put its node
+ // directly in the scan and preserve several aliases of the same relation.
+ const bareUnions=new Set<string>();
  const scopes=new Map<string,ReadonlySet<string>>();
  type PlanScope={
   current:string;
@@ -473,7 +476,7 @@ export function lowerNodeBindings(block:Node,model:ModelPort|undefined,report:(e
     lineage.endpoints(projected).some(endpoint=>endpoint.name===currents.get(name))));
   if(anchored[0]===anchored[1])return call;
   const peer=anchored[0]?to:from,anchor=anchored[0]?from:to;
-  if(!projected&&!derived.has(peer.path[0])&&!independent)return call;
+  if(!projected&&!independent&&(!derived.has(peer.path[0])||!exists&&bareUnions.has(peer.path[0])))return call;
   const symbol=!exists&&policy.k==='call'&&['allow_none','deny_none'].includes(policy.name)&&policy.args.length===1?policy.args[0]:policy;
   if(symbol.k!=='ref'||symbol.path.length!==1)return call;
   const name=symbol.path[0],relation=model.relations?.[name];
@@ -1021,6 +1024,7 @@ export function lowerNodeBindings(block:Node,model:ModelPort|undefined,report:(e
    }
    const value=binding.value;
    const part=chain(value.k==='pipeline'?value.start:value,value.k==='pipeline'?value.steps:[]);
+   if(unionPlan)bareUnions.add(binding.name);
    registerPlan(binding.name,part,unionPlan||part.steps.length>0||derived.has(part.start.path?.[0]));
    bindings.push({...binding,value:part.steps.length?{k:'pipeline',start:part.start,steps:part.steps,at:value.at}:part.start});
   }catch(error){
