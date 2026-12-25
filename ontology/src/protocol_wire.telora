@@ -198,6 +198,8 @@ pub type Connect = struct {
     to: String
 };
 pub type RelationPathSpec = struct {
+    from_role: Option(String),
+    to_role: Option(String),
     symbol: String,
     from: String,
     to: String,
@@ -1271,6 +1273,86 @@ fn(value, resolve, columns, published_types) {
     predicates::infer_with_equality(value, resolve, allow_fixed, allow_eq_cols)
 };
 
+
+# A disjunction bounds a column only when every branch constrains it. Keep
+# the cardinality, never equate parameter slots or invent concrete values.
+def filter_domains: Fn(Value, Fn(Value) -> Array(ps::Constraint)) -> Array((String, Int)) = fn(value, facts) {
+    let binary = if wire_kind(value) == "binary" { Some(codec::decode@[Binary](value).unwrap!()) } else { None };
+    match binary {
+        Some(expr) => if expr.op == "||" || expr.op == "&&" {
+            let left = filter_domains(expr.left, facts);
+            let right = filter_domains(expr.right, facts);
+            if expr.op == "&&" { array::concat([left, right]) } else {
+                array::flat_map(left, fn(a) {
+                    match array::find(right, fn(b) { a.0 == b.0 }) {
+                        Some(b) => [(a.0, a.1 + b.1)],
+                        None => []
+                    }
+                })
+            }
+        } else { singleton_domains(facts(value)) },
+        None => if wire_kind(value) == "call" {
+            let call = codec::decode@[Call](value).unwrap!();
+            if (call.name == "deny_none" && array::length(call.args) == 1) ||
+                (call.name == "unwrap_or" && array::length(call.args) == 2 && is_literal_false(call.args[1])) {
+                filter_domains(call.args[0], facts)
+            } else { singleton_domains(facts(value)) }
+        } else { singleton_domains(facts(value)) }
+    }
+};
+
+def singleton_domains: Fn(Array(ps::Constraint)) -> Array((String, Int)) = fn(facts) {
+    array::flat_map(facts, fn(fact) { match fact {
+        ps::Constraint::Fixed(name) => [(name, 1)],
+        ps::Constraint::EqConst((name, _)) => [(name, 1)],
+        _ => []
+    } })
+};
+
+pub def filter_bounds: Fn(Value, Fn(Value) -> Array(ps::Constraint), Bool) -> Array(ps::CardinalityBound) = fn(value, facts, include_singletons) {
+    array::flat_map(filter_domains(value, facts), fn(item) {
+        if item.1 == 1 && !include_singletons { [] } else {
+            [{attributes:[fd::Attribute::Column(item.0)], guards:[], bound:ps::RowBound::AtMost(item.1)}.ty!(ps::CardinalityBound)]
+        }
+    })
+};
+
+pub def check_pivot_rank: Fn(Pivot, Array(ps::ColumnSummary), Array(typed::TypeRef), Value) -> () = fn(pivot, columns, published, site) {
+    let sum = pivot.rank_columns == Some("SumDescKeyAsc");
+    if sum || pivot.rank_columns == Some("FirstLastDeclineDescKeyAsc") {
+        let metric = match array::find(columns, fn(c) { c.name == pivot.values }) {
+            Some(c) => c, None => fail!("missing pivot value column", site)
+        };
+        let caps = capabilities::infer_for_measure(metric.measure, metric.logical, metric.storage, published);
+        let numeric = caps.numeric && !array::any(published, fn(t) {
+            t.logical == metric.logical && (t.enum_variants != [] || t.reference_target != None || t.identity_domain != None || t.time_role != None || t.is_ipv4)
+        });
+        if sum && (!numeric || !capabilities::permits(caps, quantity::Calculation::Sum)) {
+            fail!(diag::format("pivot-rank-sum", "Pivot rank_columns requires an additive numeric metric",
+                `指标 \{pivot.values} 未声明数值求和能力。`, "选择允许 Sum 的指标，或按原始观测使用 window_measure。"), site)
+        } else if !numeric {
+            fail!(diag::format("pivot-rank-numeric", "Pivot first_last_decline requires a numeric metric",
+                `指标 \{pivot.values} 不能计算首尾降幅。`, "选择数值度量。"), site)
+        } else { () }
+    } else { () }
+};
+
+# Derive each full axis before packing replaces the logical row bound with
+# the display budget. Pivot axes are already checked to be nonnullable.
+pub def pivot_summary: Fn(ps::PlanSummary, Pivot, Int) -> ps::PlanSummary = fn(input, pivot, limit) {
+    let packed = ps::infer_summary(ps::SummaryOp::Pivot(limit), [input]);
+    packed <~ {columns:array::map(input.columns, fn(c) {
+        if c.name != pivot.index && c.name != pivot.columns { c } else {
+            match ps::row_bound_to_option(ps::partition_bound(input, [c.name], 1)) {
+                None => c,
+                Some(n) => match ps::value_domain_cardinality(c.domain, False) {
+                    Some(current) => if current <= n { c } else { c <~ {domain:ps::ValueDomain::Bounded(n)} },
+                    None => c <~ {domain:ps::ValueDomain::Bounded(n)}
+                }
+            }
+        }
+    })}
+};
 
 pub type Aggregation = struct {source: Option(CheckedTemplate), group: Step, projection: Step};
 pub type ProjectedStage = struct {
@@ -2421,6 +2503,27 @@ pub def check_leaf: Fn(
         let forward = fd::rule([record], array::map(members, fn(item) { item.1 }));
         if grain != [] && array::length(mapped) == array::length(grain) {
             [forward, fd::rule(mapped, [record])]
+        } else if !fresh && grain != [] {
+            # Published grain fields are non-null before the outer join. A
+            # missing occurrence contributes one all-null tuple, which fixes
+            # its own nullable projections without identifying a source row.
+            let optional = array::flat_map(col_summaries, fn(c) {
+                match c.origin {
+                    ps::ColumnOrigin::Member(m) => if m.node == node.id && m.dataset == node.dataset &&
+                        !m.required_node && m.direct_member && c.nullable {
+                        [(m.member, fd::Attribute::Column(c.name))]
+                    } else { [] },
+                    _ => []
+                }
+            });
+            let keys = array::flat_map(grain, fn(key) {
+                match array::find(optional, fn(item) { item.0 == key }) {
+                    Some(item) => [item.1], None => []
+                }
+            });
+            if array::length(keys) == array::length(grain) {
+                [forward, fd::rule(keys, array::map(optional, fn(item) { item.1 }))]
+            } else { [forward] }
         } else { [forward] }
     });
     let candidates = if fresh { [] } else { array::flat_map(request.nodes, fn(node) {
@@ -2483,12 +2586,16 @@ pub def check_leaf: Fn(
             }) { Some(c) => Some(c.name), None => None }
         }
     };
-    let facts = if fresh { [] } else { array::flat_map(request.steps, fn(step) {
-        if step.kind == "filter" { infer_facts_for_columns(step.body, resolve, col_summaries, published_types) } else { [] }
-    }) };
+    # A native aggregate changes grain. Only cardinalities of surviving
+    # dimension values carry across it, not row-level equality facts.
+    let filters = if fresh && state.pivot == None { [] } else { array::filter(request.steps, fn(step) { step.kind == "filter" }) };
+    let infer = fn(value: Value) { infer_facts_for_columns(value, resolve, col_summaries, published_types) };
+    let facts = if fresh { [] } else { array::flat_map(filters, fn(step) { infer(step.body) }) };
+    let summary = summary <~ {shared_bounds:array::flat_map(filters, fn(step) { filter_bounds(step.body, infer, fresh) })};
     let summary = if facts == [] { summary } else { ps::refine(summary, facts) <~ {ordered:state.ordered} };
     let (leaf, pivot_rank, pivot_packed, summary) = match state.pivot {
         Some(pivot) => {
+            check_pivot_rank(pivot, summary.columns, published_types, request.steps[array::length(request.steps) - 1].body);
             let nullable_axes = array::filter([pivot.index, pivot.columns], fn(key) {
                 array::any(summary.columns, fn(c) { c.name == key && c.nullable })
             });
@@ -2523,7 +2630,7 @@ pub def check_leaf: Fn(
                 leaf_max_rows, pivot.max_columns, pivot.rank_columns,
                 rank_parts, dialect, text_key, text_index
             );
-            let next_summary = ps::infer_summary(ps::SummaryOp::Pivot(leaf_max_rows), [summary]);
+            let next_summary = pivot_summary(summary, pivot, leaf_max_rows);
             (leaf <~ {
                 prefix: Some(packed_prefix),
                 sql: packed_sql,

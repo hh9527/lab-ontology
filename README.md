@@ -4,6 +4,7 @@
 
 | 目录 | 职责 |
 |---|---|
+| [query](query/README.md) | `query!` 语言前端、外部数据参数、模型证明请求和结果类型 |
 | `ontology` | 业务类型、能力与关系声明，模型准备，查询证明，SQL 方言及服务发布 |
 | `icloud_model` | IC 领域模型与服务配置，使用 semantic 建模入口 |
 | `relation_model` | 关系模型与等价性验收基线 |
