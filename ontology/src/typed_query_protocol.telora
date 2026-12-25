@@ -1171,7 +1171,7 @@ def prepare_time_projections: Fn(
                         catalog: selected.catalog,
                         steps: array::push(
                             state.steps,
-                            step <~ {body: codec::encode(record <~ {fields: selected.fields})}
+                            if selected.fields == record.fields { step } else { step <~ {body: codec::encode(record <~ {fields: selected.fields})} }
                         )
                     }
                 }
@@ -1945,6 +1945,10 @@ def check_leaf: Fn(
                         };
                         let m = member(value);
                         if m.kind == "measure" { require_explicit_count(m.id, value) } else { () };
+                        if required && !m.nullable {
+                            fail!(diag::format("deny-none-member", `deny_none requires Option(T); \{m.symbol} is already nonnullable`,
+                                "该成员在当前连接中已经非空。", "直接投影该成员。"), field.value)
+                        } else { () };
                         # Relation optionality is resolved by graph lowering, not member metadata.
                         # Required projections filter NULL in the final result, including LEFT JOIN gaps.
                         array::push(
@@ -2561,7 +2565,7 @@ pub def cast_contract: Fn(RowAlignment, Array(typed::PublishedType)) -> CastCont
     {target: cast.target, source: cast.symbol, dimensions,
         measures: []}.ty!(CastContract)
 };
-type CastTarget = struct { target: String, node: Option(String), traits: Option(Array(String)), optional_traits: Option(Array(String)), keep_keys: Option(Array(Field)) };
+type CastTarget = struct { target: String, prefer_root:Option(Bool), node: Option(String), traits: Option(Array(String)), optional_traits: Option(Array(String)), keep_keys: Option(Array(Field)) };
 type CollectionCount = struct { kind: String, member: String };
 
 def trait_names: Fn(Option(Array(String))) -> Array(String) = fn(names) {
@@ -2639,7 +2643,10 @@ def lower_cast: Fn(Intent, Array(RowAlignment), Array(typed::Relation), Array(Re
                 fail!("Union alignment requires an ungrouped source", step.body)
             } else { () };
             # Alignment selects the current row without changing the join root.
-            let selected = match target.node { Some(id) => id, None => plan.root };
+            let root_aligned = target.prefer_root == Some(True) && array::any(plan.nodes, fn(n) {
+                n.id == plan.root && array::any(casts, fn(c) { c.symbol == n.dataset && c.target == target.target })
+            });
+            let selected = if root_aligned { plan.root } else { match target.node { Some(id) => id, None => plan.root } };
             let node = match array::find(plan.nodes, fn(n) { n.id == selected }) {
                 Some(n) => n,
                 None => fail!("Union alignment requires a declared node", step.body),
@@ -2649,7 +2656,8 @@ def lower_cast: Fn(Intent, Array(RowAlignment), Array(typed::Relation), Array(Re
                 c.symbol == node.dataset && c.target == target.target
             }) {
                 Some(mapping) => mapping,
-                None => fail!("no published cast for this source and target", step.body),
+                None => fail!(diag::format("union-alignment", `Dataset \{node.dataset} cannot align to \{target.target}`,
+                    "该数据集未发布到目标公共类型的映射。", "核对当前分支与目标集合的成员范围。"), step.body),
             };
             let requested = trait_names(target.traits);
             let optional = trait_names(target.optional_traits);
@@ -3980,7 +3988,9 @@ def fresh_group_name: Fn(Array(Field), String) -> String = fn(fields, base) {
 def identity_columns: Fn(Array(typed::Dataset), Array(RowAlignment), Array(ps::ColumnSummary), Array(String), String, Value, Bool) -> Array(String) =
 fn(catalog, casts, columns, scope, operation, site, explicit_policy) {
     let candidates = if scope == [] { columns } else {
-        array::filter(columns, fn(column) { array::any(scope, fn(key) { key == column.name }) })
+        array::filter(columns, fn(column) { array::any(scope, fn(key) {
+            key == column.name || (string::starts_with(key, "@") && key != "@" && string::starts_with(`@\{column.name}`, key))
+        }) })
     };
     let identities = projected_identities(catalog, casts, candidates);
     let primary = array::filter(identities, fn(identity) { identity.primary });
@@ -3995,21 +4005,31 @@ fn(catalog, casts, columns, scope, operation, site, explicit_policy) {
     })
 };
 
+type IdentityColumn = struct {kind:String, name:String, site:Value};
 type ProjectedIdentity = struct { kind: String, columns: Array(String), policy: String };
 
 def projected_group_keys: Fn(Step, Array(typed::Dataset), Array(RowAlignment), Array(ps::ColumnSummary)) -> Step =
 fn(step, catalog, casts, columns) {
     let record = codec::decode@[Record](step.body).unwrap!();
+    let record = record <~ {fields:array::map(record.fields, fn(f) {
+        if wire_kind(f.value) != "identity_column" { f } else {
+            let key = codec::decode@[IdentityColumn](f.value).unwrap!();
+            if array::any(columns, fn(c) { c.name == key.name && c.nullable }) {
+                fail!(diag::format("identity-null-policy", "Optional identity requires allow_none or deny_none",
+                    "可选关联可能没有匹配身份。", "保留空身份组用 allow_none，排除未匹配行用 deny_none。"), key.site)
+            } else { f <~ {value:codec::encode({kind:"output",name:key.name}.ty!(Output))} }
+        }
+    })};
     let selected = array::filter(record.fields, fn(f) { wire_kind(f.value) == "projected_identity" });
-    if selected == [] { step } else {
+    if selected == [] { step <~ {body:codec::encode(record)} } else {
         let dimensions = array::filter(record.fields, fn(f) { wire_kind(f.value) != "projected_identity" });
         let fields = array::fold(selected, dimensions, fn(acc, field) {
             let id = codec::decode@[ProjectedIdentity](field.value).unwrap!();
-            if id.columns == [] || array::any(id.columns, fn(name) { !array::any(columns, fn(c) { c.name == name }) }) {
+            if id.columns == [] || array::any(id.columns, fn(name) { !array::any(columns, fn(c) { c.name == name || (string::starts_with(name,"@") && string::starts_with(`@\{c.name}`,name)) }) }) {
                 fail!("unknown projected identity scope", field.value)
             } else { () };
-            if id.policy != "allow_none" && id.policy != "deny_none" { fail!("invalid identity null policy", field.value) } else { () };
-            let keys = identity_columns(catalog, casts, columns, id.columns, "分组", field.value, True);
+            if id.policy != "default" && id.policy != "allow_none" && id.policy != "deny_none" { fail!("invalid identity null policy", field.value) } else { () };
+            let keys = identity_columns(catalog, casts, columns, id.columns, "分组", field.value, id.policy != "default");
             array::fold(keys, acc, fn(result, name) {
                 let output = codec::encode({kind:"output", name}.ty!(Output));
                 let value = if id.policy == "deny_none" && array::any(columns, fn(c) { c.name == name && c.nullable }) {
@@ -5239,6 +5259,20 @@ def finish_projected: Fn(
                 stage <~ {result:require_present(grouped,required,quote), aggregation}
             },
             ProjectedOp::Project(projection) => {
+                let record = codec::decode@[Record](projection.body).unwrap!();
+                let projection = if array::any(record.fields, fn(f) { string::starts_with(f.name,"@") }) {
+                    let fields = array::flat_map(record.fields, fn(f) {
+                        if !string::starts_with(f.name,"@") { [f] } else {
+                            if f.value != codec::encode({kind:"output",name:f.name}.ty!(Output)) { fail!("invalid retained evidence", f.value) } else { () };
+                            array::flat_map(result.summary.columns, fn(c) {
+                                if string::starts_with(`@\{c.name}`,f.name) {
+                                    [{name:c.name,value:codec::encode({kind:"output",name:c.name}.ty!(Output))}.ty!(Field)]
+                                } else { [] }
+                            })
+                        }
+                    });
+                    projection <~ {body:codec::encode(record <~ {fields})}
+                } else { projection };
                 let (proj_step, required) = required_columns(projection);
                 let projected = project_rows(result, proj_step, profile, published_types, quote, dialect, catalog);
                 let fields = codec::decode@[Record](proj_step.body).unwrap!().fields;
@@ -5669,7 +5703,7 @@ def finish_projected: Fn(
 
 type IdentityKey = struct {left: String, right: String};
 type IdentityMatch = struct {left: ps::DatasetIdentity, right: ps::DatasetIdentity, keys: Array(IdentityKey)};
-type IdentityJoin = struct {keys: Array(IdentityKey), mode: String, relation: Option(String), marker: Option(String), min_count: Option(Int), strip_peers: Option(Bool)};
+type IdentityJoin = struct {keys: Array(IdentityKey), mode: String, policy: Option(String), relation: Option(String), marker: Option(String), min_count: Option(Int), strip_peers: Option(Bool)};
 def same_key: Fn(Array(typed::Dataset), ps::ColumnSummary, ps::ColumnSummary) -> Bool = fn(catalog, a, b) {
     a.storage == b.storage && a.wire_encoding == b.wire_encoding &&
         quantity::same_measure(a.measure, b.measure) &&
@@ -5871,12 +5905,11 @@ fn(payload, catalog, relations, types, envelope, contract, symbol, left, right, 
         right_keys:array::map(b.1, fn(p) { p.0.name })}
 };
 
-def identity_join: Fn(String, CheckedLeaf, CheckedLeaf, Step, Receipt, typed::Dialect, Fn(String) -> String, Array(typed::Dataset), Array(RowAlignment), edsl::PreparedPayload, Array(typed::Relation), Array(typed::TypeRef), Envelope) -> CheckedTemplate =
-fn(scope, left, right, step, receipt, dialect, quote, catalog, casts, payload, relations, types, envelope) {
+def identity_join: Fn(String, CheckedLeaf, CheckedLeaf, Step, IdentityJoin, Receipt, typed::Dialect, Fn(String) -> String, Array(typed::Dataset), Array(RowAlignment), edsl::PreparedPayload, Array(typed::Relation), Array(typed::TypeRef), Envelope) -> CheckedTemplate =
+fn(scope, left, right, step, requested, receipt, dialect, quote, catalog, casts, payload, relations, types, envelope) {
     let source = rel::input_name(scope, 0);
     let peer = rel::input_name(scope, 1);
     let bridge_name = rel::input_name(scope, 2);
-    let requested = codec::decode@[IdentityJoin](step.body).unwrap!();
     if left.leaf.pivot != None || right.leaf.pivot != None {
         fail!("关联需要两张已经投影的普通结果表。", step.body)
     } else { () };
@@ -6506,7 +6539,7 @@ def expand_group_identities: Fn(RelExpr, uk::Catalog, Array(typed::Dataset)) -> 
                         Some(n) => n,
                         None => fail!("unknown grouped node", field.value)
                     };
-                    if id.policy != "allow_none" && id.policy != "deny_none" { fail!("invalid identity null policy", field.value) } else { () };
+                    if id.policy != "default" && id.policy != "allow_none" && id.policy != "deny_none" { fail!("invalid identity null policy", field.value) } else { () };
                     let keys = union_lowering::group_members(scope, catalog, node);
                     if keys == [] { fail!("identity grouping requires a complete published key", field.value) } else { () };
                     array::fold(keys, state, fn(acc, key) {
@@ -6520,7 +6553,9 @@ def expand_group_identities: Fn(RelExpr, uk::Catalog, Array(typed::Dataset)) -> 
                             Some(_) => array::map(acc.0, fn(f) { if f.name == name { f <~ {value} } else { f } }),
                             None => array::push(acc.0, {name, value}.ty!(Field))
                         };
-                        let output = codec::encode({kind:"output", name}.ty!(Output));
+                        let output = if id.policy == "default" {
+                            codec::encode({kind:"identity_column",name,site:field.value}.ty!(IdentityColumn))
+                        } else { codec::encode({kind:"output",name}.ty!(Output)) };
                         (inputs, array::push(acc.1, {name:fresh_group_name(acc.1, name), value:output}.ty!(Field)))
                     })
                 });
@@ -6593,10 +6628,38 @@ def lower_ranked_scan: Fn(RelExpr, uk::Catalog, Array(typed::Dataset), Array(typ
                         (fields, rank <~ {body:codec::encode(spec <~ {keys:names})})
                     }
                 };
-                let project = input.1 <~ {kind:"project", body:codec::encode(projection)};
-                let steps = array::push(segment(0, input.0), project);
+                let tail = segment(input.0 + 2, array::length(indexed));
+                let (steps, after) = match array::find(array::enumerate(tail), fn(e) { e.1.kind == "cast_as" }) {
+                    None => {
+                        let project = input.1 <~ {kind:"project", body:codec::encode(projection)};
+                        (array::push(segment(0, input.0), project), tail)
+                    },
+                    Some(entry) => {
+                        let cast = entry.1;
+                        let target = codec::decode@[CastTarget](cast.body).unwrap!();
+                        if array::length(tail) != entry.0+2 || tail[entry.0+1].kind != "project" || target.keep_keys != None || spec.count_rows == Some(True) {
+                            fail!("ranked alignment requires a final projection after top_per", cast.body)
+                        } else { () };
+                        let output = tail[entry.0+1];
+                        let visible = codec::decode@[Record](output.body).unwrap!();
+                        let kept = array::map(array::enumerate(projection.fields), fn(e) {
+                            e.1 <~ {name:`dari_cast_peer_\{e.0}`}
+                        });
+                        let aliases = array::map(array::enumerate(kept), fn(e) {
+                            let value = codec::encode({kind:"output",name:e.1.name}.ty!(Output));
+                            {name:projection.fields[e.0].name,value}.ty!(Field)
+                        });
+                        let fields = array::concat([visible.fields,aliases]);
+                        let steps = array::concat([segment(0,input.0),[
+                            cast <~ {body:codec::encode(target <~ {keep_keys:Some(kept)})},
+                            input.1 <~ {kind:"project", body:codec::encode(visible <~ {fields})}
+                        ]]);
+                        let final = array::map(visible.fields, fn(f) { f <~ {value:codec::encode({kind:"output",name:f.name}.ty!(Output))} });
+                        (steps, array::push(segment(input.0+2,input.0+2+entry.0),output <~ {body:codec::encode(visible <~ {fields:final})}))
+                    }
+                };
                 let leaf = codec::encode({source:codec::encode(scan), steps}.ty!(PlanNode));
-                {source:RelSource::Derived(leaf), steps:array::concat([[partition], segment(input.0 + 2, array::length(indexed))])}.ty!(RelExpr)
+                {source:RelSource::Derived(leaf), steps:array::concat([[partition], after])}.ty!(RelExpr)
             } else {
                 let last = links[array::length(links) - 1];
                 if spec.count_rows == Some(True) { fail!("connect may change truncate_per counts. Use top_per before connect", last.1.body) } else { () };
@@ -6633,13 +6696,22 @@ def lower_ranked_scan: Fn(RelExpr, uk::Catalog, Array(typed::Dataset), Array(typ
                     Some(s) => s, None => fail!("missing ranked endpoint projection", last.1.body)
                 };
                 if output.kind != "project" { fail!("expected ranked endpoint projection", output.body) } else { () };
-                let relation = match array::find(relations, fn(r) { r.symbol == edge.relation }) {
-                    Some(r) => r, None => fail!("unknown ranked relation", last.1.body)
+                # Public edges must retain the original root. The union planner resolves
+                # member-specific direction, required traits and missing implementations.
+                let many = match array::find(relations, fn(r) { r.symbol == edge.relation }) {
+                    Some(r) => {
+                        let cardinality = if forward { r.toCardinality } else { r.fromCardinality };
+                        cardinality == edsl::Cardinality::Many0 || cardinality == edsl::Cardinality::Many1
+                    },
+                    None => if array::any(scope.unions, fn(u) {
+                        u.id == node(edge.from).dataset && array::any(u.relations, fn(r) { r.symbol == edge.relation })
+                    }) { False } else { fail!("unknown ranked relation", last.1.body) }
                 };
-                let cardinality = if forward { relation.toCardinality } else { relation.fromCardinality };
-                let many = cardinality == edsl::Cardinality::Many0 || cardinality == edsl::Cardinality::Many1;
                 let grain = match array::find(catalog, fn(d) { d.symbol == anchor.dataset }) {
-                    Some(d) => match d.grain_keys { Some(keys) => keys, None => [] }, None => []
+                    Some(d) => match d.grain_keys { Some(keys) => keys, None => [] },
+                    None => match array::find(scope.unions, fn(u) { u.id == anchor.dataset }) {
+                        Some(u) => u.identityKeys, None => []
+                    }
                 };
                 let initial = bound(anchor.id, input.0);
                 let producer = if initial { input.0 } else {
@@ -6669,13 +6741,160 @@ def lower_ranked_scan: Fn(RelExpr, uk::Catalog, Array(typed::Dataset), Array(typ
                 let right_steps = array::concat([[matched], alignment, [output <~ {body:codec::encode(right_fields)}]]);
                 let right = codec::encode({source:codec::encode(right_scan), steps:right_steps}.ty!(PlanNode));
                 let keys = array::map(array::enumerate(left_names), fn(key) { {left:key.1, right:right_names[key.0]}.ty!(IdentityKey) });
-                let join = {keys, mode:if optional { "expand_optional" } else { "expand" }, relation:None, marker:None, min_count:None, strip_peers:None}.ty!(IdentityJoin);
+                let join = {keys, mode:if optional { "expand_optional" } else { "expand" }, relation:None, marker:None, min_count:None, strip_peers:None, policy:None}.ty!(IdentityJoin);
                 let step = last.1 <~ {kind:"identity_join", body:codec::encode(join)};
                 {source:RelSource::Join((left,right)), steps:array::concat([[step],segment(end+1,array::length(indexed))])}.ty!(RelExpr)
             }
         },
         _ => plan
     }
+};
+
+type IdentityMembers = struct {kind:String, node:String, purpose:Option(String)};
+
+def evidence_members: Fn(Node, Option(String), uk::Catalog, Array(typed::Dataset)) -> Array(String) = fn(node, purpose, scope, catalog) {
+    let keys = union_lowering::group_members(scope, catalog, node);
+    match purpose {
+        None => keys,
+        Some(mode) => {
+            if mode != "match" && mode != "row" { fail!("unknown evidence purpose", mode) } else { () };
+            match array::find(scope.unions, fn(u) { u.id == node.dataset }) {
+                Some(u) => ps::dedup_strings(array::concat([keys,u.identityKeys,u.referenceKeys])),
+                None => {
+                    let dataset = match array::find(catalog, fn(d) { d.symbol == node.dataset }) {
+                        Some(d) => d, None => fail!("unknown evidence source", node.dataset)
+                    };
+                    let lookups = array::flat_map(dataset.dimensions, fn(d) {
+                        match (d.lookup_domain,d.lookup_identity) { (Some(tag),Some(id)) => [tag,id], _ => [] }
+                    });
+                    let targets = array::flat_map(dataset.identity_targets, fn(t) {
+                        if mode == "match" && array::any(dataset.members, fn(m) { m.symbol == t.member && m.projectable && m.kind == "dimension" }) {
+                            [t.member]
+                        } else { [] }
+                    });
+                    ps::dedup_strings(array::concat([keys,lookups,targets]))
+                }
+            }
+        }
+    }
+};
+
+# A namespace is a lexical handle for one source occurrence. The model
+# materializes the complete identity before any rank or union splits the scan.
+def prepare_scan: Fn(RelExpr, uk::Catalog, Array(typed::Dataset)) -> RelExpr = fn(plan, scope, catalog) {
+    match plan.source {
+        RelSource::Scan(scan) => {
+            let expand = fn(record: Record) {
+                let visible = array::filter(record.fields, fn(f) { wire_kind(f.value) != "identity_members" });
+                let fields = array::fold(record.fields, visible, fn(acc, f) {
+                    if wire_kind(f.value) != "identity_members" { acc } else {
+                        let export = codec::decode@[IdentityMembers](f.value).unwrap!();
+                        let id = export.node;
+                        let node = match array::find(scan.nodes, fn(n) { n.id == id }) {
+                            Some(n) => n, None => fail!("unknown identity source", f.value)
+                        };
+                        let keys = evidence_members(node, export.purpose, scope, catalog);
+                        if (keys == [] && export.purpose == None) || !qb::is_sql_identifier(f.name) { fail!("identity export requires a published key and prefix", f.value) } else { () };
+                        array::fold(keys, acc, fn(fields, member) {
+                            let name = `\{f.name}\{member}`;
+                            let value = codec::encode({kind:"member", node:id, member}.ty!(Member));
+                            match array::find(fields, fn(field) { field.name == name }) {
+                                Some(existing) => if existing.value == value { fields } else { fail!("conflicting identity column", existing.value) },
+                                None => array::push(fields, {name, value}.ty!(Field))
+                            }
+                        })
+                    }
+                });
+                record <~ {fields}
+            };
+            plan <~ {steps:array::map(plan.steps, fn(step) {
+                if step.kind == "connect_default" || step.kind == "connect" {
+                    let edge = codec::decode@[Connect](step.body).unwrap!();
+                    if step.kind == "connect_default" {
+                        if edge.required != None || edge.allow_missing != None { fail!("conflicting implicit connection policy", step.body) } else { () };
+                        step <~ {kind:"connect", body:codec::encode(edge <~ {required:Some(True)})}
+                    } else if edge.required == Some(True) && edge.allow_missing == Some(True) { fail!("conflicting connection policy", step.body) }
+                    else { step }
+                } else if step.kind == "cast_as" {
+                    let spec = codec::decode@[CastTarget](step.body).unwrap!();
+                    match spec.keep_keys {
+                        None => step,
+                        Some(fields) => {
+                            let kept = expand({kind:"record", fields}.ty!(Record)).fields;
+                            step <~ {body:codec::encode(spec <~ {keep_keys:Some(kept)})}
+                        }
+                    }
+                } else if step.kind == "rank_input" {
+                    let spec = codec::decode@[RankInput](step.body).unwrap!();
+                    step <~ {body:codec::encode(spec <~ {projection:expand(spec.projection)})}
+                } else if step.kind == "project" && wire_kind(step.body) == "record" {
+                    let record = codec::decode@[Record](step.body).unwrap!();
+                    if array::any(record.fields, fn(f) { wire_kind(f.value) == "identity_members" }) {
+                        step <~ {body:codec::encode(expand(record))}
+                    } else { step }
+                } else { step }
+            })}
+        },
+        _ => plan
+    }
+};
+
+# Projected navigation keeps the original collection selection (including its
+# traits) even through intervening filters, ranks and output aliases.
+def navigation_nodes: Fn(Value) -> Array(Node) = fn(input) {
+    match decode_plan(input).source {
+        RelSource::Scan(scan) => scan.nodes,
+        RelSource::Derived(value) => navigation_nodes(value),
+        RelSource::Join(pair) => array::concat([navigation_nodes(pair.0), navigation_nodes(pair.1)]),
+        RelSource::Lookup(value) => navigation_nodes(value),
+        RelSource::UnionAll(_) => []
+    }
+};
+
+def navigation_detail: Fn(Value, Value, Step, uk::Catalog, Array(typed::Dataset)) -> (Value, Array(String)) =
+fn(left, right, step, scope, catalog) {
+    let spec = codec::decode@[IdentityJoin](step.body).unwrap!();
+    let symbol = match spec.relation { Some(s) => s, None => fail!("missing navigation relation", step.body) };
+    let input = decode_plan(right);
+    let scan = match input.source { RelSource::Scan(s) => s, _ => fail!("expected navigation target", right) };
+    let ids = array::map(input.steps, fn(s) { s.id });
+    if ids != ps::dedup_strings(ids) || array::any(ids, fn(id) { id == "" }) {
+        fail!("query step identities must be nonempty and unique", step.body)
+    } else { () };
+    if array::length(scan.nodes) != 1 || scan.root != scan.nodes[0].id || scan.pair != None ||
+        input.steps == [] || input.steps[array::length(input.steps)-1].kind != "project" || spec.keys != [] ||
+        array::any(array::enumerate(input.steps), fn(e) { e.0 < array::length(input.steps)-1 && e.1.kind != "filter" }) {
+        fail!("expected a single navigation target projection without join overrides", step.body)
+    } else { () };
+    let peer = scan.nodes[0];
+    let dataset_id = fn(n: Node) {
+        match array::find(catalog, fn(d) { d.symbol == n.dataset }) { Some(d) => d.id, None => n.dataset }
+    };
+    let owns = fn(a: Node, b: Node) {
+        array::any(scope.unions, fn(u) { u.id == a.dataset && array::any(u.relations, fn(r) {
+            r.symbol == symbol && r.peer == dataset_id(b)
+        }) })
+    };
+    let candidates = array::filter(navigation_nodes(left), fn(n) { owns(n, peer) || owns(peer, n) });
+    if array::length(candidates) != 1 { fail!("navigation requires one published relation source", step.body) } else { () };
+    let anchor = candidates[0] <~ {id:if peer.id == "anchor" { "anchor_1" } else { "anchor" }};
+    let forward = owns(anchor, peer);
+    let edge = {required:Some(True), allow_missing:None, relation:symbol,
+        from:if forward { anchor.id } else { peer.id }, to:if forward { peer.id } else { anchor.id }}.ty!(Connect);
+    let edge_id = array::fold(ids, "navigation_edge", fn(candidate, unused) {
+        if array::any(ids, fn(id) { id == candidate }) { `\{candidate}_` } else { candidate }
+    });
+    let connection = {id:edge_id, kind:"connect", body:codec::encode(edge)}.ty!(Step);
+    let projection = input.steps[array::length(input.steps)-1];
+    let record = codec::decode@[Record](projection.body).unwrap!();
+    let keys = match array::find(scope.unions, fn(u) { u.id == anchor.dataset }) {
+        Some(u) => u.identityKeys,
+        None => union_lowering::group_members(scope, catalog, anchor)
+    };
+    let (fields, names) = rank_members(record, anchor.id, keys, "navigation_anchor");
+    let detail = scan <~ {root:anchor.id, nodes:[anchor,peer]};
+    let steps = array::concat([[connection],array::filter(input.steps, fn(s) { s.kind == "filter" }),[projection <~ {body:codec::encode(fields)}]]);
+    (codec::encode({source:codec::encode(detail), steps}.ty!(PlanNode)), names)
 };
 
 def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), uk::Catalog, Envelope, RelExpr, union_lowering::Demand) -> CheckedLeaf = fn(scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, union_catalog, envelope, authored, consumers) {
@@ -6687,7 +6906,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     let authored_ids = array::map(authored.steps, fn(step) { step.id });
     # Lower AbstractDataset unions before deriving scan boundaries so viewport,
     # pivot, distinct and all post-projection operators share one legality path.
-    let ranked = lower_ranked_scan(authored, union_catalog, catalog, relations);
+    let ranked = lower_ranked_scan(prepare_scan(authored, union_catalog, catalog), union_catalog, catalog, relations);
     let grouped = expand_group_identities(ranked, union_catalog, catalog);
     let after_unions = if union_catalog.unions == [] { grouped } else {
         union_lowering::lower_with_consumers(grouped, consumers, union_catalog, catalog, relations, cast_info_list(casts))
@@ -7016,11 +7235,45 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                 RelSource::Join((left, right)) => {
                     let step = request.steps[0];
                     let spec = codec::decode@[IdentityJoin](step.body).unwrap!();
-                    let required = if spec.mode == "inner_join" || spec.mode == "left_join" || spec.mode == "expand" || spec.mode == "expand_optional" { qb::Operator::Join } else { qb::Operator::Exists };
+                    let public_edge = match spec.relation {
+                        Some(symbol) => !array::any(relations, fn(r) { r.symbol == symbol }) &&
+                            array::any(union_catalog.unions, fn(u) { array::any(u.relations, fn(r) { r.symbol == symbol }) }),
+                        None => False
+                    };
+                    let mode = if spec.mode == "connect" {
+                        if spec.marker != None || spec.min_count != None || spec.strip_peers != None || spec.keys != [] {
+                            fail!("connect cannot override inferred keys or carry existence options", step.body)
+                        } else { () };
+                        match spec.policy {
+                            Some("allow_none") => "left_join",
+                            Some("deny_none") => "inner_join",
+                            Some("default") => "inner_join",
+                            _ => fail!("invalid projected connection policy", step.body)
+                        }
+                    } else if spec.policy != None { fail!("unexpected join policy", step.body) }
+                    else if spec.mode == "exists" || spec.mode == "not_exists" {
+                        if spec.relation != None && spec.keys != [] { fail!("relation matching cannot override inferred keys", step.body) } else { () };
+                        if spec.mode == "exists" { "semi_join" } else { "anti_join" }
+                    } else { spec.mode };
+                    let spec = spec <~ {mode, policy:None};
+                    let existence = mode == "semi_join" || mode == "anti_join";
+                    let required = if existence { qb::Operator::Exists } else { qb::Operator::Join };
                     if !array::any(payload.profile.allowed_operators, fn(op) { op == required }) {
                         fail!("model query profile does not allow this identity join", step.body)
                     } else { () };
-                    (start_projected(identity_join(scope, child(0,left), child(1,right), step, receipt, dialect, quote, catalog, casts, payload, relations, published_types, envelope)), remaining())
+                    let lhs = child(0,left);
+                    let (rhs, operation) = if public_edge {
+                        let (detail, names) = navigation_detail(left, right, step, union_catalog, catalog);
+                        let rhs = child(1, detail);
+                        let columns = array::filter(rhs.summary.columns, fn(c) { array::any(names, fn(name) { name == c.name }) });
+                        let keys = inferred_keys(catalog, casts, lhs.summary, rhs.summary <~ {columns}, step.body);
+                        if array::any(keys, fn(k) { array::any(lhs.summary.columns, fn(c) { c.name == k.left && c.nullable }) }) {
+                            fail!("可空的端点身份不能继续导航，请先用 deny_none 排除空键。", step.body)
+                        } else { () };
+                        let mode = if existence { spec.mode } else if spec.mode == "left_join" { "expand_optional" } else { "expand" };
+                        (rhs, spec <~ {keys, relation:None, mode})
+                    } else { (child(1,right), spec) };
+                    (start_projected(identity_join(scope, lhs, rhs, step, operation, receipt, dialect, quote, catalog, casts, payload, relations, published_types, envelope)), remaining())
                 },
                 RelSource::Lookup(input) => {
                     (start_projected(identity_lookup(scope, payload, catalog, relations, envelope, request.steps[0], child(0,input), receipt, published_types, quote, casts)), remaining())
