@@ -2277,14 +2277,18 @@ def check_leaf: Fn(
                 } else {
                     ps::ValueDomain::Infinite
                 };
-                let origin = ps::ColumnOrigin::Member({
-                    node: p.node,
-                    dataset: req_node.dataset,
-                    member: decl.symbol,
-                    is_root: p.node == request.root,
-                    direct_member: !p.deny_none && !string::starts_with(decl.id, "__dari_utc_z_"),
-                    required_node: array::any(presence, fn(item) { item.0 == p.node && !item.1 })
-                }.ty!(ps::MemberOrigin));
+                let origin = if p.kind == "dimension" {
+                    ps::ColumnOrigin::Member({
+                        node: p.node,
+                        dataset: req_node.dataset,
+                        member: decl.symbol,
+                        is_root: p.node == request.root,
+                        direct_member: !p.deny_none && !string::starts_with(decl.id, "__dari_utc_z_"),
+                        required_node: array::any(presence, fn(item) { item.0 == p.node && !item.1 })
+                    }.ty!(ps::MemberOrigin))
+                } else {
+                    ps::ColumnOrigin::None
+                };
                 {
                     name: col.name,
                     storage,
@@ -2419,7 +2423,7 @@ def check_leaf: Fn(
         }
     };
     let facts = if fresh { [] } else { array::flat_map(request.steps, fn(step) {
-        if step.kind == "filter" { predicates::infer(step.body, resolve) } else { [] }
+        if step.kind == "filter" { infer_facts_for_columns(step.body, resolve, col_summaries) } else { [] }
     }) };
     let summary = if facts == [] { summary } else { ps::refine(summary, facts) <~ {ordered:state.ordered} };
     let (leaf, pivot_rank, pivot_packed, summary) = match state.pivot {
@@ -3946,10 +3950,30 @@ def check_partition_limit: Fn(ps::RowBound, Option(Int), Value) -> () = fn(bound
     }
 };
 
-def predicate_facts: Fn(Value) -> Array(ps::Constraint) = fn(value) {
-    predicates::infer(value, fn(arg) {
+def infer_facts_for_columns: Fn(Value, Fn(Value) -> Option(String), Array(ps::ColumnSummary)) -> Array(ps::Constraint) =
+fn(value, resolve, columns) {
+    let find_col = fn(name: String) { array::find(columns, fn(c) { c.name == name }) };
+    let allow_fixed = fn(name: String) {
+        match find_col(name) {
+            Some(c) => c.logical != "DateTimeTz",
+            None => False,
+        }
+    };
+    let allow_eq_cols = fn(a: String, b: String) {
+        match (find_col(a), find_col(b)) {
+            (Some(ca), Some(cb)) =>
+                ca.logical != "DateTimeTz" && cb.logical != "DateTimeTz" &&
+                ca.storage == cb.storage,
+            _ => False,
+        }
+    };
+    predicates::infer_with_equality(value, resolve, allow_fixed, allow_eq_cols)
+};
+
+def predicate_facts: Fn(Value, Array(ps::ColumnSummary)) -> Array(ps::Constraint) = fn(value, columns) {
+    infer_facts_for_columns(value, fn(arg) {
         if wire_kind(arg) == "output" { Some(codec::decode@[Output](arg).unwrap!().name) } else { None }
-    })
+    }, columns)
 };
 
 def projected_identities: Fn(Array(typed::Dataset), Array(RowAlignment), Array(ps::ColumnSummary)) -> Array(ps::DatasetIdentity) = fn(catalog, casts, columns) {
@@ -5651,7 +5675,7 @@ def finish_projected: Fn(
                     stage <~ {result:filtered, union_rows:previous.union_rows}
                 } else {
                     let predicate = projected_filter_sql(filter_step.body, result.summary.columns, published_types, quote, dialect, catalog);
-                    let next_summary = ps::refine(result.summary, predicate_facts(filter_step.body));
+                    let next_summary = ps::refine(result.summary, predicate_facts(filter_step.body, result.summary.columns));
                     let input = rel::tail(result.template.sql, previous.tail);
                     let tail = input <~ {predicates:array::concat([input.predicates, [`(\{predicate})`]])};
                     let template = result.template <~ {sql:rel::select_tail(tail, None), order_clause:None, total_sql:None};
@@ -6381,6 +6405,39 @@ def cast_info_list: Fn(Array(RowAlignment)) -> Array(union_lowering::CastInfo) =
     })
 };
 
+def check_multipath_expr: Fn(String, Value) -> () = fn(relation, node) {
+    match wire_kind(node) {
+        "call" => {
+            let call = codec::decode@[Call](node).unwrap!();
+            if call.name == "count" || call.name == "count_if" ||
+                call.name == "sum" || call.name == "avg" {
+                fail!(
+                    diag::format_with_params(
+                        "multipath-connect-usage",
+                        "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
+                        `组合多路径关系 \{relation} 会沿多条路径扇出，聚合仅支持 count_distinct、min 或 max，不能使用 \{call.name}。`,
+                        "请改用 count_distinct(...) 统计唯一实体，或改用 min/max。",
+                        codec::encode({relation}.ty!(DiagRelationParam))
+                    ),
+                    node
+                )
+            } else {
+                array::fold(call.args, (), fn(unused, arg) { check_multipath_expr(relation, arg) })
+            }
+        },
+        "binary" => {
+            let b = codec::decode@[Binary](node).unwrap!();
+            check_multipath_expr(relation, b.left);
+            check_multipath_expr(relation, b.right)
+        },
+        "unary" => {
+            let u = codec::decode@[Unary](node).unwrap!();
+            check_multipath_expr(relation, u.value)
+        },
+        _ => ()
+    }
+};
+
 def lower_relation_path_connects: Fn(
     RelExpr,
     Array(typed::Dataset),
@@ -6445,6 +6502,18 @@ def lower_relation_path_connects: Fn(
                                         Some(item) => item,
                                         None => fail!("unknown relation path", c.relation),
                                     };
+                                    if array::length(rp.paths) > 1 {
+                                        match array::get(expr.steps, 1) {
+                                            Some(proj_step) => if proj_step.kind == "project" && wire_kind(proj_step.body) == "record" {
+                                                let proj = codec::decode@[Record](proj_step.body).unwrap!();
+                                                array::fold(proj.fields, (), fn(unused, field) {
+                                                    let _ = check_multipath_expr(c.relation, field.value);
+                                                    ()
+                                                })
+                                            } else { () },
+                                            None => ()
+                                        }
+                                    } else { () };
                                     let new_branches = array::map(
                                         rp.paths,
                                         fn(pair) {
