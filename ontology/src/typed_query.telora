@@ -367,6 +367,8 @@ def type_ref_from_enum: Fn(spec::EnumDomainSpec, intent::ResultType) -> TypeRef 
         {name: m.id, wire: m.wire, itag: m.itag, has_payload: m.has_payload}.ty!(EnumVariantTag)
     });
     (type_ref(s.name, storage)) <~ {
+        ordered: False,
+        calculations: [],
         enum_variants: variants,
         order_by_itag: s.order_by_itag,
     }
@@ -388,6 +390,15 @@ def resolve_type_ref: Fn(String, intent::ResultType, Array(TypeRef)) -> TypeRef 
 };
 def type_key: Fn(TypeRef) -> String = fn(ref) {
     string::join([ref.logical, "@", storage_name(ref.storage)], "")
+};
+# 若表达式仅对字段自身执行 null_sentinel（NullIf）或 CheckedParse 解码，则保留字段原有逻辑类型与度量元信息。
+def is_self_decoded_expr: Fn(edsl::ExprNode, String) -> Bool = fn(expr, column) {
+    match expr {
+        edsl::ExprNode::Column(col) => col == column,
+        edsl::ExprNode::NullIf((inner, _)) => is_self_decoded_expr(inner, column),
+        edsl::ExprNode::CheckedParse(p) => is_self_decoded_expr(p.input, column),
+        _ => False,
+    }
 };
 def collect_with_types: Fn(edsl::PreparedPayload, String, Array(TypeRef)) -> Collected = fn(payload, namespace, extra_types) {
     let references = array::concat(
@@ -453,7 +464,12 @@ def collect_with_types: Fn(edsl::PreparedPayload, String, Array(TypeRef)) -> Col
                     } else {
                         declared
                     };
-                    let logical = if m.computed != None || m.row_expression != None || m.aggregate == qb::AggregateFunction::Count || (
+                    let field = payload.entities[m.entity].fields[m.field];
+                    let has_non_decoding_row_expr = match m.row_expression {
+                        None => False,
+                        Some(row) => !is_self_decoded_expr(row.expr, field.column),
+                    };
+                    let logical = if m.computed != None || has_non_decoding_row_expr || m.aggregate == qb::AggregateFunction::Count || (
                         m.output_type == edsl::OutputType::Number && storage != intent::ResultType::Float
                     ) || (
                         m.output_type == edsl::OutputType::Integer && storage != intent::ResultType::Int
@@ -462,10 +478,10 @@ def collect_with_types: Fn(edsl::PreparedPayload, String, Array(TypeRef)) -> Col
                     } else {
                         ty_name
                     };
-                    let measure = if m.computed != None || m.row_expression != None || m.aggregate == qb::AggregateFunction::Count {
+                    let measure = if m.computed != None || has_non_decoding_row_expr || m.aggregate == qb::AggregateFunction::Count {
                         None
                     } else {
-                        payload.entities[m.entity].fields[m.field].measure
+                        field.measure
                     };
                     let logical_type = resolve_type_ref(logical, storage, extra_types);
                     {
@@ -691,7 +707,7 @@ def type_symbols: Fn(String, Array(TypeRef)) -> Array(PublishedType) = fn(namesp
             }
         ),
         fn(item) {
-            item.0
+            type_key(item.1)
         }
     );
     # 每个类型只反射一次名字；别名判重使用计数表，不在每轮重新反射整个目录。
@@ -1241,8 +1257,51 @@ pub def with_quantity_scales: Fn(edsl::PreparedPayload, Request) -> edsl::Prepar
     }} }
 };
 
+def predicate_edges: Fn(RowPredicate) -> Array(edsl::GraphEdge) = fn(predicate) {
+    match predicate {
+        RowPredicate::Nested(p) => array::concat([[p.edge], predicate_edges(p.predicate)]),
+        RowPredicate::Default(p) => array::concat([predicate_edges(p.left), predicate_edges(p.right)]),
+        RowPredicate::Not(p) => predicate_edges(p),
+        RowPredicate::And(p) => array::concat([predicate_edges(p.left), predicate_edges(p.right)]),
+        RowPredicate::Or(p) => array::concat([predicate_edges(p.left), predicate_edges(p.right)]),
+        _ => [],
+    }
+};
+
 def plan_extensions: Fn(edsl::PreparedPayload, Request, Array(Existence)) -> edsl::PreparedPayload =
     fn(payload, request, existence) {
+        let dim_referenced = fn(id: String) {
+            array::any(request.projections, fn(p) { p.kind == "dimension" && p.id == id }) ||
+                array::any(request.order_by, fn(o) { o.kind == "dimension" && o.id == id }) ||
+                array::any(request.row_predicates, fn(p) { predicate_reads(p, fn(x) { x == id }) }) ||
+                array::any(existence, fn(spec) { predicate_reads(spec.predicate, fn(x) { x == id }) })
+        };
+        let resolved_relation_ids = array::flat_map(payload.entities, fn(owner) {
+            array::concat([
+                array::flat_map(owner.resolved_identities, fn(spec) {
+                    if dim_referenced(spec.dimension) || (spec.target_tags != None && dim_referenced(spec.discriminator)) {
+                        spec.relations
+                    } else {
+                        []
+                    }
+                }),
+                array::flat_map(owner.unique_references, fn(spec) {
+                    if dim_referenced(spec.identity) || dim_referenced(spec.discriminator) || dim_referenced(spec.resolution) {
+                        array::map(spec.targets, fn(target) { target.0 })
+                    } else {
+                        []
+                    }
+                }),
+            ])
+        });
+        let all_relation_ids = array::concat([
+            array::map(request.edges, fn(e) { e.relation }),
+            array::map(array::flat_map(request.row_predicates, predicate_edges), fn(e) { e.relation }),
+            array::flat_map(existence, fn(spec) {
+                array::map(array::concat([[spec.edge], predicate_edges(spec.predicate)]), fn(e) { e.relation })
+            }),
+            resolved_relation_ids,
+        ]);
         let entities = array::map(payload.entities, fn(entity) {
             match entity.source.extension {
                 None => entity,
@@ -1253,16 +1312,24 @@ def plan_extensions: Fn(edsl::PreparedPayload, Request, Array(Existence)) -> eds
                     let reads = fn(id: String) {
                         array::any(payload.dimensions, fn(d) { d.entity == entity.index && d.id == id && !base(d.field) })
                     };
+                    let identity_needed = match entity.group_identity {
+                        None => False,
+                        Some(gi) => array::any(request.nodes, fn(n) {
+                            n.entity == entity.id && array::any(request.identity, fn(id) { id == n.id })
+                        }) && array::any(gi.fields, fn(index) { !base(index) }),
+                    };
                     let required = array::any(request.projections, fn(p) { reads(p.id) }) ||
                         array::any(request.order_by, fn(o) { reads(o.id) }) ||
                         array::any(request.row_predicates, fn(p) { predicate_reads(p, reads) }) ||
                         array::any(existence, fn(spec) { predicate_reads(spec.predicate, reads) }) ||
                         array::any(entity.scope, fn(scope) { !base(scope.index) }) ||
                         array::any(payload.measures, fn(m) { m.entity == entity.index && !base(m.field) }) ||
+                        identity_needed ||
                         array::any(payload.relations, fn(edge) {
-                            let forward = edge.from == entity.index;
-                            (forward || edge.to == entity.index) && array::any(request.edges, fn(e) { e.relation == edge.id }) &&
-                                !edsl::relation_inputs_known(edge, forward, base)
+                            array::any(all_relation_ids, fn(rel_id) { rel_id == edge.id }) && (
+                                (edge.from == entity.index && !edsl::relation_inputs_known(edge, True, base)) ||
+                                (edge.to == entity.index && !edsl::relation_inputs_known(edge, False, base))
+                            )
                         });
                     if required { entity } else { entity <~ {source: entity.source <~ {extension: None}} }
                 }
@@ -1403,10 +1470,24 @@ def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset), A
         root:request.node, required_edges:request.required_edges, optional_edges:request.optional_edges,
         include_empty:request.include_empty
     };
-    # A non-null dimension survives only on matched rows. Aggregates can
-    # produce non-null values even for an empty input.
+    # 非空维度仅在命中行上存活；聚合在空输入下仍可能产生非空值。
+    # ReferenceResolution 诊断维度在未命中时仍输出 Missing/Unmatched/Ambiguous，不能证明记录存在。
     let present = array::map(array::filter(request.projections, fn(p) {
-        p.deny_none && p.kind == "dimension"
+        if !p.deny_none || p.kind != "dimension" {
+            False
+        } else {
+            let is_resolution = match array::find(outer_nodes, fn(n) { n.id == p.node }) {
+                Some(node) => match array::find(payload.entities, fn(e) { e.id == node.entity }) {
+                    Some(entity) => match edsl::unique_reference_of(entity, p.id) {
+                        Some(spec) => spec.resolution == p.id,
+                        None => False,
+                    },
+                    None => False,
+                },
+                None => False,
+            };
+            !is_resolution
+        }
     }), fn(p) { p.node });
     let dependencies = edsl::graph_record_dependencies(payload, outer_nodes, request.edges, context, present);
     let graph = codec::encode(
