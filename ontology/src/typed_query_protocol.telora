@@ -215,6 +215,7 @@ type State = struct {
     projected: Bool,
     ordered: Bool,
     take: Option(Int),
+    check_tie: Bool,
     pivot: Option(Pivot),
     projections: Array(typed::Projection),
     order_by: Array(typed::Order),
@@ -634,28 +635,37 @@ def source_filter: Fn(Value, Fn(Value) -> BoundMember, Array(typed::TypeRef), Ar
                         },
                         (RowOperand::Parameter(parameter), RowOperand::Dimension(field)) => {
                             let expr = codec::decode@[Binary](subject).unwrap!();
-                            check_operation(field, op, expr.op, expr.right);
+                            # 反向比较 Parameter <op> Dimension 需翻转操作符后再做能力校验与降级。
+                            let flipped = match op {
+                                edsl::FilterOp::Lt => edsl::FilterOp::Gt,
+                                edsl::FilterOp::Le => edsl::FilterOp::Ge,
+                                edsl::FilterOp::Gt => edsl::FilterOp::Lt,
+                                edsl::FilterOp::Ge => edsl::FilterOp::Le,
+                                other => other,
+                            };
+                            check_operation(field, flipped, expr.op, expr.right);
                             let lq = source_quant(None, parameter_logical(parameter), parameter.input_type);
                             let rq = source_quant(field.measure, field.logical, field.storage);
                             match (lq, rq) {
-                                (Some(a), Some(b)) => {
+                                (Some(a), Some(b)) => if a != b {
                                     let param_factor = match quantity::conversion_factor(a, b) {
                                         Some(f) => f,
                                         None => fail!(`cannot compare \{quantity::quant_name(a)} with \{quantity::quant_name(b)}: incompatible dimensional families`, subject),
                                     };
                                     typed::RowPredicate::CompareQuantities({
-                                        left: {scalar: typed::QuantityScalar::Parameter(parameter.index), scales: if param_factor == 1.0 { [] } else { [param_factor] }},
-                                        right: {scalar: typed::QuantityScalar::Dimension((field.node, field.id)), scales: []},
-                                        op
+                                        left: {scalar: typed::QuantityScalar::Dimension((field.node, field.id)), scales: []},
+                                        right: {scalar: typed::QuantityScalar::Parameter(parameter.index), scales: if param_factor == 1.0 { [] } else { [param_factor] }},
+                                        op: flipped
                                     })
+                                } else {
+                                    check_parameter(catalog, field, parameter, expr.left, flipped);
+                                    typed::RowPredicate::Comparison({node: field.node, dimension: field.id,
+                                        op: flipped, parameter: parameter.index, input_type: parameter.input_type, subnet: None})
                                 },
                                 _ => {
-                                    check_parameter(catalog, field, parameter, expr.left, op);
-                                    typed::RowPredicate::CompareQuantities({
-                                        left: {scalar: typed::QuantityScalar::Parameter(parameter.index), scales: []},
-                                        right: {scalar: typed::QuantityScalar::Dimension((field.node, field.id)), scales: []},
-                                        op
-                                    })
+                                    check_parameter(catalog, field, parameter, expr.left, flipped);
+                                    typed::RowPredicate::Comparison({node: field.node, dimension: field.id,
+                                        op: flipped, parameter: parameter.index, input_type: parameter.input_type, subnet: None})
                                 }
                             }
                         },
@@ -1610,6 +1620,7 @@ def check_leaf: Fn(
         pivot: None,
         ordered: False,
         take: None,
+        check_tie: False,
         projections: [],
         order_by: [],
         rank: None,
@@ -2137,7 +2148,7 @@ def check_leaf: Fn(
                 };
                 let next_order = if extra_order == [] { state.order_by } else { array::concat([state.order_by, extra_order]) };
                 let take_ceiling = if envelope_row_budget(envelope) > ps::MAX_FINITE_BOUND { envelope_row_budget(envelope) } else { ps::MAX_FINITE_BOUND };
-                state <~ {take: Some(qb::public_take_within(take.count, take_ceiling)), order_by: next_order}
+                state <~ {take: Some(qb::public_take_within(take.count, take_ceiling)), check_tie: take.check_tie == Some(True), order_by: next_order}
             } else {
                 fail!("unsupported model operation", step.kind)
             };
@@ -2435,6 +2446,7 @@ def check_leaf: Fn(
                 fail!(`pivot requires nonnullable axes. Nullable: \{string::join(nullable_axes, ", ")}`, pivot.index)
             } else { () };
             let text_key = array::any(summary.columns, fn(c) { c.name == pivot.columns && c.storage == intent::ResultType::String });
+            let text_index = array::any(summary.columns, fn(c) { c.name == pivot.index && c.storage == intent::ResultType::String });
             let rank_parts = match pivot_rank {
                 None => None,
                 Some(rv) => match rv {
@@ -2459,7 +2471,7 @@ def check_leaf: Fn(
                 src_prefix, leaf.sql, leaf.bindings,
                 pivot.index, pivot.columns, pivot.values,
                 leaf_max_rows, pivot.max_columns, pivot.rank_columns,
-                rank_parts, dialect, text_key
+                rank_parts, dialect, text_key, text_index
             );
             let next_summary = ps::infer_summary(ps::SummaryOp::Pivot(leaf_max_rows), [summary]);
             (leaf <~ {
@@ -2471,7 +2483,69 @@ def check_leaf: Fn(
         },
         None => (leaf <~ {max_rows: ps::row_bound_to_option(summary.row_bound)}, pivot_rank, None, summary)
     };
-    {continuation:None, leaf, pivot_rank, pivot_packed, viewport:None, overview:None, top_probe:None, summary}
+    # 叶查询带 take + check_tie 且排序键不唯一时，生成 limit + 1 的边界并列探针。
+    let top_probe = match (state.pivot, state.take, state.check_tie) {
+        (None, Some(limit), True) => {
+            let unique_order = array::fold(state.order_by, ([].ty!(Array(String)), [].ty!(Array(typed::Order))), fn(acc, o) {
+                let id_key = `\{o.node}/\{o.kind}/\{o.id}`;
+                if array::any(acc.0, fn(seen) { seen == id_key }) { acc } else { (array::push(acc.0, id_key), array::push(acc.1, o)) }
+            }).1;
+            if unique_order == [] { None } else {
+                let mapped = array::map(array::enumerate(unique_order), fn(entry) {
+                    let o = entry.1;
+                    match array::find(state.projections, fn(p) { p.node == o.node && p.kind == o.kind && p.id == o.id }) {
+                        Some(p) => (p.name, p.name, None),
+                        None => {
+                            let alias = available_rank_name(`__dari_tie_\{entry.0}`, summary.columns);
+                            (alias, o.id, Some({name: alias, node: o.node, kind: o.kind, id: o.id, deny_none: False}.ty!(typed::Projection)))
+                        }
+                    }
+                });
+                let key_names = array::map(mapped, fn(item) { item.0 });
+                let display_names = array::map(mapped, fn(item) { item.1 });
+                let extra_projs = array::flat_map(mapped, fn(item) {
+                    match item.2 { Some(p) => [p], None => [] }
+                });
+                if ps::is_unique(summary, key_names) { None } else {
+                    let probe_request = lowered_request <~ {
+                        take: Some(limit + 1),
+                        projections: array::concat([lowered_request.projections, extra_projs])
+                    };
+                    let probe_lowered = match request.pair {
+                        None => typed::check_type_with_result_encoding(payload, catalog, published_types, probe_request, dialect, encode_result, distinct_column).0,
+                        Some(roots) => pair::check_type_with_types(
+                            payload, catalog, published_types,
+                            {request: probe_request, left: roots.left, right: roots.right, rank: state.rank}.ty!(pair::Input),
+                            dialect
+                        ),
+                    };
+                    let probe_max_rows = match probe_lowered {
+                        Value::Object(fields) => match dict::get(fields, "max_rows") {
+                            Some(Value::Int(n)) => Some(n),
+                            _ => None
+                        },
+                        _ => None
+                    };
+                    let may_have_extra = match probe_max_rows {
+                        Some(n) => n > limit,
+                        None => True
+                    };
+                    if !may_have_extra { None } else {
+                        let probe_sql = match probe_lowered {
+                            Value::Object(fields) => match dict::get(fields, "sql") {
+                                Some(Value::String(s)) => s,
+                                _ => fail!("probe query missing sql")
+                            },
+                            _ => fail!("probe query must return an object")
+                        };
+                        Some({limit, keys: key_names, display_keys: display_names, probe_sql}.ty!(TopProbe))
+                    }
+                }
+            }
+        },
+        _ => None
+    };
+    {continuation:None, leaf, pivot_rank, pivot_packed, viewport:None, overview:None, top_probe, summary}
 };
 
 pub type CastAttribute = struct {
@@ -3207,8 +3281,14 @@ fn(payload, casts, cast, checked, plan, dialect, catalog, published_types, relat
                 leaf: result <~ {
                     columns: array::map(next_cols, to_wire_column),
                     prefix: if collections == [] { result.prefix } else {
-                        Some(array::concat([match result.prefix { Some(items) => items, None => [] },
-                            compose_inputs(child_scope, array::map(collections, fn(c) { c.1 }), dialect == typed::Dialect::Sqlite)]))
+                        let existing = match result.prefix { Some(items) => items, None => [] };
+                        let added = compose_inputs(child_scope, array::map(collections, fn(c) { c.1 }), dialect == typed::Dialect::Sqlite);
+                        if existing == [] {
+                            Some(added)
+                        } else {
+                            let stripped = pivot_sql::strip_leading_with(added);
+                            Some(array::concat([existing, [{sql: ", ", bindings: None}.ty!(rel::Fragment)], stripped]))
+                        }
                     },
                     sql: rel::project(result.sql, projection, "__cast_projection"),
                     receipt: result.receipt <~ {consumedStepIds: array::map(plan.steps, fn(s) { s.id })}
@@ -3945,7 +4025,7 @@ fn(scope, payload, catalog, relations, envelope, step, ranked, receipt, publishe
         },
         pivot: None,
         pivot_rank: None,
-        summary
+        summary: if order_clause == None { summary <~ {ordered: False} } else { summary }
     }
 };
 
@@ -4234,8 +4314,13 @@ fn(name, input, body, profile, dialect, published_types, quote, catalog) {
     };
     let a = column(left);
     let b = column(right);
+    let tz_pair = a.logical == "DateTimeTz" && b.logical == "DateTimeTz";
     let caps = capabilities::infer_for_measure(b.measure, b.logical, b.storage, published_types);
-    let allowed = caps.ordered && capabilities::permits(caps, calculation);
+    let allowed = if tz_pair {
+        calculation == quantity::Calculation::Min || calculation == quantity::Calculation::Max
+    } else {
+        caps.ordered && capabilities::permits(caps, calculation)
+    };
     let comparison = match comparison_filter_op(predicate.op) {
         Some(op) => op,
         None => fail!("unsupported comparison", body)
@@ -4263,6 +4348,15 @@ fn(name, input, body, profile, dialect, published_types, quote, catalog) {
         let name = quote(key.name);
         ` WHERE inner_rows.\{name} = outer_rows.\{name} OR (inner_rows.\{name} IS NULL AND outer_rows.\{name} IS NULL)`
     } else { "" };
+    let instant_expr = fn(alias: String, col: ps::ColumnSummary, value: Value) {
+        let qualified = `\{alias}.\{quote(col.name)}`;
+        if tz_pair {
+            instant_millis(dialect, {plan: qualified, encoding: col.wire_encoding, logical: col.logical,
+                storage: col.storage, nullable: col.nullable, measure: col.measure}, value)
+        } else {
+            qualified
+        }
+    };
     let next_summary = ps::infer_summary(ps::SummaryOp::Filter, [input.summary]);
     if dialect == typed::Dialect::Uql {
         let win_clause = if array::length(call.args) == 2 {
@@ -4271,9 +4365,13 @@ fn(name, input, body, profile, dialect, published_types, quote, catalog) {
         } else {
             "OVER ()"
         };
-        let win_sql = `SELECT rel_src.*, \{call.name}(rel_src.\{measure}) \{win_clause} AS __dari_rel_agg FROM \{rel::from_source(input_sql, "rel_src")}`;
+        let agg_alias = available_rank_name("__dari_rel_agg", columns);
+        let q_agg = quote(agg_alias);
+        let win_measure = instant_expr("rel_src", b, call.args[0]);
+        let outer_field = instant_expr("outer_rows", a, predicate.left);
+        let win_sql = `SELECT rel_src.*, \{call.name}(\{win_measure}) \{win_clause} AS \{q_agg} FROM \{rel::from_source(input_sql, "rel_src")}`;
         let projected_cols = string::join(array::map(columns, fn(c) { `outer_rows.\{quote(c.name)}` }), ", ");
-        let cond = `outer_rows.\{field} \{op} outer_rows.__dari_rel_agg`;
+        let cond = `\{outer_field} \{op} outer_rows.\{q_agg}`;
         let predicate_sql = if keep_null { `(CASE WHEN NOT (\{cond}) THEN FALSE ELSE TRUE END)` } else { cond };
         {
             template: input.template <~ {
@@ -4287,10 +4385,19 @@ fn(name, input, body, profile, dialect, published_types, quote, catalog) {
             summary: next_summary
         }
     } else {
+        let sql = if tz_pair {
+            let outer_field = instant_expr("outer_rows", a, predicate.left);
+            let inner_measure = instant_expr("inner_rows", b, call.args[0]);
+            let condition = `\{outer_field} \{op} (SELECT \{call.name}(\{inner_measure}) FROM \{name} AS inner_rows\{partition})`;
+            let predicate_sql = if keep_null { `COALESCE(\{condition}, TRUE)` } else { condition };
+            `SELECT * FROM \{name} AS outer_rows WHERE \{predicate_sql}`
+        } else {
+            rel::render("", RelPlan::RelativeFilter({name, field, op, measure, aggregate:call.name, partition, keep_null}.ty!(rel::Relative)))
+        };
         {
             template: input.template <~ {
                 prefix: rel::publish_with_hint(input.template.prefix, name, input_sql, dialect == typed::Dialect::Sqlite),
-                sql: rel::render("", RelPlan::RelativeFilter({name, field, op, measure, aggregate:call.name, partition, keep_null}.ty!(rel::Relative))),
+                sql,
                 order_clause: None,
                 total_sql: None
             },
@@ -4493,9 +4600,10 @@ def project_group: Fn(
                 };
                 let expr = if factor == 1.0 { quote(col.name) } else { qb::quantity_scale_sql(quote(col.name), factor, float_sql_type) };
                 let next_measure = match col.measure { Some(m) => Some(m <~ {quant: target_q}), None => None };
-                let next_logical = match next_measure { Some(_) => quantity::quant_name(target_q), None => target_unit };
+                # 与 typed_expression 的 convert! 保持一致：带度量元信息时逻辑类型为 Float，等比转换保留原逻辑名。
+                let next_logical = match next_measure { Some(_) => "Float", None => target_unit };
                 let next_col = if factor == 1.0 && col.measure != None {
-                    col <~ {logical: next_logical, measure: next_measure}
+                    col <~ {measure: next_measure}
                 } else {
                     col <~ {
                         storage: intent::ResultType::Float,
@@ -5068,7 +5176,7 @@ fn(input, group, projection, published, row_budget, quote) {
         c <~ {domain: ps::value_domain_finite(array::map(variants, fn(v) { v.name }))}
     } else { c } });
     input <~ {summary: ps::new_grain(input.summary, columns, array::length(rows), ps::RowBound::AtMost(size), Some([key])),
-        template: input.template <~ {sql}}
+        template: input.template <~ {sql, order_clause: None}}
 };
 
 type ProjectedOp = enum {
@@ -5309,7 +5417,7 @@ def finish_projected: Fn(
                 let (proj_step, required) = required_columns(projection);
                 let projected = project_rows(result, proj_step, profile, published_types, quote, dialect, catalog);
                 let fields = codec::decode@[Record](proj_step.body).unwrap!().fields;
-                let order = match previous.ranked_order {
+                let remapped_order = match previous.ranked_order {
                     Some(order) => if result.summary.ordered && required == [] { remap_projected_order(order, fields) } else { None },
                     None => None
                 };
@@ -5340,7 +5448,7 @@ def finish_projected: Fn(
                                 }) {
                                     Some(field) => (field.name, field.name, ""),
                                     None => {
-                                        let alias = `__dari_tie_\{entry.0}`;
+                                        let alias = available_rank_name(`__dari_tie_\{entry.0}`, projected.summary.columns);
                                         let prefix = if uql_enum { "__dari_ordered" } else { "__dari_projected" };
                                         (alias, k, `\{prefix}.\{quote(k)} AS \{quote(alias)}`)
                                     }
@@ -5373,15 +5481,22 @@ def finish_projected: Fn(
                             })
                         }
                     };
+                    let next_order_clause = match remapped_order {
+                        Some(remapped) => Some(render_projected_order(
+                            projected_order_terms(remapped, projected.summary.columns, quote, explicit_nulls, False)
+                        )),
+                        None => None
+                    };
                     (projected <~ {
                         summary: projected.summary <~ {ordered: True},
                         template: projected.template <~ {
                             sql,
+                            order_clause: next_order_clause,
                             total_sql: result.template.total_sql
                         }
                     }, None, next_probe)
                 } else {
-                    match order {
+                    match remapped_order {
                         Some(order) => {
                             let (ordered, oi) = order_projected(projected, None, order, dialect, quote, explicit_nulls);
                             (ordered, oi, None)
@@ -5404,11 +5519,17 @@ def finish_projected: Fn(
                     Some(proof) => if required == [] { Some(proof) } else { Some(proof <~ {source:None}) },
                     None => None
                 };
-                stage <~ {result:require_present(selected, required, quote), ranked_order:order, aggregation, order_input, top_probe:next_probe,
+                stage <~ {result:require_present(selected, required, quote), ranked_order:remapped_order, aggregation, order_input, top_probe:next_probe,
                     union_rows:previous.union_rows}
             },
             ProjectedOp::IncludeEmpty(step) => match previous.aggregation {
-                Some(proof) => stage <~ {result:complete_groups(result,proof.group,proof.projection,published_types,row_budget,quote)},
+                Some(proof) => {
+                    let unordered = match previous.order_input {
+                        Some(raw_sql) => result <~ {template: result.template <~ {sql: raw_sql, order_clause: None}},
+                        None => result
+                    };
+                    stage <~ {result:complete_groups(unordered,proof.group,proof.projection,published_types,row_budget,quote)}
+                },
                 None => fail!("include_empty requires a grouped enum key and counts",step.body)
             },
             ProjectedOp::Pivot(step) => previous <~ {pivot:Some(step)},
@@ -5478,7 +5599,22 @@ def finish_projected: Fn(
                 let base_template = if !ordinal && tie_suffix == "" && previous.union_rows && dialect == typed::Dialect::Uql {
                     union_page_order(previous, quote)
                 } else { result.template };
-                let template = if tie_suffix != "" {
+                let uql_tie_enum = dialect == typed::Dialect::Uql && array::any(explicit_tie_rendered, fn(t) { t.enum_rank });
+                let template = if uql_tie_enum {
+                    let combined_order = match previous.ranked_order {
+                        Some(order) => order <~ {terms: array::concat([order.terms, explicit_ties, auto_tie_terms])},
+                        None => {terms: array::concat([explicit_ties, auto_tie_terms])}.ty!(Ordering)
+                    };
+                    let full_terms = projected_order_terms(combined_order, result.summary.columns, quote, explicit_nulls, False);
+                    let source_sql = match previous.order_input {
+                        Some(raw_sql) => raw_sql,
+                        None => base_template.sql
+                    };
+                    base_template <~ {
+                        sql: materialize_projected_order(source_sql, full_terms, result.summary.columns, quote, None),
+                        order_clause: Some(render_projected_order(full_terms))
+                    }
+                } else if tie_suffix != "" {
                     let next_clause = match base_template.order_clause {
                         Some(clause) => Some(`\{clause}, \{tie_suffix}`),
                         None => None
@@ -5489,13 +5625,16 @@ def finish_projected: Fn(
                     };
                     base_template <~ {sql: next_sql, order_clause: next_clause}
                 } else { base_template };
+                let page_order_input = if uql_tie_enum {
+                    Some(match previous.order_input { Some(s) => s, None => base_template.sql })
+                } else { previous.order_input };
                 let page = fn(count: Int) {
                     let numbered = if !ordinal && template.order_clause == result.template.order_clause {
                         union_window_page(previous, dialect, quote, "", `\{count}`)
                     } else { None };
                     match numbered {
                         Some(sql) => sql,
-                        None => limit_projected(template, previous.order_input, count),
+                        None => limit_projected(template, page_order_input, count),
                     }
                 };
                 let selected = page(limit);
@@ -5648,7 +5787,27 @@ def finish_projected: Fn(
                             metric_exprs
                         ]), ", ");
                         if dialect == typed::Dialect::Uql {
-                            let ord_cte_sql = `SELECT __dari_ov_src.*, ROW_NUMBER() OVER (ORDER BY \{clause}) - 1 AS __ov_pos FROM \{rel::from_source(count_input, "__dari_ov_src")}`;
+                            let ov_order_terms = match previous.ranked_order {
+                                Some(order) => projected_order_terms(order, result.summary.columns, quote, explicit_nulls, False),
+                                None => []
+                            };
+                            let has_enum_rank = array::any(ov_order_terms, fn(t) { t.enum_rank });
+                            let ord_cte_sql = if has_enum_rank {
+                                let ranked_terms = array::map(array::enumerate(ov_order_terms), fn(entry) {
+                                    let term = entry.1;
+                                    if term.enum_rank {
+                                        let alias = quote(available_rank_name(`__dari_ov_rank_\{entry.0}_`, result.summary.columns));
+                                        (term <~ {key: alias}, [`\{term.key} AS \{alias}`])
+                                    } else { (term, []) }
+                                });
+                                let visible = string::join(array::map(result.summary.columns, fn(c) { quote(c.name) }), ", ");
+                                let ranks_sql = string::join(array::flat_map(ranked_terms, fn(entry) { entry.1 }), ", ");
+                                let base_clause = render_projected_order(array::map(ranked_terms, fn(entry) { entry.0 }));
+                                let ov_clause = if tie_suffix != "" { `\{base_clause}, \{tie_suffix}` } else { base_clause };
+                                `SELECT \{visible}, ROW_NUMBER() OVER (ORDER BY \{ov_clause}) - 1 AS __ov_pos FROM (SELECT \{visible}, \{ranks_sql} FROM \{rel::from_source(count_input, "__dari_ov_src")}) AS __dari_ov_ranked`
+                            } else {
+                                `SELECT __dari_ov_src.*, ROW_NUMBER() OVER (ORDER BY \{clause}) - 1 AS __ov_pos FROM \{rel::from_source(count_input, "__dari_ov_src")}`
+                            };
                             let win_cte_sql = "SELECT __dari_ov_ord.*, __dari_ov_ord.__ov_pos - :__dari_overview_offset AS __ov_rel_pos, COUNT(*) OVER () AS __ov_win_count FROM __dari_ov_ord WHERE __dari_ov_ord.__ov_pos >= :__dari_overview_offset AND (:__dari_overview_window <= 0 OR __dari_ov_ord.__ov_pos < :__dari_overview_offset + :__dari_overview_window)";
                             let p1 = rel::publish_with_hint(result.template.prefix, "__dari_ov_ord", ord_cte_sql, False);
                             let p2 = rel::publish_with_hint(p1, "__dari_ov_win", win_cte_sql, False);
@@ -7275,6 +7434,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         Some((ranking.result.template.prefix, ranking.result.template.sql, None))
                     } else { None };
                     let text_key = array::any(columns, fn(c) { c.name == pivot.columns && c.storage == intent::ResultType::String });
+                    let text_index = array::any(columns, fn(c) { c.name == pivot.index && c.storage == intent::ResultType::String });
                     match planned.viewport {
                         Some(vp) => {
                             let val_numeric = array::any(columns, fn(c) {
@@ -7286,10 +7446,14 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                                 result.template.prefix, result.template.sql, None,
                                 pivot.index, pivot.columns, pivot.values,
                                 pivot.max_columns, pivot.rank_columns,
-                                rank_parts, dialect, text_key, val_numeric
+                                rank_parts, dialect, text_key, text_index, val_numeric
                             );
-                            let resolved_pivot = pivot <~ { max_rows: Some(vp.max_limit) };
-                            let next_summary = ps::infer_summary(ps::SummaryOp::Pivot(vp.max_limit), [result.summary]);
+                            let effective_max_rows = match pivot.max_rows {
+                                Some(mr) => if mr < vp.max_limit { mr } else { vp.max_limit },
+                                None => vp.max_limit
+                            };
+                            let resolved_pivot = pivot <~ { max_rows: Some(effective_max_rows) };
+                            let next_summary = ps::infer_summary(ps::SummaryOp::Pivot(effective_max_rows), [result.summary]);
                             let overview = match ov_sql {
                                 Some(sql) => Some({prefix: Some(packed_prefix), sql, numeric_cols: [pivot.values], axis_cols: [pivot.index],
                                     pivot_packed: dialect == typed::Dialect::Uql}.ty!(OverviewSpec)),
@@ -7309,7 +7473,11 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                                 prefix: Some(packed_prefix),
                                 order_clause: result.template.order_clause
                             };
-                            let final_vp = vp <~ { has_overview: overview != None };
+                            let final_vp = vp <~ {
+                                default_limit: if vp.default_limit < effective_max_rows { vp.default_limit } else { effective_max_rows },
+                                max_limit: effective_max_rows,
+                                has_overview: overview != None
+                            };
                             {continuation: None, leaf: packed_leaf, pivot_rank: None, pivot_packed: Some(True), viewport: Some(final_vp), overview, top_probe: None, summary: next_summary}
                         },
                         None => {
@@ -7319,7 +7487,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                                 result.template.prefix, result.template.sql, None,
                                 pivot.index, pivot.columns, pivot.values,
                                 resolved_max_rows, pivot.max_columns, pivot.rank_columns,
-                                rank_parts, dialect, text_key
+                                rank_parts, dialect, text_key, text_index
                             );
                             let packed_leaf: UnionLeaf = {
                                 container: "table",

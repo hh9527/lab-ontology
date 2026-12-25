@@ -2,6 +2,7 @@
 use crate::model_assembly as ma;
 use crate::ontology as edsl;
 use crate::quantity as quantity;
+use crate::query as qb;
 use crate::typed_query as typed;
 use std::array as array;
 use std::dict as dict;
@@ -180,6 +181,30 @@ def supports_calc: Fn(quantity::MetricMeasure, String) -> Bool = fn(measure, op_
     }
 };
 
+def parse_binding_value: Fn(String, String) -> Result(Value, String) = fn(storage_name, raw) {
+    if storage_name == "Int" || storage_name == "EpochMillis" {
+        match string::parse@[Int](raw) {
+            Ok(n) => Ok(Value::Int(n)),
+            Err(unused) => Err(`invalid \{storage_name} filter literal '\{raw}'`),
+        }
+    } else if storage_name == "Float" {
+        match string::parse@[Float](raw) {
+            Ok(x) => Ok(Value::Float(x)),
+            Err(unused) => Err(`invalid Float filter literal '\{raw}'`),
+        }
+    } else if storage_name == "Bool" {
+        if raw == "True" || raw == "true" {
+            Ok(Value::True)
+        } else if raw == "False" || raw == "false" {
+            Ok(Value::False)
+        } else {
+            Err(`invalid Bool filter literal '\{raw}'`)
+        }
+    } else {
+        Ok(Value::String(raw))
+    }
+};
+
 def build_filter_step: Fn(Int, Int, Dict(Value)) -> (Value, Int) = fn(step_idx, idx, f) {
     let member_name = match get_str(f, "member") {
         Some(s) => s,
@@ -215,6 +240,10 @@ def build_filter_step: Fn(Int, Int, Dict(Value)) -> (Value, Int) = fn(step_idx, 
             Some(s) => s,
             None => "String",
         };
+        let logical_val = match get_str(f, "logical") {
+            Some(s) => Value::String(s),
+            None => Value::None,
+        };
         (
             Value::Object(
                 {
@@ -229,6 +258,9 @@ def build_filter_step: Fn(Int, Int, Dict(Value)) -> (Value, Int) = fn(step_idx, 
                             index: Value::Int(idx),
                             input_type: Value::String(storage_name),
                             nullable: Value::False,
+                            logical: logical_val,
+                            literal_false: Value::None,
+                            literal_true: Value::None,
                         }
                     ),
                 }
@@ -236,6 +268,7 @@ def build_filter_step: Fn(Int, Int, Dict(Value)) -> (Value, Int) = fn(step_idx, 
             idx + 1
         )
     };
+    # literal_false 在检查阶段折叠为 BoolConst(False)，不占用 SQL 参数槽位，因此不递增 next_idx。
     let (body, next_idx) = if nullable {
         (
             Value::Object(
@@ -253,13 +286,14 @@ def build_filter_step: Fn(Int, Int, Dict(Value)) -> (Value, Int) = fn(step_idx, 
                                     nullable: Value::False,
                                     logical: Value::None,
                                     literal_false: Value::True,
+                                    literal_true: Value::None,
                                 }
                             ),
                         ]
                     ),
                 }
             ),
-            idx1 + 1
+            idx1
         )
     } else {
         (cond, idx1)
@@ -682,19 +716,25 @@ pub def stage_filter_eq: Fn(ma::AssembledModel, meta::StagedCallInput) -> Result
                                     }
                                 } else {
                                     let storage_str = typed::storage_name(mem.storage);
-                                    let fobj = Value::Object(
-                                        {
-                                            member: Value::String(mem.symbol),
-                                            value: Value::String(val),
-                                            mapped: Value::False,
-                                            storage: Value::String(storage_str),
-                                            nullable: bool_val(mem.nullable),
-                                        }
-                                    );
-                                    let next_state = Value::Object(
-                                        dict::merge(state, {filters: Value::Array(array::push(get_arr(state, "filters"), fobj))})
-                                    );
-                                    Ok({result_type: query_type(next_state), plan: fobj})
+                                    match parse_binding_value(storage_str, val) {
+                                        Err(msg) => Err({message: msg, loc: array::get(input.arg_locs, 2)}),
+                                        Ok(unused_val) => {
+                                            let fobj = Value::Object(
+                                                {
+                                                    member: Value::String(mem.symbol),
+                                                    value: Value::String(val),
+                                                    mapped: Value::False,
+                                                    storage: Value::String(storage_str),
+                                                    logical: Value::String(mem.logical),
+                                                    nullable: bool_val(mem.nullable),
+                                                }
+                                            );
+                                            let next_state = Value::Object(
+                                                dict::merge(state, {filters: Value::Array(array::push(get_arr(state, "filters"), fobj))})
+                                            );
+                                            Ok({result_type: query_type(next_state), plan: fobj})
+                                        },
+                                    }
                                 }
                             },
                         },
@@ -899,8 +939,8 @@ pub def stage_take: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, 
             Ok(state) => match n_arg.ty {
                 meta::TypeData::Int => {
                     let bad_const = match n_arg.const_val {
-                        Some(Value::Int(n)) => if n <= 0 || n > 500 {
-                            Some(`take count \{n} must be within 1..=500`)
+                        Some(Value::Int(n)) => if n <= 0 || n > 400 {
+                            Some(`take count \{n} must be within 1..=400`)
                         } else {
                             None
                         },
@@ -966,9 +1006,16 @@ pub def filter_eq_rt: Fn(Value, Array(Value)) -> Value = fn(plan, args) {
             let prev = get_arr(m, "scalar_binds");
             let next_binds = match plan {
                 Value::Object(fm) => if !get_bool(fm, "mapped") {
-                    match dict::get(fm, "value") {
-                        Some(v) => array::push(prev, v),
-                        None => prev,
+                    let storage_name = match get_str(fm, "storage") {
+                        Some(s) => s,
+                        None => "String",
+                    };
+                    match get_str(fm, "value") {
+                        Some(raw) => match parse_binding_value(storage_name, raw) {
+                            Ok(typed_val) => array::push(prev, typed_val),
+                            Err(msg) => fail!(msg),
+                        },
+                        None => fail!("missing filter value in staged query plan"),
                     }
                 } else {
                     prev
@@ -1019,8 +1066,26 @@ pub def compile_sql_rt: Fn(ma::AssembledModel, Value, Array(Value)) -> Value = f
         _ => {},
     };
     let take_count = match dict::get(rt, "take") {
-        Some(Value::Int(n)) => if n > 0 && n <= 500 { n } else { 10 },
-        _ => 10,
+        Some(Value::Int(n)) => qb::public_take(n),
+        _ => fail!("compile_sql requires an Int take count"),
+    };
+    let expected_binds = array::fold(
+        get_arr(spec, "filters"),
+        0,
+        fn(acc, item) {
+            match item {
+                Value::Object(fm) => if get_bool(fm, "mapped") { acc } else { acc + 1 },
+                _ => acc,
+            }
+        }
+    );
+    let extra_binds = get_arr(rt, "scalar_binds");
+    if array::length(extra_binds) != expected_binds {
+        fail!(
+            `staged query binding count mismatch: expected \{expected_binds}, got \{array::length(extra_binds)}`
+        )
+    } else {
+        ()
     };
     let intent = build_intent_value(spec, take_count);
     let checked = ma::check_query(model, Value::Object({intent}));
@@ -1034,7 +1099,6 @@ pub def compile_sql_rt: Fn(ma::AssembledModel, Value, Array(Value)) -> Value = f
                 Some(Value::Array(b)) => b,
                 _ => [],
             };
-            let extra_binds = get_arr(rt, "scalar_binds");
             let max_v = match dict::get(cm, "max_rows") {
                 Some(Value::Int(n)) => Value::Int(n),
                 _ => Value::Int(take_count),
