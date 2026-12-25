@@ -1,69 +1,14 @@
 import type {Node} from './syntax.ts';
 import type {InputOrigin,SourceOffsets} from './source.ts';
 import type {ExternalData} from './compiler.ts';
-import type {ModelCheckPort,SurfaceDisplay,SurfaceExternal} from './model.ts';
+import type {SurfaceExternal} from './model.ts';
 
-// Multiple callers share the same source node. Keep their diagnostic labels separate.
-export const sharedSources=new WeakSet<Node>();
-
-// Package references to earlier query declarations without resolving query-local
-// names or constructing semantic plans. The model owns all query operators.
-export function composeRemotePlans(declarations:Node[],model?:ModelCheckPort):Node[]{
- const sources=new Map<string,Node>();
- const consumed=new Set<Node>(),materialized=new Set<Node>();
- const pending:{d:Node;candidates:Set<Node>}[]=[];
- const seen=new Set<string>();
- function visit(value:unknown,ref:(node:Node)=>void){
-  if(!value||typeof value!=='object')return;
-  if('k' in value&&value.k==='ref'){ref(value as Node);return;}
-  for(const child of Object.values(value))visit(child,ref);
- }
- for(const d of declarations){
-  const query=d.value?.k==='query';
-  const candidates=new Set<Node>();
-  visit(d.value,n=>{
-   const source=sources.get(n.path[0]);
-   if(source)candidates.add(source);
-  });
-  if(query&&candidates.size&&model?.queryInputs){
-   pending.push({d,candidates});
-  }else for(const source of candidates)materialized.add(source);
-  if(seen.has(d.name)){
-   const previous=sources.get(d.name);
-   if(previous)materialized.add(previous);
-   continue;
-  }
-  seen.add(d.name);
-  if(!query||d.declarationKind!=='data'||d.annotation)continue;
-  sources.set(d.name,d);
- }
- if(!pending.length)return declarations;
- const results=model!.queryInputs!(pending.map(({d,candidates})=>({ast:d.value,
-  candidates:[...candidates].map(({name,value})=>({name,terminal:value.steps.at(-1)?.name??''}))})));
- if(results.length!==pending.length)throw Error('Invalid model dependency batch length');
- // Attach earlier relations in declaration order after resolving all lexical scopes.
- for(const [index,{d,candidates}] of pending.entries()){
-  const inputs=new Set<Node>();
-  const [names,values]=results[index];
-  for(const name of values){
-   const source=sources.get(name);
-   if(!source||!candidates.has(source))throw Error('Invalid model value dependency '+name);
-   materialized.add(source);
-  }
-  for(const name of names){
-   const source=sources.get(name);
-   if(!source||!candidates.has(source)||inputs.has(source))throw Error('Invalid model relation dependency '+name);
-   inputs.add(source);
-  }
-  if(inputs.size){
-   for(const input of inputs){
-    if(consumed.has(input))sharedSources.add(input.value);
-    consumed.add(input);
-   }
-   d.value={...d.value,relations:[...inputs].map(({name,value})=>({name,ast:value}))};
-  }
- }
- return declarations.filter(d=>!consumed.has(d)||materialized.has(d));
+export function referencesIn(value:unknown,visit:(node:Node)=>void){
+ if(!value||typeof value!=='object')return;
+ if(Array.isArray(value)){for(const child of value)referencesIn(child,visit);return;}
+ const node=value as Node;
+ if(node.k==='ref'||node.k==='call')visit(node);
+ for(const [key,child] of Object.entries(node))if(key!=='resolvedType')referencesIn(child,visit);
 }
 
 export function surfaceInput(ast:Node,bindings:ReadonlyMap<string,ExternalData>,offsets:SourceOffsets){
@@ -106,7 +51,8 @@ export function surfaceInput(ast:Node,bindings:ReadonlyMap<string,ExternalData>,
 // One syntax tree per declaration. Do not attach upstream ASTs or select
 // relation edges here. Source locations are relative to the program envelope.
 export function programInput(declarations:readonly Node[],bindings:ReadonlyMap<string,ExternalData>,offsets:SourceOffsets,
- outputs:string[],displays:{name:string;display:SurfaceDisplay}[]){
+ outputs:string[],conversions:{name:string;kind:string}[]=[],projections:{name:string;source:string;member:string;optional:boolean}[]=[],
+ visibility:{name:string;first:number}[]=[]){
  const environment=new Map<string,SurfaceExternal>(),origins:InputOrigin[]=[];
  const queries=declarations.filter(d=>d.value?.k==='query').map(({name,value:ast},index)=>{
   const input=surfaceInput(ast,bindings,offsets);
@@ -114,7 +60,7 @@ export function programInput(declarations:readonly Node[],bindings:ReadonlyMap<s
   for(const origin of input.origins)origins.push({...origin,path:['input','queries',index,...origin.path.slice(1)]});
   return {name,ast};
  });
- return {program:{queries,environment:[...environment.values()],outputs,displays},origins};
+ return {program:{queries,environment:[...environment.values()],outputs,conversions,projections,visibility},origins};
 }
 
 // Catalogue hints for an incomplete source member. This does not produce a plan

@@ -90,14 +90,13 @@ export type NavigationBinding={anchor:string;peer:string;role:string;symbol:stri
 export type SurfaceExternal={name:string;logical:string;nullable:boolean;value?:unknown};
 export type SurfaceDisplay={component:string;rows:number;columns:number;kind:string;series?:string};
 export type Display=SurfaceDisplay;
-export type SurfaceCheck=(ast:import('./syntax.ts').Node,environment:readonly SurfaceExternal[],origins:InputOrigin[],display?:SurfaceDisplay)=>{
+export type SurfaceCheck=(ast:import('./syntax.ts').Node,environment:readonly SurfaceExternal[],origins:InputOrigin[])=>{
     warnings?:readonly ModelDiagnostic[];
-    validateDisplay:(display:SurfaceDisplay)=>CheckedIntent;
+    variant?:(kind:string)=>ReturnType<SurfaceCheck>;
     shape:CheckedIntent;dependencies:string[];parameters:{name:string;field?:'start'|'end'|null;logical:string}[];references:{at:number;alias:string;dataset:string;member?:string|null}[];
 };
 export type ModelCheckPort = {
-    queryInputs?(batch:{ast:import('./syntax.ts').Node;candidates:{name:string;terminal:string}[]}[]):[string[],string[]][];
-    compileSurface?:SurfaceCheck;
+    compileProgram?:(program:ReturnType<typeof import('./surface.ts').programInput>['program'],origins:InputOrigin[])=>Map<string,SurfaceCheck|'intermediate'|'blocked'>;
     resolveNavigation?(anchors:string[],role:string):NavigationBinding[];
     unionFields?(spec:UnionNodeSpec):{fields:ReadonlyMap<string,boolean|null>;groupKeys:readonly string[];attributes:readonly string[]};
     contractId:string;

@@ -1,4 +1,5 @@
-import {surfaceInput,composeRemotePlans,sharedSources} from './surface.ts';
+import {surfaceInput,programInput,referencesIn} from './surface.ts';
+import {checkDisplay} from './display.ts';
 import {windowFunctions} from './windows.ts';
 import {parseQuery} from './parser.ts';
 import {isCalendarPart,calendarTypes,calendarFunctions} from './calendar.ts';
@@ -521,27 +522,63 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   const resume=surfaceWitnesses.get(binding.type);
   if(resume){
    const checked=resume.row(site,kind);
-   if(checked.resultKind!==kind)err(site,'Model returned a different row conversion');
+   if(checked.resultKind!==kind)err(site,'Model result conversion does not match the authored query');
+   if(kind==='into_opt'?checked.maxRows!==0&&checked.maxRows!==1:checked.minRows!==1||checked.maxRows!==1)
+    err(site,'Model result bounds contradict '+kind);
    if(!same(checked.element,binding.type.inner!))err(site,'Model conversion changed the bound table schema');
    return refined(kind==='into_opt'?optional(checked.element):checked.element,checked);
   }
   return err(site,'Missing model intent for '+name);
  }
- function compileSurface(declaration:Node,compile:NonNullable<ModelPort['compileSurface']>){
+ let batch:ReturnType<NonNullable<ModelPort['compileProgram']>>|undefined;
+ const programRefs:Node[]=[];
+ function prepare(declarations:Node[],bindings=p.bindings){
+  if(!model?.compileProgram)return;
+  const sources=new Map<string,Node>(),aliases=new Map<string,string>(),outputs=new Set<string>();
+  const visibility:{name:string;first:number}[]=[];
+  const projections=new Map<string,{name:string;source:string;member:string;optional:boolean}>();
+  const conversions=new Map<string,{name:string;kind:string}>();
+  for(const d of declarations){
+   if(d.value?.k==='query'){
+    if(sources.has(d.name))continue;
+    sources.set(d.name,d);
+    if(d.annotation||d.declarationKind!=='data')outputs.add(d.name);
+    referencesIn(d.value,n=>{if(n.k==='ref')programRefs.push(n);});
+   }else{
+    if(sources.size&&d.declarationKind==='data')visibility.push({name:d.name,first:sources.size});
+    referencesIn(d.value,n=>{
+     if(n.k==='ref'&&sources.has(n.path[0]))outputs.add(n.path[0]);
+     if(n.k==='call'&&['into_one','into_opt'].includes(n.name)){
+      const key=n.args[0]?.path?.[0],name=aliases.get(key)??key;
+      if(sources.has(name))conversions.set(name+'#'+n.name,{name,kind:n.name});
+     }
+    });
+    const optional=d.value?.k==='call'&&d.value.name==='map_opt';
+    const base=optional?d.value.args[0]:d.value;
+    if(base?.k==='ref'){
+     const key=base.path[0],source=aliases.get(key)??key;
+     const member=optional?d.value.args[1]?.path?.[0]:base.path[1]??'';
+     if(!member&&!optional)aliases.set(d.name,source);
+     const inherited=projections.get(key);
+     if(!member&&!optional&&inherited)projections.set(d.name,{...inherited,name:d.name});
+     else if(sources.has(source)&&member!==undefined)projections.set(d.name,{name:d.name,source,member,optional});
+    }
+   }
+  }
+  if(!sources.size)return;
+  const {program,origins}=programInput([...sources.values()],bindings,sourceOffsets,[...outputs],[...conversions.values()],
+   [...projections.values()].filter(p=>programRefs.some(n=>n.path[0]===p.name)),
+   visibility.filter(v=>programRefs.some(n=>n.path[0]===v.name)));
+  try{batch=model.compileProgram(program,origins);}
+  catch(error){batch=new Map([...sources.keys()].map(name=>[name,()=>{throw error;}]));}
+ }
+ function consumeProof(declaration:Node,decode:import('./model.ts').SurfaceCheck){
   const ast=declaration.value;
   const input=surfaceInput(ast,p.bindings,sourceOffsets);
-
   function located(d:ModelDiagnostic,site:Node){
    const loc=d.locs?.find(l=>l.source==='<input>');
    const range=loc&&sourceOffsets.toChars({start:loc.start.offset,end:loc.end.offset});
    const at=range?.start??site.at,end=range?.end??site.end;
-   function owner(query:Node):string|undefined{
-    for(const relation of query.relations??[]){
-     const nested=owner(relation.ast);
-     if(nested)return nested;
-     if(!sharedSources.has(relation.ast)&&at>=relation.ast.at&&(end??at)<=relation.ast.end)return relation.name;
-    }
-   }
    const diagnostic=normalizeModelDiagnostic(d);
    if(!diagnostic.code){
     const field=/^(\$\.[^:]+): unknown field$/.exec(diagnostic.message);
@@ -565,13 +602,13 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
     const value=diagnostic[key];
     if(value)diagnostic[key]=display(value);
    }
-   return {...diagnostic,asset:owner(ast),at,end,expression:source.slice(at,end),stage:'model' as const,related:d.locs};
+   return {...diagnostic,at,end,expression:source.slice(at,end),stage:'model' as const,related:d.locs};
   }
-  function request(query:Node,site:Node,display?:Display){
+  function readResult(){
    try{
-    const result=compile(query,input.environment,input.origins,display);
+    const result=decode(ast,input.environment,input.origins);
     const {resultKind,minRows,maxRows}=result.shape;
-    const terminal=query.steps.at(-1)?.name;
+    const terminal=ast.steps.at(-1)?.name;
     const expected=terminal==='count'||terminal==='count_distinct'?'into_scalar':
      terminal==='into_one'||terminal==='into_opt'?terminal:undefined;
     if((resultKind??undefined)!==expected)throw Error('Model result conversion does not match the authored query');
@@ -583,10 +620,10 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
    }
    catch(error){
     const findings=(error as ModelCheckFailure)?.diagnostics??[{message:modelErrorText(error)}];
-    throw new DiagnosticFailure(source,findings.map(d=>located(d,site)));
+    throw new DiagnosticFailure(source,findings.map(d=>located(d,ast)));
    }
   }
-  const {shape,dependencies:names,parameters:slots,references:uses,warnings,validateDisplay}=request(ast,ast);
+  const {shape,dependencies:names,parameters:slots,references:uses,warnings,variant}=readResult();
   for(const notice of warnings??[])warn(located(notice,ast));
   function externalReference(node:Node){
    const rootType=p.bindings.get(node.path[0])?.type;
@@ -595,7 +632,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
    return {at:node.at,path:node.path,type,rootType};
   }
   const parameters=slots.map(({name,field})=>{
-   const node=input.refs.find(r=>r.path.join('.')===name);
+   const node=input.refs.find(r=>r.path.join('.')===name)??programRefs.find(r=>r.path.join('.')===name);
    if(!node)return err(ast,'Unknown query parameter '+name);
    const ref={...node,resolvedType:externalReference(node).type};
    return field?{k:'field',base:ref,field,at:node.at,end:node.end}:ref;
@@ -625,33 +662,34 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   const type=refined(axes?{kind:'pivot',inner:element,fields:{index:fields[axes.index],key:fields[axes.columns],value:fields[axes.values]}}:resultKind==='into_scalar'?scalar('Int'):resultKind==='into_one'?element:resultKind==='into_opt'?optional(element):{kind:container,inner:element},shape);
   function displayShape(site:Node,display:Display){
    const complete=!!viewport&&!!axes&&display.kind==='pivot'&&display.component==='Table';
-   function validate(){
-    if(!validateDisplay)return err(site,"Missing display proof capability",{code:"model-protocol",stage:"model"});
-    try{return {shape:validateDisplay(display),parameters:slots,dependencies:names};}
-    catch(error){
-     const findings=(error as ModelCheckFailure)?.diagnostics??[{message:modelErrorText(error)}];
-     throw new DiagnosticFailure(source,findings.map(d=>located(d,site)));
-    }
-   }
-   const {shape:checked,parameters,dependencies}=complete?request(ast,site,display):validate();
+   if(!complete){checkDisplay(site,shape,display);return shape;}
+   const {shape:checked,parameters,dependencies}=alternate(site,'complete');
    if(!same(checked.element,element)||checked.receipt.contractId!==shape.receipt.contractId||
-      checked.container!==(complete?'table':container)||!!checked.viewport!==(!complete&&!!viewport)||
-      (!complete&&checked.receipt.inputDigest!==shape.receipt.inputDigest)||
+      checked.container!=='table'||checked.viewport||
       dependencies.length!==names.length||dependencies.some((name,i)=>name!==names[i])||
       parameters.length!==slots.length||parameters.some(({name,field},i)=>name!==slots[i].name||field!==slots[i].field))
     return err(site,'Inconsistent model display proof',{code:'model-protocol',stage:'model'});
-   const expected=complete?business??axes:axes,actual=checked.pivot;
+   const expected=business??axes,actual=checked.pivot;
    if(!!expected!==!!actual||expected&&actual&&(actual.index!==expected.index||actual.columns!==expected.columns||
       actual.values!==expected.values||actual.rank_columns!==expected.rank_columns||actual.max_columns!==expected.max_columns||
       actual.max_rows!==expected.max_rows||checked.maxRows===undefined||checked.maxRows>MAX_RESULT_ROWS))
     return err(site,'Invalid model display pivot',{code:'model-protocol',stage:'model'});
    for(const bound of [checked.pivotIndexBound,checked.pivotColumnBound])
     if(bound!==undefined&&(!Number.isSafeInteger(bound)||bound<0))return err(site,'Invalid model pivot bound');
+   checkDisplay(site,checked,display);
    return checked;
   }
+  function alternate(site:Node,kind:string){
+   try{
+    if(!variant)throw Error('Missing query variant '+kind);
+    return variant(kind);
+   }catch(error){
+    const findings=(error as ModelCheckFailure)?.diagnostics??[{message:modelErrorText(error)}];
+    throw new DiagnosticFailure(source,findings.map(d=>located(d,site)));
+   }
+  }
   function rowShape(site:Node,kind:'into_one'|'into_opt'){
-   const step={k:'call',name:kind,args:[],at:site.at,end:site.end};
-   return request({...ast,steps:[...ast.steps,step]},site).shape;
+   return alternate(site,kind).shape;
   }
   const ordering=shape.ordering??[];
   if(ordering.some(t=>!Object.hasOwn(fields,t.key)||!['asc','desc'].includes(t.direction)))
@@ -676,12 +714,13 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
  }
  function compile(declaration:Node){
   if(!model)return err(declaration.value,'query! requires a model',{stage:'model',code:'model-unavailable'});
-  if(!model.compileSurface)return err(declaration.value,'query! requires compile_query v1',{stage:'model',code:'model-protocol'});
-  return compileSurface(declaration,model.compileSurface);
+  const result=batch?.get(declaration.name);
+  if(result==='blocked'||result==='intermediate')throw new UpstreamTypeUnavailable();
+  if(!result)return err(declaration.value,'query! requires compile_program v1',{stage:'model',code:'model-protocol'});
+  return consumeProof(declaration,result);
  }
- return {compile,consume,requireDisplay,references,checkBoundRow};
+ return {prepare,intermediate:(name:string)=>batch?.get(name)==='intermediate',compile,consume,requireDisplay,references,checkBoundRow};
 }
-export {composeRemotePlans};
 
 // A single embedded query needs no host declarations or presentation tree.
 export function compileQuery(source:string,start:number,model:ModelPort,bindings:ReadonlyMap<string,ExternalData>=new Map()){
@@ -691,5 +730,6 @@ export function compileQuery(source:string,start:number,model:ModelPort,bindings
  const fail=(error:unknown):never=>{throw error;};
  const session=createQuerySession(source,model,{types,bindings,failed:new Set()},fail,d=>warnings.push({...d,stage:d.stage??'model',severity:'warning'}));
  const declaration={k:'declaration',name:'@query',declarationKind:'data',value:node,at:start};
+ session.prepare([declaration]);
  return {...session.compile(declaration),references:session.references,warnings,end};
 }
