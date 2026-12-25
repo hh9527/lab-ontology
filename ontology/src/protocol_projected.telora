@@ -204,6 +204,14 @@ fn(body, columns, published_types, quote) {
             let op_sql = filter_sql_operator(predicate.op, body);
             boolean_expression(`(\{operand.plan} \{op_sql} \{literal})`, operand.nullable)
         },
+        "call" => {
+            let call = codec::decode@[Call](body).unwrap!();
+            if call.name == "avg" {
+                fail!(diag::format("avg-context", "此处不能直接使用 avg。",
+                    "分区均值可作逐行投影的独立字段或筛选比较的右侧阈值。",
+                    "先将 avg($.数值列, $.分区列) 投影为单独的列，再引用该列。"), call.name)
+            } else { fail!("unsupported projected expression", call.name) }
+        },
         _ => fail!("unsupported projected expression", body)
     }
 };
@@ -495,6 +503,22 @@ fn(name, value, columns, published_types, quote, dialect, catalog) {
     })
 };
 
+def mean_column: Fn(String, ps::ColumnSummary, String, String, typed::Dialect, Array(typed::TypeRef), String) -> (String, ps::ColumnSummary) =
+fn(name, column, operand, window, dialect, published_types, site) {
+    let logical = match capabilities::infer_for_measure(column.measure, column.logical, column.storage, published_types).mean {
+        Some(result) => result,
+        None => fail!(`avg requires Mean and a declared result type, got \{column.logical}`, site)
+    };
+    let average = `AVG(\{operand})\{window}`;
+    let expression = if dialect == typed::Dialect::Postgres { `CAST(\{average} AS DOUBLE PRECISION)` } else { average };
+    (expression, {
+        name, storage: intent::ResultType::Float, logical, wire_encoding: None,
+        nullable: True, measure: column.measure, domain: ps::ValueDomain::Infinite,
+        order_strategy: ps::order_strategy_for_measure(column.measure, logical, intent::ResultType::Float, published_types),
+        entity:None, origin: ps::ColumnOrigin::None
+    }.ty!(ps::ColumnSummary))
+};
+
 def project_rows: Fn(CheckedTemplate, Step, qb::PlanProfile, Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset)) -> CheckedTemplate =
 fn(input, step, profile, published_types, quote, dialect, catalog) {
     let fields = codec::decode@[Record](step.body).unwrap!().fields;
@@ -518,7 +542,26 @@ fn(input, step, profile, published_types, quote, dialect, catalog) {
                 let column = source(field.value);
                 (quote(name), column <~ {name: field.name}, evidence)
             },
-            None => {
+            None => if wire_kind(field.value) == "call" && codec::decode@[Call](field.value).unwrap!().name == "avg" {
+                let call = codec::decode@[Call](field.value).unwrap!();
+                if array::length(call.args) != 2 || !array::all(call.args, fn(arg) { wire_kind(arg) == "output" }) {
+                    fail!(diag::format("partition-avg-arguments", "逐行投影中的 avg 需要数值列和分区列。",
+                        "逐行投影保留原有明细行。", "使用 avg($.数值列, $.分区列)，每组只需一行时先 group_by 再用 avg($.数值列)。"), call.name)
+                } else { () };
+                if !array::any(profile.allowed_operators, fn(op) { op == qb::Operator::Partition }) ||
+                    !array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Avg }) {
+                    fail!("partitioned avg requires Partition and Avg capabilities", call.name)
+                } else { () };
+                let measure = source(call.args[0]);
+                let key = source(call.args[1]);
+                if !ps::aggregate_safe(input.summary, [key.name], measure.name) {
+                    fail!(diag::format("aggregate-input-grain", "无法证明分区均值的输入粒度。",
+                        `关联可能重复计算 \{measure.name}。`, "请在关联前按所需粒度聚合。"), call.name)
+                } else { () };
+                let window = ` OVER (PARTITION BY \{quote(key.name)})`;
+                let (sql, column) = mean_column(field.name, measure, quote(measure.name), window, dialect, published_types, call.name);
+                (sql, column, evidence)
+            } else {
                 let (sql, column) = computed_column(field.name, field.value, input.summary.columns, published_types, quote, dialect, catalog);
                 (sql, column, evidence)
             }
@@ -1222,6 +1265,22 @@ def project_group: Fn(
                     Some(c) => c,
                     None => fail!(missing(name), item.0.value)
                 };
+                let dependency_hint = match column.origin {
+                    ps::ColumnOrigin::Member(m) => {
+                        let owns_key = array::any(columns, fn(c) {
+                            array::any(grouping, fn(k) { k == c.name }) && match c.origin {
+                                ps::ColumnOrigin::Member(key) => key.node == m.node && key.dataset == m.dataset && c.entity != None,
+                                _ => False
+                            }
+                        });
+                        if owns_key {
+                            `\{m.dataset}.\{m.member} 未被证明在当前身份下取值唯一。若允许按不同取值拆组，请将该列显式加入 group_by 的分组字段。`
+                        } else {
+                            `若需保留 \{m.dataset}.\{m.member}，请将其所属实体的身份或该列显式加入分组键。加入分组键可能拆分原分组。`
+                        }
+                    },
+                    _ => "若允许按不同取值拆组，请将该列显式加入分组键。"
+                };
                 let allowed = capabilities::infer_for_measure(column.measure, column.logical, column.storage, published_types);
                 let extrema = array::flat_map(
                     [("min", quantity::Calculation::Min, qb::AggregateFunction::Min),
@@ -1241,7 +1300,7 @@ def project_group: Fn(
                         "model-grouping",
                         "Grouped projection requires a declared group key or a dependent column. 当前分组键无法唯一确定该列。",
                         `当前分组键为 \{key_note}，无法函数决定列 \{col_label}`,
-                        `\{key_hint}要保留实体属性 \{col_label}，可按身份分组，例如 group_by(已绑定的实体别名)。保留当前分组粒度时，投影由分组键唯一决定的列。\{aggregate_hint}`
+                        `\{key_hint}\{dependency_hint}保留当前分组粒度时，投影由分组键唯一决定的列。\{aggregate_hint}`
                     ),
                     item.0.value
                 )
@@ -1437,23 +1496,7 @@ def project_group: Fn(
                 array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Avg }) {
                 require_multiplicity_safe("avg", value);
                 let (operand_sql, column) = measure_column(agg, agg.args[0], True);
-                let logical = match capabilities::infer_for_measure(column.measure, column.logical, column.storage, published_types).mean {
-                    Some(result) => result,
-                    None => fail!(`avg requires Mean and a declared result type, got \{column.logical}`, agg.args[0])
-                };
-                let average = `AVG(\{operand_sql})`;
-                let expression = if dialect == typed::Dialect::Postgres { `CAST(\{average} AS DOUBLE PRECISION)` } else { average };
-                (`\{expression}`, {
-                    name,
-                    storage: intent::ResultType::Float,
-                    logical,
-                    wire_encoding: None,
-                    nullable: True,
-                    measure: column.measure,
-                    domain: ps::ValueDomain::Infinite,
-                    order_strategy: ps::order_strategy_for_measure(column.measure, logical, intent::ResultType::Float, published_types),
-                    entity:None, origin: ps::ColumnOrigin::None
-                }.ty!(ps::ColumnSummary))
+                mean_column(name, column, operand_sql, "", dialect, published_types, agg.name)
             } else if (agg.name == "min" || agg.name == "max") && array::length(agg.args) == 1 {
                 let (operand_sql, column) = measure_column(agg, agg.args[0], False);
                 let policy = if agg.name == "min" { quantity::Calculation::Min } else { quantity::Calculation::Max };

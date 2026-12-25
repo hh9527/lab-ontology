@@ -4,7 +4,7 @@
 
 均值统计非 NULL 样本，极值与求和遵循对应声明。样本有效次数字段只有在明确使用时参与计算，不默认加权。
 
-Latest 选择最新合格整行，同节点的 CPU/内存共享选行，保留选中行的 NULL；它不代表最近一个非 NULL，也不等同于 Avg 或 Max。设备与服务器 CPU、内存以及服务器平均功率具有 Latest 声明。服务器平均功率的最新值为 `server_average_power_latest`，可用于按服务器身份分组后的度量筛选。
+`latest(k.average_power)` 从符合条件的采样中选择时间最新的一行。多个观测值共享选行，保留选中行的 NULL。取最新有效值时先过滤空值。服务器设备功率可写为 `group_by(d) |> project({id:d.id, power:latest(k.system_power)})`，其中 d 是 k 关联的设备。
 
 CPU、内存、在线率使用不同业务 newtype，保留共同展示尺度，不因此授予相加或互相比值的能力。跨主体、跨样本总体的统计需要关系与粒度证明。
 

@@ -532,6 +532,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
  }
  let batch:ReturnType<NonNullable<ModelPort['compileProgram']>>|undefined;
  const programRefs:Node[]=[];
+ let querySources:Node[]=[];
  function prepare(declarations:Node[],bindings=p.bindings){
   if(!model?.compileProgram)return;
   const sources=new Map<string,Node>(),aliases=new Map<string,string>(),outputs=new Set<string>();
@@ -565,8 +566,9 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
     }
    }
   }
+  querySources=[...sources.values()];
   if(!sources.size)return;
-  const {program,origins}=programInput([...sources.values()],bindings,sourceOffsets,[...outputs],[...conversions.values()],
+  const {program,origins}=programInput(querySources,bindings,sourceOffsets,[...outputs],[...conversions.values()],
    [...projections.values()].filter(p=>programRefs.some(n=>n.path[0]===p.name)),
    visibility.filter(v=>programRefs.some(n=>n.path[0]===v.name)));
   try{batch=model.compileProgram(program,origins);}
@@ -586,7 +588,8 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
     if(field)diagnostic.reason??=`模型与调用方的解码契约不一致，未识别字段 ${field[1]}。`;
    }
    // Render model identifiers only in diagnostics. Never rebuild a plan from them.
-   const root=ast.start?.args?.[0];
+   const owner=range&&querySources.find(d=>d.value.at<=at&&end<=d.value.end);
+   const root=(owner?.value??ast).start?.args?.[0];
    function display(text:string){
     return text.replace(/(?:@local\/\d+\/\d+\/)?node_0(?:_(\w+))?\b|[\w/]+/g,(token,member,offset)=>{
      if(root?.k==='bind'&&/^(?:@local\/\d+\/\d+\/)?node_0(?:_|$)/.test(token))return member?`${root.name}.${member}`:root.name;
@@ -602,7 +605,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
     const value=diagnostic[key];
     if(value)diagnostic[key]=display(value);
    }
-   return {...diagnostic,at,end,expression:source.slice(at,end),stage:'model' as const,related:d.locs};
+   return {...diagnostic,...(owner&&owner!==declaration?{asset:owner.name}:{}),at,end,expression:source.slice(at,end),stage:'model' as const,related:d.locs};
   }
   function readResult(){
    try{

@@ -1035,7 +1035,7 @@ def prepare_time_projection: Fn(BucketFields, Array(Node), Field) -> BucketField
             id,
             symbol: id,
             kind: "dimension",
-            sum_source: None, observation: False,
+            sum_source: None, observation: False, latest: False,
             logical: "DateTimeUtc",
             projectable: True,
             groupable: True,
@@ -1093,12 +1093,17 @@ pub def scalar_aggregate: Fn(String) -> Option((qb::AggregateFunction, quantity:
     }
 };
 
-def prepare_pair_projection: Fn(BucketFields, Array(Node), Field, Array(typed::TypeRef)) -> BucketFields = fn(current, nodes, field, published_types) {
+def prepare_aggregate_projection: Fn(BucketFields, Array(Node), Field, Array(typed::TypeRef)) -> BucketFields = fn(current, nodes, field, published_types) {
     if wire_kind(field.value) != "call" {
         current <~ {fields: array::push(current.fields, field)}
     } else {
         let call = codec::decode@[Call](field.value).unwrap!();
-        let operation = scalar_aggregate(call.name);
+        let latest = call.name == "latest";
+        let operation = if latest { Some((qb::AggregateFunction::Latest, None)) } else {
+            match scalar_aggregate(call.name) {
+                Some((op, cap)) => Some((op, Some(cap))), None => None,
+            }
+        };
         match operation {
             None => current <~ {fields: array::push(current.fields, field)},
             Some((aggregate, capability)) => {
@@ -1129,24 +1134,27 @@ def prepare_pair_projection: Fn(BucketFields, Array(Node), Field, Array(typed::T
                     Some(dimension) => dimension, None => fail!("pair aggregate requires a direct sample or attribute", call.args[0])
                 };
                 let caps = capabilities::infer_for_measure(member.measure, member.logical, member.storage, published_types);
-                if !caps.numeric || !capabilities::permits(caps, capability) {
+                if latest && !member.latest {
+                    fail!("latest requires a direct observation with a unique sample clock and complete grain", field.value)
+                } else { () };
+                if !caps.numeric || match capability { Some(cap) => !capabilities::permits(caps, cap), None => False } {
                     fail!("pair aggregate exceeds the source type's calculation capabilities", field.value)
                 } else { () };
                 let storage = if aggregate == qb::AggregateFunction::Avg { intent::ResultType::Float } else { member.storage };
                 let logical = if aggregate == qb::AggregateFunction::Avg {
                     match caps.mean { Some(value) => value, None => fail!("pair avg requires a declared mean result type", field.value) }
                 } else { member.logical };
-                let id = `dari_pair_\{hash::sha256(json::stringify(codec::encode((dataset.id, dimension.field, call.name))))}`;
+                let id = `dari_aggregate_\{hash::sha256(json::stringify(codec::encode((dataset.id, dimension.field, call.name))))}`;
                 let measure = {
                     id, alias: id, aggregate, entity: entity.index, field: dimension.field, distinct: False,
                     output_type: if storage == intent::ResultType::Float { edsl::OutputType::Number }
                         else { edsl::OutputType::Integer },
-                    latest: None, predicate: None, computed: None, row_expression: None
+                    latest: if latest {entity.sample_order} else {None}, predicate: None, computed: None, row_expression: None
                 }.ty!(edsl::MeasureEntry);
                 let published = member <~ {
                     id, symbol: id, kind: "measure", logical, storage, nullable: True,
                     measure: member.measure,
-                    filters: [], groupable: False, sum_source: None, observation: False, orderable: True
+                    filters: [], groupable: False, sum_source: None, observation: False, latest: False, orderable: True
                 };
                 {
                     payload: if array::any(current.payload.measures, fn(m) { m.id == id }) { current.payload }
@@ -1175,19 +1183,32 @@ def prepare_time_projections: Fn(
         request.steps,
         {payload, catalog, steps: []}.ty!(BucketState),
         fn(state, step) {
-            if step.kind != "project" || wire_kind(step.body) != "record" {
+            if step.kind == "filter" && wire_kind(step.body) == "binary" {
+                let predicate = codec::decode@[Binary](step.body).unwrap!();
+                if wire_kind(predicate.left) == "call" && codec::decode@[Call](predicate.left).unwrap!().name == "latest" {
+                    let selected = prepare_aggregate_projection(
+                        {payload: state.payload, catalog: state.catalog, fields: []}.ty!(BucketFields), request.nodes,
+                        {name: step.id, value: predicate.left}.ty!(Field), published_types
+                    );
+                    let body = codec::encode(predicate <~ {left: selected.fields[0].value});
+                    {payload: selected.payload, catalog: selected.catalog, steps: array::push(state.steps, step <~ {body})}
+                } else {state <~ {steps: array::push(state.steps, step)}}
+            } else if step.kind != "project" || wire_kind(step.body) != "record" {
                 state <~ {steps: array::push(state.steps, step)}
             } else {
                 let record = codec::decode@[Record](step.body).unwrap!();
                 if array::all(record.fields, fn(field) { wire_kind(field.value) == "member" }) {
                     state <~ {steps: array::push(state.steps, step)}
                 } else {
+                    let has_latest = array::any(record.fields, fn(f) {
+                        wire_kind(f.value) == "call" && codec::decode@[Call](f.value).unwrap!().name == "latest"
+                    });
                     let selected = array::fold(
                         record.fields,
                         {payload: state.payload, catalog: state.catalog, fields: []}.ty!(BucketFields),
                         fn(current, field) {
-                            let selected = if request.pair != None {
-                                prepare_pair_projection(current, request.nodes, field, published_types)
+                            let selected = if request.pair != None || has_latest {
+                                prepare_aggregate_projection(current, request.nodes, field, published_types)
                             } else { current <~ {fields: array::push(current.fields, field)} };
                             let prepared_field = selected.fields[array::length(selected.fields) - 1];
                             prepare_projection(selected <~ {fields: current.fields}, request.nodes, prepared_field)
@@ -2519,8 +2540,37 @@ pub def check_leaf: Fn(
                 _ => []
             }
         });
-        let grain = match array::find(catalog, fn(ds) { ds.symbol == node.dataset }) {
+        let dataset = array::find(catalog, fn(ds) { ds.symbol == node.dataset });
+        let grain = match dataset {
             Some(ds) => match ds.grain_keys { Some(keys) => keys, None => [] },
+            None => []
+        };
+        # A subject can occur in many samples. Bind its complete key only to
+        # declared attributes and graph edges already proved stable for it.
+        # Never infer the sample record or presence of an outer-joined peer.
+        let subject = match dataset {
+            Some(ds) => match (ds.identity_keys, ds.identity_attributes) {
+                (Some(keys), Some(attrs)) => if fresh || keys == [] || keys == grain { [] } else {
+                    let direct = array::filter(members, fn(item) {
+                        item.0.dataset == ds.symbol && item.0.required_node && item.0.direct_member
+                    });
+                    let seed = array::flat_map(keys, fn(key) {
+                        match array::find(direct, fn(item) { item.0.member == key }) {
+                            Some(item) => [item.1], None => []
+                        }
+                    });
+                    if array::length(seed) != array::length(keys) { [] } else {
+                        let values = array::flat_map(direct, fn(item) {
+                            if array::any(attrs, fn(attr) { attr == item.0.member }) { [item.1] } else { [] }
+                        });
+                        let peers = array::flat_map(dependencies, fn(edge) {
+                            if edge.determinants == [fd::Attribute::Hidden(node.id)] { edge.determined } else { [] }
+                        });
+                        [fd::rule(seed, array::concat([values, peers]))]
+                    }
+                },
+                _ => []
+            },
             None => []
         };
         let mapped = array::flat_map(grain, fn(key) {
@@ -2529,7 +2579,7 @@ pub def check_leaf: Fn(
             }
         });
         let forward = fd::rule([record], array::map(members, fn(item) { item.1 }));
-        if grain != [] && array::length(mapped) == array::length(grain) {
+        let records = if grain != [] && array::length(mapped) == array::length(grain) {
             [forward, fd::rule(mapped, [record])]
         } else if !fresh && grain != [] {
             # Published grain fields are non-null before the outer join. A
@@ -2552,7 +2602,8 @@ pub def check_leaf: Fn(
             if array::length(keys) == array::length(grain) {
                 [forward, fd::rule(keys, array::map(optional, fn(item) { item.1 }))]
             } else { [forward] }
-        } else { [forward] }
+        } else { [forward] };
+        array::concat([records, subject])
     });
     let candidates = if fresh { [] } else { array::flat_map(request.nodes, fn(node) {
         let keys = match array::find(catalog, fn(ds) { ds.symbol == node.dataset }) {
@@ -2613,12 +2664,17 @@ pub def check_leaf: Fn(
             _ => []
         }
     }) };
+    # Empty input still produces one aggregate row. HAVING and required
+    # aggregate values can remove it. A mere LIMIT 1 proves no lower bound.
+    let global_reduction = request.pair == None && state.identity == [] && state.pivot == None &&
+        state.predicate == [] && state.projections != [] && bound == ps::RowBound::AtMost(1) &&
+        array::all(state.projections, fn(p) {p.kind == "measure" && !p.deny_none});
     let summary: ps::PlanSummary = {
         shared_bounds: [],
         factors: [part <~ {contract:ps::Contract::Native(root_req_node.dataset), guarded:candidates, null_pairs:ps::project_masks(part,aliases)}],
         columns: col_summaries,
         row_bound: bound,
-        min_rows: 0,
+        min_rows: if global_reduction {1} else {0},
         ordered: state.ordered,
         duplicate_multiplicity: None
     };

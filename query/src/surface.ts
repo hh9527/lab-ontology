@@ -26,6 +26,7 @@ export function surfaceInput(ast:Node,bindings:ReadonlyMap<string,ExternalData>,
     const role=offsets.toBytes(n.roleAt,n.roleAt+n.role.length);
     if(role)origins.push({path:[...path,'role'],span:role});
    }
+   if(n.k==='call')origins.push({path:[...path,'name'],span});
    if(n.k==='field'){
     const key=offsets.toBytes(n.at,n.keyEnd);
     if(key)origins.push({path:[...path,'name'],span:key});
