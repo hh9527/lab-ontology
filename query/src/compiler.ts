@@ -575,19 +575,6 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   }
   const {shape,dependencies:names,parameters:slots,references:uses,warnings}=request(ast,ast);
   for(const notice of warnings??[])warn(located(notice,ast));
-  // Use the resolved member at each occurrence, including shadowed peer aliases.
-  if(!warnings){
-   const nullable=new Set(uses.filter(u=>u.member&&model?.datasets[u.dataset]?.members[u.member]?.type.kind==='option').map(u=>u.at));
-   function lint(value:unknown){
-    if(!value||typeof value!=='object')return;
-    const n=value as Node;
-    if(n.k==='call'&&['allow_none','deny_none','unwrap_or'].includes(n.name))return;
-    if(n.k==='binary'&&n.op==='!='&&[n.left,n.right].some(v=>nullable.has(v.at)))
-     warn({at:n.at,end:n.end,code:'nullable-negation-predicate',message:'可空列的否定比较会排除空值。',suggestion:'请使用 allow_none 或 deny_none 明确空值处理方式。'});
-    for(const child of Object.values(value))lint(child);
-   }
-   if(nullable.size)lint(ast);
-  }
   function externalReference(node:Node){
    const rootType=p.bindings.get(node.path[0])?.type;
    if(!rootType)return err(node,'Unknown external binding '+node.path[0]);
@@ -614,6 +601,10 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   if(resultKind==='into_scalar'&&(Object.keys(element.fields??{}).length!==1||!element.fields?.count||!same(element.fields.count,scalar('Int'))))
    err(ast,'Model result must be a single exact count column');
   const axes=shape.pivot,fields=element.fields!;
+  const business=viewport?.business_pivot;
+  if(business&&(!axes?.rank_columns||container!=='viewport'||business.index!==axes.index||business.columns!==axes.columns||
+     business.values!==axes.values||!Number.isSafeInteger(business.max_columns)||business.max_columns<axes.max_columns||
+     (business.rank_columns&&business.rank_columns!==axes.rank_columns)))err(ast,'Invalid model viewport pivot');
   if(axes){
    for(const bound of [shape.pivotIndexBound,shape.pivotColumnBound])if(bound!==undefined&&(!Number.isSafeInteger(bound)||bound<0))err(ast,'Invalid model pivot bound');
    if(!fields[axes.index]||!fields[axes.columns]||!fields[axes.values])err(ast,'Missing model pivot field');
@@ -626,6 +617,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   const first=ast.steps.find((s:Node)=>s.name==='order_by')?.args[0];
   let key='_dari_remote_order';while(Object.hasOwn(element.fields!,key))key+='_';
   const binding:Binding={type,kind:'model',ast:{k:'query',at:ast.at,end:ast.end,owner:ast.owner},parameters,
+   viewPriority:!!business,businessSeriesLimit:business?.rank_columns?business.max_columns:undefined,
    modelPlan:shape.plan,resultKind,pivot:axes,viewport,includeTotal:!!viewport,hasBoundaryTie:!!shape.boundaryTie,
    sortHeader:first?.args?.[0]?.path?.length===1?{key:first.args[0].path[0],direction:first.name}:undefined,
    result:{element,container:resultKind==='into_opt'?'option':container,minRows:shape.minRows,maxRows:shape.maxRows,
@@ -633,8 +625,9 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
 
   if(axes)displays.set(type,(ref,component)=>{
    const table=component==='Table';
-   const budget=Math.min(axes.max_columns,table?MAX_PIVOT_TABLE_COLUMNS:MAX_PIVOT_COLUMNS);
-   const columns=Math.min(shape.pivotColumnBound??Infinity,axes.rank_columns?axes.max_columns:Infinity);
+   const display=table&&business?business:axes;
+   const budget=Math.min(display.max_columns,table?MAX_PIVOT_TABLE_COLUMNS:MAX_PIVOT_COLUMNS);
+   const columns=Math.min(shape.pivotColumnBound??Infinity,display.rank_columns?display.max_columns:Infinity);
    if(columns>budget)return err(ref,'Pivot requires a proven column bound within max_columns ('+budget+')',{code:'pivot-column-bound'});
    if((table||!viewport)&&(shape.pivotIndexBound??Infinity)>presentationLimit(component,true))
     return err(ref,'Pivot requires a proven index bound',{code:'pivot-index-bound'});
@@ -642,11 +635,11 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
    const complete=request({...ast,steps:ast.steps.filter((s:Node)=>s.name!=='fit_to_view')},ref).shape;
    if(complete.viewport||complete.container!=='table'||!complete.pivot||!same(complete.element,element)||
       complete.pivot.index!==axes.index||complete.pivot.columns!==axes.columns||complete.pivot.values!==axes.values||
-      complete.pivot.rank_columns!==axes.rank_columns||complete.pivot.max_columns!==axes.max_columns||
-      (complete.pivotIndexBound??Infinity)>presentationLimit(component,true)||(!axes.rank_columns&&(complete.pivotColumnBound??Infinity)>budget))
+      complete.pivot.rank_columns!==display.rank_columns||complete.pivot.max_columns!==display.max_columns||
+      (complete.pivotIndexBound??Infinity)>presentationLimit(component,true)||(!display.rank_columns&&(complete.pivotColumnBound??Infinity)>budget))
     return err(ref,'Model returned an invalid complete Pivot Table plan');
    ref.path=[declaration.name+'#table'];
-   return {...binding,internal:true,type:refined(type,complete),modelPlan:complete.plan,pivot:complete.pivot,viewport:undefined,includeTotal:false,
+   return {...binding,internal:true,viewPriority:false,businessSeriesLimit:undefined,type:refined(type,complete),modelPlan:complete.plan,pivot:complete.pivot,viewport:undefined,includeTotal:false,
     result:{...binding.result!,container:'table',maxRows:complete.maxRows}};
   });
   const plan={...shape.sqlTemplate,parameters,executable:shape.plan};
