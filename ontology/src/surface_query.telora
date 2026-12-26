@@ -731,47 +731,47 @@ def group_input: Fn(Input,Group,Value) -> (Group,Value) = fn(ctx,g,item) {
         let (st,v) = bucket(ctx,next.state,item,value);
         (next <~ {state:st},v)
     } else {
-        if kind(item) != "ref" || array::length(path(item)) != 2 { fail!("expected a member",item) } else { () };
+        if kind(item) != "ref" || array::length(path(item)) != 2 { fail!(diag::at(item,"group-input","Unsupported grouping or aggregate input","无法将该表达式绑定为分组或聚合输入。","请先用 project 为表达式命名，再用 $.列名 引用该列。"),item) } else { () };
         let (st,v) = reference(ctx,g.state,item);
         add_input(g <~ {state:st},v)
     }
 };
-# Bind predicate leaves once in the scan. The projected expression checker
-# verifies the conditional and aggregate against the resulting column evidence.
-def condition_inputs: Fn(Group,Value) -> (Group,Value) = fn(g,v) {
+# Bind each source member once. Projections, predicates and aggregate operands
+# use the same row expressions over checked columns.
+def scalar_inputs: Fn(Group,Value) -> (Group,Value) = fn(g,v) {
     match text(v,"kind") {
         "member" => add_input(g,v),
         "mapped_comparison" => {
             let term = codec::decode@[Comparison](v).unwrap!();
-            let (a,value) = condition_inputs(g,term.value);
+            let (a,value) = scalar_inputs(g,term.value);
             (a,codec::encode(term <~ {value}))
         },
         "convert" => {
             let term = codec::decode@[UnitConversion](v).unwrap!();
-            let (a,value) = condition_inputs(g,term.value);
+            let (a,value) = scalar_inputs(g,term.value);
             (a,codec::encode(term <~ {value}))
         },
         "binary" => {
             let term = codec::decode@[Binary](v).unwrap!();
-            let (a,left) = condition_inputs(g,term.left);
-            let (b,right) = condition_inputs(a,term.right);
+            let (a,left) = scalar_inputs(g,term.left);
+            let (b,right) = scalar_inputs(a,term.right);
             (b,codec::encode(term <~ {left,right}))
         },
         "unary" => {
             let term = codec::decode@[Unary](v).unwrap!();
-            let (a,value) = condition_inputs(g,term.value);
+            let (a,value) = scalar_inputs(g,term.value);
             (a,codec::encode(term <~ {value}))
         },
         "call" => {
             let call = codec::decode@[Call](v).unwrap!();
             let (a,args) = array::fold(call.args,(g,[].ty!(Array(Value))),fn(acc,arg) {
-                let (next,value) = condition_inputs(acc.0,arg);
+                let (next,value) = scalar_inputs(acc.0,arg);
                 (next,array::push(acc.1,value))
             });
             (a,codec::encode(call <~ {args}))
         },
         "parameter" => (g,v),
-        _ => fail!("expected a scalar condition on scan columns",v)
+        _ => fail!("expected a scalar expression on scan columns",v)
     }
 };
 def group_expr: Fn(Input,Group,Value) -> (Group,Value) = fn(ctx,g,item) {
@@ -789,7 +789,7 @@ def group_expr: Fn(Input,Group,Value) -> (Group,Value) = fn(ctx,g,item) {
         (next,value)
     } else if kind(item) == "call" && name(item) == "count_if" {
         let (st,term) = expr(ctx,g.state,one(item),None);
-        let (next,predicate) = condition_inputs(g <~ {state:st},term);
+        let (next,predicate) = scalar_inputs(g <~ {state:st},term);
         (next,codec::encode({kind:"call",name:"count_if",args:[predicate]}.ty!(Call)))
     } else if kind(item) == "call" && array::any(["ratio","difference","growth_rate"],fn(n) {n == name(item)}) {
         let operands = items(item,"args");
@@ -803,8 +803,13 @@ def group_expr: Fn(Input,Group,Value) -> (Group,Value) = fn(ctx,g,item) {
         let op = name(item);
         if !array::any(["count","count_distinct","min","max","avg","sum"],fn(n) { n == op }) { fail!("unsupported grouped expression",item) } else { () };
         let (next,args) = array::fold(items(item,"args"),(g,[].ty!(Array(Value))),fn(a,arg) {
-            let (ng,ref) = group_input(ctx,a.0,arg);
-            if kind(arg) == "call" {
+            let (ng,ref) = if kind(arg) == "call" && (name(arg) == "time_bucket" || name(arg) == "fixed_bucket") {
+                group_input(ctx,a.0,arg)
+            } else {
+                let (st,term) = expr(ctx,a.0.state,arg,None);
+                scalar_inputs(a.0 <~ {state:st},term)
+            };
+            if text(ref,"kind") != "output" {
                 let key = `computed_\{array::length(ng.computed)}`;
                 let column:wire::Field = {name:key,value:ref};
                 (ng <~ {computed:array::push(ng.computed,column)},array::push(a.1,output(key)))
@@ -1462,15 +1467,21 @@ def filter_expr: Fn(Input,State,Value) -> (State,Value) = fn(ctx,s,test) {
         (next,codec::encode({kind:"call",name:policy,args:[predicate]}.ty!(Call)))
     } else {expr(ctx,s,test,None)}
 };
-# A scan publishes members. Compute buckets over those checked outputs,
+# A scan publishes members. Compute scalar expressions over those checked outputs,
 # sharing a single input when several fields read the same member.
 def project_inputs: Fn(State,Array(wire::Field)) -> (State,Array(wire::Field)) = fn(s,fields) {
     let is_bucket = fn(v:Value) {text(v,"kind") == "utc_bucket" || text(v,"kind") == "calendar_bucket"};
-    let scalar_call = fn(v:Value) {text(v,"kind") == "call" && (name(v) == "case_when" || name(v) == "or" || name(v) == "unwrap_or")};
-    if !s.projected && array::any(fields,fn(f) {is_bucket(f.value) || scalar_call(f.value)}) {
+    let scalar = fn(v:Value) {
+        match text(v,"kind") {
+            "binary" => True, "unary" => True, "mapped_comparison" => True, "convert" => True,
+            "call" => name(v) != "deny_none" && name(v) != "count",
+            _ => False
+        }
+    };
+    if !s.projected && array::any(fields,fn(f) {is_bucket(f.value) || scalar(f.value)}) {
         let g = array::fold(fields,{state:s,inputs:[],computed:[]}.ty!(Group),fn(g,f) {
             let v = f.value;
-            let (base,ref) = if scalar_call(v) {condition_inputs(g,v)} else {add_input(g,if is_bucket(v) {field(v,"value")} else {v})};
+            let (base,ref) = if scalar(v) {scalar_inputs(g,v)} else {add_input(g,if is_bucket(v) {field(v,"value")} else {v})};
             let value = match text(v,"kind") {
                 "utc_bucket" => codec::encode(codec::decode@[Bucket](v).unwrap!() <~ {value:ref}),
                 "calendar_bucket" => codec::encode(codec::decode@[ZonedBucket](v).unwrap!() <~ {value:ref}),
@@ -1575,10 +1586,6 @@ def lower: Fn(Input,State,Value) -> State = fn(ctx,s,call) {
                         kind(term) == "call" && (name(term) == "deny_none" || name(term) == "allow_none")
                     }) {fail!(diag::at(value,"nested-null-policy","Nested null policy in projection",
                         "空值处理需要明确作用于哪一列。","请先用 project 逐列处理空值，再计算表达式。"),value)} else { () };
-                    if !s.projected && s.source == None && s.nodes[0].union == None && kind(value) == "binary" {
-                        fail!(diag::at(value,"scan-projection","model projection requires a direct member reference",
-                            "原始数据集投影要求直接引用成员。","先投影表达式需要的成员，再在投影结果上计算。"),value)
-                    } else { () };
                     let (st,v) = if kind(value) == "call" && name(value) == "count" {
                         if items(value,"args") == [] {
                             fail!(diag::at(value,"remote-aggregate-group-by","count() requires grouping","聚合需要声明分组。","全表聚合请先使用 group_by({})。"),value)
@@ -1843,7 +1850,7 @@ def mark_expr: Fn(Input,Array(KeySource),MarkInputs,Value) -> (MarkInputs,Value)
     if !has_column_test(v) {
         let (next,term) = expr(ctx,s,v,None);
         let g = m.g <~ {state:next};
-        let (ready,value) = if s.projected {(g,term)} else {condition_inputs(g,term)};
+        let (ready,value) = if s.projected {(g,term)} else {scalar_inputs(g,term)};
         (m <~ {g:ready},value)
     } else if column_test(v) {
         let args = items(v,"args");
