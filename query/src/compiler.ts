@@ -588,7 +588,7 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
     if(field)diagnostic.reason??=`模型与调用方的解码契约不一致，未识别字段 ${field[1]}。`;
    }
    // Render model identifiers only in diagnostics. Never rebuild a plan from them.
-   const owner=range&&querySources.find(d=>d.value.at<=at&&end<=d.value.end);
+   const owner=range&&querySources.find(d=>d.value.at<=range.start&&range.end<=d.value.end);
    const root=(owner?.value??ast).start?.args?.[0];
    function display(text:string){
     return text.replace(/(?:@local\/\d+\/\d+\/)?node_0(?:_(\w+))?\b|[\w/]+/g,(token,member,offset)=>{
