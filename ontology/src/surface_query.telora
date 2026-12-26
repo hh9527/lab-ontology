@@ -40,7 +40,7 @@ type Slot = struct {kind:String, index:Int};
 type Parameter = struct {kind:String, index:Int, input_type:String, nullable:Bool};
 type Unary = struct {kind:String,op:String,value:Value};
 type Binary = struct {kind:String, op:String, left:Value, right:Value};
-pub type Result = struct {warnings:Array(Notice),evidence:Value, plan:Value, intent:Value, parameters:Array(Binding), dependencies:Array(String),constants:Array(Constant),references:Array(Reference)};
+pub type Result = struct {warnings:Array(Notice),proof:wire::Proof, ordering:Array(ResultOrder), intent:Value, parameters:Array(Binding), dependencies:Array(String),constants:Array(Constant),references:Array(Reference)};
 type Literal = struct {kind:String,index:Int,input_type:String,nullable:Bool,literal_true:Option(Bool),literal_false:Option(Bool)};
 
 def field: Fn(Value,String) -> Value = fn(node,key) {
@@ -2481,11 +2481,10 @@ def query_warnings: Fn(WarningContext,Value) -> Array(Notice) = fn(ctx,ast) {
     });
     warnings
 };
-type ResultOrder = struct {key:String,direction:String};
+pub type ResultOrder = struct {key:String,direction:String};
 # Publish only the surviving outer sort. An inner order cannot establish
 # presentation order after regrouping, projection or a new relation.
-def result_order: Fn(Value) -> Array(ResultOrder) = fn(plan) {
-    let steps = codec::decode@[wire::PlanNode](plan).unwrap!().steps;
+def result_order: Fn(Array(wire::Step)) -> Array(ResultOrder) = fn(steps) {
     array::fold(steps,[].ty!(Array(ResultOrder)),fn(order,step) {
         if step.kind == "order_by" {
             let terms = codec::decode@[wire::Ordering](step.body).unwrap!().terms;
@@ -2499,15 +2498,10 @@ def result_order: Fn(Value) -> Array(ResultOrder) = fn(plan) {
     })
 };
 
-def finish: Fn(Input,Request,State,Fn(Value) -> Value,Array(typed::Relation)) -> Result = fn(ctx,req,s,transform,relations) {
-    let ast = req.ast;
-    let catalog = ctx.catalog;
-    let unions = ctx.unions;
-    let prove = fn(plan:Value) {transform(codec::encode({intent:plan,dialect:Some(req.dialect),max_rows:req.max_rows}.ty!(wire::Envelope)))};
-    let plan = plan_of(s);
-    let checked = prove(plan);
+pub def encode_result: Fn(Result,String) -> Value = fn(r,key) {
+    let checked = wire::encode_checked_plan(r.proof);
     let checked = match checked {
-        Value::Object(fields) => Value::Object(dict::merge(fields,{ordering:codec::encode(result_order(plan))})),
+        Value::Object(fields) => Value::Object(dict::merge(fields,{ordering:codec::encode(r.ordering)})),
         _ => fail!("invalid checked plan")
     };
     let result_type = match checked {
@@ -2518,6 +2512,18 @@ def finish: Fn(Input,Request,State,Fn(Value) -> Value,Array(typed::Relation)) ->
         }))),
         _ => fail!("invalid checked result")
     };
+    Value::Object(dict::merge({plan:checked,intent:r.intent,
+        warnings:codec::encode(r.warnings),parameters:codec::encode(r.parameters),
+        dependencies:codec::encode(r.dependencies),constants:codec::encode(r.constants),
+        references:codec::encode(r.references)},dict::from_pairs([(key,result_type)])))
+};
+
+def finish: Fn(Input,Request,State,Fn(wire::Envelope) -> wire::Proof,Array(typed::Relation)) -> Result = fn(ctx,req,s,transform,relations) {
+    let ast = req.ast;
+    let catalog = ctx.catalog;
+    let unions = ctx.unions;
+    let plan = plan_of(s);
+    let proof = transform({intent:plan,dialect:Some(req.dialect),max_rows:req.max_rows}.ty!(wire::Envelope));
     let dependencies = array::fold(s.parameters,[].ty!(Array(String)),fn(names,p) {
         if array::any(names,fn(n) { n == p.name }) { names } else { array::push(names,p.name) }
     });
@@ -2525,7 +2531,7 @@ def finish: Fn(Input,Request,State,Fn(Value) -> Value,Array(typed::Relation)) ->
         if r.member != None && array::any(catalog,fn(d) {d.symbol == r.dataset && array::any(d.members,fn(m) {m.nullable && Some(m.symbol) == r.member})}) {[r.at]} else {[]}
     });
     let warnings = query_warnings({nullable,refs:s.references,relations,catalog,unions}.ty!(WarningContext),ast);
-    {warnings,evidence:result_type,plan:checked,intent:plan,parameters:s.parameters,dependencies,constants:s.constants,references:s.references}.ty!(Result)
+    {warnings,proof,ordering:result_order(s.steps),intent:plan,parameters:s.parameters,dependencies,constants:s.constants,references:s.references}.ty!(Result)
 };
 
 # A program carries each source once. Only the model attaches relation edges.
@@ -2542,16 +2548,15 @@ type Links = struct {candidates:Array(Candidate),nodes:Array(Linked)};
 # A value projection names a column of a proved result. Row absence and
 # column nullability compose by disjunction, independently of the producer.
 pub type Export = struct {name:String,column:Int,lift:Bool};
-def value_exports: Fn(String,Value,Array(ProjectionInput)) -> Array(Export) = fn(source,evidence,projections) {
-    let result = match evidence {Value::Object(o) => dict::get(o,"result_kind"),_ => None};
-    let scalar = result == Some(Value::String("into_scalar"));
-    let lift = result == Some(Value::String("into_opt"));
-    if !scalar && !lift && result != Some(Value::String("into_one")) {[]} else {
-        let columns = items(evidence,"columns");
+def value_exports: Fn(String,wire::Proof,Array(ProjectionInput)) -> Array(Export) = fn(source,proof,projections) {
+    let scalar = proof.kind == Some("into_scalar");
+    let lift = proof.kind == Some("into_opt");
+    if !scalar && !lift && proof.kind != Some("into_one") {[]} else {
+        let columns = proof.checked.summary.columns;
         if scalar && array::length(columns) != 1 {fail!("invalid scalar result width")} else { () };
         let aliases = array::filter(projections,fn(p) {p.source == source});
         array::flat_map(array::enumerate(columns),fn(entry) {
-            let member = if scalar {""} else {text(entry.1,"name")};
+            let member = if scalar {""} else {entry.1.name};
             let project = fn(base:String) {if scalar {base} else {`\{base}.\{member}`}};
             let names = array::flat_map(aliases,fn(p) {
                 if !lift && !p.optional && p.member == "" {[project(p.name)]}
@@ -2564,15 +2569,15 @@ def value_exports: Fn(String,Value,Array(ProjectionInput)) -> Array(Export) = fn
     }
 };
 
-def export_type: Fn(Value,Export,Array(quantity::PublishedQuantityUnit)) -> External = fn(col,e,units) {
-    let logical = text(col,"logical");
-    let unit = match codec::decode@[Option(quantity::MetricMeasure)](field(col,"measure")).unwrap!() {
+def export_type: Fn(summary::ColumnSummary,Export,Array(quantity::PublishedQuantityUnit)) -> External = fn(col,e,units) {
+    let logical = col.logical;
+    let unit = match col.measure {
         Some(m) => {
             let name = quantity::quant_name(m.quant);
             if array::any(units,fn(u) {u.name == name && u.base == logical}) {Some(name)} else {None}
         }, None => None
     };
-    {unit,name:e.name,logical,nullable:e.lift || codec::decode@[Bool](field(col,"nullable")).unwrap!(),value:None}
+    {unit,name:e.name,logical,nullable:e.lift || col.nullable,value:None}
 };
 
 pub type Outcome = struct {exports:Array(Export),name:String, result:Option(Result),diagnostics:Array(reports::Diagnostic),blocked:Array(String)};
@@ -2606,7 +2611,7 @@ def link: Fn(Links,Declaration) -> Links = fn(graph,d) {
      nodes:array::push(graph.nodes,{name:d.name,ast,inputs,values}.ty!(Linked))}
 };
 
-pub def compile_program: Fn(Program,Array(typed::Dataset),Array(au::UnionSet),Array(typed::PublishedType),Array(quantity::PublishedQuantityUnit),Fn(Value) -> Value,Fn(Value) -> Value,Array(typed::Relation)) -> ProgramResult = fn(program,catalog,unions,types,units,resolve,transform,relations) {
+pub def compile_program: Fn(Program,Array(typed::Dataset),Array(au::UnionSet),Array(typed::PublishedType),Array(quantity::PublishedQuantityUnit),Fn(Value) -> Value,Fn(wire::Envelope) -> wire::Proof,Array(typed::Relation)) -> ProgramResult = fn(program,catalog,unions,types,units,resolve,transform,relations) {
     if array::any(program.environment,fn(e) {e.unit != None}) {fail!("external units must be derived from the result type")} else { () };
     if array::any(program.conversions,fn(c) {c.kind != "into_one" && c.kind != "into_opt"}) {fail!("invalid row conversion")} else { () };
     if program.version != 1 {fail!("unsupported query program version")} else { () };
@@ -2651,9 +2656,9 @@ pub def compile_program: Fn(Program,Array(typed::Dataset),Array(au::UnionSet),Ar
                     let (exports,bindings) = match result {
                         None => ([],acc.bindings),
                         Some(r) => {
-                            let evidence = r.evidence;
+                            let evidence = r.proof;
                             let exports = value_exports(n.name,evidence,projections);
-                            let columns = items(evidence,"columns");
+                            let columns = evidence.checked.summary.columns;
                             (exports,array::concat([acc.bindings,array::map(exports,fn(e) {export_type(columns[e.column],e,units)})]))
                         }
                     };
@@ -2725,41 +2730,23 @@ pub def shape: Fn(Outcome,Array(quantity::PublishedQuantityUnit)) -> Option(Shap
     match outcome.result {
         None => None,
         Some(r) => {
-            let evidence = r.evidence;
-            let fields = match evidence {Value::Object(o) => o,_ => fail!("invalid result evidence")};
-            let kind = match dict::get(fields,"result_kind") {
-                Some(Value::String(k)) => k, _ => text(evidence,"container"),
+            let evidence = r.proof;
+            let checked = evidence.checked;
+            let kind = match evidence.kind {
+                Some(k) => k, None => if checked.viewport != None {"viewport"} else {checked.leaf.container}
             };
-            let boundary_tie = match dict::get(fields,"boundary_tie") {Some(Value::Object(_)) => True,_ => False};
-            let domains = match dict::get(fields,"result_evidence") {
-                Some(Value::Array(xs)) => xs, _ => [],
-            };
-            let columns = array::map(array::enumerate(items(evidence,"columns")),fn(entry) {
+            let boundary_tie = checked.viewport == None && checked.leaf.pivot == None && checked.top_probe != None;
+            let columns = array::map(array::enumerate(checked.summary.columns),fn(entry) {
                 let col = entry.1;
-                let key = text(col,"name");
-                let info = export_type(col,{name:key,column:entry.0,lift:False}.ty!(Export),units);
+                let info = export_type(col,{name:col.name,column:entry.0,lift:False}.ty!(Export),units);
                 let scalar = {
                     plan:entry.0,logical:match info.unit {Some(unit) => unit,None => info.logical},
-                    storage:codec::decode@[intent::ResultType](field(col,"type")).unwrap!(),
-                    nullable:info.nullable,encoding:codec::decode@[Option(String)](field(col,"wire_encoding")).unwrap!(),
-                    measure:codec::decode@[Option(quantity::MetricMeasure)](field(col,"measure")).unwrap!(),
+                    storage:col.storage,nullable:col.nullable,encoding:col.wire_encoding,measure:col.measure,
                 }.ty!(tex::CheckedExpression(Int));
-                let cardinality = match array::get(domains,entry.0) {
-                    Some(domain) => if text(domain,"name") == key {
-                        codec::decode@[Option(Int)](field(domain,"cardinality")).unwrap!()
-                    } else { fail!("incorrect column evidence order") },
-                    None => None,
-                };
-                {name:key,scalar,cardinality}.ty!(ResultColumn)
+                {name:col.name,scalar,cardinality:evidence.columns[entry.0].cardinality}.ty!(ResultColumn)
             });
-            let limit = fn(key:String) {
-                match dict::get(fields,key) { Some(v) => codec::decode@[Option(Int)](v).unwrap!(), None => None }
-            };
-            let pivot = match dict::get(fields,"pivot") {
-                Some(v) => codec::decode@[Option(wire::Pivot)](v).unwrap!(), None => None,
-            };
-            let bounds:Bounds = {min_rows:limit("min_rows"),max_rows:limit("max_rows"),pivot,
-                pivot_column_bound:limit("pivot_column_bound"),pivot_index_bound:limit("pivot_index_bound")};
+            let bounds:Bounds = {min_rows:Some(checked.summary.min_rows),max_rows:checked.leaf.max_rows,pivot:checked.leaf.pivot,
+                pivot_column_bound:evidence.column_bound,pivot_index_bound:evidence.index_bound};
             Some({source:outcome.name,kind,columns,boundary_tie,bounds}.ty!(Shape))
         },
     }
