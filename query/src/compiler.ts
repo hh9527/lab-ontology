@@ -27,6 +27,18 @@ function refined(base:Type,shape:CheckedIntent):Type {
  const evidence=freezeEvidence(structuredClone({contractId,inputDigest,ordering,boundaryTie,columns,minRows,maxRows,keyColumns,pivot,pivotIndexBound,pivotColumnBound,viewport,resultKind}));
  return Object.freeze({...base,evidence});
 }
+/** Materialize an already proved query for the runtime without invoking a checker. */
+export function bindQueryResult(ast:Node,parameters:Node[],shape:CheckedIntent):Binding {
+  const {element,resultKind,viewport,container,pivot:axes}=shape;
+  const fields=element.fields!,business=viewport?.business_pivot,ordering=shape.ordering??[];
+  const type=refined(axes?{kind:'pivot',inner:element,fields:{index:fields[axes.index],key:fields[axes.columns],value:fields[axes.values]}}:resultKind==='into_scalar'?scalar('Int'):resultKind==='into_one'?element:resultKind==='into_opt'?optional(element):{kind:container,inner:element},shape);
+  return {type,kind:'model',ast:{k:'query',at:ast.at,end:ast.end,owner:ast.owner},parameters,
+   viewPriority:!!business,businessSeriesLimit:business?.rank_columns?business.max_columns:undefined,
+   modelPlan:shape.plan,resultKind,pivot:axes,viewport,includeTotal:!!viewport,hasBoundaryTie:!!shape.boundaryTie,
+   sortHeader:ordering[0],
+   result:{element,container:resultKind==='into_opt'?'option':container,minRows:shape.minRows,maxRows:shape.maxRows,
+    keyColumns:shape.keyColumns,ordering:[...ordering]}};
+}
 export type Type={readonly evidence?:QueryEvidence;kind:string;name?:string;modelLogical?:string;wireStorage?:string;displayName?:string;semantic?:string;conversionUnit?:{quantity:string;scale:number};measure?:{metric:string;quant:string};presentation?:{multiplier:number;suffix:string;precision?:number};meanResult?:Type;inner?:Type;fields?:Record<string,Type>;input?:Type;output?:Type;codec?:import('./model.ts').ValueCodec};
 export type Binding={sortHeader?:{key:string;direction:string};resultKind?:ResultKind;pivotAt?:number;businessSeriesLimit?:number;viewPriority?:boolean;internal?:boolean;type:Type;ast:Node;kind:string;modelPlan?:unknown;pivot?:import('./model.ts').PivotOptions;viewport?:import('./model.ts').ViewportContract;includeTotal?:boolean;hasBoundaryTie?:boolean;parameters?:Node[];result?:ResultContract};
 export type CheckedReference={at:number;path:string[];type:Type;rootType:Type;symbol?:string};
@@ -662,7 +674,8 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
    for(const bound of [shape.pivotIndexBound,shape.pivotColumnBound])if(bound!==undefined&&(!Number.isSafeInteger(bound)||bound<0))err(ast,'Invalid model pivot bound');
    if(!fields[axes.index]||!fields[axes.columns]||!fields[axes.values])err(ast,'Missing model pivot field');
   }
-  const type=refined(axes?{kind:'pivot',inner:element,fields:{index:fields[axes.index],key:fields[axes.columns],value:fields[axes.values]}}:resultKind==='into_scalar'?scalar('Int'):resultKind==='into_one'?element:resultKind==='into_opt'?optional(element):{kind:container,inner:element},shape);
+  const binding=bindQueryResult(ast,parameters,shape);
+  const {type}=binding;
   function displayShape(site:Node,display:Display){
    const complete=!!viewport&&!!axes&&display.kind==='pivot'&&display.component==='Table';
    if(!complete){checkDisplay(site,shape,display);return shape;}
@@ -697,13 +710,6 @@ export function createQuerySession(source:string,model:ModelPort|undefined,envir
   const ordering=shape.ordering??[];
   if(ordering.some(t=>!Object.hasOwn(fields,t.key)||!['asc','desc'].includes(t.direction)))
    err(ast,'Invalid model result ordering',{stage:'model',code:'model-protocol'});
-  const binding:Binding={type,kind:'model',ast:{k:'query',at:ast.at,end:ast.end,owner:ast.owner},parameters,
-   viewPriority:!!business,businessSeriesLimit:business?.rank_columns?business.max_columns:undefined,
-   modelPlan:shape.plan,resultKind,pivot:axes,viewport,includeTotal:!!viewport,hasBoundaryTie:!!shape.boundaryTie,
-   sortHeader:ordering[0],
-   result:{element,container:resultKind==='into_opt'?'option':container,minRows:shape.minRows,maxRows:shape.maxRows,
-    keyColumns:shape.keyColumns,ordering:[...ordering]}};
-
   function bindDisplay(ref:Node,checked:CheckedIntent):Binding|undefined{
    if(checked.container===container)return;
    ref.path=[declaration.name+'#table'];
