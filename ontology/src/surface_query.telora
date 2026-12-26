@@ -658,7 +658,17 @@ def add_input: Fn(Group,Value) -> (Group,Value) = fn(g,value) {
     match array::find(g.inputs,fn(f) { f.value == value }) {
         Some(f) => (g,output(f.name)),
         None => {
-            let key = `group_input_\{array::length(g.inputs)}`;
+            # Reuse the scan's identity export namespace. prepare_scan merges
+            # equal members there, so a grouping key cannot add a second
+            # candidate for the same identity in the subsequent join.
+            let export = array::find(g.inputs,fn(f) {
+                text(f.value,"kind") == "identity_members" && text(value,"kind") == "member" &&
+                text(f.value,"node") == text(value,"node")
+            });
+            let key = match export {
+                Some(f) => string::join([f.name,text(value,"member")],""),
+                None => `group_input_\{array::length(g.inputs)}`
+            };
             let f:wire::Field = {name:key,value};
             (g <~ {inputs:array::push(g.inputs,f)},output(key))
         }
@@ -731,15 +741,15 @@ def group_input: Fn(Input,Group,Value) -> (Group,Value) = fn(ctx,g,item) {
         let (st,v) = bucket(ctx,next.state,item,value);
         (next <~ {state:st},v)
     } else {
-        if kind(item) != "ref" || array::length(path(item)) != 2 { fail!(diag::at(item,"group-input","Unsupported grouping or aggregate input","无法将该表达式绑定为分组或聚合输入。","请先用 project 为表达式命名，再用 $.列名 引用该列。"),item) } else { () };
-        let (st,v) = reference(ctx,g.state,item);
-        add_input(g <~ {state:st},v)
+        let (st,v) = expr(ctx,g.state,item,None);
+        let (next,value) = scalar_inputs(g <~ {state:st},v);
+        group_column(next,value)
     }
 };
 # Bind each source member once. Projections, predicates and aggregate operands
 # use the same row expressions over checked columns.
 def scalar_inputs: Fn(Group,Value) -> (Group,Value) = fn(g,v) {
-    match text(v,"kind") {
+    if g.state.projected { (g,v) } else {match text(v,"kind") {
         "member" => add_input(g,v),
         "mapped_comparison" => {
             let term = codec::decode@[Comparison](v).unwrap!();
@@ -772,6 +782,24 @@ def scalar_inputs: Fn(Group,Value) -> (Group,Value) = fn(g,v) {
         },
         "parameter" => (g,v),
         _ => fail!("expected a scalar expression on scan columns",v)
+    }}
+};
+# Only the row expression is private. Its type and capabilities are derived
+# by the normal projection proof, before the aggregate consumes its output.
+def group_column: Fn(Group,Value) -> (Group,Value) = fn(g,value) {
+    if text(value,"kind") == "output" { (g,value) } else {
+        match array::find(g.computed,fn(f) {f.value == value}) {
+            Some(f) => (g,output(f.name)),
+            None => {
+                let names = array::concat([g.state.outputs,array::map(g.computed,fn(f) {f.name})]);
+                let candidates = array::map(array::enumerate(array::push(names,"")),fn(p) {`computed_\{p.0}`});
+                let key = match array::find(candidates,fn(k) {!array::any(names,fn(n) {n == k})}) {
+                    Some(k) => k, None => fail!("missing private column name")
+                };
+                let column:wire::Field = {name:key,value};
+                (g <~ {computed:array::push(g.computed,column)},output(key))
+            }
+        }
     }
 };
 def group_expr: Fn(Input,Group,Value) -> (Group,Value) = fn(ctx,g,item) {
@@ -803,48 +831,18 @@ def group_expr: Fn(Input,Group,Value) -> (Group,Value) = fn(ctx,g,item) {
         let op = name(item);
         if !array::any(["count","count_distinct","min","max","avg","sum"],fn(n) { n == op }) { fail!("unsupported grouped expression",item) } else { () };
         let (next,args) = array::fold(items(item,"args"),(g,[].ty!(Array(Value))),fn(a,arg) {
-            let (ng,ref) = if kind(arg) == "call" && (name(arg) == "time_bucket" || name(arg) == "fixed_bucket") {
-                group_input(ctx,a.0,arg)
-            } else {
-                let (st,term) = expr(ctx,a.0.state,arg,None);
-                scalar_inputs(a.0 <~ {state:st},term)
-            };
-            if text(ref,"kind") != "output" {
-                let key = `computed_\{array::length(ng.computed)}`;
-                let column:wire::Field = {name:key,value:ref};
-                (ng <~ {computed:array::push(ng.computed,column)},array::push(a.1,output(key)))
-            } else { (ng,array::push(a.1,ref)) }
+            let (ng,ref) = group_input(ctx,a.0,arg);
+            let (ready,column) = group_column(ng,ref);
+            (ready,array::push(a.1,column))
         });
         (next,codec::encode({kind:"call",name:op,args}.ty!(Call)))
+    } else if g.state.projected || kind(item) == "literal" {
+        let (st,v) = expr(ctx,g.state,item,None);
+        (g <~ {state:st},v)
     } else {
         let (st,v) = reference(ctx,g.state,item);
         if (kind(item) == "projection" && array::length(path(item)) == 1) || text(v,"kind") == "parameter" { (g <~ {state:st},v) } else { add_input(g <~ {state:st},v) }
     }
-};
-def grouped: Fn(Input,State,Array(Value),Array(Value),Bool) -> State = fn(ctx,s,keys,fields,scalar) {
-    if s.projected && has_latest(fields) {fail!("latest requires the original ordered samples; use top_per on projected rows",fields)} else if s.projected {
-        let source = codec::encode({kind:"regroup",inputs:[plan_of(s)]}.ty!(wire::Inputs));
-        # A group key policy controls membership. Predicate fallback would
-        # compare the key with a Boolean and discard its business type.
-        let emit = fn(st:State,items:Array(Value),grouping:Bool) {
-            array::fold(items,(st,[].ty!(Array(wire::Field))),fn(a,f) {
-                if array::any(a.1,fn(prev) {prev.name == name(f)}) {
-                    fail!(if grouping {"duplicate group key"} else {"duplicate projection"},f)
-                } else { () };
-                let raw = field(f,"value");
-                let policy = grouping && kind(raw) == "call" && (name(raw) == "allow_none" || name(raw) == "deny_none");
-                let (next,column) = expr(ctx,a.0,if policy {one(raw)} else {raw},None);
-                let v = if policy && name(raw) == "deny_none" {
-                    codec::encode({kind:field(raw,"k"),name:"deny_none",args:[column]}.ty!(RequiredMember))
-                } else {column};
-                (next,array::push(a.1,{name:name(f),value:v}.ty!(wire::Field)))
-            })
-        };
-        let (base,by) = emit(s <~ {source:Some(source),steps:[],group:None},keys,True);
-        let (ready,columns) = emit(base <~ {outputs:array::concat([s.outputs,array::map(by,fn(f) {f.name})])},fields,False);
-        let grouped = push(ready <~ {outputs:array::map(columns,fn(f) {f.name})},"group_by",record(by));
-        push(grouped,"project",record(columns))
-    } else {group_scan(ctx,s,keys,fields,scalar,[])}
 };
 # Keep the observation and its clock on the same scan. A projected relation
 # has no implicit order. Explicit dimension keys must survive to the leaf.
@@ -917,34 +915,32 @@ def latest_project: Fn(Input,State,Array(Value),Array(Value),Array(PendingMatch)
     })
 };
 def group_scan: Fn(Input,State,Array(Value),Array(Value),Bool,Array(PendingMatch)) -> State = fn(ctx,s,keys,fields,scalar,pending) {
-    if has_latest(fields) {latest_project(ctx,s,keys,fields,pending)}
-    else {group_rows(ctx,{state:s,inputs:[],computed:[]}.ty!(Group),keys,fields,scalar,pending,[],[])}
+    if s.projected && has_latest(fields) {fail!("latest requires the original ordered samples; use top_per on projected rows",fields)}
+    else if has_latest(fields) {latest_project(ctx,s,keys,fields,pending)}
+    else {group_rows(ctx,{state:s,inputs:[],computed:[]}.ty!(Group),keys,fields,scalar,pending,[],[],None)}
 };
-def group_rows: Fn(Input,Group,Array(Value),Array(Value),Bool,Array(PendingMatch),Array(Mark),Array(Value)) -> State = fn(ctx,initial,keys,fields,scalar,pending,marks,filters) {
-    if initial.state.projected { fail!("expected unprojected group input") } else { () };
+type GroupMatch = struct {right:State,edge:Value,predicate:Option(Value)};
+def group_rows: Fn(Input,Group,Array(Value),Array(Value),Bool,Array(PendingMatch),Array(Mark),Array(Value),Option(GroupMatch)) -> State = fn(ctx,initial,keys,fields,scalar,pending,marks,filters,peer) {
     let (base,by) = array::fold(keys,(initial,[].ty!(Array(wire::Field))),fn(a,key) {
         if array::any(a.1,fn(f) { f.name == name(key) }) { fail!("duplicate group key",key) } else { () };
         let value = field(key,"value");
         let policy = if kind(value) == "call" {name(value)} else {"default"};
-        if (policy == "deny_none" || policy == "allow_none") && kind(one(value)) == "object" {
+        let body = if policy == "deny_none" || policy == "allow_none" {one(value)} else {value};
+        # Scan identity can be proved by node. After a join it must be
+        # expanded to the complete published key before leaving scan scope.
+        if peer == None && kind(body) == "ref" && array::length(path(body)) == 1 {
+            let row = lookup(a.0.state,single(body),body);
+            let v = codec::encode({kind:"identity",node:row.id,policy,site:field(body,"k")}.ty!(Identity));
+            (a.0,array::push(a.1,{name:name(key),value:v}.ty!(wire::Field)))
+        } else {
             let (next,parts) = union_group_keys(ctx,a.0,key);
             (next,array::concat([a.1,parts]))
-        } else {
-        let (g,v) = if (policy == "allow_none" || policy == "deny_none") && ((kind(one(value)) == "ref" && array::length(path(one(value))) == 2) || (kind(one(value)) == "call" && name(one(value)) == "fixed_bucket")) {
-            let (next,column) = group_input(ctx,a.0,one(value));
-            (next,if policy == "allow_none" {column} else {codec::encode({kind:"call",name:policy,args:[column]}.ty!(Call))})
-        } else if policy == "allow_none" || policy == "deny_none" || (kind(value) == "ref" && array::length(path(value)) == 1) {
-            let site = if policy == "default" {value} else {one(value)};
-            let row = lookup(a.0.state,single(site),site);
-            (a.0,codec::encode({kind:"identity",node:row.id,policy,site:field(site,"k")}.ty!(Identity)))
-        } else { group_input(ctx,a.0,value) };
-        (g,array::push(a.1,{name:name(key),value:v}.ty!(wire::Field)))
         }
     });
     if array::any(by,fn(k) {array::length(array::filter(by,fn(other) {other.name == k.name})) != 1}) {
-        fail!("duplicate composite group key")
+        fail!("Ambiguous dimension member in duplicate composite group key")
     } else { () };
-    let ready = base <~ {state:base.state <~ {outputs:array::map(by,fn(f) { f.name })}};
+    let ready = base <~ {state:base.state <~ {outputs:array::concat([initial.state.outputs,array::map(by,fn(f) { f.name })])}};
     let (g,selected) = array::fold(fields,(ready,[].ty!(Array(wire::Field))),fn(a,f) {
         if array::any(a.1,fn(prev) { prev.name == name(f) }) { fail!("duplicate projection",f) } else { () };
         let (next,v) = group_expr(ctx,a.0,field(f,"value"));
@@ -954,8 +950,38 @@ def group_rows: Fn(Input,Group,Array(Value),Array(Value),Bool,Array(PendingMatch
         let count = codec::encode({kind:"call",name:"count",args:[]}.ty!(Call));
         [{name:"count",value:count}.ty!(wire::Field)]
     } else {selected};
+    let input = if g.state.projected || g.inputs != [] { g } else {group_seed(ctx,g)};
+    let rows = match peer {
+        Some(m) => {
+            let joined = union_join(push(input.state,"project",record(input.inputs)),m.right,m.edge);
+            match m.predicate {Some(v) => push(joined,"filter",v),None => joined}
+        },
+        None => if marks != [] {marked_rows({g:input,marks}.ty!(MarkInputs),filters)}
+            else if input.state.projected {input.state}
+            else {apply_matches(input.state,input.inputs,pending)}
+    };
+    let child = plan_of(rows);
+
+    let source = codec::encode({kind:"regroup",inputs:[child]}.ty!(wire::Inputs));
+    let outer = input.state <~ {source:Some(source),steps:[],scope:[],projected:True,group:None,outputs:array::map(columns,fn(f) { f.name })};
+    # Aggregate operands are named columns. Evaluate derived operands before grouping.
+    let ready_input = if input.computed == [] { outer } else {
+        # identity_members is expanded inside the scan and consumed by the join.
+        # Neither the prefix nor the predicate marker is an output column.
+        let names = if initial.state.projected {initial.state.outputs} else {
+            array::map(array::filter(input.inputs,fn(f) {text(f.value,"kind") != "identity_members"}),fn(f) {f.name})
+        };
+        let kept = array::map(names,fn(key) { {name:key,value:output(key)}.ty!(wire::Field) });
+        let projected = push(outer,"project",record(array::concat([kept,input.computed])));
+        let derived = codec::encode({kind:"regroup",inputs:[plan_of(projected)]}.ty!(wire::Inputs));
+        outer <~ {source:Some(derived)}
+    };
+    let result = push(push(ready_input,"group_by",record(by)),"project",record(columns));
+    if scalar {push(result,"into_scalar",Value::Object({}))} else {result}
+};
+def group_seed: Fn(Input,Group) -> Group = fn(ctx,g) {
     let root = g.state.nodes[0];
-    let input = if g.inputs != [] { g } else if root.union != None {
+    if root.union != None {
         let u = match array::find(ctx.unions,fn(u) { u.id == root.dataset }) { Some(u) => u, None => fail!("unknown union source") };
         # COUNT(*) needs a row source, including for unions with no declared key.
         # A projected input is never promoted to an identity by this choice.
@@ -971,21 +997,7 @@ def group_rows: Fn(Input,Group,Array(Value),Array(Value),Bool,Array(PendingMatch
         let c:Constant = {index,logical:"Int",value:Value::Int(1),factor:None};
         let seed = codec::encode({kind:"parameter",index,input_type:"Int",nullable:False}.ty!(Parameter));
         add_input(g <~ {state:g.state <~ {constants:array::push(g.state.constants,c)}},seed).0
-    };
-    let child = plan_of(if marks == [] {apply_matches(input.state,input.inputs,pending)} else {
-        marked_rows({g:input,marks}.ty!(MarkInputs),filters)
-    });
-    let source = codec::encode({kind:"regroup",inputs:[child]}.ty!(wire::Inputs));
-    let outer = input.state <~ {source:Some(source),steps:[],scope:[],projected:True,group:None,outputs:array::map(columns,fn(f) { f.name })};
-    # Aggregate operands are named columns. Evaluate derived operands before grouping.
-    let ready_input = if input.computed == [] { outer } else {
-        let kept = array::map(input.inputs,fn(f) { {name:f.name,value:output(f.name)}.ty!(wire::Field) });
-        let projected = push(outer,"project",record(array::concat([kept,input.computed])));
-        let derived = codec::encode({kind:"regroup",inputs:[plan_of(projected)]}.ty!(wire::Inputs));
-        outer <~ {source:Some(derived)}
-    };
-    let result = push(push(ready_input,"group_by",record(by)),"project",record(columns));
-    if scalar {push(result,"into_scalar",Value::Object({}))} else {result}
+    }
 };
 
 type ProjectedEdge = struct {mode:String,site:Value,policy:String,keys:Array(KeyPair),relation:String,navigation_role:String};
@@ -1510,7 +1522,7 @@ def lower: Fn(Input,State,Value) -> State = fn(ctx,s,call) {
         if s.projected {
             let source = codec::encode({kind:"regroup",inputs:[plan_of(s)]}.ty!(wire::Inputs));
             scalar_count(s <~ {source:Some(source),steps:[]})
-        } else { grouped(ctx,s,[],[],True) }
+        } else { group_scan(ctx,s,[],[],True,[]) }
     } else if op == "count_distinct" {
         let key = one(call);
         let (s,column) = if s.projected {(s,projected_name(s,key,"expected projected column"))} else {
@@ -1576,7 +1588,7 @@ def lower: Fn(Input,State,Value) -> State = fn(ctx,s,call) {
             fail!(diag::at(record,"latest-group","latest requires group_by","最新值需要明确采样分组。","按设备身份 group_by(d)，全表取最新使用 group_by({})。"),record)
         } else { () };
         if ranking(s) {ranked_project(ctx,s,record)} else {match s.group {
-            Some(keys) => if paired(s) {pair_project(ctx,s,keys,items(record,"fields"))} else {grouped(ctx,s,keys,items(record,"fields"),False)},
+            Some(keys) => if paired(s) {pair_project(ctx,s,keys,items(record,"fields"))} else {group_scan(ctx,s,keys,items(record,"fields"),False,[])},
             None => {
                 let (next,fields) = array::fold(items(record,"fields"),(s,[].ty!(Array(wire::Field))),fn(acc,f) {
                     let key = name(f);
@@ -1915,7 +1927,7 @@ def marked_pipeline: Fn(Input,State,Array(KeySource),Array(Value)) -> State = fn
     let grouped = name(step) == "group_by" && end+1 < array::length(steps) && name(steps[end+1]) == "project";
     let result = if grouped {
         let keys = match lower(ctx,m.g.state,step).group {Some(k) => k, None => fail!("missing group keys",step)};
-        group_rows(ctx,m.g,keys,items(one(steps[end+1]),"fields"),False,[],m.marks,filters)
+        group_rows(ctx,m.g,keys,items(one(steps[end+1]),"fields"),False,[],m.marks,filters,None)
     } else if name(step) == "count" && items(step,"args") == [] {scalar_count(marked_rows(m,filters))}
     else if name(step) == "filter" && base.projected {
         let fields = array::map(base.outputs,fn(key) {{name:key,value:output(key)}.ty!(wire::Field)});
@@ -2133,24 +2145,10 @@ def match_expression: Fn(Input,Group,Value,String) -> (Group,Value) = fn(ctx,g,n
     } else {fail!("expected an identity predicate",node)}
 };
 def matched_group: Fn(Input,Group,State,Value,Value,Value,Option(Value)) -> State = fn(ctx,seed,right,group,selection,edge,predicate) {
-    let (base,keys) = array::fold(items(one(group),"fields"),(seed,[].ty!(Array(wire::Field))),fn(a,key) {
-        let (g,parts) = union_group_keys(ctx,a.0,key);
-        (g,array::concat([a.1,parts]))
-    });
-    if array::any(keys,fn(k) {array::length(array::filter(keys,fn(other) {other.name == k.name})) != 1}) {
-        fail!("Ambiguous dimension member in duplicate composite group key",group)
-    } else { () };
-    let ready = base <~ {state:base.state <~ {outputs:array::map(keys,fn(k) {k.name})}};
-    let (g,columns) = array::fold(items(one(selection),"fields"),(ready,[].ty!(Array(wire::Field))),fn(a,f) {
-        let (next,v) = group_expr(ctx,a.0,field(f,"value"));
-        (next,array::push(a.1,{name:name(f),value:v}.ty!(wire::Field)))
-    });
-    if g.computed != [] {fail!("unsupported computed union aggregate",selection)} else { () };
-    let lhs = push(g.state,"project",record(g.inputs));
-    let joined = union_join(lhs,right,edge);
-    let filtered = match predicate {Some(v) => push(joined,"filter",v), None => joined};
-    let grouped = push(filtered,"group_by",record(keys));
-    push(grouped <~ {outputs:array::map(columns,fn(f) {f.name})},"project",record(columns))
+    let st = lower(ctx,seed.state,group);
+    let keys = match st.group {Some(k) => k,None => fail!("missing group keys",group)};
+    let peer:GroupMatch = {right,edge,predicate};
+    group_rows(ctx,seed <~ {state:st},keys,items(one(selection),"fields"),False,[],[],[],Some(peer))
 };
 def union_consumer: Fn(Input,State,State,String,Array(Value)) -> State = fn(ctx,left,right,relation,steps) {
     if array::length(right.nodes) != 1 || right.nodes[0].union == None || right.projected || right.source != None {
@@ -2329,7 +2327,7 @@ def before_connection: Fn(Input,State,State,String,Array(Value)) -> State = fn(c
 };
 def before_group: Fn(Input,State,State,String,Array(Value)) -> State = fn(ctx,left,right,relation,steps) {
     if !right.projected || array::any(left.scope,fn(b) {b.name == relation}) {fail!("expected an external projected relation",steps[0])} else { () };
-    let seed:Group = {state:left,inputs:[],computed:[]};
+    let seed:Group = {state:left,inputs:[union_identity(left,"matched_row_")],computed:[]};
     let (g,edge,predicate) = match relation_predicate(steps[0]) {
         Some(test) => {
             if test.0 != relation {fail!("unknown relation",steps[0])} else { () };
