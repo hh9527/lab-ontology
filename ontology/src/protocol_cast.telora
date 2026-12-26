@@ -36,7 +36,7 @@ use std::string as string;
 use std::hash as hash;
 use std::value::{Value};
 
-use crate::protocol_wire::{CheckedLeaf, Connect, Envelope, Field, Intent, Member, Node, Ordering, Output, Record, RelationPathSpec, Step, UnionLeaf, check_leaf, compose_inputs, require_alignment, to_wire_column};
+use crate::protocol_wire::{CheckedLeaf, Connect, Envelope, Field, Intent, Member, Node, Ordering, Output, Record, RelationPathSpec, Step, UnionLeaf, check_leaf, compose_inputs, alignment_scope, to_wire_column};
 
 pub type CastAttribute = struct {
     name: String, member: Option(String), logical: String, nullable: Bool,
@@ -140,13 +140,8 @@ def trait_names: Fn(Option(Array(String))) -> Array(String) = fn(names) {
     match names { Some(values) => values, None => [] }
 };
 
-pub def cast_projection: Fn(Intent) -> Option(Step) = fn(plan) {
-    match array::find(array::enumerate(plan.steps), fn(entry) { entry.1.kind == "cast_as" }) {
-        Some(entry) => if entry.0 + 1 < array::length(plan.steps) && plan.steps[entry.0 + 1].kind == "project" {
-            Some(plan.steps[entry.0 + 1])
-        } else { None },
-        None => None,
-    }
+pub type CastBinding = struct {
+    mapping:RowAlignment, projection:Option(Step), optional_members:Array(String)
 };
 
 # Project connected members through a cast using private column aliases.
@@ -196,20 +191,24 @@ def cast_paths: Fn(Intent, RowAlignment) -> (Array(Node), Array(Step), Array(Fie
     })
 };
 
-pub def lower_cast: Fn(Intent, Array(RowAlignment), Array(typed::Relation), Array(RelationPathSpec)) -> (Intent, Option(RowAlignment)) = fn(plan, casts, relations, paths) {
-    match array::find(plan.steps, fn(step) { step.kind == "cast_as" }) {
-        None => (plan, None),
+pub def lower_cast: Fn(Intent, Array(RowAlignment), Array(typed::Relation), Array(RelationPathSpec)) -> (Intent, Option(CastBinding)) = fn(plan, casts, relations, paths) {
+    # Keep the input scope separate from the aligned output. Later operations
+    # cannot supply a missing peer or strengthen a nullable endpoint.
+    let none = None.ty!(Option(Step));
+    let (prefix,alignment,projection,valid) = array::fold(plan.steps,([].ty!(Array(Step)),none,none,True),fn(a,s) {
+        if a.1 == None {
+            if s.kind == "cast_as" {(a.0,Some(s),none,a.3)} else {
+                let raw = s.kind == "filter" || s.kind == "exists" || s.kind == "connect";
+                (array::push(a.0,s),none,none,a.3 && raw)
+            }
+        } else if s.kind == "project" && a.2 == None {(a.0,a.1,Some(s),a.3)}
+        else {(a.0,a.1,a.2,False)}
+    });
+    match alignment {
+        None => (plan,None),
         Some(step) => {
-            let projection = cast_projection(plan);
             let target = codec::decode@[CastTarget](step.body).unwrap!();
-            if plan.pair != None ||
-                array::any(plan.steps, fn(s) {
-                    s.kind != "filter" && s.kind != "exists" && s.kind != "connect" &&
-                    s.kind != "order_by" && s.kind != "take" &&
-                    s.id != step.id && Some(s) != projection
-                }) {
-                fail!("Union alignment requires an ungrouped source", step.body)
-            } else { () };
+            if plan.pair != None || !valid {fail!("Union alignment requires an ungrouped source",step.body)} else { () };
             # Alignment selects the current row without changing the join root.
             let root_aligned = target.prefer_root == Some(True) && array::any(plan.nodes, fn(n) {
                 n.id == plan.root && array::any(casts, fn(c) { c.symbol == n.dataset && c.target == target.target })
@@ -219,7 +218,7 @@ pub def lower_cast: Fn(Intent, Array(RowAlignment), Array(typed::Relation), Arra
                 Some(n) => n,
                 None => fail!("Union alignment requires a declared node", step.body),
             };
-            if selected != plan.root { require_alignment(plan, selected, relations, paths, step.body) } else { () };
+            let bound = alignment_scope(plan <~ {steps:prefix},selected,relations,paths,step.body);
             let mapping = match array::find(casts, fn(c) {
                 c.symbol == node.dataset && c.target == target.target
             }) {
@@ -280,12 +279,7 @@ pub def lower_cast: Fn(Intent, Array(RowAlignment), Array(typed::Relation), Arra
                     if wire_kind(output.value) != "member" { [] } else {
                         let member = codec::decode@[Member](output.value).unwrap!();
                         let name = cast_projection_key(output, entry.0);
-                        if member.node == node.id || !array::any(plan.steps, fn(edge) {
-                            if edge.kind != "connect" { False } else {
-                                let connection = codec::decode@[Connect](edge.body).unwrap!();
-                                connection.from == member.node || connection.to == member.node
-                            }
-                        }) {
+                        if member.node == node.id || !array::any(bound,fn(id) {id == member.node}) {
                             fail!("cast peer projection requires a connected member", output.value)
                         } else if array::any(mapping.attributes, fn(attribute) { attribute.name == name }) ||
                             name == mapping.variant_name {
@@ -301,12 +295,7 @@ pub def lower_cast: Fn(Intent, Array(RowAlignment), Array(typed::Relation), Arra
                         fail!("cast keep_keys requires a model member", output.value)
                     } else {
                         let member = codec::decode@[Member](output.value).unwrap!();
-                        let connected = member.node == node.id || array::any(plan.steps, fn(edge) {
-                            if edge.kind != "connect" { False } else {
-                                let connection = codec::decode@[Connect](edge.body).unwrap!();
-                                connection.from == member.node || connection.to == member.node
-                            }
-                        });
+                        let connected = member.node == node.id || array::any(bound,fn(id) {id == member.node});
                         if !connected {
                             fail!("cast keep_keys requires a bound model member", output.value)
                         } else if !string::starts_with(output.name, "dari_cast_peer_") ||
@@ -319,29 +308,14 @@ pub def lower_cast: Fn(Intent, Array(RowAlignment), Array(typed::Relation), Arra
             };
             let peers = array::concat([peers, kept_peers]);
             let record = {kind: "record", fields: array::concat([base_fields, attributes, peers])}.ty!(Record);
-            let input = plan <~ {nodes: array::concat([plan.nodes, paths.0]), steps: array::concat([paths.1, plan.steps])};
-            (input <~ {steps: array::map(array::filter(input.steps, fn(s) { Some(s) != projection }), fn(s) {
-                if s.id == step.id { s <~ {kind: "project", body: codec::encode(record)} }
-                else if s.kind == "order_by" {
-                    match projection {
-                        None => s,
-                        Some(p) => {
-                            let fields = codec::decode@[Record](p.body).unwrap!().fields;
-                            let order = codec::decode@[Ordering](s.body).unwrap!();
-                            let terms = array::map(order.terms, fn(term) {
-                                let key = codec::decode@[Output](term.value).unwrap!();
-                                match array::find(array::enumerate(fields), fn(entry) { entry.1.name == key.name }) {
-                                    Some(entry) => if wire_kind(entry.1.value) == "member" {
-                                        term <~ {value: codec::encode({kind: "output", name: cast_projection_key(entry.1, entry.0)}.ty!(Output))}
-                                    } else { term <~ {value: entry.1.value} },
-                                    None => fail!("order must reference a projected cast column", term.value),
-                                }
-                            });
-                            s <~ {body: codec::encode(order <~ {terms})}
-                        },
-                    }
-                } else { s }
-            })}, Some(materialized))
+            let aligned = step <~ {kind:"project",body:codec::encode(record)};
+            let input = plan <~ {nodes:array::concat([plan.nodes,paths.0]),steps:array::concat([paths.1,prefix,[aligned]])};
+            let optional_members = array::flat_map(casts,fn(c) {
+                if c.target != target.target {[]} else {array::flat_map(c.traits,fn(t) {
+                    if array::any(optional,fn(name) {name == t.symbol}) {[t.member]} else {[]}
+                })}
+            });
+            (input,Some({mapping:materialized,projection,optional_members}.ty!(CastBinding)))
         },
     }
 };
@@ -622,7 +596,7 @@ pub def cast_result: Fn(CheckedLeaf, Option(RowAlignment), typed::Dialect, Bool,
                     columns: array::map(columns, to_wire_column),
                     sql: rel::project(leaf.sql, select, "__union_cast")
                 },
-                continuation:None,
+                navigation:[],continuation:None,
                 pivot_rank: checked.pivot_rank,
                 pivot_packed: checked.pivot_packed,
                 viewport: None,
@@ -682,26 +656,14 @@ fn(payload, catalog, relations, types, envelope, contract, cast, capability) {
     relation_rows(payload, catalog, relations, types, envelope, contract, edge.symbol, forward, cast.symbol, dataset.symbol, record).leaf
 };
 
-pub def project_cast: Fn(edsl::PreparedPayload, Array(RowAlignment), Option(RowAlignment), CheckedLeaf, Intent, typed::Dialect,
+pub def project_cast: Fn(edsl::PreparedPayload, CastBinding, CheckedLeaf, Intent, typed::Dialect,
     Array(typed::Dataset), Array(typed::TypeRef), Array(typed::Relation), Envelope, String) -> CheckedLeaf =
-fn(payload, casts, cast, checked, plan, dialect, catalog, published_types, relations, envelope, scope) {
-    match cast_projection(plan) {
+fn(payload, binding, checked, plan, dialect, catalog, published_types, relations, envelope, scope) {
+    match binding.projection {
         None => checked,
         Some(step) => {
-            let optional_members = match array::find(plan.steps, fn(s) { s.kind == "cast_as" }) {
-                None => [],
-                Some(s) => {
-                    let target = codec::decode@[CastTarget](s.body).unwrap!();
-                    let optional = trait_names(target.optional_traits);
-                    array::flat_map(casts, fn(c) {
-                        if c.target != target.target { [] } else {
-                            array::flat_map(c.traits, fn(t) {
-                                if array::any(optional, fn(name) { name == t.symbol }) { [t.member] } else { [] }
-                            })
-                        }
-                    })
-                }
-            };
+            let optional_members = binding.optional_members;
+            let owner = binding.mapping;
             let result = checked.leaf;
             let cols = checked.summary.columns;
             let fields = codec::decode@[Record](step.body).unwrap!().fields;
@@ -709,7 +671,6 @@ fn(payload, casts, cast, checked, plan, dialect, catalog, published_types, relat
             let collections = array::flat_map(fields, fn(field) {
                 if wire_kind(field.value) != "collection_count" { [] } else {
                     let spec = codec::decode@[CollectionCount](field.value).unwrap!();
-                    let owner = match cast { Some(c) => c, None => fail!("collection requires alignment", field.value) };
                     match array::find(owner.traits, fn(t) { t.member == spec.member }) {
                         Some(t) => [(field.name, collection_rows(payload, catalog, relations, published_types, envelope,
                             result.receipt.contractId, owner, t))],
@@ -732,7 +693,7 @@ fn(payload, casts, cast, checked, plan, dialect, catalog, published_types, relat
                     let sql = match array::find(array::enumerate(collections), fn(c) { c.1.0 == field.name }) {
                         None => "CAST(NULL AS BIGINT)",
                         Some(c) => rel::correlated_count(rel::input_name(child_scope, c.0), "__cast_projection",
-                            array::map(match cast { Some(owner) => owner.identity_keys, None => fail!("missing owner", field.value) }, fn(key) { typed::quote(dialect, key) }))
+                            array::map(owner.identity_keys, fn(key) { typed::quote(dialect, key) }))
                     };
                     let summary: ps::ColumnSummary = {
                         name: field.name, storage: intent::ResultType::Int, logical: "Int", nullable,
@@ -782,9 +743,9 @@ fn(payload, casts, cast, checked, plan, dialect, catalog, published_types, relat
             let projection = string::join(array::map(selected, fn(item) { item.0 }), ", ");
             let next_cols = array::map(selected, fn(item) { item.1 });
             let derived = array::flat_map(fields, fn(field) {
-                match (wire_kind(field.value), cast) {
-                    ("collection_count", Some(owner)) => [(field.name, owner.identity_keys)],
-                    ("cast_null", _) => [(field.name, [])],
+                match wire_kind(field.value) {
+                    "collection_count" => [(field.name, owner.identity_keys)],
+                    "cast_null" => [(field.name, [])],
                     _ => []
                 }
             });
@@ -813,7 +774,7 @@ fn(payload, casts, cast, checked, plan, dialect, catalog, published_types, relat
                     sql: rel::project(result.sql, projection, "__cast_projection"),
                     receipt: result.receipt <~ {consumedStepIds: array::map(plan.steps, fn(s) { s.id })}
                 },
-                continuation:None,
+                navigation:[],continuation:None,
                 pivot_rank: checked.pivot_rank,
                 pivot_packed: checked.pivot_packed,
                 viewport: None,

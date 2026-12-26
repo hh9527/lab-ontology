@@ -969,7 +969,11 @@ fn(step, catalog, casts, columns) {
     }
 };
 
-def rank_projected: Fn(CheckedTemplate, Step, qb::PlanProfile, typed::Dialect, Int, Fn(String) -> String) -> (CheckedTemplate, Bool) =
+def covers_rows: Fn(ps::RowBound,Int) -> Bool = fn(bound,limit) {
+    match ps::row_bound_to_option(bound) { Some(n) => n <= limit, None => False }
+};
+
+def rank_projected: Fn(CheckedTemplate, Step, qb::PlanProfile, typed::Dialect, Int, Fn(String) -> String) -> (CheckedTemplate, Bool, Bool) =
 fn(input, step, profile, dialect, row_budget, quote) {
     let columns = input.summary.columns;
     if !array::any(profile.allowed_operators, fn(op) { op == qb::Operator::Partition }) {
@@ -1043,6 +1047,8 @@ fn(input, step, profile, dialect, row_budget, quote) {
         [input.summary]
     );
     let wide = step.kind == "wide_per";
+    let complete = !wide && (covers_rows(input.summary.row_bound,count) || ps::is_unique(input.summary,spec.keys));
+    let next_summary = if complete { next_summary <~ {min_rows:input.summary.min_rows} } else { next_summary };
     let extra = if wide { `, \{rank}` } else { counted_projection };
     let rows = rel::render(input.template.sql, RelPlan::Partition({columns: columns_sql, partition: keys, ranking, rank, counts: counts_sql, extra, count}.ty!(rel::Series)));
     # One source row per ordinal. Each conditional aggregate selects at most one value.
@@ -1081,7 +1087,7 @@ fn(input, step, profile, dialect, row_budget, quote) {
         pivot: input.pivot,
         pivot_rank: input.pivot_rank,
         summary: next_summary
-    }, counted)
+    }, counted, complete)
 };
 
 def relative_operand: Fn(Value) -> (Value, Bool) = fn(body) {
@@ -2153,6 +2159,50 @@ fn(stage, dialect, quote, offset, limit) {
     }
 };
 
+# The wire protocol also accepts a model member as an ordering term. Resolve
+# it against the published columns, never against the scan's project syntax.
+def bind_order_members: Fn(Array(ps::ColumnSummary), Step) -> Step = fn(columns, step) {
+    let bind = fn(term: Term) {
+        if wire_kind(term.value) != "member" { term } else {
+            let key = codec::decode@[Member](term.value).unwrap!();
+            let column = match array::find(columns, fn(c) {
+                match c.origin {
+                    ps::ColumnOrigin::Member(m) => m.node == key.node && m.member == key.member,
+                    _ => False
+                }
+            }) {
+                Some(c) => c,
+                None => fail!("ordering requires a projected output", term.value)
+            };
+            term <~ {value:codec::encode({kind:"output", name:column.name}.ty!(Output))}
+        }
+    };
+    if step.kind == "order_by" {
+        let order = codec::decode@[Ordering](step.body).unwrap!();
+        let terms = array::map(order.terms, bind);
+        if terms == order.terms { step } else { step <~ {body:codec::encode(order <~ {terms})} }
+    } else {
+        let take = codec::decode@[Take](step.body).unwrap!();
+        match take.tie_break {
+            None => step,
+            Some(terms) => {
+                let bound = array::map(terms, bind);
+                if bound == terms { step } else { step <~ {body:codec::encode(take <~ {tie_break:Some(bound)})} }
+            }
+        }
+    }
+};
+
+pub def require_resolved_population: Fn(ps::PlanSummary, Value) -> () = fn(summary,site) {
+    match summary.duplicate_multiplicity {
+        None => (),
+        Some(relation) => fail!(diag::format_with_params("multipath-connect-usage",
+            "A multi-path connection requires a duplicate-insensitive reduction",
+            `多路径关系 \{relation} 可能重复产生同一对端点，不能直接截取或展示。`,
+            diag::multipath_guidance,codec::encode({relation}.ty!(DiagRelationParam))),site)
+    }
+};
+
 pub def finish_projected: Fn(
     String, ProjectedStage, Array(Step), qb::PlanProfile, typed::Dialect, Array(typed::TypeRef), Int, Fn(String) -> String, Array(typed::Dataset), Array(RowAlignment)
 ) -> ProjectedStage = fn(scope, input, steps, profile, dialect, published_types, row_budget, quote, catalog, casts) {
@@ -2161,6 +2211,13 @@ pub def finish_projected: Fn(
         let result = previous.result;
         let stage = start_projected(result) <~ {counted_partition:previous.counted_partition};
         let op = entry.1;
+        match op {
+            ProjectedOp::Take(s) => require_resolved_population(result.summary,s.body),
+            ProjectedOp::TopPer(s) => require_resolved_population(result.summary,s.body),
+            ProjectedOp::Pivot(s) => require_resolved_population(result.summary,s.body),
+            ProjectedOp::Viewport(s) => require_resolved_population(result.summary,s.body),
+            _ => ()
+        };
         if previous.pivot != None && match op { ProjectedOp::Viewport(_) => False, _ => True } { fail!("pivot is terminal") } else { () };
         if previous.viewport != None { fail!("fit_to_view() is terminal") } else { () };
         # Counts belong to exactly the selected rows. Only row-preserving
@@ -2326,7 +2383,8 @@ pub def finish_projected: Fn(
                 None => fail!("include_empty requires a grouped enum key and counts",step.body)
             },
             ProjectedOp::Pivot(step) => previous <~ {pivot:Some(step)},
-            ProjectedOp::OrderBy(order_step) => {
+            ProjectedOp::OrderBy(raw) => {
+                let order_step = bind_order_members(result.summary.columns,raw);
                 let order = codec::decode@[Ordering](order_step.body).unwrap!();
                 if order.terms == [] { fail!("order_by requires a sort key", order_step.body) } else { () };
                 let (ordered, order_input) = order_projected(result, previous.tail, order, dialect, quote, explicit_nulls);
@@ -2338,7 +2396,8 @@ pub def finish_projected: Fn(
                     union_rows:previous.union_rows
                 }
             },
-            ProjectedOp::Take(take_step) => {
+            ProjectedOp::Take(raw) => {
+                let take_step = bind_order_members(result.summary.columns,raw);
                 if result.template.order_clause == None && !ps::at_most_one(result.summary.row_bound) {
                     fail!("row selection requires order_by unless the input is bounded to one row", take_step.body)
                 } else { () };
@@ -2423,11 +2482,7 @@ pub def finish_projected: Fn(
                     }
                 };
                 let selected = page(limit);
-                let may_have_extra_row = match result.summary.row_bound {
-                    ps::RowBound::Zero => False,
-                    ps::RowBound::AtMost(rows) => rows > limit,
-                    ps::RowBound::Unbounded => True
-                };
+                let may_have_extra_row = !covers_rows(result.summary.row_bound,limit);
                 let can_tie = !ordinal && take.check_tie == Some(True) && order_names != [] &&
                     may_have_extra_row && !ps::is_unique(result.summary, order_names);
                 let top_probe = if can_tie {
@@ -2450,7 +2505,11 @@ pub def finish_projected: Fn(
                     Some(input) => input,
                     None => result.template.sql,
                 };
-                stage <~ {counted_partition:None, ranked_order:full_order, top_probe, result: result <~ {
+                # A limit covering the input preserves the population. An
+                # offset can discard a row even if the limit covers it.
+                let complete = !may_have_extra_row && (!ordinal || count == 1);
+                stage <~ {aggregation:if complete { previous.aggregation } else { None },
+                    counted_partition:None, ranked_order:full_order, top_probe, result: result <~ {
                     template: template <~ {
                         sql: if ordinal { rel::render(selected, RelPlan::Skip(count - 1)) } else { selected },
                         total_sql: Some(rel::render(count_input, RelPlan::Count))
@@ -2667,8 +2726,13 @@ pub def finish_projected: Fn(
                 if !profile.allow_distinct {
                     fail!("model query profile does not allow distinct", distinct_step.body)
                 } else { () };
-                let next_summary = ps::infer_summary(ps::SummaryOp::Distinct, [result.summary]);
-                stage <~ {result: result <~ {
+                # DISTINCT on a proven key preserves every row, including
+                # the lower bound and the original aggregate population.
+                let names = array::map(result.summary.columns, fn(c) { c.name });
+                let unique = ps::is_unique(result.summary, names);
+                let next_summary = if unique { result.summary <~ {ordered:False} }
+                    else { ps::infer_summary(ps::SummaryOp::Distinct, [result.summary]) };
+                stage <~ {aggregation:if unique { previous.aggregation } else { None }, result: result <~ {
                     template: result.template <~ {
                         order_clause: None,
                         total_sql: None,
@@ -2683,8 +2747,9 @@ pub def finish_projected: Fn(
                     let keys = identity_columns(catalog, casts, result.summary.columns, partition.keys, "分区", top_step.body, False);
                     top_step <~ {body:codec::encode(partition <~ {keys})}
                 } else { top_step };
-                let (ranked, counted) = rank_projected(result, top_step, profile, dialect, row_budget, quote);
-                stage <~ {result:ranked, counted_partition:if counted { Some(top_step) } else { None }}
+                let (ranked, counted, complete) = rank_projected(result, top_step, profile, dialect, row_budget, quote);
+                stage <~ {result:ranked, aggregation:if complete { previous.aggregation } else { None },
+                    counted_partition:if counted { Some(top_step) } else { None }}
             }
         }
     });
