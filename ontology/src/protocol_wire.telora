@@ -1188,6 +1188,26 @@ def prepare_aggregate_projection: Fn(BucketFields, Array(Node), Field, Array(typ
     }
 };
 
+# Count the joined sample rows using a required root field. A nullable
+# observation or optional peer would undercount the population.
+def prepare_row_count: Fn(BucketFields,Intent,Field) -> BucketFields = fn(current,request,field) {
+    let root = match array::find(request.nodes,fn(n) {n.id == request.root}) {Some(n) => n,None => fail!("unknown count source")};
+    let dataset = match array::find(current.catalog,fn(d) {d.symbol == root.dataset}) {Some(d) => d,None => fail!("unknown count dataset")};
+    let entity = match array::find(current.payload.entities,fn(e) {e.id == dataset.id}) {Some(e) => e,None => fail!("unknown count entity")};
+    let key = match array::find(entity.fields,fn(f) {!f.nullable}) {Some(f) => f.index,None => fail!("count requires a nonnullable row witness",field.value)};
+    let id = `dari_rows_\{hash::sha256(dataset.id)}`;
+    let aggregate = qb::AggregateFunction::Count;
+    if !array::any(current.payload.profile.allowed_aggregates,fn(op) {op == aggregate}) {fail!("count unavailable",field.value)} else { () };
+    let measure = {id,alias:id,aggregate,entity:entity.index,field:key,distinct:False,output_type:edsl::OutputType::Integer,
+        latest:None,predicate:None,computed:None,row_expression:None}.ty!(edsl::MeasureEntry);
+    let published = {id,symbol:id,kind:"measure",logical:"Int",storage:intent::ResultType::Int,nullable:False,measure:None,
+        filters:[],groupable:False,sum_source:None,observation:False,latest:False,orderable:True,projectable:True}.ty!(typed::Member);
+    let value = codec::encode({kind:"member",node:root.id,member:id}.ty!(Member));
+    {payload:if array::any(current.payload.measures,fn(m) {m.id == id}) {current.payload} else {current.payload <~ {measures:array::push(current.payload.measures,measure)}},
+     catalog:array::map(current.catalog,fn(d) {if d.id == dataset.id && !array::any(d.members,fn(m) {m.id == id}) {d <~ {members:array::push(d.members,published)}} else {d}}),
+     fields:array::push(current.fields,field <~ {value})}.ty!(BucketFields)
+};
+
 def prepare_time_projections: Fn(
     edsl::PreparedPayload,
     Array(typed::Dataset),
@@ -1222,7 +1242,9 @@ def prepare_time_projections: Fn(
                         record.fields,
                         {payload: state.payload, catalog: state.catalog, fields: []}.ty!(BucketFields),
                         fn(current, field) {
-                            let selected = if request.pair != None || has_latest {
+                            let selected = if has_latest && wire_kind(field.value) == "call" && codec::decode@[Call](field.value).unwrap!().name == "count" && codec::decode@[Call](field.value).unwrap!().args == [] {
+                                prepare_row_count(current,request,field)
+                            } else if request.pair != None || has_latest {
                                 prepare_aggregate_projection(current, request.nodes, field, published_types)
                             } else { current <~ {fields: array::push(current.fields, field)} };
                             let prepared_field = selected.fields[array::length(selected.fields) - 1];
@@ -1742,12 +1764,13 @@ pub def check_leaf: Fn(
     Option(String)
 ) -> CheckedLeaf = fn(payload, catalog, relations, relation_paths, contract_id, published_types, envelope, raw, encode_result, distinct_column) {
     let dialect = match envelope.dialect { Some(value) => value, None => typed::Dialect::Sqlite };
+    let declared_measures = payload.measures;
     let prepared = prepare_time_projections(payload, catalog, raw, published_types);
     let payload = prepared.0;
     let catalog = prepared.1;
     let request = prepared.2;
     let require_explicit_count = fn(id: String, value: Value) {
-        if array::any(payload.measures, fn(measure) {
+        if array::any(declared_measures, fn(measure) {
             measure.id == id && measure.aggregate == qb::AggregateFunction::Count
         }) {
             fail!(`计数度量 \{id} 会隐式改变结果粒度。请先用 group_by 明确分组键，再按口径使用 count()、count(列) 或 count_distinct(列)。条件计数先筛选输入行。`, value)
@@ -2185,8 +2208,23 @@ pub def check_leaf: Fn(
                         } else {
                             ()
                         };
-                        let required = wire_kind(field.value) == "call";
-                        let value = if required {
+                        let dependent = wire_kind(field.value) == "call" && codec::decode@[Call](field.value).unwrap!().name == "dependent_attribute";
+                        let required = !dependent && wire_kind(field.value) == "call";
+                        let value = if dependent {
+                            let call = codec::decode@[Call](field.value).unwrap!();
+                            if array::length(call.args) != 1 {fail!("expected a grouped attribute",field.value)} else { () };
+                            let attr = member(call.args[0]);
+                            let context = {root:node.id,required_edges:state.required_edges,optional_edges:state.optional_edges,include_empty:state.scope.include_empty}.ty!(edsl::GraphDependencyContext);
+                            let determined = edsl::identity_closure(payload,nodes,state.edges,context,state.identity);
+                            let local = array::any(state.identity,fn(id) {id == attr.node}) && array::any(nodes,fn(n) {
+                                n.id == attr.node && array::any(catalog,fn(d) {d.id == n.entity && match d.identity_attributes {
+                                    Some(attrs) => array::any(attrs,fn(id) {id == attr.id}),None => False
+                                }})
+                            });
+                            if attr.kind != "dimension" || (!local && !array::any(determined,fn(id) {id == attr.node})) {
+                                fail!(`分组键无法唯一确定列 \{field.name}。请声明分组键或对观测使用 latest。`,field.value)
+                            } else {call.args[0]}
+                        } else if required {
                             let call = codec::decode@[Call](field.value).unwrap!();
                             if call.name != "deny_none" || array::length(call.args) != 1 {
                                 fail!(
