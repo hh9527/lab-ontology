@@ -1,3 +1,7 @@
+use crate::rel_plan as rel;
+use crate::sqlite as sqlite;
+use crate::uql as uql;
+use crate::postgres as postgres;
 use crate::operator_contract as operators;
 use crate::protocol_wire as wire;
 use crate::predicate_facts as predicates;
@@ -2816,5 +2820,84 @@ fn(request, consumers, union_catalog, catalog, relations, casts) {
             }
         },
         _ => request
+    }
+};
+
+# Canonical capabilities are supplied by bound projections. Compare the
+# complete mapping in order, including NULL/fallback policy. The source
+# column, entity and member coordinates are private to each branch.
+def same_mapping: Fn(edsl::DimensionEntry,edsl::DimensionEntry) -> Bool = fn(a,b) {
+    a.value_type == b.value_type && a.output_type == b.output_type && a.input_kinds == b.input_kinds &&
+    a.half_open == b.half_open && a.fallback == b.fallback && a.canonical_values == b.canonical_values &&
+    (a.fallback != None || a.id == b.id)
+};
+
+# Each input keeps its parameter namespace. Allocate the common scalar
+# projection in one additional fragment, independently of branch literals.
+def canonical_projection: Fn(String,rel::Input,Array(String),Array((String,edsl::DimensionEntry)),typed::Dialect) -> rel::Input =
+fn(scope,input,keys,common,dialect) {
+    let alias = "__aligned";
+    let slots = array::enumerate(keys);
+    let raw = string::join(array::map(slots,fn(e) {`\{typed::quote(dialect,e.1)} AS wire_\{e.0}`}),", ");
+    let rows = rel::project(input.statement.sql,raw,"__combined");
+    let columns = array::fold(slots,(qb::build_context(),[].ty!(Array(String)),[].ty!(Array(qb::Val))),fn(state,e) {
+        let name = typed::quote(dialect,e.1);
+        let column = `wire_\{e.0}`;
+        match array::find(common,fn(c) {c.0 == e.1}) {
+            None => (state.0,array::push(state.1,`\{column} AS \{name}`),state.2),
+            Some(c) => {
+                let base = qb::Expr::Column({source:alias,column});
+                let (ctx,expr) = edsl::canonical_output((state.0,base),c.1);
+                let query = match dialect {
+                    typed::Dialect::Uql => uql::render_expr_with_context(expr,ctx),
+                    typed::Dialect::Sqlite => sqlite::render_sqlite_expr_with_context(expr,ctx),
+                    typed::Dialect::Postgres => postgres::render_expr_with_context(expr,ctx)
+                };
+                let bindings = if dialect == typed::Dialect::Uql {array::concat([state.2,query.bindings])} else {query.bindings};
+                (ctx,array::push(state.1,`\{query.sql} AS \{name}`),bindings)
+            }
+        }
+    });
+    let sql = rel::project(rows,string::join(columns.1,", "),alias);
+    let fragment:rel::Input = {prefix:input.prefix,statement:{sql,bindings:Some(codec::encode(columns.2))}};
+    let inner = `\{scope}_canonical`;
+    {prefix:Some(rel::inputs_with_hint(inner,[fragment],dialect == typed::Dialect::Sqlite)),
+        statement:{sql:rel::ranked_input(inner),bindings:None}}
+};
+
+# A projection distributes over UNION ALL without changing multiplicity.
+# Only a complete set of emitters may expose raw slots. An unsupported
+# operation retains its original checked template and all its evidence.
+pub def factor_union: Fn(String,Array(rel::Emitter),wire::ProjectedStage,typed::Dialect) -> (wire::ProjectedStage,rel::Narrow) =
+fn(scope,branches,stage,dialect) {
+    let materialize = dialect == typed::Dialect::Sqlite;
+    let plain = rel::narrow_union(scope,array::map(branches,fn(b) {b.narrow}),materialize);
+    let common = if array::length(branches) < 2 {[]} else {array::filter(branches[0].canonical,fn(c) {
+        array::all(branches,fn(b) {array::any(b.canonical,fn(other) {other.0 == c.0 && same_mapping(c.1,other.1)})})
+    })};
+    if common == [] {(stage,plain)} else {
+        let names = array::map(stage.result.summary.columns,fn(c) {c.name});
+        let factor = fn(keys:Array(String)) {
+            let wanted = array::filter(names,fn(n) {array::any(keys,fn(k) {n == k})});
+            let raw = array::filter(wanted,fn(n) {array::any(common,fn(c) {c.0 == n})});
+            if raw == [] || array::length(wanted) != array::length(keys) {None} else {
+                let emitters = array::map(branches,fn(b) {fn(cols:Array(String)) {(b.raw)(cols,raw)}});
+                let emit = rel::narrow_union(scope,emitters,materialize);
+                match emit(wanted) {
+                    None => None,
+                    Some(input) => Some(canonical_projection(scope,input,wanted,common,dialect))
+                }
+            }
+        };
+        let narrow:rel::Narrow = fn(keys) {match factor(keys) {None => plain(keys),Some(input) => Some(input)}};
+        let planned = match factor(names) {
+            None => stage,
+            Some(input) => {
+                let prefix = match input.prefix {Some(parts) => parts,None => []};
+                let template = stage.result.template <~ {prefix,sql:input.statement.sql};
+                stage <~ {result:stage.result <~ {template},tail:None}
+            }
+        };
+        (planned,narrow)
     }
 };

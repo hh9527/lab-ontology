@@ -38,7 +38,7 @@ use std::string as string;
 use std::hash as hash;
 use std::value::{Value};
 
-use crate::protocol_wire::{PartitionDuty, partition_duty, relation_of, ProofInput, proof, Proof, diagnostic_site, CheckedLeaf, CheckedTemplate, Connect, CountDistinct, DiagRelationParam, DiagRowBoundParam, Envelope, Field, Inputs, Intent, Member, Membership, Node, Ordering, Output, OverviewSpec, Pivot, PlanNode, ProjectedStage, Receipt, Record, RelExpr, RelSource, Scan, Step, Take, Term, UnionLeaf, check_leaf, check_pivot_rank, window_replay, pivot_summary, compose_inputs, decode_plan, encode_checked_plan, envelope_row_budget, finish_template, alignment_scope, to_wire_column};
+use crate::protocol_wire::{PartitionDuty, partition_duty, relation_of, ProofInput, proof, Proof, diagnostic_site, CheckedLeaf, CheckedTemplate, Connect, CountDistinct, DiagRelationParam, DiagRowBoundParam, Envelope, Field, Inputs, Intent, Member, Membership, Node, Ordering, Output, OverviewSpec, Pivot, PlanNode, ProjectedStage, Receipt, Record, RelExpr, RelSource, Scan, Step, Take, Term, UnionLeaf, check_leaf, check_leaf_with_emitter, check_pivot_rank, window_replay, pivot_summary, compose_inputs, decode_plan, encode_checked_plan, envelope_row_budget, finish_template, alignment_scope, to_wire_column};
 use crate::protocol_cast::{CastTarget, cast_result, lower_cast, project_cast, relation_rows};
 use crate::protocol_projected::{bind_expression, replace_operands, require_resolved_population, count_projected_distinct, display_group_column, finish_projected, finish_projected_effects, fresh_group_name, identity_lookup, projected_identities, start_projected, visible_variant};
 
@@ -267,8 +267,8 @@ fn(payload, catalog, relations, types, envelope, contract, symbol, navigation_ro
         right_keys:array::map(b.1, fn(p) { p.0.name })}
 };
 
-def identity_join: Fn(String, CheckedLeaf, CheckedLeaf, Step, IdentityJoin, Receipt, typed::Dialect, Fn(String) -> String, Array(typed::Dataset), Array(RowAlignment), edsl::PreparedPayload, Array(typed::Relation), Array(typed::TypeRef), Envelope) -> CheckedTemplate =
-fn(scope, left, right, step, requested, receipt, dialect, quote, catalog, casts, payload, relations, types, envelope) {
+def identity_join: Fn(String, CheckedLeaf, CheckedLeaf, rel::Narrow, Step, IdentityJoin, Receipt, typed::Dialect, Fn(String) -> String, Array(typed::Dataset), Array(RowAlignment), edsl::PreparedPayload, Array(typed::Relation), Array(typed::TypeRef), Envelope) -> CheckedTemplate =
+fn(scope, left, right, narrow, step, requested, receipt, dialect, quote, catalog, casts, payload, relations, types, envelope) {
     let source = rel::input_name(scope, 0);
     let peer = rel::input_name(scope, 1);
     let bridge_name = rel::input_name(scope, 2);
@@ -358,7 +358,15 @@ fn(scope, left, right, step, requested, receipt, dialect, quote, catalog, casts,
         },
         None => None
     };
-    let base_prefix = compose_inputs(scope, match bridge { Some(b) => [left.leaf, right.leaf, b.leaf], None => [left.leaf, right.leaf] }, dialect == typed::Dialect::Sqlite);
+    # Match multiplicity, nullability and identity are proved against the full
+    # schema. Only the physical witness consumes the bound endpoint keys.
+    let witness = if taking_columns || right_keys == [] {right.leaf} else {
+        match narrow(right_keys) {
+            None => right.leaf,
+            Some(input) => right.leaf <~ {prefix:input.prefix, sql:input.statement.sql, bindings:input.statement.bindings}
+        }
+    };
+    let base_prefix = compose_inputs(scope, match bridge { Some(b) => [left.leaf, witness, b.leaf], None => [left.leaf, witness] }, dialect == typed::Dialect::Sqlite);
     let (sql, prefix) = if taking_columns {
         let selection = string::join(array::concat([["l.*"], array::map(appended, fn(c) { `r.\{quote(c.name)}` })]), ", ");
         # Factor the existential predicate into distinct endpoint pairs. Keeping
@@ -490,7 +498,42 @@ fn(scope, left, right, step, requested, receipt, dialect, quote, catalog, casts,
     }
 };
 
-def scan_projection: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(typed::TypeRef), Envelope, Intent, Bool, Option(String), typed::Dialect) -> CheckedLeaf =
+# Transport only already bound, value-preserving cast slots. The variant is
+# a checked domain constant. Paths and secondary mappings remain opaque.
+def cast_emitter: Fn(RowAlignment,Array(ps::ColumnSummary),rel::Emitter,typed::Dialect) -> rel::Emitter = fn(owner,columns,emit,dialect) {
+    let slots = array::flat_map(columns,fn(c) {match c.origin {
+        ps::ColumnOrigin::CastField(f) => if f.target != owner.target || f.unmatched || owner.paths != [] ||
+            array::any(owner.attributes,fn(a) {
+                a.name == f.field && (a.mapping != [] || a.member == None)
+            }) {[]} else {[(c.name,f.field,c.logical)]},
+        _ => []
+    }});
+    let canonical = array::flat_map(slots,fn(p) {match array::find(emit.canonical,fn(c) {
+        c.0 == p.1 && c.1.value_type == Some(p.2) && p.1 != owner.variant_name
+    }) {Some(c) => [(p.0,c.1)],None => []}});
+    rel::emitter(canonical,fn(keys:Array(String),raw:Array(String)) {
+        let selected = array::filter(slots,fn(p) {array::any(keys,fn(k) {k == p.0})});
+        let inputs = array::filter(selected,fn(p) {p.1 != owner.variant_name});
+        let source = array::map(inputs,fn(p) {p.1});
+        let requested = array::filter(inputs,fn(p) {array::any(raw,fn(k) {k == p.0})});
+        let conflict = array::any(inputs,fn(p) {array::any(requested,fn(s) {s.1 == p.1}) && !array::any(raw,fn(k) {k == p.0})});
+        if conflict || !array::all(keys,fn(k) {array::any(selected,fn(p) {p.0 == k})}) {None} else {
+            match (emit.raw)(source,array::map(requested,fn(p) {p.1})) {
+                None => None,
+                Some(input) => {
+                    let fields = string::join(array::map(selected,fn(p) {
+                        let value = if p.1 == owner.variant_name {`'\{owner.variant}'`} else {typed::quote(dialect,p.1)};
+                        `\{value} AS \{typed::quote(dialect,p.0)}`
+                    }),", ");
+                    let sql = rel::project(input.statement.sql,fields,"__cast_projection");
+                    Some(input <~ {statement:input.statement <~ {sql}})
+                }
+            }
+        }
+    })
+};
+
+def scan_projection: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(typed::TypeRef), Envelope, Intent, Bool, Option(String), typed::Dialect) -> (CheckedLeaf,rel::Emitter) =
     fn(payload, catalog, relations, relation_paths, contract_id, published_types, envelope, plan, encode_result, counted_column, dialect) {
     let projection = array::find(plan.steps, fn(step) { step.kind == "project" });
     let record = match projection {
@@ -499,7 +542,7 @@ def scan_projection: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(type
     };
     let fields = array::filter(record.fields, fn(field) { wire_kind(field.value) != "parameter" });
     if fields == record.fields {
-        check_leaf(payload, catalog, relations, relation_paths, contract_id, published_types, envelope, plan, encode_result, counted_column)
+        check_leaf_with_emitter(payload, catalog, relations, relation_paths, contract_id, published_types, envelope, plan, encode_result, counted_column)
     } else {
         let branch = envelope.intent;
         let root_symbol = match array::find(plan.nodes, fn(node) { node.id == plan.root }) {
@@ -606,7 +649,7 @@ def scan_projection: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(type
                 if wire_kind(field.value) == "parameter" { [(field.name, [])] } else { [] }
             }))
         };
-        reselected
+        (reselected,rel::opaque)
     }
 };
 
@@ -1268,7 +1311,7 @@ type Navigation = enum {Available(AnchorTemplate),Lost((String,Value))};
 type NavigationRequest = struct {nodes:Array(Node),symbol:String,role:Option(String),site:Value};
 type NavigationDemand = struct {anchor:Node,edge:Connect,bindings:Array(Field),template:AnchorTemplate,site:Value};
 type Endpoint = struct {peer:Node,anchor:Array(ps::ColumnSummary),features:operators::Features};
-type ProvenRelation = struct {checked:CheckedLeaf,endpoint:Option(Endpoint),route:Navigation};
+type ProvenRelation = struct {emitter:rel::Emitter,checked:CheckedLeaf,endpoint:Option(Endpoint),route:Navigation};
 def population_outputs: Fn(CheckedLeaf) -> Array(String) = fn(checked) {
     match checked.continuation {Some(stage) => stage.population_columns,None => []}
 };
@@ -1837,7 +1880,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     let child = fn(index:Int,branch:Value) {child_proof(index,branch).checked};
     let unavailable = fn(reason:String) {Navigation::Lost((reason,envelope.intent))};
     let empty = unavailable("navigation requires a bound target endpoint");
-    let (checked_plan,route) = match request.source {
+    let (checked_plan,route,emitter) = match request.source {
         RelSource::Scan(scan) => {
             let request = {root:scan.root, nodes:scan.nodes, pair:scan.pair, steps:request.steps}.ty!(Intent);
             let size = array::length(request.steps);
@@ -1859,7 +1902,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             };
             let leaf_envelope = if mapping == None && count_step == None { envelope }
                 else { envelope <~ {intent: codec::encode(lowered_source)} };
-            let checked = scan_projection(payload, catalog, relations, relation_paths, contract_id, published_types, leaf_envelope, lowered_source, count_step == None, counted_column, dialect);
+            let (checked,emit) = scan_projection(payload, catalog, relations, relation_paths, contract_id, published_types, leaf_envelope, lowered_source, count_step == None, counted_column, dialect);
             # Bind native observations once, in the producer's CTE namespace.
             # Later continuations already own their template and parameters.
             let checked = match checked.continuation {
@@ -1905,7 +1948,11 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             let route = if navigation_demand != None {empty} else {
                 bind_navigation(scope,empty,authored,[],[],grouped,union_catalog,catalog,relations)
             };
-            (result,route)
+            let emitter = if count_step != None || grouped {rel::opaque} else {match mapping {
+                None => emit,
+                Some(binding) => cast_emitter(binding.mapping,result.summary.columns,emit,dialect)
+            }};
+            (result,route,emitter)
         },
         source => {
             let finish = fn(planned: ProjectedStage) {
@@ -2044,7 +2091,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             let remaining = fn() { array::flat_map(array::enumerate(request.steps), fn(entry) {
                 if entry.0 == 0 { [] } else { [entry.1] }
             }) };
-            let (initial, steps, navigation, inherited) = match source {
+            let (initial, steps, navigation, inherited, render_input) = match source {
                 RelSource::Join((left, right)) => {
                     let step = request.steps[0];
                     let spec = codec::decode@[IdentityJoin](step.body).unwrap!();
@@ -2076,7 +2123,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         fail!("model query profile does not allow this identity join", step.body)
                     } else { () };
                     let lhs = child(0,left);
-                    let (rhs, operation) = if public_edge {
+                    let (rhs, operation, narrow) = if public_edge {
                         if spec.keys != [] {fail!("navigation cannot override inferred keys",step.body)} else { () };
                         let symbol = match spec.relation {Some(s) => s,None => fail!("missing navigation relation",step.body)};
                         let logical = prove_input(1,right,union_lowering::observable_values,None,False);
@@ -2097,8 +2144,8 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                             fail!("可空的端点身份不能继续导航，请先用 is_some 筛选或用 deny_none 排除空键。", step.body)
                         } else { () };
                         let mode = if existence { spec.mode } else if spec.mode == "left_join" { "expand_optional" } else { "expand" };
-                        (rhs, spec <~ {keys, relation:None, mode})
-                    } else { (child(1,right), spec) };
+                        (rhs, spec <~ {keys, relation:None, mode},rel::keep_all)
+                    } else { let target = child_proof(1,right); (target.checked,spec,target.emitter.narrow) };
                     let operation = if operation.relation == None && operation.keys == [] {
                         operation <~ {keys:inferred_keys(catalog,casts,lhs.summary,rhs.summary,step.body)}
                     } else {operation};
@@ -2122,13 +2169,13 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                             })
                         };
                     let navigation = array::concat([lhs.navigation,peers]);
-                    (start_projected(identity_join(scope, lhs, rhs, step, operation, receipt, dialect, quote, catalog, casts, payload, relations, published_types, envelope)), remaining(), navigation,unavailable("navigation join lacks a unique preserved endpoint"))
+                    (start_projected(identity_join(scope, lhs, rhs, narrow, step, operation, receipt, dialect, quote, catalog, casts, payload, relations, published_types, envelope)), remaining(), navigation,unavailable("navigation join lacks a unique preserved endpoint"),rel::opaque)
                 },
                 RelSource::Lookup(input) => {
                     let prior = child_proof(0,input);
                     let checked = prior.checked;
                     let lookup = identity_lookup(scope,payload,catalog,relations,envelope,request.steps[0],checked,receipt,published_types,quote,casts);
-                    (start_projected(lookup) <~ {population_columns:population_outputs(checked)},remaining(),checked.navigation,extend_navigation(prior.route,checked.summary,lookup.summary))
+                    (start_projected(lookup) <~ {population_columns:population_outputs(checked)},remaining(),checked.navigation,extend_navigation(prior.route,checked.summary,lookup.summary),rel::opaque)
                 },
                 RelSource::Scan(_) => fail!("unexpected scan in derived relation", envelope.intent),
                 RelSource::Derived(input) => {
@@ -2141,15 +2188,18 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         },
                         None => tables([input], [checked], None)
                     };
-                    (stage,request.steps,checked.navigation,match authored.source {RelSource::Derived(_) => prior.route,_ => empty})
+                    (stage,request.steps,checked.navigation,match authored.source {RelSource::Derived(_) => prior.route,_ => empty},prior.emitter)
                 },
                 RelSource::UnionAll(branches) => {
-                    let inputs = array::map(array::enumerate(branches), fn(entry) { child(entry.0,entry.1) });
-                    (tables(branches, inputs, None) <~ {union_rows:True}, request.steps, [],unavailable("navigation union lacks a common bound endpoint"))
+                    let proofs = array::map(array::enumerate(branches), fn(entry) { child_proof(entry.0,entry.1) });
+                    let inputs = array::map(proofs,fn(p) {p.checked});
+                    let rows = tables(branches,inputs,None) <~ {union_rows:True};
+                    let (stage,narrow) = union_lowering::factor_union(scope,array::map(proofs,fn(p) {p.emitter}),rows,dialect);
+                    (stage,request.steps,[],unavailable("navigation union lacks a common bound endpoint"),rel::restricted(narrow))
                 },
                 RelSource::FanoutUnion((relation, branches)) => {
                     let inputs = array::map(array::enumerate(branches), fn(entry) { child(entry.0,entry.1) });
-                    (tables(branches, inputs, Some(relation)) <~ {union_rows:True}, request.steps, [],unavailable("navigation union lacks a common bound endpoint"))
+                    (tables(branches, inputs, Some(relation)) <~ {union_rows:True}, request.steps, [],unavailable("navigation union lacks a common bound endpoint"),rel::opaque)
                 }
             };
             # Selection ranks the current relation, including repeated root
@@ -2165,7 +2215,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             let route = if navigation_demand != None {empty} else {
                 bind_navigation(scope,inherited,authored,request.steps,local,False,union_catalog,catalog,relations)
             };
-            (finish(planned) <~ {navigation},route)
+            (finish(planned) <~ {navigation},route,if steps == [] {render_input} else {rel::opaque})
         }
     };
     match endpoint_slots_out {
@@ -2176,14 +2226,14 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                 }
             });
             let endpoint = {peer:slots.peer,anchor,features:slots.features}.ty!(Endpoint);
-            {checked:checked_plan <~ {navigation:[slots.peer]},endpoint:Some(endpoint),route}.ty!(ProvenRelation)
+            {emitter:rel::opaque,checked:checked_plan <~ {navigation:[slots.peer]},endpoint:Some(endpoint),route}.ty!(ProvenRelation)
         },
         None => {
             let checked = match authored.source {
                 RelSource::Scan(scan) => checked_plan <~ {navigation:scan.nodes},
                 _ => checked_plan
             };
-            {checked,endpoint:None,route}.ty!(ProvenRelation)
+            {checked,endpoint:None,route,emitter}.ty!(ProvenRelation)
         }
     }
 };

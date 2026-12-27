@@ -1,4 +1,5 @@
 use crate::functional_dependencies as fd;
+use crate::rel_plan as rel;
 # Structural Graph lowering and Plan validation are
 # shared with the value-based transform. Runtime thresholds remain symbols.
 use crate::ontology as edsl;
@@ -1090,11 +1091,12 @@ def row_predicate: Fn(
                 ()
             };
             let scoped = predicate_scope(payload, owner, source_alias(node.id));
-            let output = match edsl::graph_identity_output(ctx, payload, dimension, scoped.entities[owner].source) {
-                Some(result) => result,
+            let (output,raw) = match edsl::graph_identity_output(ctx, payload, dimension, scoped.entities[owner].source) {
+                Some(result) => (result,None),
                 None => {
                     let direct = edsl::dimension_output_with_context(ctx, scoped, dimension);
-                    (direct.0, direct.1, [])
+                    let raw = if edsl::canonical_preserves_presence(dimension) {Some(edsl::dimension_expr(ctx,scoped,dimension))} else {None};
+                    ((direct.0, direct.1, []),raw)
                 },
             };
             let joined = plan <~ {joins: array::concat([plan.joins, output.2])};
@@ -1106,9 +1108,12 @@ def row_predicate: Fn(
             } else {
                 ()
             };
-            let present = qb::is_not_null(output.1);
+            # The original bound expression owns the nullable proof. Only
+            # physical emission may use its equivalent, shorter presence test.
+            let (next,value) = match raw {Some(pair) => pair,None => (output.0,output.1)};
+            let present = qb::is_not_null(value);
             (
-                output.0,
+                next,
                 if predicate.present {
                     present
                 } else {
@@ -1390,7 +1395,7 @@ def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset), A
 };
 
 pub type ObservationBinding = struct {index:Int,name:String,allowed:Array(String)};
-pub type VerifiedPlan = struct {ast:qb::QueryAst,bindings:Array(ObservationBinding),epoch:Array(String),covered:Bool};
+pub type VerifiedPlan = struct {emitter:rel::Emitter,ast:qb::QueryAst,bindings:Array(ObservationBinding),epoch:Array(String),covered:Bool};
 pub def check_type_with_plan: Fn(edsl::PreparedPayload, Array(Dataset), Array(TypeRef), Request, Dialect, Bool, Option(String)) -> (Value, Array(fd::Dependency), VerifiedPlan) = fn(
     payload,
     catalog,
@@ -1903,19 +1908,59 @@ pub def check_type_with_plan: Fn(edsl::PreparedPayload, Array(Dataset), Array(Ty
         },
         _ => None
     };
-    let projection = string::join(
-        array::map(
-            request.projections,
-            fn(p) {
-                `\{quote(dialect, `\{p.node}_\{p.id}`)} AS \{quote(dialect, p.name)}`
-            }
-        ),
-        ", "
-    );
-    let final_sql = if ast.selection != None && renames != [] {
-        query.sql
-    } else {
-        `SELECT \{projection} FROM (\{query.sql}) AS \{quote(dialect, "__dari_result")}`
+    let expose = fn(sql:String, names:Array((String,String))) {
+        let projection = string::join(array::map(names,fn(p) {
+            `\{quote(dialect,p.0)} AS \{quote(dialect,p.1)}`
+        }),", ");
+        if ast.selection != None && names != [] {sql}
+        else {`SELECT \{projection} FROM (\{sql}) AS \{quote(dialect,"__dari_result")}`}
+    };
+    let final_sql = expose(query.sql,renames);
+    # The renderer owns parameter allocation and output encoding. Only trim
+    # total row slots. Hidden null tests must still run over their inputs.
+    let emitter:rel::Emitter = match query_ast.plan {
+        qb::QueryPlan::Rows(plan) => if query_ast.selection != None || query_ast.output_columns != None ||
+            distinct_column != None || dialect == Dialect::Postgres || plan.grouping != [] || plan.having != [] ||
+            plan.partition != None || plan.limit != None || plan.offset != None || plan.ordering != [] ||
+            plan.internal_measures != [] || !array::all(plan.projection,fn(item) {match item {
+                qb::SelectItem::NamedExpr(_) => True, _ => False
+            }}) {rel::opaque} else {
+            # Attach the published classification only to the exact bound slot.
+            # An alias shared by raw and classified consumers cannot be split.
+            let slots = array::flat_map(request.projections,fn(p) {
+                let alias = `\{p.node}_\{p.id}`;
+                let entity = owner(p.node);
+                let dimension = array::find(payload.dimensions,fn(d) {d.entity == entity.index && d.id == p.id});
+                let item = array::find(plan.projection,fn(item) {match item {
+                    qb::SelectItem::NamedExpr(slot) => slot.alias == alias, _ => False
+                }});
+                match (dimension,item) {
+                    (Some(d),Some(qb::SelectItem::NamedExpr(slot))) => match edsl::canonical_slot(query_ast.ctx,d,p.node,slot.expr) {
+                        Some(expr) => [(p.name,d,alias,expr)],None => []
+                    },
+                    _ => []
+                }
+            });
+            rel::emitter(array::map(slots,fn(s) {(s.0,s.1)}),fn(keys:Array(String),raw:Array(String)) {
+                let names = array::filter(renames,fn(p) {array::any(keys,fn(k) {k == p.1})});
+                let needs = fn(name:String) {array::any(names,fn(p) {p.0 == name}) || array::any(nonnull_columns,fn(n) {n == name})};
+                let requested = array::filter(slots,fn(s) {array::any(raw,fn(k) {k == s.0})});
+                let conflict = array::any(names,fn(p) {array::any(requested,fn(s) {s.2 == p.0}) && !array::any(raw,fn(k) {k == p.1})});
+                let projection = array::flat_map(plan.projection,fn(item) {match item {
+                    qb::SelectItem::NamedExpr(slot) => if !needs(slot.alias) {[]} else {
+                        match array::find(requested,fn(s) {s.2 == slot.alias}) {
+                            Some(s) => [qb::SelectItem::NamedExpr(slot <~ {expr:s.3})],None => [item]
+                        }
+                    }, _ => []
+                }});
+                if conflict || names == [] || !array::all(keys,fn(k) {array::any(names,fn(p) {p.1 == k})}) ||
+                    !array::all(epoch_columns,needs) {None} else {
+                    let emitted = render(query_ast <~ {plan:qb::QueryPlan::Rows(plan <~ {projection})},names);
+                    Some({prefix:None,statement:{sql:expose(emitted.sql,names),bindings:Some(codec::encode(emitted.bindings))}}.ty!(rel::Input))
+                }
+            })
+        },
+        _ => rel::opaque
     };
     # 仅在未分组、无聚合度量、无分区且根记录依赖能决定整行时导出根实体主键列，以安全激活 ScopeEq。
     let key_columns: Option(Array(String)) = match ast.plan {
@@ -1974,7 +2019,7 @@ pub def check_type_with_plan: Fn(edsl::PreparedPayload, Array(Dataset), Array(Ty
             },
             key_columns
         }.ty!(Template)
-    ), dependencies, {ast,bindings,epoch:epoch_columns,covered}.ty!(VerifiedPlan))
+    ), dependencies, {ast,bindings,epoch:epoch_columns,covered,emitter}.ty!(VerifiedPlan))
 };
 def check_type: Fn(edsl::PreparedPayload, Array(Dataset), Request, Dialect) -> Value = fn(payload, catalog, request, dialect) {
     let published_types = collect(payload, "").types;
