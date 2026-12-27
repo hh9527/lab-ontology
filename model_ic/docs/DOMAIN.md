@@ -16,9 +16,17 @@
 
 `ic::AbstractDevice` 是抽象设备类型，每台设备一行，`device_id` 全局唯一，`resource_domain` 表示设备所属的资源域。`ic::WithFan` 和 `ic::WithPower` 为设备提供附加能力，保留设备粒度。
 
-`ic::CurrentAlarm::SOURCE` 的 `reported_resource_domain` 表示告警登记的资源域，由告警的网元大类原值归一得到。按设备台账口径统计时，关联设备并使用设备侧的 `resource_domain`。两处分类共用 `ic::ResourceDomain`。
+`ic::CurrentAlarm::SOURCE` 按查询口径选择网元分类字段。
 
-告警上报的网元类型和来源系统类型分别保存在 `original_resource_type` 和 `original_source_system_type`，可按原文筛选和分组。来源系统分类 `classified_source_system_type` 使用 `ic::AlarmOriginSystemKind`。告警登记的设备类型 `classified_resource_type` 使用 `ic::AlarmResourceClass`，台账设备类型 `resource_class` 使用 `ic::ResourceClass`。告警登记的产品型号取 `reported_product_name`，查询当前型号时取对应设备台账的 `product_name`。
+| 查询口径 | 字段 | 取值 |
+|---|---|---|
+| 网元大类原文 | `original_resource_category` | `MECATEGORY` 可空原值，精确筛选、投影或分组时可区分 `SystemService` 与 `system` |
+| 网元二级分类原文 | `original_resource_type` | `METYPE` 原值，按具体网元类型筛选或分组 |
+| 告警登记资源域 | `reported_resource_domain` | 由 `MECATEGORY` 归一得到，`SystemService` 与 `system` 均归入 `System` |
+
+按设备台账口径统计时，关联设备并使用设备侧的 `resource_domain`。两处资源域共用 `ic::ResourceDomain`。
+
+来源系统类型原文取 `original_source_system_type`，可按原文筛选和分组。来源系统分类 `classified_source_system_type` 使用 `ic::AlarmOriginSystemKind`。告警登记的设备类型 `classified_resource_type` 使用 `ic::AlarmResourceClass`，台账设备类型 `resource_class` 使用 `ic::ResourceClass`。告警登记的产品型号取 `reported_product_name`，查询当前型号时取对应设备台账的 `product_name`。
 
 `ic::AbstractDevice::ALL` 覆盖网络、服务器、存储、光接入和协作五个域。存储设备包含 FC 交换机，单独查询时使用 `ic::StorageDevice::FC_SWITCH`。光接入全集包含无源分光器，`ic::AbstractDevice::MANAGED` 将光接入范围限定为 OLT 和 ONU。接入终端独立计数。
 
@@ -35,6 +43,12 @@
 | 服务启动 | `service_start_time` 按 UTC 毫秒时间戳（`EpochMillis`）发布，表示服务启动时间，支持时间过滤与比较；它不等于设备投入使用时间，非空不能证明已录入投运时间 |
 | 硬盘 | 硬盘台账分为 `ic::ServerDisk::SOURCE` 与 `ic::StorageDisk::SOURCE` 两张独立表，未指明来源或单侧按盘名落空时应检查两源；跨源容量比较使用 `capacity` 与 `total_capacity_mb`（同为 MB）。存储盘来源枚举 `disk_type` 同时包含 SAS、SATA、SSD、M.2 等类别，仅凭接口类型不能确定机械或固态介质 |
 | 电源状态 | 电源部件分布在 `ic::NetworkSlot::SOURCE`（`function_type = Pwr`）、`ic::ServerPowerSupply::SOURCE` 与 `ic::StoragePowerSupply::SOURCE` 三源。健康状态 `unified_health_status` 中 `Fault`（2）仅表示故障，异常或非正常为排除 `Unknown`（0）与 `Normal`（1）后的其余状态（含 `Offline` 等）；存储电源另有独立运行状态轴 `running_status`（`Offline` 为 28） |
+
+### 服务器功率
+
+服务器整机 KPI 中，`system_power` 是设备功率采样值，`average_power` 和 `peak_power` 分别是来源上报的平均功率和峰值功率。来源未说明采样值是否为瞬时值，也未声明均值和峰值的统计周期。`ic::ServerPowerSupply::SOURCE` 的 `rated_power` 是电源模块的额定功率。四项单位均为瓦。
+
+以 `k` 表示服务器整机 KPI。按设备计算指定窗口内的设备功率均值，先用 `k.ts` 限定窗口，再按设备分组计算 `avg(k.system_power)`。读取每条记录上报的平均功率，直接取 `k.average_power`。`avg(k.average_power)` 计算的是窗口内各条上报均值的平均值。
 
 ### 物理链路的无序设备对
 
