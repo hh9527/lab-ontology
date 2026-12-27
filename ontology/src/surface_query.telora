@@ -1,6 +1,7 @@
 use crate::operator_contract as operators;
 use crate::protocol_projected::{IdentityColumn, fresh_group_name, replace_operands, bind_expression, bind_filter_expression, time_operand};
 use crate::union_keys as uk;
+use crate::virtual_subdatasets as virtual;
 # Surface names never become SQL identifiers or proof witnesses. Resolve them
 # against this publication, then send the entire plan through its checker.
 use crate::intent as intent;
@@ -51,19 +52,23 @@ type Grain = enum { Derived, Endpoint(Population), Paired(PairGrain) };
 type GroupKey = struct {label:String,identity:Option(Scope),policy:String,term:Value};
 type InputForm = enum {Rows,Groups(Array(GroupKey))};
 type InputRequirement = enum {Rows,RowsOrGroups};
+# Only the open collection owns the right to restrict its scan. This is
+# independent of the uniqueness of a row selected from that collection.
+type MemberScope = struct {node:String,members:Array(au::UnionSetMember),rows:operators::Features};
+type LocalScope = struct {prefix:String,target:String,member:au::UnionSetMember,anchor:String,witnesses:Array(ul::BranchWitness)};
 type State = struct {
     grain:Grain,row_key:Option(RowKey),
     rank:RankScope,
     samples:Option(SampleScan),checks:Array(wire::PlanNode),
-    next_instance:Int,origins:Array(ColumnSource),
+    next_instance:Int,origins:Array(ColumnSource),aligned_slots:Array(ColumnSource),
     private_columns:Array(String),pivot:Option(wire::Pivot),before_view:Option(Array(wire::Step)),conversion:Option(String),notices:Array(Notice),ordering:Array(ResultOrder),exports:Array(ScanExport),peers:Array(PeerScope),
     source:Option(Value), form:InputForm,
     constants:Array(Constant), references:Array(Reference),
-    nodes:Array(wire::Node), scope:Array(Scope), steps:Array(wire::Step),
+    member_scope:Option(MemberScope),local:Option(LocalScope),nodes:Array(wire::Node), scope:Array(Scope), steps:Array(wire::Step),
     parameters:Array(Binding), projected:Bool, outputs:Array(String), relation_alias:Option(String), slots:Int, expired_peers:Array(String), relation_hints:Array((String,Array(String)))
 };
 type Prepared = struct {name:String,state:State,environment:Array(External)};
-type Input = struct {alignment:Option(String),relations:Array(typed::Relation),prepared:Array(Prepared),unions:Array(au::UnionSet), types:Array(typed::PublishedType), units:Array(quantity::PublishedQuantityUnit), catalog:Array(typed::Dataset), environment:Array(External), resolve:Resolver};
+type Input = struct {subsets:Array(virtual::Subset),alignment:Option(String),relations:Array(typed::Relation),prepared:Array(Prepared),unions:Array(au::UnionSet), types:Array(typed::PublishedType), units:Array(quantity::PublishedQuantityUnit), catalog:Array(typed::Dataset), environment:Array(External), resolve:Resolver};
 pub type Navigation = struct {anchor:String, peer:String, role:String, symbol:String, forward:Bool};
 pub type Resolver = Fn(NavigationRequest) -> Array(Navigation);
 pub type NavigationRequest = struct {anchors:Array(String), role:String};
@@ -175,7 +180,11 @@ def append_step: Fn(State,String,Value,StepEvidence) -> State = fn(s,op,body,evi
         },
         StepEvidence::Bound(witnesses) => witnesses
     };
-    s <~ {grain,row_key,conversion,ordering,samples,steps}
+    let member_scope = match evidence {
+        StepEvidence::Advance((effect,_)) => advance_members(s.member_scope,effect),
+        StepEvidence::Bound(_) => None
+    };
+    s <~ {member_scope,grain,row_key,conversion,ordering,samples,steps}
 };
 def emit_step: Fn(State,String,Value,operators::Effect,Option(String)) -> State = fn(s,op,body,effect,anchor) {
     append_step(s,op,body,StepEvidence::Advance((effect,anchor)))
@@ -186,7 +195,8 @@ def push: Fn(State,String,Value) -> State = fn(s,op,body) {
 def bind: Fn(State,Value,String,String,Option(ul::UnionNodeSpec),Bool) -> State = fn(s,site,symbol,dataset,union,present) {
     let alias = name(site);
     if array::any(s.scope,fn(b) { b.name == alias }) { fail!(diag::at(site,"duplicate-alias",`duplicate alias \{alias}`,"别名已在当前作用域绑定。","请选择不同的别名。"),site) } else { () };
-    let id = `node_\{array::length(s.nodes)}`;
+    let prefix = match s.local {Some(local) => local.prefix,None => ""};
+    let id = `\{prefix}node_\{array::length(s.nodes)}`;
     let node:wire::Node = {id,dataset:symbol,union};
     let local:Scope = {id,name:alias,dataset,instance:s.next_instance,present,filtered_match:False};
     let at = codec::decode@[Int](field(site,"nameAt")).unwrap!();
@@ -277,7 +287,27 @@ def scan_source: Fn(Array(typed::Dataset),Array(au::UnionSet),State,Value) -> St
     } else {None};
     bound_scan <~ {grain,samples,row_key}
 };
-def scan: Fn(Input,State,Value) -> State = fn(ctx,s,start) {scan_source(ctx.catalog,ctx.unions,s,start)};
+def advance_members: Fn(Option(MemberScope),operators::Effect) -> Option(MemberScope) = fn(scope,effect) {
+    match scope {
+        None => None,
+        Some(m) => {
+            let rows = operators::transform(m.rows,effect);
+            if original_rows(rows) && !operators::rebinds(effect) {Some(m <~ {rows})} else {None}
+        }
+    }
+};
+def scan: Fn(Input,State,Value) -> State = fn(ctx,s,start) {
+    let next = scan_source(ctx.catalog,ctx.unions,s,start);
+    let node = next.nodes[array::length(s.nodes)];
+    match node.union {
+        None => next,
+        Some(spec) => {
+            let u = match array::find(ctx.unions,fn(u) {u.id == spec.id}) {Some(u) => u,None => fail!("unknown union source",start)};
+            let members = ul::select_union_members(node,u,ctx.subsets,ctx.catalog).0;
+            next <~ {member_scope:Some({node:node.id,members,rows:operators::initial(True)}.ty!(MemberScope))}
+        }
+    }
+};
 
 # Source completion uses the same scan and trait selection as a proof. It
 # publishes no row identity, multiplicity, or permission to execute a plan.
@@ -370,7 +400,7 @@ def export_scan: Fn(State,String,Array(wire::Field)) -> State = fn(s,prefix,fiel
         {owner,producer,prefix:label}.ty!(ScanExport)
     });
     let step:wire::Step = {id:producer,kind:"project",body:record(fields)};
-    s <~ {grain:Grain::Derived,row_key:None,exports:array::concat([s.exports,slots]),steps:array::push(s.steps,step),projected:True}
+    s <~ {member_scope:None,grain:Grain::Derived,row_key:None,exports:array::concat([s.exports,slots]),steps:array::push(s.steps,step),projected:True}
 };
 def export_read: Fn(Value,String,wire::Field) -> Value = fn(plan,producer,column) {
     let p = codec::decode@[wire::PlanNode](plan).unwrap!();
@@ -561,6 +591,12 @@ def navigate: Fn(Input,State,Value,Value) -> BoundEdge = fn(ctx,s,site,nav) {
     let base = field(nav,"base");
     let anchor = lookup(s,if kind(base) == "current" {if array::length(s.scope) == 1 {s.scope[0].name} else {"$"}} else {single(base)},base);
     let role = text(nav,"role");
+    match s.local {
+        Some(local) => if local.anchor == anchor.id && local.target != s.nodes[0].dataset &&
+            !array::any(local.member.traits,fn(t) {t.0 == local.target && t.1 == role}) {
+            fail!("filter_in! navigation requires the selected trait",nav)
+        } else { () },None => ()
+    };
     let request:NavigationRequest = {anchors:[anchor.dataset],role};
     let hits = (ctx.resolve)(request);
     if array::length(hits) != 1 { fail!(diag::at(nav,"unknown-nav-role",`unknown or ambiguous role \{role}`,"请使用已发布的角色。",role_list(ctx,anchor.dataset)),field(nav,"role")) } else { () };
@@ -1053,7 +1089,15 @@ def bind_scalar_term: Fn(Input,State,Value,Option(String),Bool,Bool) -> ScalarTe
         let (inner,predicate,grain) = bind_scalar_term(ctx,e.state,condition,Some(peer),False,group_scope);
         let edge = codec::encode({relation:e.relation,from:e.from,to:e.to,predicate,embedded:True,parent,min_count}.ty!(Exists));
         let step = codec::encode({anchor:e.anchor,role:e.role,edge}.ty!(Edge));
-        let next = push(inner <~ {grain:Grain::Derived},"exists",step);
+        let next = match inner.local {
+            None => push(inner <~ {grain:Grain::Derived},"exists",step),
+            Some(local) => {
+                let target = e.state.nodes[array::length(s.nodes)];
+                if target.union != None {fail!("filter_in! requires a concrete peer implementation",site)} else { () };
+                let witness:ul::BranchWitness = {id:target.id,dataset:target.dataset,edge};
+                inner <~ {local:Some(local <~ {witnesses:array::push(local.witnesses,witness)})}
+            }
+        };
         (next <~ {scope:s.scope,slots:inner.slots+1,expired_peers:array::push(inner.expired_peers,name(site))},codec::encode({kind:"exists_ref",index:inner.slots}.ty!(Slot)),grain)
     } else { fail!("unsupported surface expression",node) }
 };
@@ -1644,7 +1688,7 @@ fn(ctx,initial,g,identities,by,selected,scalar,has_keys,pending,filters) {
     let inherited = array::filter(candidates,fn(c) {!array::any(by,fn(k) {k.name == c.column})});
     let grouped = rows_scope <~ {origins:array::concat([inherited,projection_origins(rows_scope,by)])};
     let origins = projection_origins(grouped,columns);
-    let outer = input.state <~ {rank:no_rank,origins,source:Some(source),ordering:[],steps:[],scope:[],private_columns:[],exports:[],peers:[],relation_alias:None,projected:True,form:InputForm::Rows,outputs:array::map(columns,fn(f) { f.name })};
+    let outer = input.state <~ {rank:no_rank,origins,aligned_slots:[],source:Some(source),ordering:[],steps:[],scope:[],private_columns:[],exports:[],peers:[],relation_alias:None,projected:True,form:InputForm::Rows,outputs:array::map(columns,fn(f) { f.name })};
     let outer = array::fold(filters,outer,fn(st,body) {push(st,"filter",body)});
     # Materialize derived keys and buckets before grouping.
     let ready_input = if input.computed == [] { outer } else {
@@ -2351,6 +2395,60 @@ def needs_filter_rows: Fn(Value) -> Bool = fn(value) {
     }
 };
 
+type LocalFilter = struct {target:String,site:Value,predicate:Value};
+def filter_arguments: Fn(Value) -> LocalFilter = fn(call) {
+    let args = items(call,"args");
+    if array::length(args) != 2 || kind(args[0]) != "bind" || kind(field(args[0],"value")) != "ref" || array::length(path(field(args[0],"value"))) != 1 {
+        fail!(diag::at(call,"filter-in-arguments","Expected filter_in!(Dataset or Trait as alias, predicate)",
+            "filter_in! 需要绑定一个成员数据集或 Trait，并提供行谓词。","请写 filter_in!(目标 as x, 条件)。"),call)
+    } else { () };
+    {target:single(field(args[0],"value")),site:args[0],predicate:args[1]}
+};
+def require_domain: Fn(LocalFilter,Bool) -> () = fn(test,ok) {
+    if !ok {fail!(diag::at(test.site,"filter-in-target","filter_in! requires a selected union member or trait",
+        `当前集合中没有与 \{test.target} 匹配的成员。`,"请使用所选集合内的数据集或其已实现的 Trait。"),test.site)} else { () }
+};
+def scoped_node: Fn(wire::Node) -> Bool = fn(n) {match n.union {Some(u) => u.branch_filters != None,None => False}};
+def applies_to: Fn(Input,au::UnionSetMember,String) -> Bool = fn(ctx,m,target) {
+    array::any(ctx.catalog,fn(d) {d.id == m.dataset && d.symbol == target}) || array::any(m.traits,fn(t) {t.0 == target})
+};
+# Bind in a fresh lexical scope, sharing only runtime slots and source sites.
+# Existence witnesses remain local to the concrete implementation.
+def local_predicate: Fn(Input,State,LocalFilter,au::UnionSetMember,String,Int) -> (State,ul::UnionBranchFilter) = fn(ctx,s,test,m,anchor,index) {
+    let ds = match array::find(ctx.catalog,fn(d) {d.id == m.dataset}) {Some(d) => d,None => fail!("missing union member",test.site)};
+    let local = bind(empty_relation(s),test.site,ds.symbol,ds.id,None,True);
+    let row = local.scope[0] <~ {id:anchor};
+    let root = local.nodes[0] <~ {id:anchor};
+    let scope:LocalScope = {prefix:`scoped_\{index}_`,member:m,target:test.target,anchor,witnesses:[]};
+    let input = local <~ {scope:[row],nodes:[root],local:Some(scope)};
+    let (bound,term) = expr(ctx,input,test.predicate,None);
+    let effect = operators::filter_effect(bind_filter_expression(term).feature.population != []);
+    if effect != operators::Effect::Restrict {fail!("filter_in! requires a row predicate",test.predicate)} else { () };
+    let witnesses = match bound.local {Some(l) => l.witnesses,None => fail!("missing filter_in! scope",test.site)};
+    let next = s <~ {constants:bound.constants,parameters:bound.parameters,references:bound.references,next_instance:bound.next_instance};
+    (next,{dataset:ds.id,predicates:[term],witnesses:if witnesses == [] {None} else {Some(witnesses)}}.ty!(ul::UnionBranchFilter))
+};
+def filter_in: Fn(Input,State,Value) -> State = fn(ctx,s,call) {
+    let test = filter_arguments(call);
+    let scope = match s.member_scope {
+        Some(m) => m,
+        None => fail!(diag::at(call,"filter-in-source","filter_in! requires a bound union source",
+            "当前输入不再提供可筛选的联合成员。","请在选行、展开或投影之前使用 filter_in!，投影后请用 filter。"),call)
+    };
+    let root = match array::find(s.nodes,fn(n) {n.id == scope.node}) {Some(n) => n,None => fail!("missing member binding",call)};
+    let spec = match root.union {Some(u) => u,None => fail!("missing union source",call)};
+    let members = array::filter(scope.members,fn(m) {applies_to(ctx,m,test.target)});
+    require_domain(test,members != []);
+    let previous = match spec.branch_filters {Some(fs) => fs,None => []};
+    let (state,filters) = array::fold(members,(s,previous),fn(a,m) {
+        let (next,p) = local_predicate(ctx,a.0,test,m,root.id,array::length(a.1));
+        (next,array::push(a.1,p))
+    });
+    let nodes = array::map(s.nodes,fn(n) {if n.id == root.id {n <~ {union:Some(spec <~ {branch_filters:Some(filters)})}} else {n}});
+    let effect = operators::effect("filter_in!");
+    state <~ {nodes,member_scope:advance_members(s.member_scope,effect),row_key:advance_key(s.row_key,effect)}
+};
+
 # Bind before choosing an execution form. A population threshold is a
 # selection barrier even if all referenced columns survive the operation.
 def filter_step: Fn(Input,State,Value) -> (State,operators::Effect) = fn(ctx,s,call) {
@@ -2466,9 +2564,11 @@ def project_values: Fn(Input,State,Array(wire::Field)) -> State = fn(ctx,s,field
         let key = visible_key(s.row_key,feature.origins);
         StepEvidence::Bound((grain,samples,advance_key(key,operators::projection(feature.guards == []))))
     };
-    let (next,fields) = project_inputs(s,projection);
+    let (slots,extra) = alignment_exports(ctx,s,feature);
+    let physical = projection <~ {value:array::concat([projection.value,projection_slots(extra)])};
+    let (next,fields) = project_inputs(s,physical);
     let base = projected_stage(next);
-    let out = base <~ {scope:[],private_columns:[],exports:[],peers:[],relation_alias:None,origins:feature.origins,projected:True,outputs:feature.outputs};
+    let out = base <~ {scope:[],aligned_slots:slots,private_columns:array::map(extra,fn(f) {f.name}),exports:[],peers:[],relation_alias:None,origins:feature.origins,projected:True,outputs:feature.outputs};
     append_step(out,"project",record(fields),evidence)
 };
 
@@ -2555,6 +2655,8 @@ def lower: Fn(Input,State,Value) -> State = fn(ctx,s,call) {
             let peer = connected.nodes[array::length(s.nodes)].id;
             rank_peer(connected,peer)
         } else {connected}
+    } else if op == "filter_in!" {
+        filter_in(ctx,s,call)
     } else if op == "filter" {
         filter_step(ctx,s,call).0
     } else if op == "project" {
@@ -3048,7 +3150,7 @@ def keyed_pipeline: Fn(Input,State,Array(KeySource),Array(Value)) -> State = fn(
         if name(step) == "connect" && array::length(items(step,"args")) == 2 {
             let key = single(field(items(step,"args")[1],"value"));
             let peer = external_source(sources,key,step);
-            if !st.projected && !peer.projected && peer.source == None && peer.steps == [] && array::length(peer.nodes) == 1 && peer.nodes[0].union != None {
+            if !st.projected && !peer.projected && peer.source == None && peer.steps == [] && array::length(peer.nodes) == 1 && peer.nodes[0].union != None && !scoped_node(peer.nodes[0]) {
                 (inline_union(ctx,st,peer,step),a.1)
             } else {(related_step(ctx,open_rows(ctx,st,a.1),peer,key,step),empty)}
         } else {predicate_step(ctx,st,sources,step,a.1)}
@@ -3056,7 +3158,7 @@ def keyed_pipeline: Fn(Input,State,Array(KeySource),Array(Value)) -> State = fn(
     if pending == [] {result} else {open_rows(ctx,result,pending)}
 };
 def empty_relation: Fn(State) -> State = fn(s) {
-    s <~ {grain:Grain::Derived,row_key:None,source:None,form:InputForm::Rows,samples:None,private_columns:[],pivot:None,before_view:None,conversion:None,notices:[],ordering:[],exports:[],peers:[],origins:[],nodes:[],scope:[],steps:[],projected:False,outputs:[],relation_alias:None,slots:0,expired_peers:[],relation_hints:[],rank:no_rank}
+    s <~ {member_scope:None,local:None,grain:Grain::Derived,row_key:None,source:None,form:InputForm::Rows,samples:None,private_columns:[],pivot:None,before_view:None,conversion:None,notices:[],ordering:[],exports:[],peers:[],aligned_slots:[],origins:[],nodes:[],scope:[],steps:[],projected:False,outputs:[],relation_alias:None,slots:0,expired_peers:[],relation_hints:[],rank:no_rank}
 };
 # A referenced union remains a scan until its consumer requests columns.
 # Keep the original selection and filters on the right side of every match.
@@ -3195,7 +3297,7 @@ def aligned_columns: Fn(Input,String,Array(String),Value) -> Array(String) = fn(
     let rows = array::map(endpoints,fn(id) {
         let selected = array::flat_map(scopes,fn(u) {
             array::flat_map(u.members,fn(m) {
-                if m.dataset == id {
+                if m.dataset == id || u.id == id {
                     let declared = array::concat([u.identityKeys,u.subjectKeys,u.subjectAttributes]);
                     [array::concat([declared,array::map(m.fields,fn(f) {f.0})])]
                 } else {[]}
@@ -3244,27 +3346,85 @@ def aligned_filter: Fn(State,Value) -> State = fn(s,predicate) {
         s <~ {scope,origins}
     }
 };
+# The endpoint identifies a published row, not a unique occurrence in the
+# current bag. Subject keys do not identify observations of that subject.
+def alignment_keys: Fn(Input,String,String) -> Array(String) = fn(ctx,dataset,target) {
+    match array::find(ctx.unions,fn(u) {u.id == dataset && u.rowType == target}) {
+        Some(u) => if u.members != [] && array::all(u.members,fn(m) {
+            array::all(u.identityKeys,fn(k) {array::any(m.fields,fn(f) {f.0 == k})})
+        }) {u.identityKeys} else {[]},
+        None => if array::any(ctx.unions,fn(u) {u.rowType == target && array::any(u.members,fn(m) {m.dataset == dataset})}) {
+            match array::find(ctx.catalog,fn(d) {d.id == dataset}) {
+                Some(d) => match d.identity_keys {Some(k) => k,None => []},None => []
+            }
+        } else {[]}
+    }
+};
+def alignment_candidates: Fn(Input,Array(ColumnSource),String,Bool) -> Array(Array(ColumnSource)) = fn(ctx,origins,target,matched) {
+    array::flat_map(origins,fn(c) {
+        let keys = alignment_keys(ctx,c.dataset,target);
+        if keys == [] || c.member != keys[0] {[]} else {
+            let slots = array::flat_map(keys,fn(k) {
+                match array::find(origins,fn(o) {o.instance == c.instance && o.dataset == c.dataset && o.member == k &&
+                    (!matched || !o.optional || o.required)}) {Some(o) => [o],None => []}
+            });
+            if array::length(slots) == array::length(keys) && slots[0] == c {[slots]} else {[]}
+        }
+    })
+};
+# Carry dependent fields privately while the visible projection owns the
+# entire identity. No rescan or join, and no uniqueness claim on input rows.
+def alignment_inputs: Fn(State) -> Array(ColumnSource) = fn(s) {
+    let visible = array::filter(s.origins,fn(o) {column_source(s,output(o.column)) == Some(o)});
+    let carried = array::filter(s.aligned_slots,fn(o) {
+        array::any(s.private_columns,fn(k) {k == o.column}) && !array::any(row_layout(s),fn(k) {k == o.column})
+    });
+    array::concat([visible,carried])
+};
+def alignment_exports: Fn(Input,State,ProjectionFeature) -> (Array(ColumnSource),Array(wire::Field)) = fn(ctx,s,feature) {
+    let empty = ([].ty!(Array(ColumnSource)),[].ty!(Array(wire::Field)));
+    match ctx.alignment {
+        None => empty,
+        Some(target) => array::fold(alignment_candidates(ctx,feature.origins,target,False),empty,fn(acc,keys) {
+            let owner = keys[0];
+            let same = fn(o:ColumnSource) {o.dataset == owner.dataset && o.instance == owner.instance};
+            match array::find(ctx.unions,fn(u) {u.id == owner.dataset && u.rowType == target}) {
+                None => acc,
+                Some(u) => array::fold(aligned_columns(ctx,target,[u.id],Value::String(u.id)),acc,fn(a,k) {
+                    let visible = array::find(feature.origins,fn(o) {same(o) && o.member == k});
+                    if visible != None {a} else {
+                        let value = if s.projected {
+                            match array::find(alignment_inputs(s),fn(o) {same(o) && o.member == k}) {
+                                Some(o) => Some(output(o.column)),None => None
+                            }
+                        } else {
+                            match array::find(s.scope,fn(b) {b.instance == owner.instance && b.dataset == owner.dataset}) {
+                                Some(b) => Some(codec::encode({kind:"member",node:b.id,member:k}.ty!(wire::Member))),None => None
+                            }
+                        };
+                        match value {
+                            None => a,
+                            Some(v) => {
+                                let reserved = array::concat([s.private_columns,feature.outputs,array::map(a.1,fn(f) {f.name})]);
+                                let label = private_name(s <~ {private_columns:reserved},"alignment_field");
+                                (array::push(a.0,owner <~ {member:k,column:label}),array::push(a.1,{name:label,value:v}.ty!(wire::Field)))
+                            }
+                        }
+                    }
+                })
+            }
+        })
+    }
+};
 # A raw occurrence contributes its published keys. A projected occurrence
 # contributes only the direct slots that actually survived the projection.
 def alignment_identity: Fn(Input,State,String,Value) -> Array(ColumnSource) = fn(ctx,s,target,site) {
     let origins = if s.projected {
         array::filter(s.origins,fn(c) {column_source(s,output(c.column)) == Some(c)})
     } else {
-        array::flat_map(s.scope,fn(b) {array::map(row_keys(ctx,b),fn(k) {member_origin(b,k,k)})})
+        array::flat_map(s.scope,fn(b) {array::map(alignment_keys(ctx,b.dataset,target),fn(k) {member_origin(b,k,k)})})
     };
-    let candidates = array::flat_map(origins,fn(c) {
-        let ds = array::find(ctx.catalog,fn(d) {d.id == c.dataset});
-        let keys = match ds {Some(d) => match d.identity_keys {Some(k) => k,None => []},None => []};
-        if keys == [] || c.member != keys[0] || !array::any(ctx.unions,fn(u) {
-            u.rowType == target && array::any(u.members,fn(m) {m.dataset == c.dataset})
-        }) {[]} else {
-            let slots = array::flat_map(keys,fn(k) {
-                match array::find(origins,fn(o) {o.instance == c.instance && o.dataset == c.dataset && o.member == k &&
-                    (!o.optional || o.required)}) {Some(o) => [o],None => []}
-            });
-            if array::length(slots) == array::length(keys) {[slots]} else {[]}
-        }
-    });
+    let candidates = alignment_candidates(ctx,origins,target,True);
     if candidates == [] {
         fail!(diag::at(site,"union-alignment","Union alignment requires a matched endpoint with complete identity",
             `此分支未提供可对齐到 \{target} 的同一已匹配端点的完整身份键。`,
@@ -3277,11 +3437,32 @@ def alignment_identity: Fn(Input,State,String,Value) -> Array(ColumnSource) = fn
 };
 def aligned_projected: Fn(Input,State,Alignment,Value) -> (AlignedBranch,String) = fn(ctx,s,cast,site) {
     let slots = alignment_identity(ctx,s,cast.target,site);
-    let ds = match array::find(ctx.catalog,fn(d) {d.id == slots[0].dataset}) {Some(d) => d,None => fail!("missing endpoint",site)};
-    let key = ul::covered_key(ds,array::map(slots,fn(c) {
-        {dataset:c.dataset,instance:`\{c.instance}`,member:c.member,column:c.column,present:!c.optional || c.required}.ty!(ul::LookupSlot)
-    }),site);
-    ({endpoint:s,lookup:Some((key,cast))}.ty!(AlignedBranch),ds.id)
+    let owner = slots[0];
+    match array::find(ctx.unions,fn(u) {u.id == owner.dataset && u.rowType == cast.target}) {
+        Some(u) => {
+            let traits = array::concat([cast.traits,cast.optional_traits]);
+            if !array::all(traits,fn(t) {array::any(u.members,fn(m) {array::any(m.traits,fn(p) {p.0 == t})})}) ||
+                !array::all(u.members,fn(m) {array::all(cast.traits,fn(t) {array::any(m.traits,fn(p) {p.0 == t})})}) {
+                fail!("alignment requires trait coverage of the bound endpoint",site)
+            } else { () };
+            let available = alignment_inputs(s);
+            let fields = array::map(aligned_columns(ctx,cast.target,[u.id],site),fn(k) {
+                match array::find(available,fn(o) {o.instance == owner.instance && o.dataset == owner.dataset && o.member == k}) {
+                    Some(o) => {name:k,value:output(o.column)}.ty!(wire::Field),
+                    None => fail!("missing bound alignment field",site)
+                }
+            });
+            let endpoint = push(projected_stage(s),"project",record(fields));
+            ({endpoint,lookup:None}.ty!(AlignedBranch),u.id)
+        },
+        None => {
+            let ds = match array::find(ctx.catalog,fn(d) {d.id == slots[0].dataset}) {Some(d) => d,None => fail!("missing endpoint",site)};
+            let key = ul::covered_key(ds,array::map(slots,fn(c) {
+                {dataset:c.dataset,instance:`\{c.instance}`,member:c.member,column:c.column,present:!c.optional || c.required}.ty!(ul::LookupSlot)
+            }),site);
+            ({endpoint:s,lookup:Some((key,cast))}.ty!(AlignedBranch),ds.id)
+        }
+    }
 };
 def aligned_source: Fn(Array(AlignedBranch),Array(String)) -> Value = fn(branches,columns) {
     let fields = array::map(columns,fn(key) { {name:key,value:output(key)}.ty!(wire::Field) });
@@ -3334,7 +3515,8 @@ def aligned_union: Fn(Input,State,Value,Array(Value)) -> State = fn(ctx,initial,
         let query:AlignedQuery = {k:"query",bindings:[],start:if nested {field(branch,"start")} else {branch},steps:if nested {items(branch,"steps")} else {[]}};
         let ast = codec::encode(query);
         let prepared = array::filter(ctx.prepared,fn(p) {reads_query(ast,p.name)});
-        let st = lower_block(ctx <~ {prepared,alignment:Some(target)},empty_relation(a.0),ast);
+        let branch_ctx = ctx <~ {prepared,alignment:Some(target)};
+        let st = lower_block(branch_ctx,empty_relation(a.0),ast);
         require_input(st.form,InputRequirement::Rows,branch);
         let (result,dataset) = if st.projected {aligned_projected(ctx,st,spec,branch)} else {
             let slots = alignment_identity(ctx,st,target,branch);
@@ -3343,14 +3525,14 @@ def aligned_union: Fn(Input,State,Value,Array(Value)) -> State = fn(ctx,initial,
             };
             let cast = spec <~ {node:Some(current.id)};
             let prefix = rank_alignment(st,current.id);
-            if current.filtered_match && !ranking(st) {
-                # The raw graph still contains an outer edge. Preserve its
-                # predicate and recover only the surviving endpoint rows.
-                let keys = row_keys(ctx,current);
+            if array::any(ctx.unions,fn(u) {u.id == current.dataset}) || (current.filtered_match && !ranking(st)) {
+                # Bind the same identity as an explicit projection. Retain the
+                # original graph, including filters proving optional matches.
+                let keys = array::map(slots,fn(c) {c.member});
                 let fields = array::map(keys,fn(key) {
                     {name:key,value:codec::encode({kind:"member",node:current.id,member:key}.ty!(wire::Member))}.ty!(wire::Field)
                 });
-                aligned_projected(ctx,project_values(ctx,st,fields),spec,branch)
+                aligned_projected(ctx,project_values(branch_ctx,st,fields),spec,branch)
             } else {
                 let aligned:AlignedBranch = {endpoint:push(prefix,"cast_as",codec::encode(cast)),lookup:None};
                 (aligned,current.dataset)
@@ -3411,7 +3593,7 @@ def free_reference: Fn(Value,String) -> Bool = fn(v,key) {
         Value::Object(o) => if tag_of(v) == "ref" {
             let parts = items(v,"path");
             parts != [] && parts[0] == Value::String(key)
-        } else if tag_of(v) == "call" && name(v) == "exists" && bound_by(v,key) {
+        } else if tag_of(v) == "call" && (name(v) == "exists" || name(v) == "filter_in!") && bound_by(v,key) {
             free_reference(items(v,"args")[0],key)
         } else {array::any(dict::pairs(o),fn(p) {free_reference(p.1,key)})},
         _ => False
@@ -3420,11 +3602,11 @@ def free_reference: Fn(Value,String) -> Bool = fn(v,key) {
 def reads_query: Fn(Value,String) -> Bool = fn(ast,key) {
     let start = field(ast,"start");
     array::fold(items(ast,"steps"),(free_reference(start,key),bound_by(start,key)),fn(a,step) {
-        if a.0 || a.1 {a} else {(free_reference(step,key),bound_by(step,key))}
+        if a.0 || a.1 {a} else {(free_reference(step,key),name(step) != "filter_in!" && bound_by(step,key))}
     }).0
 };
 
-def initial:State = {next_instance:0,grain:Grain::Derived,row_key:None,checks:[],source:None,form:InputForm::Rows,samples:None,private_columns:[],pivot:None,before_view:None,conversion:None,notices:[],ordering:[],exports:[],peers:[],origins:[],constants:[],references:[],nodes:[],scope:[],steps:[],parameters:[],projected:False,outputs:[],relation_alias:None,slots:0,expired_peers:[],relation_hints:[],rank:no_rank};
+def initial:State = {member_scope:None,local:None,aligned_slots:[],next_instance:0,grain:Grain::Derived,row_key:None,checks:[],source:None,form:InputForm::Rows,samples:None,private_columns:[],pivot:None,before_view:None,conversion:None,notices:[],ordering:[],exports:[],peers:[],origins:[],constants:[],references:[],nodes:[],scope:[],steps:[],parameters:[],projected:False,outputs:[],relation_alias:None,slots:0,expired_peers:[],relation_hints:[],rank:no_rank};
 # Relocate parameter slots when combining independently lowered plans. Exists
 # slots, pivot indexes, node ids and column identities belong to their own scope.
 type Relocation = struct {parameters:Array(Int),literal_base:Int,target_base:Int};
@@ -3463,7 +3645,8 @@ def import_relation: Fn(Input,State,Prepared,Value,Bool) -> State = fn(ctx,base,
             Grain::Endpoint(p) => Grain::Endpoint(p <~ {replay:p.replay <~ {steps:rewrite(p.replay.steps)}}),
             _ => source.grain
         };
-        source <~ {source:child,samples,grain,steps:rewrite(source.steps)}
+        let nodes = array::map(source.nodes,fn(n) {if n.union == None {n} else {codec::decode@[wire::Node](relocate(slots,codec::encode(n))).unwrap!()}});
+        source <~ {nodes,source:child,samples,grain,steps:rewrite(source.steps)}
     };
     let constants = array::map(source.constants,fn(c) {c <~ {index:slots.target_base + c.index - slots.literal_base}});
     # A counted producer must discharge its own display obligation. Keep
@@ -3579,7 +3762,7 @@ def inspect_warning: Fn(WarningContext,WarningScope,Value) -> (Bool,Array(Notice
         let at = offset_of(v,"at");
         (array::any(ctx.nullable,fn(n) {n == at}) || (parts != [] && array::any(optional,fn(n) {parts[0] == Value::String(n)})),[])
     } else {
-        let scope = if op == "exists" && items(v,"args") != [] {warning_alias(ctx,s,items(v,"args")[0],False)} else {s};
+        let scope = if (op == "exists" || op == "filter_in!") && items(v,"args") != [] {warning_alias(ctx,s,items(v,"args")[0],False)} else {s};
         let children = match v {
             Value::Array(xs) => xs,
             Value::Object(o) => array::map(dict::pairs(o),fn(p) {p.1}), _ => []
@@ -3767,7 +3950,8 @@ def link: Fn(Array(Linked),Declaration) -> Array(Linked) = fn(nodes,d) {
     array::push(nodes,{name:d.name,ast:d.ast,inputs}.ty!(Linked))
 };
 
-pub def compile_program: Fn(Program,Array(typed::Dataset),Array(au::UnionSet),Array(typed::PublishedType),Array(quantity::PublishedQuantityUnit),Resolver,Fn(wire::SurfacePlan) -> wire::Proof,Array(typed::Relation)) -> ProgramResult = fn(program,catalog,unions,types,units,resolve,transform,relations) {
+pub def compile_program: Fn(Program,Array(typed::Dataset),uk::Catalog,Array(typed::PublishedType),Array(quantity::PublishedQuantityUnit),Resolver,Fn(wire::SurfacePlan) -> wire::Proof,Array(typed::Relation)) -> ProgramResult = fn(program,catalog,collection,types,units,resolve,transform,relations) {
+    let unions = collection.unions;
     if array::any(program.environment,fn(e) {e.unit != None}) {fail!("external units must be derived from the result type")} else { () };
     if array::any(program.conversions,fn(c) {c.kind != "into_one" && c.kind != "into_opt"}) {fail!("invalid row conversion")} else { () };
     if program.version != 1 {fail!("unsupported query program version")} else { () };
@@ -3780,7 +3964,7 @@ pub def compile_program: Fn(Program,Array(typed::Dataset),Array(au::UnionSet),Ar
     if array::any(array::enumerate(env),fn(e) {
         array::any(nodes,fn(n) {n.name == string::split(e.1.name,".")[0]}) || array::any(array::enumerate(env),fn(p) {p.0 < e.0 && p.1.name == e.1.name})
     }) {fail!("duplicate external name")} else { () };
-    let context:Input = {alignment:None,relations,prepared:[],unions,types,units,catalog,environment:env,resolve};
+    let context:Input = {subsets:collection.subsets,alignment:None,relations,prepared:[],unions,types,units,catalog,environment:env,resolve};
     let request = fn(ast:Value) {
         {ast,dialect:program.dialect,max_rows:program.max_rows}.ty!(Request)
     };
