@@ -383,7 +383,7 @@ try {
     |> project({name: d.name, mac: d.mac_address})
     |> order_by(asc($.name)) |> top(20)
   `;
-  const searchable = byMac.replace('from(ic::ALL_DEVICES as d)', 'union_all!(ic::AbstractDevice, [from(ic::NETWORK_DEVICE as n), from(ic::SERVER_DEVICE as s)] as d)');
+  const searchable = byMac.replace('from(ic::ALL_DEVICES as d)', 'from_union!(ic::AbstractDevice, [ic::NETWORK_DEVICE, ic::SERVER_DEVICE] as d)');
   const macMatches = (await evaluate(byMac)).rows;
   assert.deepEqual(macMatches, (await evaluate(searchable)).rows);
   assert.deepEqual(macMatches, [

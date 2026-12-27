@@ -116,7 +116,7 @@ export function expressions(input:Cursor,macros:Macros={}){
   return value;
  }
  function primary():Node{const value=primaryValue();value.end??=ts[state.pos-1].at+ts[state.pos-1].text.length;return value;}
- function unionArguments(allowPipelineBranches=false):Node[]{
+ function unionArguments():Node[]{
   const symbol=():Node=>{
    const at=ts[state.pos].at;
    let name=ident();
@@ -129,19 +129,7 @@ export function expressions(input:Cursor,macros:Macros={}){
    traits.push({...symbol(),optional});
   }
   need(',');
-  let selection:Node;
-  if(allowPipelineBranches&&is('[')){
-   const arrAt=take().at;
-   const items=list(']',()=>pipelineExpr(true));
-   let node:Node={k:'array',items,at:arrAt,end:ts[state.pos-1].at+ts[state.pos-1].text.length};
-   if(eat('as')){
-    const nameAt=ts[state.pos].at,name=ident();
-    node={k:'bind',value:node,name,nameAt,at:arrAt,end:ts[state.pos-1].at+ts[state.pos-1].text.length};
-   }
-   selection=node;
-  }else{
-   selection=bindingArg();
-  }
+  const selection=bindingArg();
   eat(',');need(')');
   return [{...base,traits},selection];
  }
@@ -199,9 +187,19 @@ export function expressions(input:Cursor,macros:Macros={}){
   while(eat('::'))name+='::'+ident();
   if((name==='query'||name==='query_remote')&&is('{'))throw new Fault('Use query! { ... } for model acquisition',t.at);
   if(eat('!')){
-   if(['lookup','from_union','union_all','convert'].includes(name)){
+   if(name==='union_all')throw new Fault('union_all! has been removed',t.at,{code:'union-all-removed',reason:'union_all! 已移除，任意分支合并没有等价替代。',suggestion:'同一联合集合的成员请用 from_union! 选择，按域筛选用 filter_in!。同表满足任一条件的行可用 filter(cond1 || cond2)，重叠行只保留一次。'});
+   if(name==='filter_in'){
     need('(');
-    return{k:'call',name:name==='lookup'?name:name+'!',args:name==='lookup'||name==='convert'?list(')',()=>expr()):unionArguments(name==='union_all'),at:t.at};
+    let first=true;
+    return{k:'call',name:'filter_in!',args:list(')',()=>{
+     if(!first)return expr();
+     first=false;
+     return bindingArg();
+    }),at:t.at};
+   }
+   if(['lookup','from_union','convert'].includes(name)){
+    need('(');
+    return{k:'call',name:name==='lookup'?name:name+'!',args:name==='lookup'||name==='convert'?list(')',()=>expr()):unionArguments(),at:t.at};
    }
    if(['from','connect','exists'].includes(name))throw new Fault(name+' does not use !; write '+name+'(...)',t.at,{code:'unexpected-bang',suggestion:'去掉 !，直接写 '+name+'(...)'});
    if(name==='query')return query(t.at);
@@ -222,7 +220,7 @@ export function expressions(input:Cursor,macros:Macros={}){
   }
   if(['context','time_context','query','query_remote'].includes(name)&&is('('))throw new Fault('Use '+(name!=='query'&&name!=='query_remote'?'context! { now: Context::Now }':'query! { ... }')+' for acquisition',t.at,{code:'missing-macro-bang',suggestion:name==='query'||name==='query_remote'?'数据查询使用花括号宏 syntax：data rows = query! { from(DATASET as x) |> ... };':'上下文使用花括号宏 syntax：data ctx = context! { now: Context::Now, tz: Context::ClientTz };'});
   if(['unwrap_or','or'].includes(name)&&is('('))throw new Fault('Use value |> '+name+'(fallback)',t.at,{code:'pipeline-fallback-syntax',reason:name+' 是管道后置运算符，不能按双参函数调用。',suggestion:'请改为管道写法：(expr |> '+name+'(fallback))，例如 ($.rate |> unwrap_or(Percent(0.0)))。'});
-  if(name==='cast_as'&&is('('))throw new Fault('Use union_all!(Type, [branches]) to align branches',t.at,{code:'removed-cast-as',reason:'cast_as(...) 已被统一联合写法替代。',suggestion:'请改用 union_all!(Type, [from(A as a) |> ..., from(B as b) |> ...]) 对齐多个分支。'});
+  if(name==='cast_as'&&is('('))throw new Fault('cast_as has been removed',t.at,{code:'removed-cast-as',reason:'cast_as(...) 已移除。',suggestion:'同一联合集合的成员可用 from_union!(Type, [A, B] as d) 选择。任意分支合并没有等价替代。'});
   if(eat('(')){
    if(['from','connect','exists'].includes(name)){
     const prev=inExistsArgs;
