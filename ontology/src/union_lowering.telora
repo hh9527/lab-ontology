@@ -1,4 +1,10 @@
+use crate::operator_contract as operators;
+use crate::protocol_wire as wire;
+use crate::predicate_facts as predicates;
+use crate::plan_summary as summary;
 use crate::union_keys as uk;
+use crate::query as qb;
+use crate::protocol_projected::{bind_expression};
 # Model-side lowering of AbstractDataset unions (UnionSet) into concrete
 # union_all / derived / scan plans before type checking and SQL generation.
 # Keeps all union semantics, branch pruning, relation mapping, reverse exists,
@@ -119,6 +125,7 @@ type WireMembership = struct { kind: String, value: Value, logical: String, memb
 type WireSubnet = struct { kind: String, value: Value, cidr: String, negate: Bool };
 type WireUnary = struct { kind: String, op: String, value: Value };
 type WireCastTarget = struct {
+    lookup: Option(Bool),
     target: String,
     node: Option(String),
     traits: Option(Array(String)),
@@ -151,8 +158,7 @@ type CheckedEdge = struct {
 type PreparedMember = struct {
     member: abstract_union::UnionSetMember,
     dataset: typed::Dataset,
-    filters: Array(Step),
-    empty: Bool
+    filters: Array(Step)
 };
 
 def bool_const_value: Fn(Bool) -> Value = fn(value) {
@@ -367,6 +373,15 @@ fn(member, name) {
 def has_member_field: Fn(abstract_union::UnionSetMember, String) -> Bool =
 fn(member, name) {
     array::any(member.fields, fn(pair) { pair.0 == name })
+};
+
+# Absence in one implementation yields NULL. Absence in the entire bound
+# collection is an unknown field, even when specialization removes all rows.
+def require_union_member: Fn(Array(abstract_union::UnionSetMember),String,String,Value) -> () = fn(selected,id,key,site) {
+    if !array::any(selected,fn(sm) {has_member_field(sm,key)}) {
+        fail!(diag::format("abstract-union",`Attribute \{key} has no mapping in the selected members of \{id}`,
+            `属性 \{key} 在所选成员中均无映射`,"确认所选成员是否包含该字段"),site)
+    } else { () }
 };
 
 def short_type_name: Fn(String) -> String =
@@ -724,28 +739,6 @@ fn(value, node_id, attrs) {
     }
 };
 
-def collect_node_attrs: Fn(Value, String) -> Array(String) =
-fn(value, node_id) {
-    let kind = tex::wire_kind(value);
-    if kind == "member" {
-        let m = codec::decode@[WireMember](value).unwrap!();
-        if m.node == node_id { [m.member] } else { [] }
-    } else if kind == "mapped_comparison" {
-        collect_node_attrs(codec::decode@[WireMembership](value).unwrap!().value, node_id)
-    } else if kind == "subnet" {
-        collect_node_attrs(codec::decode@[WireSubnet](value).unwrap!().value, node_id)
-    } else if kind == "binary" {
-        let b = codec::decode@[tex::Binary](value).unwrap!();
-        array::concat([collect_node_attrs(b.left, node_id), collect_node_attrs(b.right, node_id)])
-    } else if kind == "unary" {
-        collect_node_attrs(codec::decode@[WireUnary](value).unwrap!().value, node_id)
-    } else if kind == "call" {
-        array::flat_map(codec::decode@[tex::Call](value).unwrap!().args, fn(a) { collect_node_attrs(a, node_id) })
-    } else {
-        []
-    }
-};
-
 def collect_all_member_refs: Fn(Value, Array(String)) -> Array((String, String)) =
 fn(value, node_ids) {
     let kind = tex::wire_kind(value);
@@ -994,10 +987,12 @@ pub def group_members: Fn(uk::Catalog, Array(typed::Dataset), Node) -> Array(Str
 # Editor bindings and query lowering resolve the same scope. A computed
 # projection retains its declared nullability unless a constant proves more.
 pub def union_fields: Fn(uk::Catalog, Array(typed::Dataset), Value) -> Value = fn(scope, catalog, input) {
-    let spec = codec::decode@[UnionNodeSpec](input).unwrap!();
+    codec::encode(selected_fields(scope,catalog,codec::decode@[UnionNodeSpec](input).unwrap!()))
+};
+pub def selected_fields: Fn(uk::Catalog,Array(typed::Dataset),UnionNodeSpec) -> (Array((String,Option(Bool))),Array(String),Array(String)) = fn(scope,catalog,spec) {
     let node = {id: spec.id, dataset: spec.id, union: Some(spec)}.ty!(Node);
     let union = match find_union_for_node(scope.unions, node) {
-        Some(u) => u, None => fail!("unknown abstract union", input)
+        Some(u) => u, None => fail!("unknown abstract union", spec.id)
     };
     let selected = select_union_members(node, union, scope.subsets, catalog).0;
     let fields = array::fold(selected, [].ty!(Array(String)), fn(names, member) {
@@ -1023,7 +1018,7 @@ pub def union_fields: Fn(uk::Catalog, Array(typed::Dataset), Value) -> Value = f
     });
     let keys = group_members(scope, catalog, node);
     let attributes = if union.subjectKeys != [] { union.subjectAttributes } else if keys != [] { fields } else { [] };
-    codec::encode((columns, keys, attributes))
+    (columns, keys, attributes)
 };
 
 def check_union_edge: Fn(Scan, Node, abstract_union::UnionSet, Array(typed::Dataset), Step) -> CheckedEdge =
@@ -1160,14 +1155,44 @@ fn(branches, grain) {
     (left_input, make_step(last_idx, last_rk))
 };
 
+# A marker keyed by bridge grain and endpoint identity is constant only
+# along a chain of functional edges. Check each concrete realization.
+def bridge_functional: Fn(Scan,Step,Bool,uk::Catalog,Array(typed::Dataset),Array(typed::Relation)) -> Bool =
+fn(scan,step,forward,scope,catalog,relations) {
+    let edge = codec::decode@[WireConnect](step.body).unwrap!();
+    let (a,b) = if forward {(edge.from,edge.to)} else {(edge.to,edge.from)};
+    match (find_node(scan.nodes,a),find_node(scan.nodes,b)) {
+        (Some(anchor),Some(peer)) => match find_union_for_node(scope.unions,anchor) {
+            Some(union) => if !forward {False} else {
+                let checked = check_union_edge(scan,anchor,union,catalog,step);
+                let members = select_union_members(anchor,union,scope.subsets,catalog).0;
+                members != [] && array::all(members,fn(m) {
+                    match array::find(checked.relation.members,fn(r) {r.dataset == m.dataset}) {
+                        None => False,
+                        Some(r) => if r.absent == Some(True) {True} else {
+                            match r.relation {
+                                None => False,
+                                Some(symbol) => operators::bound_edge(relations,symbol,!r.reversed,m.dataset,checked.relation.peer,True).at_most_one
+                            }
+                        }
+                    }
+                })
+            },
+            None => match (find_dataset_by_symbol(catalog,anchor.dataset),find_dataset_by_symbol(catalog,peer.dataset)) {
+                (Some(x),Some(y)) => operators::bound_edge(relations,edge.relation,forward,x.id,y.id,True).at_most_one,
+                _ => False
+            }
+        },
+        _ => False
+    }
+};
 def build_join_through_bridge: Fn(
     Scan,
     Array(Step),
     Array(Node),
-    Array(abstract_union::UnionSet),
-    Array(typed::Dataset)
+    uk::Catalog, Array(typed::Dataset), Array(typed::Relation)
 ) -> Option(RelExpr) =
-fn(scan, steps, union_nodes, unions, catalog) {
+fn(scan, steps, union_nodes, scope, catalog, relations) {
     let boundary_opt = array::find(array::enumerate(steps), fn(e) { e.1.kind == "group_by" || e.1.kind == "project" });
     match boundary_opt {
         None => None,
@@ -1205,13 +1230,21 @@ fn(scan, steps, union_nodes, unions, catalog) {
                 if candidates == [] { None }
                 else {
                     let chosen = candidates[0];
-                    finish_bridge_join(scan, steps, boundary, prefix, chosen.0, chosen.1, chosen.2, unions)
+                    finish_bridge_join(scan, steps, boundary, prefix, chosen.0, chosen.1, chosen.2, scope, catalog, relations)
                 }
             }
         }
     }
 };
 
+# A filter keeps only TRUE. At that boundary conjunction is sequential
+# restriction, including for UNKNOWN. Never split under OR or negation.
+def bridge_terms: Fn(Value) -> Array(Value) = fn(v) {
+    if tex::wire_kind(v) != "binary" {[v]} else {
+        let b = codec::decode@[tex::Binary](v).unwrap!();
+        if b.op == "&&" {array::concat([bridge_terms(b.left),bridge_terms(b.right)])} else {[v]}
+    }
+};
 def finish_bridge_join: Fn(
     Scan,
     Array(Step),
@@ -1220,9 +1253,10 @@ def finish_bridge_join: Fn(
     Node,
     Array(String),
     Array(Step),
-    Array(abstract_union::UnionSet)
+    uk::Catalog, Array(typed::Dataset), Array(typed::Relation)
 ) -> Option(RelExpr) =
-fn(scan, steps, boundary, prefix, bridge_node, grain, cut_edges, unions) {
+fn(scan, steps, boundary, prefix, bridge_node, grain, cut_edges, scope, catalog, relations) {
+    let unions = scope.unions;
     let cut_ids = array::map(cut_edges, fn(s) { s.id });
     let is_cut = fn(s: Step) { array::any(cut_ids, fn(id) { id == s.id }) };
     let endpoint_nodes = array::map(cut_edges, fn(s) { step_endpoints(s).0 });
@@ -1262,7 +1296,14 @@ fn(scan, steps, boundary, prefix, bridge_node, grain, cut_edges, unions) {
         let tail = split_slice(steps, boundary, array::length(steps));
         let witnesses = array::enumerate(array::filter(prefix, fn(s) { s.kind == "exists" }));
         let empty_sels = array::map(cut_edges, fn(unused_cut) { [].ty!(Array(Step)) });
-        let split = array::fold(prefix, (empty_sels, [].ty!(Array(Step))), fn(acc, s) {
+        let terms = array::flat_map(prefix,fn(s) {
+            if s.kind != "filter" {[s]} else {
+                array::map(array::enumerate(bridge_terms(s.body)),fn(t) {
+                    s <~ {id:`\{s.id}_term_\{t.0}`,body:t.1}
+                })
+            }
+        });
+        let split = array::fold(terms, (empty_sels, [].ty!(Array(Step))), fn(acc, s) {
             if s.kind != "filter" {
                 if is_cut(s) { acc } else {
                     let side = match owner_of_node(owners, step_endpoints(s).0) { Some(i) => i, None => 0 };
@@ -1281,9 +1322,6 @@ fn(scan, steps, boundary, prefix, bridge_node, grain, cut_edges, unions) {
                 let sides = array::fold(array::concat([direct, ex_sides]), [].ty!(Array(Int)), fn(xs, v) {
                     if array::any(xs, fn(x) { x == v }) { xs } else { array::push(xs, v) }
                 });
-                if array::length(sides) > 1 && array::any(witnesses, fn(we) { expr_uses_slot(s.body, we.0) }) {
-                    fail!("存在性条件与其他分支的条件引用了不同的关联端点。", s.body)
-                } else { () };
                 if array::length(sides) == 1 {
                     let side = sides[0];
                     let next_sels = array::map(array::enumerate(acc.0), fn(e) {
@@ -1295,6 +1333,13 @@ fn(scan, steps, boundary, prefix, bridge_node, grain, cut_edges, unions) {
                 }
             }
         });
+        # A cross-side predicate consumes total Boolean markers. The
+        # witness stays on its own endpoint and never restricts the left bag.
+        let needed = array::filter(witnesses,fn(w) {
+            array::any(split.1,fn(f) {expr_uses_slot(f.body,w.0)})
+        });
+        let marker = fn(i:Int) {`bridge_match_\{i}`};
+        let replacements = array::map(needed,fn(w) {(w.0,output_value(marker(w.0)))});
         let raw_refs = unique_refs(array::flat_map(array::concat([split.1, tail]), fn(s) {
             if s.kind == "filter" || s.kind == "project" || s.kind == "group_by" {
                 collect_all_member_refs(s.body, owned_ids)
@@ -1344,10 +1389,39 @@ fn(scan, steps, boundary, prefix, bridge_node, grain, cut_edges, unions) {
                     } else { s }
                 })
             };
-            codec::encode({source: codec::encode(b_scan), steps: array::concat([[e.1], remapped_sel, [proj_step]])}.ty!(PlanNode))
+            let base = array::concat([[e.1], remapped_sel]);
+            let branch = fn(conditions:Array(Step)) {
+                codec::encode({source:codec::encode(b_scan),steps:array::concat([base,conditions,[proj_step]])}.ty!(PlanNode))
+            };
+            let local = array::filter(needed,fn(w) {owner_of_node(owners,step_endpoints(w.1).0) == Some(idx)});
+            let anchors = array::fold(split.0[idx],([bridge_node.id,ep_id],[].ty!(Array(String))),fn(flow,s) {
+                if local == [] || (s.kind != "connect" && s.kind != "exists") {flow} else {
+                    let (a,b) = step_endpoints(s);
+                    let from = array::any(flow.0,fn(id) {id == a});
+                    let to = array::any(flow.0,fn(id) {id == b});
+                    if s.kind == "exists" {
+                        if from || to {(flow.0,array::push(flow.1,s.id))} else {flow}
+                    } else if from != to && bridge_functional(scan,s,from,scope,catalog,relations) {
+                        (array::push(flow.0,if from {b} else {a}),flow.1)
+                    } else {flow}
+                }
+            });
+            array::fold(local,branch([]),fn(left,w) {
+                if !array::any(anchors.1,fn(id) {id == w.1.id}) {
+                    fail!("cross-branch witness requires its anchor identity",w.1.body)
+                } else { () };
+                let label = marker(w.0);
+                let filter:Step = {id:label,kind:"filter",body:replace_exists_slots(exists_ref_value(w.0),slot_remap)};
+                let keys = array::map(array::concat([key_fields,id_fields]),fn(f) {{left:f.name,right:f.name}.ty!(WireIdentityKey)});
+                let spec:WireIdentityJoin = {keys,mode:"semi_join",marker:Some(label),relation:None,min_count:None,strip_peers:None};
+                let join:Step = {id:label,kind:"identity_join",body:codec::encode(spec)};
+                let source = codec::encode({kind:"identity_join",inputs:[left,branch([filter])]}.ty!(WireInputs));
+                codec::encode({source,steps:[join]}.ty!(PlanNode))
+            })
         });
         let (left_input, final_join) = build_bridge_join(branches, grain);
-        let rewritten_after = array::map(array::concat([split.1, tail]), fn(s) { rewrite_step_node_refs(s, ref_mapping) });
+        let post = array::map(split.1,fn(f) {f <~ {body:replace_exists_slots(f.body,replacements)}});
+        let rewritten_after = array::map(array::concat([post, tail]), fn(s) { rewrite_step_node_refs(s, ref_mapping) });
         Some({
             source: RelSource::Join((left_input, branches[array::length(branches) - 1])),
             steps: array::concat([[final_join], rewritten_after])
@@ -1359,6 +1433,10 @@ fn(scan, steps, boundary, prefix, bridge_node, grain, cut_edges, unions) {
 # same partition. Unknown consumers and intermediate row limits observe values.
 type DistinctColumn = struct { column: String };
 
+# SQL representative selection only. This never proves key coverage or permits
+# a connection. Those witnesses come from the restricted catalog. A different
+# representative is valid only under equality/null observation. Unknown uses
+# (including domain completion) clear demand at their own boundary.
 # Backwards demand at a relation boundary. Only the listed columns may be
 # replaced by another representative with identical equality and null classes.
 # A value use dominates any number of partition uses of the same input.
@@ -1433,11 +1511,10 @@ fn(scan, steps, consumers, binding, connection, union, proofs, catalog) {
             }
         }
     };
-    let has_include_empty = array::any(steps, fn(s) { s.kind == "include_empty" });
     let default_optional = conn.required != Some(True) && conn.allow_missing == None;
     match (evidence, observed) {
         (Some(proof), Some((projection, name))) => {
-            if has_include_empty || (default_optional && proof.coverage != uk::Coverage::Total) { None } else {
+            if default_optional && proof.coverage != uk::Coverage::Total { None } else {
                 let checked = check_union_edge(scan, binding, union, catalog, connection);
                 let column = match find_dataset_by_id(catalog, checked.relation.peer) {
                     None => None,
@@ -1471,10 +1548,10 @@ fn(scan, steps, consumers, binding, connection, union, proofs, catalog) {
     }
 };
 
+type PeerUsage = struct {eligible:Bool,bound:Bool,closed:Bool,predicates:Array(Value),retained:Array(Step)};
 def select_unique_peer_rewrite: Fn(Scan, Array(Step), Node, Step, abstract_union::UnionSet, Array(uk::EdgeProof), Array(typed::Relation)) -> Option(RelExpr) =
 fn(scan, steps, binding, connection, union, proofs, relations) {
     let conn = codec::decode@[WireConnect](connection.body).unwrap!();
-    let has_include_empty = array::any(steps, fn(s) { s.kind == "include_empty" });
     let relation_may_be_optional = match array::find(union.relations, fn(edge) { edge.symbol == conn.relation }) {
         None => True,
         Some(edge) => array::any(edge.members, fn(rm) {
@@ -1494,21 +1571,31 @@ fn(scan, steps, binding, connection, union, proofs, relations) {
         })
     };
     let explicit_inner = conn.required == Some(True) || conn.allow_missing == Some(False);
-    if conn.allow_missing == Some(True) || has_include_empty || conn.from != binding.id || (!explicit_inner && relation_may_be_optional) { None }
+    if conn.allow_missing == Some(True) || conn.from != binding.id || (!explicit_inner && relation_may_be_optional) { None }
     else {
         let unique_card = array::any(proofs, fn(proof) { proof.relation == conn.relation }) &&
             array::any(union.relations, fn(edge) { edge.symbol == conn.relation });
-        let only_one_edge = array::all(steps, fn(s) { s.id == connection.id || (s.kind != "connect" && s.kind != "exists") });
-        let other_node_ids = array::flat_map(scan.nodes, fn(n) { if n.id == binding.id { [] } else { [n.id] } });
-        let mixed_filter = array::any(steps, fn(s) {
-            s.kind == "filter" && expr_references_node(s.body, binding.id) &&
-                array::any(other_node_ids, fn(nid) { expr_references_node(s.body, nid) })
+        # At projection the peer can be erased only if it contributes membership
+        # alone. Correlated predicates need both rows and stay on the join. Never
+        # move a predicate through another edge, grouping, ranking or projection.
+        let start:PeerUsage = {eligible:unique_card,bound:False,closed:False,predicates:[],retained:[]};
+        let usage = array::fold(steps,start,fn(state,s) {
+            if !state.eligible {state}
+            else if state.closed {state <~ {retained:array::push(state.retained,s)}}
+            else if s.id == connection.id {state <~ {bound:True,retained:array::push(state.retained,s)}}
+            else if s.kind == "filter" {
+                if !step_references_node(s,binding.id) {state <~ {retained:array::push(state.retained,s)}}
+                else if !state.bound || collect_exists_slots(s.body) != [] || array::any(scan.nodes,fn(n) {
+                    n.id != binding.id && expr_references_node(s.body,n.id)
+                }) {state <~ {eligible:False}}
+                else {state <~ {predicates:array::push(state.predicates,s.body)}}
+            } else if s.kind == "project" && state.bound && !step_references_node(s,binding.id) {
+                state <~ {closed:True,retained:array::push(state.retained,s)}
+            } else {state <~ {eligible:False}}
         });
-        let others_ok = array::all(steps, fn(s) { s.id == connection.id || !step_references_node(s, binding.id) || s.kind == "filter" });
-        if !unique_card || !only_one_edge || !others_ok || mixed_filter { None } else {
-            let predicates = array::flat_map(steps, fn(s) {
-                if s.kind == "filter" && step_references_node(s, binding.id) { [s.body] } else { [] }
-            });
+        # A bare scan boundary also observes only the root (no peer exports).
+        if !usage.eligible || !usage.bound {None} else {
+            let predicates = usage.predicates;
             let pred = if predicates == [] { bool_const_value(True) } else {
                 array::fold(array::filter(array::enumerate(predicates), fn(e) { e.0 > 0 }), predicates[0], fn(acc, e) {
                     codec::encode({kind: "binary", op: "&&", left: acc, right: e.1}.ty!(tex::Binary))
@@ -1527,9 +1614,8 @@ fn(scan, steps, binding, connection, union, proofs, relations) {
                 kind: "filter",
                 body: exists_ref_value(0)
             };
-            let next_steps = array::flat_map(steps, fn(s) {
+            let next_steps = array::flat_map(usage.retained, fn(s) {
                 if s.id == connection.id { [ex_step, flt_step] }
-                else if s.kind == "filter" && step_references_node(s, binding.id) { [] }
                 else { [s] }
             });
             Some({source: RelSource::Scan(scan <~ {root: conn.to}), steps: next_steps}.ty!(RelExpr))
@@ -1950,7 +2036,7 @@ fn(scan, binding, union, req_traits, opt_traits, incoming, filters, checked_edge
         kind: "cast_as",
         body: codec::encode({
             target: union.rowType,
-            node: if incoming { Some(binding.id) } else { None },
+            node: Some(binding.id),lookup:None,
             traits: if req_traits == [] { None } else { Some(req_traits) },
             optional_traits: if opt_traits == [] { None } else { Some(opt_traits) },
             keep_keys: None
@@ -2030,6 +2116,143 @@ def bind_peer_expr: Fn(Array(PeerBinding), Value) -> Value = fn(peers, value) {
     })
 };
 
+# Keep physical projections until an operator actually consumes the endpoint.
+# A forwarding projection transports the original bound members, never names
+# inferred from a later read. Other expressions close the scan capability.
+type EndpointPhase = enum {Graph,Forwarded,Aligned,Rows};
+type EndpointLayout = struct {presence:Array((String,Bool)),scan:Array(Step),rows:Array(Step),bindings:Array(WireField),phase:EndpointPhase,preserve:Bool,lookup:Option((Value,CoveredKey))};
+def endpoint_project: Fn(EndpointLayout,Step,Scan,Array(typed::Dataset),Bool) -> EndpointLayout = fn(input,step,scan,catalog,concrete) {
+    let fields = codec::decode@[WireRecord](step.body).unwrap!().fields;
+    let bindings = array::flat_map(fields,fn(f) {
+        if !qb::is_sql_identifier(f.name) || array::length(array::filter(fields,fn(g) {g.name == f.name})) != 1 {[]}
+        else if input.phase == EndpointPhase::Graph && tex::wire_kind(f.value) == "member" {
+            # Concrete cast layout may erase this export. Validate even the
+            # fields a later projection drops. Union exports remain in the
+            # checked branch, so their original fields are still checked there.
+            let m = codec::decode@[WireMember](f.value).unwrap!();
+            let valid = !concrete || match find_node(scan.nodes,m.node) {
+                Some(n) => match find_dataset_by_symbol(catalog,n.dataset) {
+                    Some(d) => array::any(d.members,fn(col) {col.symbol == m.member && col.kind == "dimension" && col.projectable}),
+                    None => False
+                },None => False
+            };
+            if valid {[f]} else {[]}
+        }
+        else if tex::wire_kind(f.value) == "output" {
+            let key = codec::decode@[WireOutput](f.value).unwrap!().name;
+            match array::find(input.bindings,fn(b) {b.name == key}) {
+                Some(b) => [b <~ {name:f.name}],None => []
+            }
+        } else {[]}
+    });
+    # The identity is a subset of the row. Other fields still run through
+    # the ordinary projected checker, even if the cast discards them.
+    let mixed = concrete && bindings != [] && array::any(bindings,fn(b) {
+        codec::decode@[WireMember](b.value).unwrap!().node != codec::decode@[WireMember](bindings[0].value).unwrap!().node
+    });
+    let preserve = input.preserve || mixed || array::length(fields) != array::length(bindings);
+    let rows = if input.phase == EndpointPhase::Graph && preserve && bindings != [] {
+        let refs = unique_refs(collect_all_member_refs(step.body,array::map(scan.nodes,fn(n) {n.id})));
+        let mapping = array::map(array::enumerate(refs),fn(e) {(e.1,`dari_endpoint_\{e.0}`)});
+        let exported = array::map(mapping,fn(m) {{name:m.1,value:member_value(m.0.0,m.0.1)}.ty!(WireField)});
+        let export = step <~ {id:`export_\{step.id}`,body:codec::encode({kind:"record",fields:exported}.ty!(WireRecord))};
+        [export,rewrite_step_node_refs(step,mapping)]
+    } else {array::push(input.rows,step)};
+    # Only total row-local expressions commute with an expansion. Cast
+    # lookup keeps the entire left relation and does not move expressions.
+    let movable = concrete || !preserve || array::all(fields,fn(f) {
+        let feature = bind_expression(f.value).feature;
+        feature.population == [] && feature.restrictions == [] && !feature.required &&
+            (feature.free_inputs != None || tex::wire_kind(f.value) == "member")
+    });
+    let phase = if bindings != [] && movable {EndpointPhase::Forwarded} else {EndpointPhase::Rows};
+    input <~ {rows,bindings,phase,preserve}
+};
+def endpoint_complete: Fn(EndpointLayout,String,Array(String)) -> Bool = fn(input,node,keys) {
+    input.phase == EndpointPhase::Forwarded && keys != [] && array::all(keys,fn(key) {
+        array::any(input.bindings,fn(b) {b.value == member_value(node,key)})
+    })
+};
+def endpoint_matched: Fn(EndpointLayout,String) -> Bool = fn(input,id) {
+    array::any(input.presence,fn(p) {p.0 == id && !p.1})
+};
+# A projected endpoint must be identified by the surviving slots. An
+# explicit node narrows the candidates but never restores a missing slot.
+def endpoint_cast: Fn(Scan,EndpointLayout,Step,Array(typed::Dataset),Array(CastInfo)) -> EndpointLayout = fn(scan,input,step,catalog,casts) {
+    let target = codec::decode@[WireCastTarget](step.body).unwrap!();
+    let candidates = array::flat_map(scan.nodes,fn(n) {
+        if (target.node != None && target.node != Some(n.id)) || !array::any(casts,fn(c) {c.symbol == n.dataset && c.target == target.target}) {[]}
+        else {match find_dataset_by_symbol(catalog,n.dataset) {
+            None => [],
+            Some(ds) => {
+                let keys = match ds.identity_keys {Some(k) => k,None => []};
+                if endpoint_complete(input,n.id,keys) {[(n.id,ds,keys)]} else {[]}
+            }
+        }}
+    });
+    if candidates == [] {fail!("Union alignment requires a complete projected endpoint identity",step.body)} else { () };
+    let matched = array::filter(candidates,fn(c) {endpoint_matched(input,c.0)});
+    if matched == [] {fail!("Union alignment requires a matched endpoint",step.body)} else { () };
+    if array::length(matched) != 1 {fail!("ambiguous union endpoint identity",step.body)} else { () };
+    let (node,ds,keys) = matched[0];
+    let step = step <~ {body:codec::encode(target <~ {node:Some(node)})};
+    if !input.preserve {
+        input <~ {scan:array::push(input.scan,step),rows:[],bindings:[],phase:EndpointPhase::Aligned}
+    } else {
+        # The graph and all computed columns stay on the left. Only the
+        # lookup endpoint is scanned again. Its identity must be unique.
+        if scan.pair != None {fail!("alignment lookup requires a single scan",step.body)} else { () };
+        if target.keep_keys != None {fail!("cannot replace explicit cast keys",step.body)} else { () };
+        let proof = covered_key(ds,array::map(keys,fn(k) {
+            let field = match array::find(input.bindings,fn(b) {b.value == member_value(node,k)}) {
+                Some(b) => b,None => fail!("missing endpoint key",step.body)
+            };
+            {dataset:ds.id,instance:node,member:k,column:field.name,present:endpoint_matched(input,node)}.ty!(LookupSlot)
+        }),step.body);
+        let graph = codec::encode({source:codec::encode(scan),steps:array::push(input.scan,input.rows[0])}.ty!(PlanNode));
+        let source = codec::encode({kind:"regroup",inputs:[graph]}.ty!(WireInputs));
+        let left = codec::encode({source,steps:array::slice(input.rows,1,array::length(input.rows))}.ty!(PlanNode));
+        input <~ {scan:[step],rows:[],bindings:[],phase:EndpointPhase::Aligned,lookup:Some((left,proof))}
+    }
+};
+def endpoint_layout: Fn(Scan,Array(Step),Option((String,Array(String))),Array(typed::Dataset),Array(CastInfo),Array(typed::Relation)) -> EndpointLayout = fn(scan,steps,owner,catalog,casts,relations) {
+    let presence = match scan.pair {None => [(scan.root,False)],Some(pair) => [(pair.left,False),(pair.right,False)]};
+    let start:EndpointLayout = {presence,scan:[],rows:[],bindings:[],phase:EndpointPhase::Graph,preserve:False,lookup:None};
+    array::fold(steps,start,fn(s,step) {
+        let graph = s.phase == EndpointPhase::Graph;
+        let forwarded = s.phase == EndpointPhase::Forwarded;
+        let record = step.kind == "project" && tex::wire_kind(step.body) == "record";
+        if owner == None && step.kind == "cast_as" {
+            if graph {s <~ {scan:array::push(s.scan,step),phase:EndpointPhase::Aligned}}
+            else {endpoint_cast(scan,s,step,catalog,casts)}
+        } else if s.phase == EndpointPhase::Aligned && record {
+            # Only this export may read graph members and trait collections.
+            s <~ {scan:array::push(s.scan,step),phase:EndpointPhase::Rows}
+        } else if record && (graph || forwarded) {endpoint_project(s,step,scan,catalog,owner == None)}
+        else if graph && step.kind == "filter" {s <~ {scan:array::push(s.scan,step)}}
+        else if step.kind == "connect" || step.kind == "exists" {
+            if graph {
+                let presence = if step.kind != "connect" {s.presence} else {
+                    let edge = codec::decode@[wire::Connect](step.body).unwrap!();
+                    let abstract_edge = match owner {Some(o) => o.0 == edge.from || o.0 == edge.to,None => False};
+                    let relation = if abstract_edge {None} else {array::find(relations,fn(r) {r.symbol == edge.relation})};
+                    wire::bind_presence(s.presence,edge,False,relation)
+                };
+                s <~ {presence,scan:array::push(s.scan,step)}
+            } else {
+                let (id,keys) = match owner {Some(v) => v,None => fail!("missing projected graph endpoint",step.body)};
+                if step_endpoints(step).0 != id || !endpoint_complete(s,id,keys) {
+                    fail!("Union navigation requires a complete projected endpoint identity",step.body)
+                } else { () };
+                if !endpoint_matched(s,id) {fail!("Union navigation requires a matched endpoint",step.body)} else { () };
+                # Pure aliases commute with an edge. Filters and edges keep
+                # their relative order, so later narrowing cannot grant coverage.
+                s <~ {scan:array::push(s.scan,step)}
+            }
+        } else {s <~ {rows:array::push(s.rows,step),bindings:[],phase:EndpointPhase::Rows}}
+    })
+};
+type UnionFlow = struct {members:Array(PreparedMember),edges:Array(CheckedEdge),deferred:Array(Step)};
 def lower_forward_union: Fn(
     Scan,
     Array(Step),
@@ -2045,96 +2268,64 @@ def lower_forward_union: Fn(
     Array(abstract_union::UnionSet)
 ) -> RelExpr =
 fn(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, catalog, relations, casts, unions) {
-    let proj_idx = match array::find(array::enumerate(steps), fn(e) { e.1.kind == "project" }) {
-        Some(e) => e.0,
-        None => fail!(diag::format(
-            "abstract-union",
-            `The \{union.id} branch ends before project; project the required fields before consuming the branch`,
-            `联合集合 \{union.id} 在 project 之前结束`,
-            "在使用联合查询结果前先通过 project({...}) 投影所需公共字段"
-        ), binding.dataset)
+    let layout = endpoint_layout(scan,steps,Some((binding.id,union.identityKeys)),catalog,casts,relations);
+    let filters = layout.scan;
+    let projection = match array::get(layout.rows,0) {
+        Some(s) => s,None => fail!(diag::format("abstract-union","Expected projected union fields",
+            `联合集合 \{union.id} 缺少投影`,"使用 project({...}) 输出公共字段。"),binding.dataset)
     };
-    let filters = split_slice(steps, 0, proj_idx);
-    let projection = steps[proj_idx];
-    let tail = split_slice(steps, proj_idx + 1, array::length(steps));
-    array::fold(filters, (), fn(unused_acc, s) {
-        if s.kind != "filter" && s.kind != "connect" && s.kind != "exists" {
-            fail!(diag::format(
-                "abstract-union",
-                `Use filter or connect before projecting \{union.id}`,
-                `在投影 \{union.id} 之前仅支持 filter / connect / exists`,
-                "将该操作移至 project({...}) 之后"
-            ), s.body)
-        } else { () }
-    });
-    # No operator whitelist on tail: finish_projected owns legality for
-    # fit_to_view, pivot, distinct, order_by, top, group_by, etc.
-    array::fold(tail, (), fn(unused_acc, s) {
-        if s.kind == "connect" || s.kind == "exists" {
-            fail!(diag::format(
-                "abstract-union",
-                `Use filter or connect before projecting \{union.id}`,
-                `投影之后不能继续执行图关系操作 \{s.kind}`,
-                "将 connect / exists 移至 project({...}) 之前"
-            ), s.body)
-        } else { () }
-    });
+    if projection.kind != "project" || tex::wire_kind(projection.body) != "record" {
+        fail!("Expected a projected union endpoint",projection.body)
+    } else { () };
+    let tail = array::slice(layout.rows,1,array::length(layout.rows));
     let touches = fn(s: Step) { touches_node(s, binding.id) };
-    let checked_edges = array::map(array::filter(filters, touches), fn(s) {
-        check_union_edge(scan, binding, union, catalog, s)
-    });
     let concrete_edges = array::filter(filters, fn(s) { !touches(s) && (s.kind == "connect" || s.kind == "exists") });
     let aligned_attrs = compute_aligned_attrs(selected, catalog, casts, union.rowType);
-    let deferred_ids = array::fold(filters, [].ty!(Array(String)), fn(acc, s) {
-        if s.kind != "filter" || !expr_references_any_attr(s.body, binding.id, aligned_attrs) || collect_exists_slots(s.body) != [] { acc } else {
-            let needs = array::any(selected, fn(m) {
-                match find_dataset_by_id(catalog, m.dataset) {
-                    None => False,
-                    Some(ds) => match specialize_expr(m, ds, binding.id, binding.id, Some(False), s.body) {
-                        Folded::Const(_) => False,
-                        Folded::Expr(_) => True
+    let prepared = array::map(selected,fn(member) {
+        let dataset = match find_dataset_by_id(catalog,member.dataset) {
+            Some(d) => d, None => fail!("missing dataset in union lowering",binding.dataset)
+        };
+        {member,dataset,filters:[]}.ty!(PreparedMember)
+    });
+    # A filter can narrow only the input of subsequent edges. In particular
+    # a later discriminator must never supply missing coverage to an earlier edge.
+    let start:UnionFlow = {members:prepared,edges:[],deferred:[]};
+    let flow = array::fold(filters,start,fn(state,s) {
+        if touches(s) {
+            let edge = check_union_edge(scan,binding,union,catalog,s);
+            check_edge_coverage(array::map(state.members,fn(p) {p.member}),union,catalog,edge.relation,s.body);
+            let retain = s.kind == "exists" || codec::decode@[WireConnect](s.body).unwrap!().allow_missing == Some(True);
+            let members = if retain {state.members} else {
+                array::filter(state.members,fn(p) {
+                    !array::any(edge.relation.members,fn(r) {r.dataset == p.member.dataset && r.absent == Some(True)})
+                })
+            };
+            state <~ {members,edges:array::push(state.edges,edge)}
+        } else if s.kind == "filter" {
+            array::fold(collect_all_member_refs(s.body,[binding.id]),(),fn(unused,item) {
+                require_union_member(selected,union.id,item.1,s.body)
+            });
+            let evaluated = array::map(state.members,fn(p) {
+                (p,specialize_expr(p.member,p.dataset,binding.id,binding.id,Some(False),s.body))
+            });
+            let defer = expr_references_any_attr(s.body,binding.id,aligned_attrs) && collect_exists_slots(s.body) == [] &&
+                array::any(evaluated,fn(e) {match e.1 {Folded::Expr(_) => True,_ => False}});
+            let members = array::flat_map(evaluated,fn(e) {
+                let p = e.0;
+                match e.1 {
+                    Folded::Const(keep) => if keep {[p]} else {[]},
+                    Folded::Expr(body) => if defer {[p]} else {
+                        let filter = s <~ {id:`__u_flt_\{p.member.dataset}_\{array::length(p.filters)}`,body};
+                        [p <~ {filters:array::push(p.filters,filter)}]
                     }
                 }
             });
-            if needs { array::push(acc, s.id) } else { acc }
-        }
+            state <~ {members,deferred:if defer {array::push(state.deferred,s)} else {state.deferred}}
+        } else {state}
     });
-    let is_deferred = fn(id: String) { array::any(deferred_ids, fn(x) { x == id }) };
-    let deferred_filters = array::filter(filters, fn(s) { s.kind == "filter" && is_deferred(s.id) });
-    let prepared = array::map(selected, fn(m) {
-        let ds = match find_dataset_by_id(catalog, m.dataset) {
-            Some(d) => d,
-            None => fail!("missing dataset in union lowering", binding.dataset)
-        };
-        let folded = array::flat_map(filters, fn(s) {
-            if s.kind != "filter" || is_deferred(s.id) { [] }
-            else { [specialize_expr(m, ds, binding.id, binding.id, Some(False), s.body)] }
-        });
-        let empty = array::any(folded, fn(f) { match f { Folded::Const(False) => True, _ => False } });
-        let residual = array::flat_map(array::enumerate(folded), fn(e) {
-            match e.1 {
-                Folded::Const(_) => [],
-                Folded::Expr(expr) => [{id: `__u_flt_\{m.dataset}_\{e.0}`, kind: "filter", body: expr}.ty!(Step)]
-            }
-        });
-        {member: m, dataset: ds, filters: residual, empty}.ty!(PreparedMember)
-    });
-    let survivors = array::filter(prepared, fn(p) { !p.empty });
-    let survivor_members = array::map(survivors, fn(p) { p.member });
-    array::fold(checked_edges, (), fn(unused_acc, ce) {
-        check_edge_coverage(survivor_members, union, catalog, ce.relation, ce.step.body)
-    });
-    let matched = array::filter(survivors, fn(p) {
-        !array::any(checked_edges, fn(ce) {
-            let retain_absent = ce.step.kind == "exists" || codec::decode@[WireConnect](ce.step.body).unwrap!().allow_missing == Some(True);
-            if retain_absent { False } else {
-                match array::find(ce.relation.members, fn(rm) { rm.dataset == p.member.dataset }) {
-                    Some(rm) => rm.absent == Some(True),
-                    None => False
-                }
-            }
-        })
-    });
+    let checked_edges = flow.edges;
+    let deferred_filters = flow.deferred;
+    let matched = flow.members;
     let emit_list = if matched != [] { matched } else { [prepared[0]] };
     let force_empty = matched == [];
     let connected_peers = array::concat([
@@ -2158,10 +2349,10 @@ fn(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, cata
             [((m.node, m.member), f.name)]
         } else { [] }
     });
-    let deferred_attrs = array::fold(deferred_filters, [].ty!(Array(String)), fn(acc, s) {
-        array::fold(collect_node_attrs(s.body, binding.id), acc, push_unique_str)
-    });
-    let deferred_members = array::map(deferred_attrs, fn(attr) { (binding.id, attr) });
+    # SQL layout only. Carry both sides of a correlated predicate through
+    # alignment, then hide its private columns without changing the public row.
+    let ids = array::map(scan.nodes,fn(n) {n.id});
+    let deferred_members = unique_refs(array::flat_map(deferred_filters,fn(s) {collect_all_member_refs(s.body,ids)}));
     let missing_members = array::filter(deferred_members, fn(member) {
         !array::any(projected_members, fn(entry) { entry.0 == member })
     });
@@ -2171,7 +2362,7 @@ fn(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, cata
         (e.1, name)
     });
     let extra_fields = array::map(extra_mapping, fn(entry) {
-        {name: entry.1, value: member_value(binding.id, entry.0.1)}.ty!(WireField)
+        {name: entry.1, value: member_value(entry.0.0, entry.0.1)}.ty!(WireField)
     });
     let is_attr_nullable_in_branch = fn(prep: PreparedMember, attr: String) {
         let m = prep.member;
@@ -2229,14 +2420,7 @@ fn(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, cata
         } else if vkind == "member" {
             let m = codec::decode@[WireMember](unwrapped).unwrap!();
             if m.node == binding.id {
-                if !array::any(selected, fn(sm) { has_member_field(sm, m.member) }) {
-                    fail!(diag::format(
-                        "abstract-union",
-                        `Attribute \{m.member} has no mapping in the selected members of \{union.id}`,
-                        `属性 \{m.member} 在所选成员中均无映射`,
-                        "确认所选成员是否包含该字段"
-                    ), unwrapped)
-                } else { () };
+                require_union_member(selected,union.id,m.member,unwrapped);
                 f <~ {value: output_value(m.member)}
             } else if array::any(connected_peers, fn(id) { id == m.node }) {
                 f <~ {value: unwrapped}
@@ -2318,6 +2502,81 @@ fn(scan, steps, binding, union, selected, req_traits, opt_traits, incoming, cata
     }
 };
 
+# A matched endpoint removes only the null introduced by the outer edge.
+# Intrinsically nullable members still require their original test.
+def matched_tests: Fn(Value,String,Array(String)) -> Value = fn(v,node,required) {
+    match tex::wire_kind(v) {
+        "binary" => {
+            let b = codec::decode@[tex::Binary](v).unwrap!();
+            codec::encode(b <~ {left:matched_tests(b.left,node,required),right:matched_tests(b.right,node,required)})
+        },
+        "unary" => {
+            let u = codec::decode@[WireUnary](v).unwrap!();
+            codec::encode(u <~ {value:matched_tests(u.value,node,required)})
+        },
+        "call" => {
+            let c = codec::decode@[tex::Call](v).unwrap!();
+            if (c.name == "is_some" || c.name == "is_none") && array::length(c.args) == 1 &&
+               array::any(required,fn(k) {c.args[0] == member_value(node,k)}) {bool_const_value(c.name == "is_some")}
+            else {codec::encode(c <~ {args:array::map(c.args,fn(a) {matched_tests(a,node,required)})})}
+        },
+        _ => v
+    }
+};
+# Joins extend occurrences without changing already bound values. A null
+# rejection still applies to that instance, even across another extension.
+# Only physical emission changes the edge. Predicates stay in place.
+type OuterInput = struct {node:Node,index:Int,matched:Bool};
+type OuterFlow = struct {rows:Array(Step),bound:Array(String),pending:Array(OuterInput)};
+def emit_outer: Fn(OuterFlow,uk::Catalog,Array(typed::Dataset)) -> Array(Step) = fn(state,scope,catalog) {
+    array::fold(state.pending,state.rows,fn(rows,p) {
+        if !p.matched {rows} else {
+            let spec = match p.node.union {
+                Some(v) => v,
+                None => {id:p.node.dataset,traits:None,require_all:None,datasets:None,optional_traits:None,branch_filters:None}.ty!(UnionNodeSpec)
+            };
+            let required = array::flat_map(selected_fields(scope,catalog,spec).0,fn(f) {if f.1 == Some(False) {[f.0]} else {[]}});
+            array::map(array::enumerate(rows),fn(e) {
+                let step = e.1;
+                if e.0 == p.index {
+                    let edge = codec::decode@[WireConnect](step.body).unwrap!();
+                    step <~ {body:codec::encode(edge <~ {required:Some(True),allow_missing:None})}
+                } else if e.0 > p.index && step.kind == "filter" {
+                    step <~ {body:matched_tests(step.body,p.node.id,required)}
+                } else {step}
+            })
+        }
+    })
+};
+def refine_outer: Fn(Scan,Array(Step),Array(Node),uk::Catalog,Array(typed::Dataset)) -> Array(Step) = fn(scan,steps,nodes,scope,catalog) {
+    let initial:OuterFlow = {rows:[],pending:[],bound:[scan.root]};
+    let state = array::fold(steps,initial,fn(acc,s) {
+        let next = acc <~ {rows:array::push(acc.rows,s)};
+        if s.kind == "filter" && acc.pending != [] {
+            let facts = predicates::infer(s.body,fn(v) {
+                if tex::wire_kind(v) == "member" {Some(codec::decode@[WireMember](v).unwrap!().node)} else {None}
+            });
+            next <~ {pending:array::map(acc.pending,fn(p) {
+                p <~ {matched:p.matched || array::any(facts,fn(f) {f == summary::Constraint::NotNull(p.node.id)})}
+            })}
+        } else if s.kind == "connect" {
+            let edge = codec::decode@[WireConnect](s.body).unwrap!();
+            let from = array::any(acc.bound,fn(id) {id == edge.from});
+            let to = array::any(acc.bound,fn(id) {id == edge.to});
+            let introduced = if from {edge.to} else {edge.from};
+            let bound = array::push(acc.bound,introduced);
+            let peer = if from == to || edge.allow_missing != Some(True) || edge.required == Some(True) || scan.pair != None {None}
+                else {array::find(nodes,fn(n) {n.id == introduced})};
+            match peer {
+                None => next <~ {bound},
+                Some(node) => next <~ {bound,pending:array::push(acc.pending,{node,index:array::length(acc.rows),matched:False}.ty!(OuterInput))}
+            }
+        } else if s.kind == "filter" || s.kind == "exists" || acc.pending == [] {next} else {
+            next <~ {rows:array::push(emit_outer(acc,scope,catalog),s),pending:[]}
+        }
+    });
+    emit_outer(state,scope,catalog)
+};
 # L left-join (U1 + ... + Un) = L left-join_K (matches1 + ... + matchesN).
 # K is the full source grain. Match bags retain multiplicity and the outer
 # join introduces the null extension exactly once, after member expansion.
@@ -2375,6 +2634,18 @@ fn(scan, steps, binding, connection, union, catalog) {
     {source: RelSource::Join((inputs[0], inputs[1])), steps: array::concat([[join <~ {body: codec::encode(spec)}], rewritten])}.ty!(RelExpr)
 };
 
+# Bind an occurrence at its introduction. An exists witness is local to
+# that predicate and a later connection cannot make an earlier read valid.
+type UnionAccess = struct {bound:Bool,introduced:Option(Step),witnesses:Array(Step)};
+def union_access: Fn(Scan,Node,Array(Step)) -> UnionAccess = fn(scan,node,steps) {
+    let start:UnionAccess = {bound:scan.root == node.id,introduced:None,witnesses:[]};
+    array::fold(steps,start,fn(state,step) {
+        if state.bound || !step_references_node(step,node.id) {state}
+        else if step.kind == "exists" {state <~ {witnesses:array::push(state.witnesses,step)}}
+        else if step.kind == "connect" && state.witnesses == [] {state <~ {bound:True,introduced:Some(step)}}
+        else {fail!("expected a bound union endpoint before this operation",step.body)}
+    })
+};
 def lower_scan_union: Fn(
     Scan,
     Array(Step),
@@ -2391,12 +2662,8 @@ fn(scan, steps, consumers, union_nodes, union_catalog, catalog, relations, casts
         Some(u) => u,
         None => fail!("missing abstract union definition", binding.dataset)
     };
-    let touches = fn(s: Step) { touches_node(s, binding.id) };
-    let incoming_opt = if scan.root == binding.id { None } else {
-        array::find(steps, fn(s) { s.kind == "connect" && touches(s) })
-    };
-    let incoming = incoming_opt != None;
-    let reverse = !incoming && scan.root != binding.id;
+    let access = union_access(scan,binding,steps);
+    let incoming = access.introduced != None;
     let (selected, req_traits, opt_traits) = select_union_members(binding, union, union_catalog.subsets, catalog);
     let declared = array::concat([req_traits, opt_traits]);
     array::map(steps, fn(step) {
@@ -2422,34 +2689,26 @@ fn(scan, steps, consumers, union_nodes, union_catalog, catalog, relations, casts
         None => False,
     };
     let proofs = uk::restrict(union_catalog.proofs, union.id, selected, branch_filtered);
-    let partition = match incoming_opt {
-        Some(step) => substitute_partition(scan, steps, consumers, binding, step, union, proofs, catalog),
+    let unique_opt = match access.introduced {
         None => None,
-    };
-    match incoming_opt {
-        None => (),
-        Some(conn_step) => {
-            let conn = codec::decode@[WireConnect](conn_step.body).unwrap!();
-            if conn.from != binding.id {
-                fail!(diag::format(
-                    "abstract-union",
-                    "The first endpoint of this relation must be the union node",
-                    `关系 \{conn.relation} 的首端必须是联合节点 \{union.id}`,
-                    "按关系声明方向以联合节点作为首端连接"
-                ), conn_step.body)
-            } else { () }
+        Some(step) => {
+            # At introduction the peer has only its declared source restrictions.
+            # Prove coverage before choosing any equivalent SQL representation.
+            let checked = check_union_edge(scan,binding,union,catalog,step);
+            check_edge_coverage(selected,union,catalog,checked.relation,step.body);
+            match substitute_partition(scan,steps,consumers,binding,step,union,proofs,catalog) {
+                Some(plan) => Some(plan),
+                None => if codec::decode@[WireConnect](step.body).unwrap!().allow_missing == Some(True) {
+                    let layout = endpoint_layout(scan,steps,Some((binding.id,union.identityKeys)),catalog,casts,relations);
+                    Some(optional_union_join(scan,array::concat([layout.scan,layout.rows]),binding,step,union,catalog))
+                } else {select_unique_peer_rewrite(scan,steps,binding,step,union,proofs,relations)}
+            }
         }
-    };
-    let unique_opt = match (partition, incoming_opt) {
-        (None, Some(conn_step)) => if codec::decode@[WireConnect](conn_step.body).unwrap!().allow_missing == Some(True) {
-            Some(optional_union_join(scan, steps, binding, conn_step, union, catalog))
-        } else { select_unique_peer_rewrite(scan, steps, binding, conn_step, union, proofs, relations) },
-        _ => partition,
     };
     match unique_opt {
         Some(rewritten) => lower_plan(rewritten, union_catalog, catalog, relations, casts),
-        None => if reverse {
-            let edge_steps = array::filter(steps, touches);
+        None => if !access.bound {
+            let edge_steps = access.witnesses;
             if edge_steps == [] {
                 fail!(diag::format(
                     "abstract-union",
@@ -2467,6 +2726,54 @@ fn(scan, steps, consumers, union_nodes, union_catalog, catalog, relations, casts
     }
 };
 
+# Inclusion witness: each surviving key is the unmodified, matched identity
+# of one occurrence. The right side is constructed here from that very
+# dataset, never supplied by a caller as an arbitrary filtered plan.
+pub type LookupSlot = struct {dataset:String,instance:String,member:String,column:String,present:Bool};
+pub type CoveredKey = struct {symbol:String,slots:Array(LookupSlot)};
+pub def covered_key: Fn(typed::Dataset,Array(LookupSlot),Value) -> CoveredKey = fn(ds,slots,site) {
+    let keys = match ds.identity_keys {Some(k) => k,None => []};
+    if keys == [] || keys != array::map(slots,fn(s) {s.member}) || !array::all(slots,fn(s) {
+        s.dataset == ds.id && s.instance == slots[0].instance && s.present &&
+        array::length(array::filter(slots,fn(t) {s.column == t.column})) == 1 &&
+        array::any(ds.members,fn(m) {m.symbol == s.member && m.projectable && !m.nullable && m.kind == "dimension"})
+    }) {fail!("alignment lookup requires a covered non-null identity from one instance",site)} else { () };
+    {symbol:ds.symbol,slots}
+};
+# C checks that the cast cannot discard owners. T independently requires
+# same_key and is_unique on the actual projected right side before SQL.
+pub def aligned_lookup: Fn(Value,CoveredKey,Value,Value) -> PlanNode = fn(input,proof,body,projection) {
+    let names = array::map(proof.slots,fn(s) {s.column});
+    let target = codec::decode@[WireCastTarget](body).unwrap!();
+    let record = codec::decode@[WireRecord](projection).unwrap!();
+    if !array::all(record.fields,fn(f) {tex::wire_kind(f.value) == "output"}) {
+        fail!("alignment lookup requires a row-preserving cast export",projection)
+    } else { () };
+    let outputs = array::map(record.fields,fn(f) {f.name});
+    let project = fn(id:String,fields:Array(WireField)) {
+        {id,kind:"project",body:codec::encode({kind:"record",fields}.ty!(WireRecord))}.ty!(Step)
+    };
+    let keys = array::map(array::enumerate(names),fn(e) {`dari_cast_peer_key_\{e.0}`});
+    let node:Node = {id:"node_0",dataset:proof.symbol,union:None};
+    let scan:Scan = {kind:"scan",root:node.id,nodes:[node],pair:None};
+    let kept = array::map(array::enumerate(proof.slots),fn(e) {
+        {name:keys[e.0],value:member_value(node.id,e.1.member)}.ty!(WireField)
+    });
+    let spec = target <~ {node:Some(node.id),keep_keys:Some(kept),lookup:Some(True)};
+    let cast:Step = {id:"alignment_cast",kind:"cast_as",body:codec::encode(spec)};
+    let extra = array::map(keys,fn(name) {{name,value:output_value(name)}.ty!(WireField)});
+    let export = project("alignment_export",array::concat([record.fields,extra]));
+    let endpoint = codec::encode({source:codec::encode(scan),steps:[cast,export]}.ty!(PlanNode));
+    let columns = array::map(array::enumerate(names),fn(e) {{name:keys[e.0],value:output_value(e.1)}.ty!(WireField)});
+    let source = codec::encode({kind:"regroup",inputs:[input]}.ty!(WireInputs));
+    let left = codec::encode({source,steps:[project("alignment_keys",columns)]}.ty!(PlanNode));
+    let join = codec::encode({kind:"identity_join",inputs:[left,endpoint]}.ty!(WireInputs));
+    let pairs = array::map(keys,fn(k) {{left:k,right:k}.ty!(WireIdentityKey)});
+    let spec:WireIdentityJoin = {mode:"inner_join",keys:pairs,marker:None,min_count:None,relation:None,strip_peers:None};
+    let edge:Step = {id:"alignment_join",kind:"identity_join",body:codec::encode(spec)};
+    let fields = array::map(outputs,fn(k) {{name:k,value:output_value(k)}.ty!(WireField)});
+    {source:join,steps:[edge,project("alignment_row",fields)]}
+};
 pub def lower_plan: Fn(RelExpr, uk::Catalog, Array(typed::Dataset), Array(typed::Relation), Array(CastInfo)) -> RelExpr =
 fn(request, union_catalog, catalog, relations, casts) {
     lower_with_consumers(request, observable_values, union_catalog, catalog, relations, casts)
@@ -2484,13 +2791,27 @@ fn(request, consumers, union_catalog, catalog, relations, casts) {
     match request.source {
         RelSource::Scan(scan) => {
             let union_nodes = array::filter(scan.nodes, fn(n) { find_union_for_node(union_catalog.unions, n) != None });
-            if union_nodes == [] { request } else {
+            if union_nodes == [] {
+                if !array::any(request.steps,fn(s) {s.kind == "cast_as"}) {request} else {
+                    let layout = endpoint_layout(scan,request.steps,None,catalog,casts,relations);
+                    if layout.lookup != None {
+                        let (input,proof) = match layout.lookup {Some(v) => v,None => fail!("missing lookup",scan.root)};
+                        if layout.phase != EndpointPhase::Rows || array::length(layout.scan) != 2 {fail!("expected a cast record",scan.root)} else { () };
+                        let joined = aligned_lookup(input,proof,layout.scan[0].body,layout.scan[1].body);
+                        {source:RelSource::Derived(codec::encode(joined)),steps:layout.rows}.ty!(RelExpr)
+                    } else if layout.rows == [] {request <~ {steps:layout.scan}} else {
+                        let child = codec::encode({source:codec::encode(scan),steps:layout.scan}.ty!(PlanNode));
+                        {source:RelSource::Derived(child),steps:layout.rows}.ty!(RelExpr)
+                    }
+                }
+            } else {
+                let steps = refine_outer(scan,request.steps,union_nodes,union_catalog,catalog);
                 let bridged = if array::length(union_nodes) >= 2 {
-                    build_join_through_bridge(scan, request.steps, union_nodes, union_catalog.unions, catalog)
+                    build_join_through_bridge(scan, steps, union_nodes, union_catalog, catalog, relations)
                 } else { None };
                 match bridged {
                     Some(joined) => joined,
-                    None => lower_scan_union(scan, request.steps, consumers, union_nodes, union_catalog, catalog, relations, casts)
+                    None => lower_scan_union(scan, steps, consumers, union_nodes, union_catalog, catalog, relations, casts)
                 }
             }
         },

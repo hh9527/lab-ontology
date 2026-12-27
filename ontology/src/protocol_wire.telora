@@ -4,7 +4,6 @@ use crate::virtual_subdatasets as virtual;
 use crate::abstract_union as abstract_union;
 use crate::union_lowering as union_lowering;
 use crate::predicate_facts as predicates;
-use crate::pivot_sql as pivot_sql;
 use crate::functional_dependencies as fd;
 use crate::sqlite as sqlite;
 use crate::postgres as postgres;
@@ -13,6 +12,7 @@ use crate::uql as uql;
 use crate::typed_query as typed;
 use crate::typed_query_pair as pair;
 use crate::plan_summary as ps;
+use crate::operator_contract as operators;
 use crate::rel_plan as rel;
 use crate::rel_plan::{RelPlan};
 use crate::ontology as edsl;
@@ -74,7 +74,7 @@ pub type PlanNode = union_lowering::PlanNode;
 pub type Scan = union_lowering::Scan;
 pub type Inputs = struct {kind: String, inputs: Array(Value)};
 type FanoutInputs = struct {kind: String, relation: String, inputs: Array(Value)};
-def require_source: Fn(Value) -> () = fn(value) {
+pub def require_source: Fn(Value) -> () = fn(value) {
     match value {
         Value::Object(fields) => match dict::get(fields, "source") {
             Some(_) => (),
@@ -86,8 +86,13 @@ def require_source: Fn(Value) -> () = fn(value) {
 pub def require_v4: Fn(Value) -> () = fn(input) {
     require_source(codec::decode@[Envelope](input).unwrap!().intent)
 };
+pub type SurfacePlan = struct {plan:PlanNode,checks:Array(PlanNode),dialect:typed::Dialect,max_rows:Option(Int),site:Option(Value)};
+pub type ProofInput = enum {Surface(SurfacePlan),Protocol(Envelope)};
+
 pub def decode_plan: Fn(Value) -> RelExpr = fn(value) {
-    let plan = codec::decode@[PlanNode](value).unwrap!();
+    relation_of(codec::decode@[PlanNode](value).unwrap!())
+};
+pub def relation_of: Fn(PlanNode) -> RelExpr = fn(plan) {
     let body = plan.source;
     let source = if wire_kind(body) == "scan" {
         RelSource::Scan(codec::decode@[Scan](body).unwrap!())
@@ -100,7 +105,7 @@ pub def decode_plan: Fn(Value) -> RelExpr = fn(value) {
         let inputs = input.inputs;
         let n = array::length(inputs);
         let first = match array::get(plan.steps, 0) { Some(step) => step.kind, None => "" };
-        if input.kind == "regroup" && n == 1 { RelSource::Derived(inputs[0]) }
+        if (input.kind == "regroup" || input.kind == "union_all") && n == 1 { RelSource::Derived(inputs[0]) }
         else if input.kind == "union_all" && n >= 2 { RelSource::UnionAll(inputs) }
         else if input.kind == "identity_join" && first == input.kind && n == 2 { RelSource::Join((inputs[0], inputs[1])) }
         else if input.kind == "lookup_identity" && first == input.kind && n == 1 { RelSource::Lookup(inputs[0]) }
@@ -221,22 +226,31 @@ type ExistenceBinding = struct {
 };
 type ExistsRef = struct { kind: String, index: Int };
 type ExistsStep = struct { parent: Option(String), embedded: Option(Bool), relation: String, from: String, to: String, predicate: Value, min_count: Option(Int), negated: Option(Bool), any_group: Option(String) };
+type ConnectionScope = struct {
+    roots: Array((String,Bool)),
+    links: Array((Connect,typed::Relation)),
+    presence: Array((String,Bool)),
+    include_empty: Bool
+};
 type State = struct {
+    scope: ConnectionScope,
+    independent: Array(String),
     required_edges: Array(edsl::GraphEdge),
     optional_edges: Array(edsl::GraphEdge),
-    include_empty: Bool,
     existence: Array(typed::Existence),
     existence_slots: Array(ExistenceBinding),
     identity: Array(String),
     edges: Array(edsl::GraphEdge),
     projected: Bool,
+    min_rows: Int,
     ordered: Bool,
     take: Option(Int),
     check_tie: Bool,
-    pivot: Option(Pivot),
     projections: Array(typed::Projection),
     order_by: Array(typed::Order),
     rank: Option(pair::Rank),
+    filter_facts: Array(ps::Constraint),
+    filter_domains: Array((String,Int)),
     predicate: Array(typed::Threshold),
     row_predicates: Array(typed::RowPredicate),
     consumed: Array(String)
@@ -1173,59 +1187,72 @@ def prepare_aggregate_projection: Fn(BucketFields, Array(Node), Field, Array(typ
     }
 };
 
+# Count the joined sample rows using a required root field. A nullable
+# observation or optional peer would undercount the population.
+def prepare_row_count: Fn(BucketFields,Intent,Field) -> BucketFields = fn(current,request,field) {
+    let root = match array::find(request.nodes,fn(n) {n.id == request.root}) {Some(n) => n,None => fail!("unknown count source")};
+    let dataset = match array::find(current.catalog,fn(d) {d.symbol == root.dataset}) {Some(d) => d,None => fail!("unknown count dataset")};
+    let entity = match array::find(current.payload.entities,fn(e) {e.id == dataset.id}) {Some(e) => e,None => fail!("unknown count entity")};
+    let key = match array::find(entity.fields,fn(f) {!f.nullable}) {Some(f) => f.index,None => fail!("count requires a nonnullable row witness",field.value)};
+    let id = `dari_rows_\{hash::sha256(dataset.id)}`;
+    let aggregate = qb::AggregateFunction::Count;
+    if !array::any(current.payload.profile.allowed_aggregates,fn(op) {op == aggregate}) {fail!("count unavailable",field.value)} else { () };
+    let measure = {id,alias:id,aggregate,entity:entity.index,field:key,distinct:False,output_type:edsl::OutputType::Integer,
+        latest:None,predicate:None,computed:None,row_expression:None}.ty!(edsl::MeasureEntry);
+    let published = {id,symbol:id,kind:"measure",logical:"Int",storage:intent::ResultType::Int,nullable:False,measure:None,
+        filters:[],groupable:False,sum_source:None,observation:False,latest:False,orderable:True,projectable:True}.ty!(typed::Member);
+    let value = codec::encode({kind:"member",node:root.id,member:id}.ty!(Member));
+    {payload:if array::any(current.payload.measures,fn(m) {m.id == id}) {current.payload} else {current.payload <~ {measures:array::push(current.payload.measures,measure)}},
+     catalog:array::map(current.catalog,fn(d) {if d.id == dataset.id && !array::any(d.members,fn(m) {m.id == id}) {d <~ {members:array::push(d.members,published)}} else {d}}),
+     fields:array::push(current.fields,field <~ {value})}.ty!(BucketFields)
+};
+
+# Bind each measure independently. Sibling fields do not decide whether an
+# aggregate is a count, an ordered observation or a scalar reduction.
+pub type MeasureRequirement = enum {Ordered, Reduction, Rows, Derived};
+pub def measure_requirement: Fn(String) -> Option(MeasureRequirement) = fn(op) {
+    if op == "latest" {Some(MeasureRequirement::Ordered)}
+    else if op == "count" {Some(MeasureRequirement::Rows)}
+    else if scalar_aggregate(op) != None {Some(MeasureRequirement::Reduction)}
+    else if op == "count_if" || op == "count_distinct" {Some(MeasureRequirement::Derived)}
+    else {None}
+};
+
 def prepare_time_projections: Fn(
     edsl::PreparedPayload,
     Array(typed::Dataset),
     Intent,
     Array(typed::TypeRef)
 ) -> (edsl::PreparedPayload, Array(typed::Dataset), Intent) = fn(payload, catalog, request, published_types) {
-    let prepared = array::fold(
-        request.steps,
-        {payload, catalog, steps: []}.ty!(BucketState),
-        fn(state, step) {
-            if step.kind == "filter" && wire_kind(step.body) == "binary" {
-                let predicate = codec::decode@[Binary](step.body).unwrap!();
-                if wire_kind(predicate.left) == "call" && codec::decode@[Call](predicate.left).unwrap!().name == "latest" {
-                    let selected = prepare_aggregate_projection(
-                        {payload: state.payload, catalog: state.catalog, fields: []}.ty!(BucketFields), request.nodes,
-                        {name: step.id, value: predicate.left}.ty!(Field), published_types
-                    );
-                    let body = codec::encode(predicate <~ {left: selected.fields[0].value});
-                    {payload: selected.payload, catalog: selected.catalog, steps: array::push(state.steps, step <~ {body})}
-                } else {state <~ {steps: array::push(state.steps, step)}}
-            } else if step.kind != "project" || wire_kind(step.body) != "record" {
-                state <~ {steps: array::push(state.steps, step)}
-            } else {
-                let record = codec::decode@[Record](step.body).unwrap!();
-                if array::all(record.fields, fn(field) { wire_kind(field.value) == "member" }) {
-                    state <~ {steps: array::push(state.steps, step)}
-                } else {
-                    let has_latest = array::any(record.fields, fn(f) {
-                        wire_kind(f.value) == "call" && codec::decode@[Call](f.value).unwrap!().name == "latest"
-                    });
-                    let selected = array::fold(
-                        record.fields,
-                        {payload: state.payload, catalog: state.catalog, fields: []}.ty!(BucketFields),
-                        fn(current, field) {
-                            let selected = if request.pair != None || has_latest {
-                                prepare_aggregate_projection(current, request.nodes, field, published_types)
-                            } else { current <~ {fields: array::push(current.fields, field)} };
-                            let prepared_field = selected.fields[array::length(selected.fields) - 1];
-                            prepare_projection(selected <~ {fields: current.fields}, request.nodes, prepared_field)
-                        }
-                    );
-                    {
-                        payload: selected.payload,
-                        catalog: selected.catalog,
-                        steps: array::push(
-                            state.steps,
-                            if selected.fields == record.fields { step } else { step <~ {body: codec::encode(record <~ {fields: selected.fields})} }
-                        )
-                    }
-                }
-            }
+    let prepare = fn(current:BucketFields, field:Field) {
+        let requirement = if wire_kind(field.value) == "call" {
+            measure_requirement(codec::decode@[Call](field.value).unwrap!().name)
+        } else {None};
+        match requirement {
+            Some(MeasureRequirement::Rows) => {
+                if codec::decode@[Call](field.value).unwrap!().args != [] {fail!("count takes no arguments",field.value)}
+                else {prepare_row_count(current,request,field)}
+            },
+            Some(MeasureRequirement::Ordered) => prepare_aggregate_projection(current,request.nodes,field,published_types),
+            Some(MeasureRequirement::Reduction) => prepare_aggregate_projection(current,request.nodes,field,published_types),
+            _ => prepare_projection(current,request.nodes,field)
         }
-    );
+    };
+    let prepared = array::fold(request.steps,{payload,catalog,steps:[]}.ty!(BucketState),fn(state,step) {
+        let start = {payload:state.payload,catalog:state.catalog,fields:[]}.ty!(BucketFields);
+        let (selected,body) = if step.kind == "filter" && wire_kind(step.body) == "binary" {
+            let predicate = codec::decode@[Binary](step.body).unwrap!();
+            let left = prepare(start,{name:step.id,value:predicate.left}.ty!(Field));
+            (left,if left.fields[0].value == predicate.left {step.body}
+                else {codec::encode(predicate <~ {left:left.fields[0].value})})
+        } else if step.kind == "project" && wire_kind(step.body) == "record" {
+            let record = codec::decode@[Record](step.body).unwrap!();
+            let selected = array::fold(record.fields,start,prepare);
+            (selected,if selected.fields == record.fields {step.body}
+                else {codec::encode(record <~ {fields:selected.fields})})
+        } else {(start,step.body)};
+        {payload:selected.payload,catalog:selected.catalog,steps:array::push(state.steps,step <~ {body})}.ty!(BucketState)
+    });
     (prepared.payload, prepared.catalog, request <~ {steps: prepared.steps})
 };
 
@@ -1276,8 +1303,18 @@ pub type OverviewSpec = struct {
 };
 pub def VIEWPORT_DEFAULT_LIMIT: Int = 20;
 pub def VIEWPORT_MAX_LIMIT: Int = 100;
+# SQLite resolves identifiers with ASCII case folding, including quoted ones.
+def same_identifier: Fn(String,String) -> Bool = fn(a,b) {
+    let fold = fn(c:Int) {if c >= 65 && c <= 90 {c + 32} else {c}};
+    def equal: Fn(Int) -> Bool = fn(i) {
+        if i == string::byte_len(a) {True}
+        else if fold(string::byte_at(a,i)) != fold(string::byte_at(b,i)) {False}
+        else {equal(i+1)}
+    };
+    a == b || (string::byte_len(a) == string::byte_len(b) && equal(0))
+};
 pub def available_rank_name: Fn(String, Array(ps::ColumnSummary)) -> String = fn(name, columns) {
-    if array::any(columns, fn(column) { column.name == name }) {
+    if array::any(columns, fn(column) { same_identifier(column.name,name) }) {
         available_rank_name(`\{name}_`, columns)
     } else { name }
 };
@@ -1366,27 +1403,197 @@ pub def check_pivot_rank: Fn(Pivot, Array(ps::ColumnSummary), Array(typed::TypeR
     } else { () }
 };
 
-# Derive each full axis before packing replaces the logical row bound with
-# the display budget. Pivot axes are already checked to be nonnullable.
+# Compute both full axes on the long relation before applying display limits.
+# The proof consumer reads these domains to decide whether a view is complete.
 pub def pivot_summary: Fn(ps::PlanSummary, Pivot, Int) -> ps::PlanSummary = fn(input, pivot, limit) {
-    let packed = ps::infer_summary(ps::SummaryOp::Pivot(limit), [input]);
-    packed <~ {columns:array::map(input.columns, fn(c) {
+    let index_bound = ps::partition_bound(input,[pivot.index],1);
+    let series_bound = ps::partition_bound(input,[pivot.columns],1);
+    let columns = array::map(input.columns, fn(c) {
         if c.name != pivot.index && c.name != pivot.columns { c } else {
-            match ps::row_bound_to_option(ps::partition_bound(input, [c.name], 1)) {
-                None => c,
+            # Both axes passed proves_present, even when declared optional.
+            let axis = c <~ {nullable:False};
+            let bound = if c.name == pivot.index {index_bound} else {series_bound};
+            match ps::row_bound_to_option(bound) {
+                None => axis,
                 Some(n) => match ps::value_domain_cardinality(c.domain, False) {
-                    Some(current) => if current <= n { c } else { c <~ {domain:ps::ValueDomain::Bounded(n)} },
-                    None => c <~ {domain:ps::ValueDomain::Bounded(n)}
+                    Some(current) => if current <= n {axis} else {axis <~ {domain:ps::ValueDomain::Bounded(n)}},
+                    None => axis <~ {domain:ps::ValueDomain::Bounded(n)}
                 }
             }
         }
-    })}
+    });
+    ps::infer_summary(ps::SummaryOp::Pivot(limit), [input <~ {columns,row_bound:index_bound}])
 };
 
-pub type Aggregation = struct {source: Option(CheckedTemplate), group: Step, projection: Step};
+# Series aliases refer to stable grouping slots. Only closed aggregates can
+# be evaluated again after removing the index from the grouping grain.
+pub type AggregateFeature = struct {series: Array((String,String)), measures: Array(String)};
+# Slot expressions are bound in the observation scope, independent of
+# subsequent output names and of how the grouping key was constructed.
+pub type ObservationSlot = struct {name:String,sql:String,source:Option(String)};
+pub type ReductionSlot = struct {name:String,sql:String,order:Array(String),rank:String,allowed:Array(String)};
+# Derived scalars are predicate bindings only, never grouping identities.
+pub type DerivedScalar = struct {name:String,sql:String,expression:Value};
+pub type AggregatePlan = struct {slots:Array(ObservationSlot),derived:Array(DerivedScalar),outputs:Array(ReductionSlot)};
+pub type Aggregation = struct {
+    source: Option(CheckedTemplate), feature: AggregateFeature, value: AggregatePlan
+};
+
+def predicate_slot: Fn(Array(qb::SelectItem),String) -> String = fn(items,name) {
+    if array::any(items,fn(item) {match item {
+        qb::SelectItem::NamedExpr(n) => same_identifier(n.alias,name),
+        qb::SelectItem::Aggregate(c) => same_identifier(c.alias,name),
+        _ => False
+    }}) {predicate_slot(items,`\{name}_`)} else {name}
+};
+
+# Bind the validated row plan before any aggregate output can be renamed.
+# The model's latest stage supplies the sampling clock and tie breakers.
+def bind_observations: Fn(typed::VerifiedPlan,CheckedTemplate,typed::Dialect) -> Option(Aggregation) = fn(verified,result,dialect) {
+    let ast = verified.ast;
+    match ast.plan {
+        qb::QueryPlan::Rows(plan) => if verified.bindings == [] || plan.having != [] || plan.partition != None || plan.limit != None || plan.offset != None {None} else {
+            let condition_name = fn(index:Int) {predicate_slot(plan.projection,`__dari_condition_\{index}`)};
+            let (rows,items,order) = if qb::latest_calls(plan) != [] {
+                # The original grain has been proved equivalent. The consumer
+                # supplies its own partition, so export only referenced inputs.
+                let stage = qb::latest_stage(plan <~ {grouping:[]});
+                (stage.input,stage.output.projection,stage.order)
+            } else {
+                let projection = array::flat_map(array::enumerate(plan.projection),fn(entry) {match entry.1 {
+                    qb::SelectItem::NamedExpr(_) => [entry.1],
+                    qb::SelectItem::Aggregate(call) => {
+                        let arg = qb::SelectItem::NamedExpr({alias:call.alias,expr:call.arg});
+                        match call.filter {
+                            None => [arg],
+                            Some(expr) => [arg,qb::SelectItem::NamedExpr({alias:condition_name(entry.0),expr})]
+                        }
+                    },
+                    _ => []
+                }});
+                (plan <~ {projection,internal_measures:[],grouping:[],ordering:[]},plan.projection,[])
+            };
+            let slot = fn(alias:String,expr:qb::Expr) {if order == [] {alias} else {match expr {
+                qb::Expr::Column(ref) => ref.column, _ => fail!("missing bound observation slot")
+            }}};
+            let quote = fn(name:String) {typed::quote(dialect,name)};
+            let slots = array::flat_map(verified.bindings,fn(p) {match items[p.index] {
+                qb::SelectItem::NamedExpr(key) => {
+                    let source = slot(key.alias,key.expr);
+                    [{name:p.name,sql:quote(source),source:Some(source)}.ty!(ObservationSlot)]
+                }, _ => []
+            }});
+            let rank = predicate_slot(rows.projection,"__latest_row");
+            let outputs = array::flat_map(verified.bindings,fn(p) {match items[p.index] {
+                qb::SelectItem::Aggregate(call) => {
+                    let input = quote(slot(call.alias,call.arg));
+                    # A local predicate masks only its own aggregate argument.
+                    # In a latest stage both operands already have private slots.
+                    let arg = match call.filter {
+                        None => input,
+                        Some(expr) => {
+                            let condition = if order == [] {condition_name(p.index)} else {slot(call.alias,expr)};
+                            `CASE WHEN \{quote(condition)} THEN \{input} END`
+                        }
+                    };
+                    let distinct = if call.distinct {"DISTINCT "} else {""};
+                    let sql = match call.function {
+                        qb::AggregateFunction::Latest => `MAX(CASE WHEN \{quote(rank)} = 1 AND \{quote(order[0])} IS NOT NULL THEN \{arg} END)`,
+                        qb::AggregateFunction::Avg => `AVG(\{distinct}\{arg})`,
+                        qb::AggregateFunction::Sum => `SUM(\{distinct}\{arg})`,
+                        qb::AggregateFunction::Min => `MIN(\{arg})`,
+                        qb::AggregateFunction::Max => `MAX(\{arg})`,
+                        qb::AggregateFunction::Count => `COUNT(\{distinct}\{arg})`
+                    };
+                    [{name:p.name,sql,rank,allowed:p.allowed,order:if call.latest != None {order} else {[]}}.ty!(ReductionSlot)]
+                }, _ => []
+            }});
+            if slots == [] || outputs == [] {None} else {
+                let input = ast <~ {plan:qb::QueryPlan::Rows(rows),selection:None,output_columns:None};
+                let query = if verified.epoch == [] {typed::build_query(dialect,input,[])} else {
+                    uql::build_query_epoch_projected(input,[],[],verified.epoch)
+                };
+                let scope = "__dari_observations";
+                let prefix = rel::inputs(scope,[{prefix:None,statement:{sql:query.sql,bindings:Some(codec::encode(query.bindings))}}.ty!(rel::Input)]);
+                # Only verified grouping slots witness equality with the raw
+                # observation. Aggregate arguments may reuse an output name.
+                let dimensions = array::flat_map(slots,fn(key) {
+                    match key.source {Some(name) => [(key.name,name)],None => []}
+                });
+                let summary = ps::observation_grain(result.summary,dimensions);
+                let source = result <~ {summary,template:result.template <~ {sql:rel::ranked_input(scope),prefix,total_sql:None,order_clause:None}};
+                let feature:AggregateFeature = {series:array::map(slots,fn(k) {(k.name,k.name)}),measures:array::map(outputs,fn(o) {o.name})};
+                Some({source:Some(source),feature,value:{slots,outputs,derived:[]}}.ty!(Aggregation))
+            }
+        }, _ => None
+    }
+};
+
+# The producer allocates the rank in the input namespace. Repartitioning
+# changes the keys only, never the rank slot referenced by the reduction.
+pub def rank_observations: Fn(String,Array(String),Array(String),String,Fn(String) -> String) -> String = fn(input,keys,order,rank,quote) {
+    let partition = if keys == [] {""} else {`PARTITION BY \{string::join(keys,", ")} `};
+    let terms = array::map(array::enumerate(order),fn(pair) {
+        `\{quote(pair.1)} \{if pair.0 == 0 {"DESC NULLS LAST"} else {"ASC NULLS FIRST"}}`
+    });
+    rel::project(input,`*, ROW_NUMBER() OVER (\{partition}ORDER BY \{string::join(terms,", ")}) AS \{quote(rank)}`,"__latest_input")
+};
+
+pub def window_replay: Fn(Aggregation,Pivot,Value,Array(ps::ColumnSummary),typed::Dialect) -> CheckedTemplate = fn(proof,pivot,site,columns,dialect) {
+    let source = match proof.source {
+        Some(input) => input,
+        None => fail!("window ranking requires the original observations. 仅能将分组键上的限制下推到原始观测，不能用聚合值或未保留来源的列筛选后重放。",site)
+    };
+    let key = match array::find(proof.feature.series,fn(k) {k.0 == pivot.columns}) {
+        Some(k) => k.1, None => fail!("window ranking requires a projected series key",site)
+    };
+    let axis = match array::find(proof.value.slots,fn(s) {s.name == key}) {
+        Some(s) => s.sql, None => fail!("window ranking requires a bound series",site)
+    };
+    let reduction = match array::find(proof.value.outputs,fn(o) {o.name == pivot.values}) {
+        Some(o) => o, None => fail!("window ranking requires a replayable aggregate value without free grouping keys",site)
+    };
+    if !array::any(reduction.allowed,fn(name) {name == key}) {fail!("aggregate-input-grain: window ranking requires a safe contribution grain",site)} else { () };
+    let quote = fn(name:String) {typed::quote(dialect,name)};
+    let rows = if reduction.order == [] {source.template.sql} else {
+        rank_observations(source.template.sql,[axis],reduction.order,reduction.rank,quote)
+    };
+    let projection = `\{axis} AS \{quote(pivot.columns)}, \{reduction.sql} AS \{quote(pivot.values)}`;
+    let sql = rel::render(rows,RelPlan::Group((projection,` GROUP BY \{axis}`)));
+    let outputs = array::filter(columns,fn(c) {c.name == pivot.columns || c.name == pivot.values});
+    let summary = ps::new_grain(source.summary,outputs,0,source.summary.row_bound,Some([pivot.columns]));
+    source <~ {summary,template:source.template <~ {sql,total_sql:None,order_clause:None}}
+};
+# The obligation belongs to the producer of these two columns. Binding and
+# lowering can carry it, but only the checked relational selection can cover it.
+pub type PartitionDuty = struct {origin:Step,covered:Bool};
+pub def partition_counts:Array(String) = ["partition_total_count","partition_fetched_count"];
+pub def partition_duty: Fn(Option(PartitionDuty),Step,Bool) -> Option(PartitionDuty) = fn(current,step,counted) {
+    if !counted {current} else if current != None {
+        fail!("partition ranking column conflicts with an input column",step.body)
+    } else {Some({origin:step,covered:False}.ty!(PartitionDuty))}
+};
+# Both the binder and the checked plan use the same slot order and names.
+pub def wide_column_limit:Int = 500;
+pub type WideSlot = struct {name:String,input:Int,ordinal:Int};
+pub def wide_slots: Fn(Array(String),Array(String),Int,Int,Value) -> Array(WideSlot) = fn(keys,values,count,budget,site) {
+    let limit = if budget < wide_column_limit {budget} else {wide_column_limit};
+    if values == [] || count < 1 || count > limit || array::length(keys) != array::length(ps::dedup_strings(keys)) ||
+        array::length(values)*count+array::length(keys) > limit {
+        fail!(`wide_per requires distinct partition keys, value columns and at most \{limit} output columns`,site)
+    } else { () };
+    array::flat_map(edsl::int_range(count),fn(i) {
+        array::map(array::enumerate(values),fn(item) {
+            let name = `\{item.1}_\{i+1}`;
+            if array::any(keys,fn(key) {key == name}) {fail!(`wide_per column conflict: \{name}`,site)} else { () };
+            {name,input:item.0,ordinal:i+1}.ty!(WideSlot)
+        })
+    })
+};
 pub type ProjectedStage = struct {
     result: CheckedTemplate,
-    counted_partition: Option(Step),
+    population_columns: Array(String),
+    counted_partition: Option(PartitionDuty),
     ranked_order: Option(Ordering),
     aggregation: Option(Aggregation),
     pivot: Option(Step),
@@ -1399,9 +1606,9 @@ pub type ProjectedStage = struct {
 };
 
 pub type CheckedLeaf = struct {
+    navigation: Array(Node),
     continuation: Option(ProjectedStage),
     leaf: UnionLeaf,
-    pivot_rank: Option(Value),
     pivot_packed: Option(Bool),
     viewport: Option(ViewportContract),
     overview: Option(OverviewSpec),
@@ -1410,9 +1617,16 @@ pub type CheckedLeaf = struct {
 };
 pub type CheckedTemplate = struct {
     template: UnionTemplate,
-    pivot: Option(Pivot),
-    pivot_rank: Option(Value),
     summary: ps::PlanSummary
+};
+pub def stage_shape: Fn(ProjectedStage) -> operators::Shape = fn(stage) {
+    operators::relation_shape(stage.pivot != None,stage.viewport != None)
+};
+pub def checked_shape: Fn(CheckedLeaf) -> operators::Shape = fn(checked) {
+    match checked.continuation {
+        Some(stage) => stage_shape(stage),
+        None => operators::relation_shape(checked.leaf.pivot != None,checked.viewport != None)
+    }
 };
 pub def to_wire_column: Fn(ps::ColumnSummary) -> UnionColumn = fn(column) {
     {
@@ -1430,7 +1644,7 @@ pub def finish_template: Fn(CheckedTemplate) -> CheckedLeaf = fn(checked) {
     let leaf: UnionLeaf = {
         container: "table",
         receipt: t.receipt,
-        pivot: checked.pivot,
+        pivot: None,
         max_rows: ps::row_bound_to_option(checked.summary.row_bound),
         total_sql: t.total_sql,
         total_bindings: None,
@@ -1442,10 +1656,10 @@ pub def finish_template: Fn(CheckedTemplate) -> CheckedLeaf = fn(checked) {
         prefix: Some(t.prefix),
         order_clause: t.order_clause
     };
-    {continuation:None, leaf, pivot_rank: checked.pivot_rank, pivot_packed: None, viewport: None, overview: None, top_probe: None, summary: checked.summary}
+    {navigation:[],continuation:None, leaf, pivot_packed: None, viewport: None, overview: None, top_probe: None, summary: checked.summary}
 };
 
-type ResultColumnEvidence = struct {
+pub type ResultColumnEvidence = struct {
     name: String,
     nullable: Bool,
     entity: Option(ps::EntityKey),
@@ -1462,36 +1676,64 @@ def result_column_evidence: Fn(ps::ColumnSummary) -> ResultColumnEvidence = fn(c
       cardinality:ps::value_domain_cardinality(c.domain, c.nullable) }
 };
 
-pub def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
-    let pivot_rank = checked.pivot_rank;
+pub type Proof = struct {
+    shape:operators::Shape,
+    boundary_probe:Option(TopProbe),
+    intent:Value, checked:CheckedLeaf, kind:Option(String), columns:Array(ResultColumnEvidence),
+    keys:Option(Array(String)), index_bound:Option(Int), column_bound:Option(Int),
+};
+pub def proof: Fn(CheckedLeaf,Option(String),Value) -> Proof = fn(checked,kind,intent) {
+    let relation = checked_shape(checked);
+    # Closing a row result keeps the probe on the result, never on its row.
+    let boundary_probe = if relation == operators::Shape::Table {checked.top_probe} else {None};
+    let shape = match kind {
+        None => relation,
+        Some(_) => operators::next_shape(relation,operators::Effect::Result)
+    };
     let result_keys = match checked.leaf.key_columns {
         Some(names) => Some(names),
         None => ps::result_key(checked.summary)
     };
-    let encoded = match codec::encode(checked.leaf <~ {key_columns:result_keys}) {
-        Value::Object(fields) => Value::Object(dict::merge(fields, {
+    # A disjunction can bound a projected key without enumerating its values.
+    # Packed pivots already carry axis bounds from before packing.
+    let evidence = array::map(checked.summary.columns,fn(c) {
+        let item = result_column_evidence(c);
+        if checked.leaf.pivot != None || checked.summary.shared_bounds == [] { item } else {
+            match ps::row_bound_to_option(ps::partition_bound(checked.summary,[c.name],1)) {
+                None => item,
+                Some(n) => match item.cardinality {
+                    Some(old) => if old <= n { item } else { item <~ {cardinality:Some(n)} },
+                    None => item <~ {cardinality:Some(n)},
+                }
+            }
+        }
+    });
+    let axis = fn(key:String) {
+        match array::find(checked.summary.columns,fn(c) {c.name == key}) {
+            Some(c) => ps::value_domain_cardinality(c.domain,c.nullable), None => None
+        }
+    };
+    let (index_bound,column_bound) = match checked.leaf.pivot {
+        Some(p) => (axis(p.index),axis(p.columns)), None => (None,None)
+    };
+    {intent,checked,kind,shape,boundary_probe,columns:evidence,keys:result_keys,index_bound,column_bound}
+};
+
+pub def encode_checked_plan: Fn(Proof) -> Value = fn(result) {
+    let checked = result.checked;
+    let fields = match codec::encode(checked.leaf <~ {key_columns:result.keys}) {
+        Value::Object(fields) => dict::merge(fields, {
             min_rows: codec::encode(checked.summary.min_rows),
-            result_evidence: codec::encode(array::map(checked.summary.columns, result_column_evidence))
-        })),
-        other => other
+            result_evidence: codec::encode(result.columns)
+        }),
+        _ => fail!("invalid plan result")
     };
-    let encoded = match (checked.leaf.pivot, encoded) {
-        (Some(p), Value::Object(fields)) => {
-            let bound = match array::find(checked.summary.columns, fn(c) { c.name == p.columns }) {
-                Some(c) => ps::value_domain_cardinality(c.domain, c.nullable),
-                None => None
-            };
-            let index_bound = match array::find(checked.summary.columns, fn(c) { c.name == p.index }) {
-                Some(c) => ps::value_domain_cardinality(c.domain, c.nullable),
-                None => None
-            };
-            Value::Object(dict::merge(fields, {
-                pivot_column_bound: codec::encode(bound),
-                pivot_index_bound: codec::encode(index_bound)
-            }))
-        },
-        _ => encoded
+    let fields = match result.kind {
+        Some(k) => dict::merge(fields,{result_kind:Value::String(k)}), None => fields
     };
+    let encoded = Value::Object(if checked.leaf.pivot != None {
+        dict::merge(fields,{pivot_column_bound:codec::encode(result.column_bound),pivot_index_bound:codec::encode(result.index_bound)})
+    } else {fields});
     let encoded = match checked.viewport {
         Some(v) => match encoded {
             Value::Object(fields) => Value::Object(dict::merge(fields, {
@@ -1500,8 +1742,8 @@ pub def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
             })),
             _ => fail!("invalid plan result")
         },
-        None => match (checked.leaf.pivot, checked.top_probe, encoded) {
-            (None, Some(probe), Value::Object(fields)) => {
+        None => match (result.boundary_probe, encoded) {
+            (Some(probe), Value::Object(fields)) => {
                 let contract: BoundaryTieContract = { limit: probe.limit, keys: probe.keys, display_keys: probe.display_keys };
                 Value::Object(dict::merge(fields, {
                     sql: Value::String(probe.probe_sql),
@@ -1524,19 +1766,12 @@ pub def encode_checked_plan: Fn(CheckedLeaf) -> Value = fn(checked) {
         },
         None => encoded
     };
-    let encoded = match checked.pivot_packed {
+    match checked.pivot_packed {
         Some(True) => match encoded {
             Value::Object(fields) => Value::Object(dict::merge(fields, {pivot_packed: codec::encode(True)})),
             _ => fail!("invalid plan result")
         },
         _ => encoded
-    };
-    match pivot_rank {
-        Some(rank) => match encoded {
-            Value::Object(fields) => Value::Object(dict::merge(fields, {pivot_rank: rank})),
-            _ => fail!("invalid plan result")
-        },
-        None => encoded
     }
 };
 
@@ -1563,51 +1798,65 @@ def equality_scope: Fn(edsl::EntityEntry) -> Option((String, Value)) = fn(entity
     }
 };
 
-def connection_presence: Fn(Intent, Array(typed::Relation), Array(RelationPathSpec)) -> (Array((Connect, typed::Relation)), Array((String, Bool))) =
-fn(request, relations, relation_paths) {
-    # Compute the contextual type of each node in the query forest. Field
-    # declarations remain unchanged; optional traversal changes the reference type.
-    let connections = array::map(
-        array::filter(
-            request.steps,
-            fn(step) {
-                step.kind == "connect"
-            }
-        ),
-        fn(step) {
-            let edge = codec::decode@[Connect](step.body).unwrap!();
-            let relation = match array::find(
-                relations,
-                fn(r) {
-                    r.symbol == edge.relation
-                }
-            ) {
-                Some(r) => r,
-                None => match array::find(relation_paths, fn(rp) { rp.symbol == edge.relation }) {
-                    Some(_) => fail!(
-                        diag::format_with_params(
-                            "multipath-connect-usage",
-                            "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
-                            `组合多路径关系 \{edge.relation} 会沿多条路径扇出，不能直接作为普通 connect 使用。`,
-                            "",
-                            codec::encode({relation: edge.relation}.ty!(DiagRelationParam))
-                        ),
-                        step.body
-                    ),
-                    None => fail!("unknown published Relation symbol", edge.relation),
-                }
-            };
-            (edge, relation)
-        }
-    );
+# Presence belongs to the input graph. A connection extends it and
+# include_empty widens it at the point where that operation is applied.
+def initial_scope: Fn(Intent) -> ConnectionScope = fn(request) {
     let roots = match request.pair {
         Some(pair) => [(pair.left, False), (pair.right, False)],
         None => [(request.root, False)]
     };
-    let has_include_empty = array::any(request.steps, fn(s) { s.kind == "include_empty" });
+    {roots,links:[],presence:roots,include_empty:False}
+};
+# An abstract edge without a concrete cardinality proves presence only
+# when the join explicitly requires a match. Never infer it from alias order.
+pub def bind_presence: Fn(Array((String,Bool)),Connect,Bool,Option(typed::Relation)) -> Array((String,Bool)) =
+fn(known,edge,include_empty,relation) {
+    let optional = fn(origin:Bool,forward:Bool) {
+        edge.required != Some(True) && (edge.allow_missing == Some(True) || include_empty || match relation {
+            None => True,
+            Some(r) => {
+                let card = if forward {r.toCardinality} else {r.fromCardinality};
+                card == edsl::Cardinality::Optional || origin && card == edsl::Cardinality::One
+            }
+        })
+    };
+    match (array::find(known,fn(p) {p.0 == edge.from}),array::find(known,fn(p) {p.0 == edge.to})) {
+        (Some(origin),None) => array::push(known,(edge.to,optional(origin.1,True))),
+        (None,Some(origin)) => array::push(known,(edge.from,optional(origin.1,False))),
+        _ => known
+    }
+};
+def extend_scope: Fn(ConnectionScope,Step,Array(typed::Relation),Array(RelationPathSpec)) -> ConnectionScope =
+fn(scope,step,relations,relation_paths) {
+    let connections = if step.kind == "connect" {
+        let edge = codec::decode@[Connect](step.body).unwrap!();
+        let relation = match array::find(
+            relations,
+            fn(r) {
+                r.symbol == edge.relation
+            }
+        ) {
+            Some(r) => r,
+            None => match array::find(relation_paths, fn(rp) { rp.symbol == edge.relation }) {
+                Some(_) => fail!(
+                    diag::format_with_params(
+                        "multipath-connect-usage",
+                        "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
+                        `组合多路径关系 \{edge.relation} 会沿多条路径扇出，不能直接作为普通 connect 使用。`,
+                        diag::multipath_guidance,
+                        codec::encode({relation: edge.relation}.ty!(DiagRelationParam))
+                    ),
+                    step.body
+                ),
+                None => fail!("unknown published Relation symbol", edge.relation),
+            }
+        };
+        array::push(scope.links,(edge,relation))
+    } else {scope.links};
+    let include_empty = scope.include_empty || step.kind == "include_empty";
     let presence = array::fold(
-        request.nodes,
-        roots,
+        connections,
+        scope.roots,
         fn(known, unused) {
             array::fold(
                 connections,
@@ -1615,49 +1864,26 @@ fn(request, relations, relation_paths) {
                 fn(known, connection) {
                     let edge = connection.0;
                     let relation = connection.1;
-                    let from = array::find(
-                        known,
-                        fn(item) {
-                            item.0 == edge.from
-                        }
-                    );
-                    let to = array::find(
-                        known,
-                        fn(item) {
-                            item.0 == edge.to
-                        }
-                    );
-                    match (from, to) {
-                        (Some(origin), None) => array::push(
-                            known,
-                            (
-                                edge.to,
-                                edge.required != Some(True) && (edge.allow_missing == Some(True) || has_include_empty || relation.toCardinality == edsl::Cardinality::Optional || origin.1 && relation.toCardinality == edsl::Cardinality::One)
-                            )
-                        ),
-                        (None, Some(origin)) => array::push(
-                            known,
-                            (
-                                edge.from,
-                                edge.required != Some(True) && (edge.allow_missing == Some(True) || has_include_empty || relation.fromCardinality == edsl::Cardinality::Optional || origin.1 && relation.fromCardinality == edsl::Cardinality::One)
-                            )
-                        ),
-                        _ => known
-                    }
+                    bind_presence(known,edge,include_empty,Some(relation))
                 }
             )
         }
     );
-    (connections, presence)
+    scope <~ {links:connections,presence,include_empty}
 };
 
-pub def require_alignment: Fn(Intent, String, Array(typed::Relation), Array(RelationPathSpec), Value) -> () =
+pub def alignment_presence: Fn(Intent,Array(typed::Relation),Array(RelationPathSpec)) -> Array((String,Bool)) = fn(plan,relations,paths) {
+    array::fold(plan.steps,initial_scope(plan),fn(scope,step) {
+        if step.kind == "connect" || step.kind == "include_empty" {extend_scope(scope,step,relations,paths)} else {scope}
+    }).presence
+};
+pub def alignment_scope: Fn(Intent, String, Array(typed::Relation), Array(RelationPathSpec), Value) -> Array(String) =
 fn(plan, selected, relations, paths, site) {
-    let presence = connection_presence(plan, relations, paths).1;
+    let presence = alignment_presence(plan,relations,paths);
     if !array::any(presence, fn(item) { item.0 == selected && !item.1 }) {
         fail!(diag::format("union-alignment", "Union alignment requires a matched endpoint",
             "对齐节点可能未匹配，无法提供完整的公共实体。", "使用 deny_none 排除未匹配行，或改为投影可空成员。"), site)
-    } else { () }
+    } else { array::map(presence,fn(item) {item.0}) }
 };
 
 pub def check_leaf: Fn(
@@ -1673,12 +1899,13 @@ pub def check_leaf: Fn(
     Option(String)
 ) -> CheckedLeaf = fn(payload, catalog, relations, relation_paths, contract_id, published_types, envelope, raw, encode_result, distinct_column) {
     let dialect = match envelope.dialect { Some(value) => value, None => typed::Dialect::Sqlite };
+    let declared_measures = payload.measures;
     let prepared = prepare_time_projections(payload, catalog, raw, published_types);
     let payload = prepared.0;
     let catalog = prepared.1;
     let request = prepared.2;
     let require_explicit_count = fn(id: String, value: Value) {
-        if array::any(payload.measures, fn(measure) {
+        if array::any(declared_measures, fn(measure) {
             measure.id == id && measure.aggregate == qb::AggregateFunction::Count
         }) {
             fail!(`计数度量 \{id} 会隐式改变结果粒度。请先用 group_by 明确分组键，再按口径使用 count()、count(列) 或 count_distinct(列)。条件计数先筛选输入行。`, value)
@@ -1733,77 +1960,25 @@ pub def check_leaf: Fn(
             _ => fail!("typed expression requires an object"),
         }
     };
-    let (connections, presence) = connection_presence(request, relations, relation_paths);
-    let member = fn(value: Value) {
-        if expression_kind(value) != "member" {
-            fail!(
-                "model expression requires a direct member reference here",
-                value
-            )
-        } else {
-            ()
-        };
-        let expr = codec::decode@[Member](value).unwrap!();
-        let source = match array::find(
-            nodes,
-            fn(n) {
-                n.id == expr.node
-            }
-        ) {
-            Some(n) => n,
-            None => fail!("member must belong to a declared query node", expr.node)
-        };
-        let source_dataset = match array::find(
-            catalog,
-            fn(d) {
-                d.id == source.entity
-            }
-        ) {
-            Some(d) => d,
-            None => fail!("unpublished Dataset", source.entity)
-        };
-        match array::find(
-            source_dataset.members,
-            fn(m) {
-                m.symbol == expr.member
-            }
-        ) {
-            Some(m) => {
-                node: expr.node,
-                id: m.id,
-                symbol: m.symbol,
-                hint: fn(op) { subnet_hint(payload, source_dataset, m, op) },
-                filters: m.filters,
-                kind: m.kind,
-                logical: m.logical,
-                storage: m.storage,
-                measure: m.measure,
-                nullable: m.nullable || array::any(
-                    presence,
-                    fn(item) {
-                        item.0 == expr.node && item.1
-                    }
-                )
-            }.ty!(BoundMember),
-            None => fail!("unknown published model member", expr.member),
-        }
-    };
     let initial = {
         required_edges: [],
         optional_edges: [],
-        include_empty: False,
+        scope: initial_scope(request),
+        independent: [],
         identity: [],
         edges: [],
         existence: [],
         existence_slots: [],
         projected: False,
-        pivot: None,
+        min_rows: 0,
         ordered: False,
         take: None,
         check_tie: False,
         projections: [],
         order_by: [],
         rank: None,
+        filter_facts: [],
+        filter_domains: [],
         predicate: [],
         row_predicates: [],
         consumed: []
@@ -1812,9 +1987,7 @@ pub def check_leaf: Fn(
         request.steps,
         initial,
         fn(state, step) {
-            if state.pivot != None {
-                fail!("pivot is terminal in a model query", step.kind)
-            } else if state.take != None {
+            if state.take != None {
                 fail!("take is terminal in a model query", step.kind)
             } else {
                 ()
@@ -1829,41 +2002,75 @@ pub def check_leaf: Fn(
             } else {
                 ()
             };
-            let next = if step.kind == "include_empty" {
-                if state.projected || state.include_empty || request.pair != None {
-                    fail!("include_empty must appear once before project in a non-paired query", step.body)
-                } else { state <~ {include_empty: True} }
-            } else if step.kind == "connect" {
-                if state.projected {
-                    fail!("connect must precede project")
+            let presence = state.scope.presence;
+            let member = fn(value: Value) {
+                if expression_kind(value) != "member" {
+                    fail!(
+                        "model expression requires a direct member reference here",
+                        value
+                    )
                 } else {
                     ()
                 };
-                let edge = codec::decode@[Connect](step.body).unwrap!();
-                let relation = match array::find(
-                    relations,
-                    fn(r) {
-                        r.symbol == edge.relation
+                let expr = codec::decode@[Member](value).unwrap!();
+                let source = match array::find(
+                    nodes,
+                    fn(n) {
+                        n.id == expr.node
                     }
                 ) {
-                    Some(r) => r,
-                    None => match array::find(relation_paths, fn(rp) { rp.symbol == edge.relation }) {
-                        Some(_) => fail!(
-                            diag::format_with_params(
-                                "multipath-connect-usage",
-                                "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
-                                `组合多路径关系 \{edge.relation} 会沿多条路径扇出，不能直接作为普通 connect 使用。`,
-                                "",
-                                codec::encode({relation: edge.relation}.ty!(DiagRelationParam))
-                            ),
-                            step.body
-                        ),
-                        None => fail!("unknown published Relation symbol", edge.relation),
-                    }
+                    Some(n) => n,
+                    None => fail!("member must belong to a declared query node", expr.node)
                 };
+                let source_dataset = match array::find(
+                    catalog,
+                    fn(d) {
+                        d.id == source.entity
+                    }
+                ) {
+                    Some(d) => d,
+                    None => fail!("unpublished Dataset", source.entity)
+                };
+                match array::find(
+                    source_dataset.members,
+                    fn(m) {
+                        m.symbol == expr.member
+                    }
+                ) {
+                    Some(m) => {
+                        node: expr.node,
+                        id: m.id,
+                        symbol: m.symbol,
+                        hint: fn(op) { subnet_hint(payload, source_dataset, m, op) },
+                        filters: m.filters,
+                        kind: m.kind,
+                        logical: m.logical,
+                        storage: m.storage,
+                        measure: m.measure,
+                        nullable: m.nullable || array::any(
+                            presence,
+                            fn(item) {
+                                item.0 == expr.node && item.1
+                            }
+                        )
+                    }.ty!(BoundMember),
+                    None => fail!("unknown published model member", expr.member),
+                }
+            };
+            let next = if step.kind == "include_empty" {
+                if state.projected || state.scope.include_empty || request.pair != None {
+                    fail!("include_empty must appear once before project in a non-paired query", step.body)
+                } else { state <~ {scope:extend_scope(state.scope,step,relations,relation_paths)} }
+            } else if step.kind == "connect" {
+                if state.projected {fail!("connect must precede project")} else { () };
+                let scope = extend_scope(state.scope,step,relations,relation_paths);
+                let (edge,relation) = scope.links[array::length(scope.links)-1];
+                if array::any(state.independent,fn(id) {id == edge.from || id == edge.to}) {
+                    fail!("exists requires a joined input node and an independent peer before projection",step.body)
+                } else { () };
                 let graph_edge = {relation: relation.id, from: edge.from, to: edge.to}.ty!(edsl::GraphEdge);
                 state <~ {
-                    edges: array::push(state.edges, graph_edge),
+                    scope,edges: array::push(state.edges, graph_edge),
                     required_edges: if edge.required == Some(True) {
                         array::push(state.required_edges, graph_edge)
                     } else { state.required_edges },
@@ -1880,11 +2087,12 @@ pub def check_leaf: Fn(
                 let to_bound = spec.parent == Some(spec.to) || array::any(presence, fn(item) { item.0 == spec.to });
                 let anchor = if from_bound { spec.from } else { spec.to };
                 let peer = if from_bound { spec.to } else { spec.from };
+                let state = state <~ {independent:array::push(state.independent,peer)};
                 match array::find(relations, fn(r) { r.symbol == spec.relation }) {
                     Some(relation) => {
                         if state.projected || request.pair != None || from_bound == to_bound ||
                             (spec.parent != Some(anchor) && anchor != node.id && !array::any(state.edges, fn(edge) { edge.from == anchor || edge.to == anchor })) ||
-                            array::any(connections, fn(edge) { edge.0.from == peer || edge.0.to == peer }) {
+                            array::any(state.scope.links, fn(edge) { edge.0.from == peer || edge.0.to == peer }) {
                             fail!("exists requires a joined input node and an independent peer before projection")
                         } else {
                             ()
@@ -1930,7 +2138,7 @@ pub def check_leaf: Fn(
                             } else { () };
                             if state.projected || request.pair != None || from_bound == to_bound ||
                                 (spec.parent != Some(anchor) && anchor != node.id && !array::any(state.edges, fn(edge) { edge.from == anchor || edge.to == anchor })) ||
-                                array::any(connections, fn(edge) { edge.0.from == peer || edge.0.to == peer }) {
+                                array::any(state.scope.links, fn(edge) { edge.0.from == peer || edge.0.to == peer }) {
                                 fail!("exists requires a joined input node and an independent peer before projection")
                             } else {
                                 ()
@@ -2081,8 +2289,21 @@ pub def check_leaf: Fn(
                         require_explicit_count(threshold.measure, step.body);
                         state <~ {predicate: array::push(state.predicate, threshold)}
                     },
-                    operand => state <~ {
-                        row_predicates: array::push(state.row_predicates, row_predicate(operand, step.body))
+                    operand => {
+                        # Bind facts to source occurrences before projection. The
+                        # output type decides which equalities are injective.
+                        let resolve = fn(value: Value) {
+                            if wire_kind(value) != "member" { None } else {
+                                let m = codec::decode@[Member](value).unwrap!();
+                                Some(`\{m.node}.\{m.member}`)
+                            }
+                        };
+                        let infer = fn(value: Value) { predicates::infer(value, resolve) };
+                        state <~ {
+                            filter_facts: array::concat([state.filter_facts, infer(step.body)]),
+                            filter_domains: array::concat([state.filter_domains, filter_domains(step.body, infer)]),
+                            row_predicates: array::push(state.row_predicates, row_predicate(operand, step.body))
+                        }
                     }
                 }
             } else if step.kind == "project" {
@@ -2119,8 +2340,23 @@ pub def check_leaf: Fn(
                         } else {
                             ()
                         };
-                        let required = wire_kind(field.value) == "call";
-                        let value = if required {
+                        let dependent = wire_kind(field.value) == "call" && codec::decode@[Call](field.value).unwrap!().name == "dependent_attribute";
+                        let required = !dependent && wire_kind(field.value) == "call";
+                        let value = if dependent {
+                            let call = codec::decode@[Call](field.value).unwrap!();
+                            if array::length(call.args) != 1 {fail!("expected a grouped attribute",field.value)} else { () };
+                            let attr = member(call.args[0]);
+                            let context = {root:node.id,required_edges:state.required_edges,optional_edges:state.optional_edges,include_empty:state.scope.include_empty}.ty!(edsl::GraphDependencyContext);
+                            let determined = edsl::identity_closure(payload,nodes,state.edges,context,state.identity);
+                            let local = array::any(state.identity,fn(id) {id == attr.node}) && array::any(nodes,fn(n) {
+                                n.id == attr.node && array::any(catalog,fn(d) {d.id == n.entity && match d.identity_attributes {
+                                    Some(attrs) => array::any(attrs,fn(id) {id == attr.id}),None => False
+                                }})
+                            });
+                            if attr.kind != "dimension" || (!local && !array::any(determined,fn(id) {id == attr.node})) {
+                                fail!(`分组键无法唯一确定列 \{field.name}。请声明分组键或对观测使用 latest。`,field.value)
+                            } else {call.args[0]}
+                        } else if required {
                             let call = codec::decode@[Call](field.value).unwrap!();
                             if call.name != "deny_none" || array::length(call.args) != 1 {
                                 fail!(
@@ -2137,7 +2373,7 @@ pub def check_leaf: Fn(
                         let m = member(value);
                         if m.kind == "measure" { require_explicit_count(m.id, value) } else { () };
                         if required && !m.nullable {
-                            fail!(diag::format("deny-none-member", `deny_none requires Option(T); \{m.symbol} is already nonnullable`,
+                            fail!(diag::projection_field(field.name,"deny-none-member", `deny_none requires Option(T); \{m.symbol} is already nonnullable`,
                                 "该成员在当前连接中已经非空。", "直接投影该成员。"), diagnostic_site(field.value))
                         } else { () };
                         # Relation optionality is resolved by graph lowering, not member metadata.
@@ -2154,7 +2390,12 @@ pub def check_leaf: Fn(
                         )
                     }
                 );
-                state <~ {projected: True, projections}
+                # Empty input still yields one global aggregate row. HAVING
+                # or a required aggregate can remove it. A positive take
+                # preserves this lower bound but cannot establish it.
+                let global = request.pair == None && state.identity == [] && state.predicate == [] &&
+                    array::all(projections, fn(p) { p.kind == "measure" && !p.deny_none });
+                state <~ {projected: True, projections, min_rows:if global {1} else {0}}
             } else if step.kind == "order_by" {
                 if !state.projected || state.ordered {
                     fail!("ordering requires one preceding projection")
@@ -2259,42 +2500,6 @@ pub def check_leaf: Fn(
                     let terms = array::map(ordering.terms, lower_order_term);
                     state <~ {ordered: True, order_by: terms}
                 }
-            } else if step.kind == "pivot" {
-                let pivot = codec::decode@[Pivot](step.body).unwrap!();
-                let row_budget = envelope_row_budget(envelope);
-                if request.pair != None {
-                    fail!("pivot requires one remote root", step.body)
-                } else if !state.projected {
-                    fail!("pivot requires a preceding projection", step.body)
-                } else if state.identity != [] && pivot.rank_columns != Some("WindowMeasureDescKeyAsc") && pivot.rank_columns != Some("FirstLastDeclineDescKeyAsc") {
-                    fail!("pivot over identity grouping requires window_measure or first_last_decline ranking", step.body)
-                } else if match pivot.max_rows { Some(mr) => mr < 1 || mr > row_budget, None => True } {
-                    fail!(`pivot max_rows must be within 1..\{row_budget}`, pivot.max_rows)
-                } else if pivot.max_columns < 1 || pivot.max_columns > row_budget {
-                    fail!(`pivot max_columns must be within 1..\{row_budget}`, pivot.max_columns)
-                } else if pivot.rank_columns != None && pivot.rank_columns != Some("SumDescKeyAsc") && pivot.rank_columns != Some("WindowMeasureDescKeyAsc") && pivot.rank_columns != Some("FirstLastDeclineDescKeyAsc") {
-                    fail!("unsupported pivot column ranking", pivot.rank_columns)
-                } else if pivot.index == pivot.columns {
-                    fail!(`pivot index and columns both select \{pivot.columns}`, pivot.columns)
-                } else if !array::any(state.projections, fn(p) { p.name == pivot.index && p.kind == "dimension" }) {
-                    fail!(`pivot index \{pivot.index} must select a projected dimension`, pivot.index)
-                } else if !array::any(state.projections, fn(p) { p.name == pivot.columns && p.kind == "dimension" }) {
-                    fail!(`pivot columns \{pivot.columns} must select a projected dimension`, pivot.columns)
-                } else if !array::any(state.projections, fn(p) { p.name == pivot.values && p.kind == "measure" }) {
-                    fail!(
-                        diag::format(
-                            "pivot-aggregate",
-                            `pivot values \{pivot.values} must select a projected aggregate measure`,
-                            `透视表的值字段 \{pivot.values} 必须是 project({...}) 中经聚合计算生成的度量列，不能是普通维度列`,
-                            `在 pivot 之前的 project({...}) 中使用 count(...) / sum(...) 等聚合函数生成 \{pivot.values}，或选择已投影的聚合度量列作为 values`
-                        ),
-                        pivot.values
-                    )
-                } else if array::length(state.projections) != 3 {
-                    fail!(`pivot requires exactly three projected fields, got \{array::length(state.projections)}`, step.body)
-                } else {
-                    state <~ {pivot: Some(pivot), ordered: False, order_by: []}
-                }
             } else if step.kind == "take" {
                 if !state.projected {
                     fail!("selection requires a projection")
@@ -2335,9 +2540,10 @@ pub def check_leaf: Fn(
             next <~ {consumed: array::push(next.consumed, step.id)}
         }
     );
+    let presence = state.scope.presence;
     let take = state.take;
     let lowered_request = {
-        include_empty: state.include_empty,
+        include_empty: state.scope.include_empty,
         required_edges: state.required_edges,
         optional_edges: state.optional_edges,
         node: node.id,
@@ -2352,42 +2558,18 @@ pub def check_leaf: Fn(
         identity: state.identity
     }.ty!(typed::Request);
     let payload = typed::with_quantity_scales(payload, lowered_request);
-    let (lowered, dependencies) = match request.pair {
-        None => typed::check_type_with_result_encoding(payload, catalog, published_types, lowered_request, dialect, encode_result, distinct_column),
+    let (lowered, dependencies, verified) = match request.pair {
+        None => {
+            let checked = typed::check_type_with_plan(payload, catalog, published_types, lowered_request, dialect, encode_result, distinct_column);
+            (checked.0,checked.1,Some(checked.2))
+        },
         Some(roots) => (pair::check_type_with_types(
             payload,
             catalog,
             published_types,
             {request: lowered_request, left: roots.left, right: roots.right, rank: state.rank}.ty!(pair::Input),
             dialect
-        ), []),
-    };
-    let pivot_rank = match state.pivot {
-        Some(pivot) => if pivot.rank_columns == Some("WindowMeasureDescKeyAsc") {
-            let projections = array::filter(state.projections, fn(p) { p.name == pivot.columns || p.name == pivot.values });
-            let key = match array::find(projections, fn(p) { p.name == pivot.columns }) {
-                Some(field) => field,
-                None => fail!("missing pivot ranking projection", pivot.columns)
-            };
-            let measure = match array::find(projections, fn(p) { p.name == pivot.values }) {
-                Some(field) => field,
-                None => fail!("missing pivot ranking projection", pivot.values)
-            };
-            if state.identity != [] && state.identity != [key.node] {
-                fail!("pivot window ranking requires identity grouping on its series node", pivot.columns)
-            } else { () };
-            let rank_request = lowered_request <~ {
-                projections,
-                identity: state.identity,
-                order_by: [
-                    {node: measure.node, kind: measure.kind, id: measure.id, direction: qb::Ordering::Desc}.ty!(typed::Order),
-                    {node: key.node, kind: key.kind, id: key.id, direction: qb::Ordering::Asc}.ty!(typed::Order)
-                ],
-                take: Some(pivot.max_columns)
-            };
-            Some(typed::check_type_with_result_encoding(payload, catalog, published_types, rank_request, dialect, True, None).0)
-        } else { None },
-        None => None
+        ), [],None),
     };
     let receipt = {
         contractId: contract_id,
@@ -2405,7 +2587,7 @@ pub def check_leaf: Fn(
         Value::Object(fields) => Value::Object(dict::merge(fields, {
             container: Value::String("table"),
             receipt: codec::encode(receipt),
-            pivot: codec::encode(state.pivot)
+            pivot: codec::encode(None.ty!(Option(Pivot)))
         })),
         _ => fail!("model lowering must return a result template")
     };
@@ -2629,11 +2811,50 @@ pub def check_leaf: Fn(
         })
     }) };
     let bound = ps::row_bound_from_option(leaf.max_rows);
-    let keys = match leaf.key_columns {
-        Some(names) => [{keys:names,tags:scope_tags}.ty!(ps::UniqueKey)], None => []
+    # Uniqueness and replay consume the same bidirectional grouping proof.
+    let native_group = !state.scope.include_empty && match verified {
+        Some(plan) => plan.covered && array::any(state.projections,fn(p) {p.kind == "measure"}),
+        None => False
     };
+    let dimensions = array::flat_map(state.projections,fn(p) {
+        if p.kind == "dimension" {[p.name]} else {[]}
+    });
+    let keys = match leaf.key_columns {
+        Some(names) => [{keys:names,tags:scope_tags}.ty!(ps::UniqueKey)],
+        None => if native_group && dimensions != [] {
+            [{keys:dimensions,tags:[]}.ty!(ps::UniqueKey)]
+        } else {[]}
+    };
+    # Repeating an identical bound dimension creates aliases of one value.
+    # A later identity scope may select any alias of a composite key member.
+    let equalities = if native_group {
+        match verified {
+            Some(plan) => array::flat_map(plan.bindings,fn(p) {
+                if !array::any(dimensions,fn(name) {name == p.name}) {[]} else {
+                    match array::find(plan.bindings,fn(q) {q.index == p.index}) {
+                        Some(first) => if first.name == p.name {[]} else {
+                            let a = fd::Attribute::Column(first.name);
+                            let b = fd::Attribute::Column(p.name);
+                            [fd::rule([a],[b]),fd::rule([b],[a])]
+                        }, None => []
+                    }
+                }
+            }), None => []
+        }
+    } else if fresh {[]} else {array::flat_map(state.projections,fn(p) {
+        if p.kind != "dimension" {[]} else {
+            match array::find(state.projections,fn(q) {q <~ {name:p.name} == p}) {
+                Some(first) => if first.name == p.name {[]} else {
+                    let a = fd::Attribute::Column(first.name);
+                    let b = fd::Attribute::Column(p.name);
+                    [fd::rule([a],[b]),fd::rule([b],[a])]
+                },
+                None => []
+            }
+        }
+    })};
     let part = ps::factor(col_summaries, bound, keys,
-        if fresh { bindings } else { array::concat([dependencies, bindings]) },
+        array::concat([if fresh {[]} else {dependencies}, bindings, equalities]),
         if fresh { None } else { Some(request.root) }, if fresh { [] } else { scope_tags });
     # A fan-out can repeat a root grain without changing its scope. Retain
     # the discriminator on a direct grain column, never a key for the join.
@@ -2664,88 +2885,79 @@ pub def check_leaf: Fn(
             _ => []
         }
     }) };
-    # Empty input still produces one aggregate row. HAVING and required
-    # aggregate values can remove it. A mere LIMIT 1 proves no lower bound.
-    let global_reduction = request.pair == None && state.identity == [] && state.pivot == None &&
-        state.predicate == [] && state.projections != [] && bound == ps::RowBound::AtMost(1) &&
-        array::all(state.projections, fn(p) {p.kind == "measure" && !p.deny_none});
     let summary: ps::PlanSummary = {
         shared_bounds: [],
         factors: [part <~ {contract:ps::Contract::Native(root_req_node.dataset), guarded:candidates, null_pairs:ps::project_masks(part,aliases)}],
         columns: col_summaries,
         row_bound: bound,
-        min_rows: if global_reduction {1} else {0},
+        min_rows: ps::clamp_min_rows(state.min_rows,bound),
         ordered: state.ordered,
         duplicate_multiplicity: None
     };
-    let resolve = fn(value: Value) {
-        if wire_kind(value) != "member" { None } else {
-            let member = codec::decode@[Member](value).unwrap!();
-            match array::find(col_summaries, fn(c) {
-                match c.origin {
-                    ps::ColumnOrigin::Member(m) => m.node == member.node && m.member == member.member,
-                    _ => False
-                }
-            }) { Some(c) => Some(c.name), None => None }
+    # Transport only facts about surviving members. A change of grain
+    # preserves bounds on dimension values but drops row equalities.
+    let output = fn(slot: String) {
+        array::find(col_summaries, fn(c) { match c.origin {
+            ps::ColumnOrigin::Member(m) => `\{m.node}.\{m.member}` == slot,
+            _ => False
+        } })
+    };
+    let fixed = fn(slot: String) { match output(slot) {
+        Some(c) => if capabilities::infer(c.logical,c.storage,published_types).equality_injective { Some(c.name) } else { None },
+        None => None
+    } };
+    # Ordinary grouping retains presence of direct dimension values. Do not
+    # transport row equalities, aggregate inputs or facts across null extension.
+    let facts = if request.pair != None || (aggregated && state.scope.include_empty) { [] }
+    else if aggregated {
+        array::flat_map(state.filter_facts, fn(fact) { match fact {
+            ps::Constraint::NotNull(slot) => array::flat_map(col_summaries, fn(c) { match c.origin {
+                ps::ColumnOrigin::Member(m) => if m.direct_member && m.required_node &&
+                    `\{m.node}.\{m.member}` == slot {
+                    [ps::Constraint::NotNull(c.name)]
+                } else { [] },
+                _ => []
+            } }),
+            _ => []
+        } })
+    } else { array::flat_map(state.filter_facts, fn(fact) { match fact {
+        ps::Constraint::NotNull(slot) => match output(slot) { Some(c) => [ps::Constraint::NotNull(c.name)], None => [] },
+        ps::Constraint::Fixed(slot) => match fixed(slot) { Some(name) => [ps::Constraint::Fixed(name)], None => [] },
+        ps::Constraint::EqConst((slot,v)) => match fixed(slot) { Some(name) => [ps::Constraint::EqConst((name,v))], None => [] },
+        ps::Constraint::EqCols((a,b)) => match (output(a),output(b)) {
+            (Some(x),Some(y)) => if capabilities::equal_columns_injective(x.logical,x.storage,y.logical,y.storage,published_types) {
+                [ps::Constraint::EqCols((x.name,y.name))]
+            } else { [] },
+            _ => []
         }
+    } }) };
+    # A restriction bounds the surviving values of a direct dimension,
+    # independently of its next consumer. Synthesized rows and optional
+    # peers can introduce new values, including a null group.
+    let shared_bounds = if request.pair != None || (aggregated && state.scope.include_empty) { [] } else {
+        array::flat_map(state.filter_domains, fn(item) {
+            let names = if aggregated {
+                array::flat_map(col_summaries,fn(c) {match c.origin {
+                    ps::ColumnOrigin::Member(m) => if m.direct_member && m.required_node &&
+                        `\{m.node}.\{m.member}` == item.0 &&
+                        capabilities::infer(c.logical,c.storage,published_types).equality_injective { [c.name] } else { [] },
+                    _ => []
+                }})
+            } else if item.1 == 1 { [] } else {match fixed(item.0) {Some(name) => [name],None => []}};
+            array::map(names,fn(name) {
+                {attributes:[fd::Attribute::Column(name)],guards:[],bound:ps::RowBound::AtMost(item.1)}.ty!(ps::CardinalityBound)
+            })
+        })
     };
-    # A native aggregate changes grain. Only cardinalities of surviving
-    # dimension values carry across it, not row-level equality facts.
-    let filters = if fresh && state.pivot == None { [] } else { array::filter(request.steps, fn(step) { step.kind == "filter" }) };
-    let infer = fn(value: Value) { infer_facts_for_columns(value, resolve, col_summaries, published_types) };
-    let facts = if fresh { [] } else { array::flat_map(filters, fn(step) { infer(step.body) }) };
-    let summary = summary <~ {shared_bounds:array::flat_map(filters, fn(step) { filter_bounds(step.body, infer, fresh) })};
-    let summary = if facts == [] { summary } else { ps::refine(summary, facts) <~ {ordered:state.ordered} };
-    let (leaf, pivot_rank, pivot_packed, summary) = match state.pivot {
-        Some(pivot) => {
-            check_pivot_rank(pivot, summary.columns, published_types, request.steps[array::length(request.steps) - 1].body);
-            let nullable_axes = array::filter([pivot.index, pivot.columns], fn(key) {
-                array::any(summary.columns, fn(c) { c.name == key && c.nullable })
-            });
-            if nullable_axes != [] {
-                fail!(`pivot requires nonnullable axes. Nullable: \{string::join(nullable_axes, ", ")}`, pivot.index)
-            } else { () };
-            let text_key = array::any(summary.columns, fn(c) { c.name == pivot.columns && c.storage == intent::ResultType::String });
-            let text_index = array::any(summary.columns, fn(c) { c.name == pivot.index && c.storage == intent::ResultType::String });
-            let rank_parts = match pivot_rank {
-                None => None,
-                Some(rv) => match rv {
-                    Value::Object(rfields) => {
-                        let r_sql = match dict::get(rfields, "sql") { Some(Value::String(s)) => s, _ => fail!("invalid pivot ranking sql") };
-                        let r_bindings = dict::get(rfields, "bindings");
-                        let r_prefix = match dict::get(rfields, "prefix") {
-                            Some(pv) => codec::decode@[Array(rel::Fragment)](pv).unwrap!(),
-                            None => []
-                        };
-                        Some((r_prefix, r_sql, r_bindings))
-                    },
-                    _ => fail!("invalid pivot ranking template")
-                }
-            };
-            let src_prefix = match leaf.prefix { Some(p) => p, None => [] };
-            let leaf_max_rows = match pivot.max_rows {
-                Some(mr) => mr,
-                None => fail!("pivot requires max_rows", pivot.index)
-            };
-            let (packed_prefix, packed_sql, packed_bindings) = pivot_sql::render(
-                src_prefix, leaf.sql, leaf.bindings,
-                pivot.index, pivot.columns, pivot.values,
-                leaf_max_rows, pivot.max_columns, pivot.rank_columns,
-                rank_parts, dialect, text_key, text_index
-            );
-            let next_summary = pivot_summary(summary, pivot, leaf_max_rows);
-            (leaf <~ {
-                prefix: Some(packed_prefix),
-                sql: packed_sql,
-                bindings: packed_bindings,
-                max_rows: ps::row_bound_to_option(next_summary.row_bound)
-            }, None, Some(True), next_summary)
-        },
-        None => (leaf <~ {max_rows: ps::row_bound_to_option(summary.row_bound)}, pivot_rank, None, summary)
+    let summary = summary <~ {shared_bounds};
+    let summary = if facts == [] && shared_bounds == [] { summary } else {
+        let refined = ps::refine(summary, facts);
+        refined <~ {ordered:state.ordered,min_rows:ps::clamp_min_rows(summary.min_rows,refined.row_bound)}
     };
+    let leaf = leaf <~ {max_rows: ps::row_bound_to_option(summary.row_bound)};
     # 叶查询带 take + check_tie 且排序键不唯一时，生成 limit + 1 的边界并列探针。
-    let top_probe = match (state.pivot, state.take, state.check_tie) {
-        (None, Some(limit), True) => {
+    let top_probe = match (state.take, state.check_tie) {
+        (Some(limit), True) => {
             let unique_order = array::fold(state.order_by, ([].ty!(Array(String)), [].ty!(Array(typed::Order))), fn(acc, o) {
                 let id_key = `\{o.node}/\{o.kind}/\{o.id}`;
                 if array::any(acc.0, fn(seen) { seen == id_key }) { acc } else { (array::push(acc.0, id_key), array::push(acc.1, o)) }
@@ -2805,6 +3017,18 @@ pub def check_leaf: Fn(
         },
         _ => None
     };
-    {continuation:None, leaf, pivot_rank, pivot_packed, viewport:None, overview:None, top_probe, summary}
+    let continuation = if native_group && dimensions != [] &&
+        state.take == None && state.predicate == [] && distinct_column == None && encode_result &&
+        !array::any(state.projections,fn(p) {p.deny_none}) {
+        let result:CheckedTemplate = {template:{receipt:leaf.receipt,prefix:[],sql:leaf.sql,
+            total_sql:leaf.total_sql,order_clause:leaf.order_clause},summary};
+        let aggregation = match verified {
+            Some(ast) => bind_observations(ast,result,dialect), None => None
+        };
+        Some({result,population_columns:[],counted_partition:None,ranked_order:None,aggregation,
+            pivot:None,viewport:None,overview:None,top_probe:None,order_input:None,
+            tail:None,union_rows:False}.ty!(ProjectedStage))
+    } else {None};
+    {navigation:[],continuation, leaf, pivot_packed:None, viewport:None, overview:None, top_probe, summary}
 };
 

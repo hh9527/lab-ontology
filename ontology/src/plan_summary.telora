@@ -24,6 +24,11 @@ pub def at_most_one: Fn(RowBound) -> Bool = fn(bound) {
     match bound { RowBound::Zero => True, RowBound::AtMost(n) => n <= 1, _ => False }
 };
 
+# Both materialized and remote relations consume the same cardinality evidence.
+pub def proves_single_row: Fn(Int,RowBound,Bool) -> Bool = fn(min_rows,bound,allow_empty) {
+    if allow_empty { at_most_one(bound) } else { min_rows == 1 && bound == RowBound::AtMost(1) }
+};
+
 pub def row_bound_to_option: Fn(RowBound) -> Option(Int) = fn(bound) {
     match bound {
         RowBound::Zero => Some(0),
@@ -191,7 +196,11 @@ pub type CastFieldOrigin = struct {
 
 pub type ColumnOrigin = enum {
     None,
+    Count,
     Member(MemberOrigin),
+    # Equal to the member when present. A NULL result need not mean that
+    # the source member was NULL, so this is not a direct record witness.
+    GuardedMember(MemberOrigin),
     CastField(CastFieldOrigin)
 };
 
@@ -433,6 +442,21 @@ def columns_of: Fn(Array(String)) -> Array(fd::Attribute) = fn(names) {
 
 def find_col: Fn(Factor, String) -> Option(ColumnSummary) = fn(part, name) {
     array::find(part.columns, fn(c) { c.name == name })
+};
+
+# Presence is a property of surviving rows, independent of the declared
+# Option type. An unmatched outer-join alternative must also satisfy it.
+pub def proves_present: Fn(PlanSummary, String) -> Bool = fn(summary, name) {
+    match array::find(summary.columns, fn(c) { c.name == name }) {
+        None => False,
+        Some(column) => !column.nullable || (summary.factors != [] &&
+            array::all(summary.factors, fn(part) {
+                match find_col(part, name) {
+                    Some(c) => !c.nullable,
+                    None => False
+                }
+            }))
+    }
 };
 
 def enabled: Fn(Factor, Array(fd::Attribute)) -> Bool = fn(part, guards) {
@@ -785,6 +809,36 @@ pub def project_masks: Fn(Factor, Array((String,String))) -> Array((String,Strin
             if a.0 < b.0 && same_mask(part, a.1.0, b.1.0) { [(a.1.1,b.1.1)] } else { [] }
         })
     })
+};
+
+# Each output is NULL exactly when at least one of its inputs is NULL.
+# Transport presence independently of lineage, uniqueness and declared Option.
+pub def project_null_sets: Fn(PlanSummary,PlanSummary,Array((String,Array(String)))) -> PlanSummary =
+fn(input,output,sets) {
+    let masks = array::map(sets,fn(entry) {
+        (entry.0,dedup_strings(array::filter(entry.1,fn(n) {!proves_present(input,n)})))
+    });
+    let present = array::flat_map(masks,fn(entry) {
+        if entry.1 == [] {[Constraint::NotNull(entry.0)]} else {[]}
+    });
+    let indexed = array::enumerate(masks);
+    let pairs = array::flat_map(indexed,fn(a) {
+        array::flat_map(indexed,fn(b) {
+            let left = a.1.1;
+            let right = b.1.1;
+            if a.0 < b.0 && left != [] && array::length(left) == array::length(right) &&
+                array::all(left,fn(n) {array::any(right,fn(m) {n == m})}) {
+                [(a.1.0,b.1.0)]
+            } else {[]}
+        })
+    });
+    let result = if pairs == [] {output} else {
+        output <~ {factors:array::map(output.factors,fn(part) {
+            let extra = array::filter(pairs,fn(pair) {!same_mask(part,pair.0,pair.1)});
+            part <~ {null_pairs:array::concat([part.null_pairs,extra])}
+        })}
+    };
+    if present == [] {result} else {refine(result,present)}
 };
 
 def reduce_factors: Fn(PlanSummary, Array(Factor)) -> PlanSummary = fn(input, parts) {
@@ -1343,6 +1397,39 @@ pub def new_grain: Fn(PlanSummary, Array(ColumnSummary), Int, RowBound, Option(A
         ordered:False, duplicate_multiplicity:None}
 };
 
+# Each observation has the same dimension tuple as its group. Multiplicity,
+# aggregate values and private attributes belong to the grouped population.
+# Resolve the complete tuple and its guard in the original namespace before
+# assigning observation names, including when two aliases share one slot.
+pub def observation_grain: Fn(PlanSummary,Array((String,String))) -> PlanSummary = fn(grouped,dimensions) {
+    let bindings = array::flat_map(dimensions,fn(pair) {
+        match array::find(grouped.columns,fn(c) {c.name == pair.0}) {
+            Some(c) => [(pair.0,c <~ {name:pair.1})],
+            None => []
+        }
+    });
+    let columns = array::fold(bindings,[].ty!(Array(ColumnSummary)),fn(acc,b) {
+        if array::any(acc,fn(c) {c.name == b.1.name}) {acc} else {array::push(acc,b.1)}
+    });
+    let rebind = fn(attrs:Array(fd::Attribute)) {
+        array::flat_map(attrs,fn(attr) {match attr {
+            fd::Attribute::Column(name) => match array::find(bindings,fn(b) {b.0 == name}) {
+                Some(b) => [fd::Attribute::Column(b.1.name)],
+                None => []
+            },
+            _ => []
+        }})
+    };
+    let shared_bounds = array::flat_map(grouped.shared_bounds,fn(proof) {
+        let attributes = rebind(proof.attributes);
+        let guards = rebind(proof.guards);
+        if attributes == [] || array::length(attributes) != array::length(proof.attributes) ||
+            array::length(guards) != array::length(proof.guards) {[]}
+        else {[proof <~ {attributes,guards}]}
+    });
+    new_grain(grouped,columns,0,RowBound::Unbounded,None) <~ {shared_bounds}
+};
+
 pub def infer_summary: Fn(SummaryOp, Array(PlanSummary)) -> PlanSummary = fn(op, inputs) {
     let input = inputs[0];
     match op {
@@ -1373,12 +1460,7 @@ pub def infer_summary: Fn(SummaryOp, Array(PlanSummary)) -> PlanSummary = fn(op,
         },
         SummaryOp::Filter => input <~ {ordered:False, min_rows:0},
         SummaryOp::RequirePresent(names) => {
-            let already_nonnull = array::all(names, fn(name) {
-                match array::find(input.columns, fn(c) { c.name == name }) {
-                    Some(c) => !c.nullable,
-                    None => False
-                }
-            });
+            let already_nonnull = array::all(names, fn(name) { proves_present(input, name) });
             let restricted = refine(input, array::map(names, Constraint::NotNull));
             let min_rows = if already_nonnull { clamp_min_rows(input.min_rows, restricted.row_bound) } else { 0 };
             restricted <~ {min_rows, columns:array::map(restricted.columns, fn(column) {
@@ -1424,6 +1506,14 @@ pub def infer_summary: Fn(SummaryOp, Array(PlanSummary)) -> PlanSummary = fn(op,
             let min_rows = clamp_min_rows(if pos >= 1 && input.min_rows >= pos { 1 } else { 0 }, bound);
             input <~ {row_bound:bound, min_rows}
         },
-        SummaryOp::Pivot(max_rows) => input <~ {row_bound:RowBound::AtMost(max_rows), min_rows:0, ordered:False}
+        SummaryOp::Pivot(max_rows) => {
+            # These columns describe the axes and cells of a packed matrix.
+            # Long-table coordinates do not identify a matrix row or endpoint.
+            let bound = row_bound_min(input.row_bound,row_bound_from_option(Some(max_rows)));
+            let descriptors = array::map(input.columns,fn(c) {
+                c <~ {entity:None,origin:ColumnOrigin::None}
+            });
+            new_grain(input,descriptors,0,bound,None)
+        }
     }
 };

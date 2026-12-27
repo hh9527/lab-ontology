@@ -71,6 +71,7 @@ type Dataset = struct {
     row_type: Option(String),
     identity_keys: Option(Array(String)),
     grain_keys: Option(Array(String)),
+    sample_keys: Option(Array(String)),
     candidate_keys: Array(Array(Array(String))),
     identity_attributes: Option(Array(String)),
     dimensions: Array(GroupingDimension)
@@ -267,6 +268,7 @@ type EnumVariantTag = struct {
 };
 
 # 成员只引用类型；自定义类型与能力契约由 Spec/Policy 收集去重后传给证明引擎。
+pub def ipv4_type: Fn(String) -> Bool = fn(logical) {logical == "Ipv4"};
 type TypeRef = struct {
     logical: String,
     storage: intent::ResultType,
@@ -315,7 +317,15 @@ def type_ref: Fn(String, intent::ResultType) -> TypeRef = fn(logical, storage) {
     let policy = quantity::builtin_policy(logical);
     let calculations = match policy {
         Some(p) => p.calculations,
-        None => [],
+        # Units without a specialized display policy still carry the operations
+        # published for their dimension. Never infer these for nominal strings.
+        None => if storage == intent::ResultType::Float || storage == intent::ResultType::Int {
+            match quantity::parse_quant(logical) {
+                Some(q) => if quantity::quant_name(q) == logical && q != quantity::Quant::Scalar {
+                    quantity::quant_info(q).default_calculations
+                } else {[]}, None => [],
+            }
+        } else {[]},
     };
     let mean_result = match policy {
         Some(p) => p.mean_result,
@@ -341,7 +351,7 @@ def type_ref: Fn(String, intent::ResultType) -> TypeRef = fn(logical, storage) {
         equality_injective: scalars::equality_injective_by_name(logical),
         calculations,
         mean_result,
-        is_ipv4: logical == "Ipv4",
+        is_ipv4: ipv4_type(logical),
         time_role,
         enum_variants: [],
         order_by_itag: False,
@@ -660,6 +670,21 @@ def collect_with_types: Fn(edsl::PreparedPayload, String, Array(TypeRef)) -> Col
                     identity_targets: targets, identity_lifts: [],
                     identity_keys: keys,
                     grain_keys: published_keys(entity.grain_fields),
+                    # Preserve the model clock and tie order. Never infer an
+                    # ordering from the public names or from a preceding sort.
+                    sample_keys: match entity.sample_order {
+                        None => None,
+                        Some(order) => {
+                            let ordered = array::concat([[order.time],order.ties]);
+                            let names = array::flat_map(ordered,fn(ref) {
+                                match array::find(raw,fn(d) {!d.nullable && !d.half_open && d.fallback == None &&
+                                    d.expr == edsl::ExprNode::Column(ref.column)}) {
+                                    Some(d) => [d.id],None => []
+                                }
+                            });
+                            if array::length(names) == array::length(ordered) {Some(names)} else {None}
+                        }
+                    },
                     candidate_keys: array::flat_map(edsl::candidate_columns(entity), fn(key) {
                         # Each physical key component can have several direct public names.
                         let components = array::map(key, fn(column) {
@@ -1360,6 +1385,21 @@ def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset), A
     encode_result,
     distinct_column
 ) {
+    let checked = check_type_with_plan(payload,catalog,published_types,request,dialect,encode_result,distinct_column);
+    (checked.0,checked.1)
+};
+
+pub type ObservationBinding = struct {index:Int,name:String,allowed:Array(String)};
+pub type VerifiedPlan = struct {ast:qb::QueryAst,bindings:Array(ObservationBinding),epoch:Array(String),covered:Bool};
+pub def check_type_with_plan: Fn(edsl::PreparedPayload, Array(Dataset), Array(TypeRef), Request, Dialect, Bool, Option(String)) -> (Value, Array(fd::Dependency), VerifiedPlan) = fn(
+    payload,
+    catalog,
+    published_types,
+    request,
+    dialect,
+    encode_result,
+    distinct_column
+) {
     let existence = match request.existence { Some(value) => value, None => [] };
     let payload = plan_extensions(payload, request, existence);
     let outer_nodes = array::filter(request.nodes, fn(node) {
@@ -1703,55 +1743,163 @@ def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset), A
             }.ty!(Column)
         }
     );
-    # The Graph lowerer groups on the projected canonical expressions, plus
-    # explicit identity keys. Only prove bounds for the former here. Closed
-    # enum dimensions require valid source wires under the model contract.
+    # Graph projects one value slot per dimension and a separate discriminator
+    # for half-open domains. Identity grouping additionally consumes raw fields,
+    # including fields already present among the projected slots.
+    let owner = fn(node:String) {
+        let source = match array::find(outer_nodes,fn(n) {n.id == node}) {
+            Some(n) => n,None => fail!("missing grouping source",node)
+        };
+        match array::find(payload.entities,fn(e) {e.id == source.entity}) {
+            Some(e) => e,None => fail!("missing grouping owner",node)
+        }
+    };
+    let grouping = match ast.plan {qb::QueryPlan::Rows(plan) => plan.grouping,_ => []};
+    let grouped_nodes = if grouping == [] {[]} else {outer_nodes};
+    let grouped_keys = if grouping == [] {[]} else {keys};
+    # Graph dependencies use Record(node) and Hidden(node). All local
+    # attributes use Column with disjoint tags, even for untrusted names.
+    let output = fn(name:String) {fd::Attribute::Column(`output:\{name}`)};
+    let slot = fn(index:Int) {fd::Attribute::Column(`group:\{index}`)};
+    let physical = fn(node:String,index:Int) {fd::Attribute::Column(`field:\{node}:\{index}`)};
+    let record_rules = array::flat_map(grouped_nodes,fn(n) {
+        let entity = owner(n.id);
+        let record = fd::Attribute::Record(n.id);
+        let fields = fn(indices:Array(Int)) {array::map(indices,fn(i) {physical(n.id,i)})};
+        let grain = fields(entity.grain_fields);
+        let identity = match entity.group_identity {Some(subject) => fields(subject.fields),None => grain};
+        let subject = fd::Attribute::Hidden(n.id);
+        let reverse = if grain == [] {[]} else {[fd::rule(grain,[record])]};
+        let business = if identity == [] {[]} else {[fd::rule(identity,[subject]),fd::rule([subject],identity)]};
+        array::concat([[fd::rule([record],array::concat([grain,identity]))],reverse,business])
+    });
+    let layout = array::fold(grouped_keys,(0,[].ty!(Array(ObservationBinding)),[].ty!(Array(fd::Dependency))),fn(acc,key) {
+        let entity = owner(key.node);
+        let d = match array::find(payload.dimensions,fn(d) {d.entity == entity.index && d.id == key.id}) {
+            Some(d) => d,None => fail!("missing grouping dimension",key.id)
+        };
+        let aliases = array::flat_map(request.projections,fn(p) {
+            if p.kind == "dimension" && p.node == key.node && p.id == key.id {
+                [{index:acc.0,name:p.name,allowed:[]}.ty!(ObservationBinding)]
+            } else {[]}
+        });
+        let value = slot(acc.0);
+        let raw = physical(key.node,d.field);
+        let values = array::map(aliases,fn(p) {output(p.name)});
+        let alias_rules = array::map(values,fn(alias) {fd::rule([alias],[value])});
+        let direct = !d.computed && d.fallback == None && d.utc_bucket == None && d.value_type == None &&
+            !d.half_open && edsl::resolved_type(entity,d.id) == None;
+        let exposed = if direct {[fd::rule([value],[raw]),fd::rule([raw],[value])]} else {[]};
+        let discriminator = if d.half_open {[slot(acc.0+1)]} else {[]};
+        let slots = array::concat([[value],discriminator]);
+        let rules = array::concat([acc.2,alias_rules,exposed,[fd::rule([value],values),
+            fd::rule([fd::Attribute::Record(key.node)],slots)],
+            if !d.computed && d.half_open {[fd::rule([raw],discriminator)]} else {[]}]);
+        (acc.0+array::length(slots),array::concat([acc.1,aliases]),rules)
+    });
+    # Validate producer ordinals against the complete physical projection.
+    # Repeated public aliases share one slot. Half-open discriminators are
+    # named slots. Hidden grouping fields never consume projection slots.
+    let projection = match ast.plan {qb::QueryPlan::Rows(plan) => plan.projection,_ => []};
+    let reductions = array::flat_map(array::enumerate(projection),fn(entry) {match entry.1 {
+        qb::SelectItem::Aggregate(_) => [entry.0],qb::SelectItem::Computed(_) => [entry.0],_ => []
+    }});
+    let require_binding = fn(binding:ObservationBinding,dimension:Bool) {
+        let alias = match array::get(projection,binding.index) {
+            Some(qb::SelectItem::NamedExpr(item)) => if dimension {Some(item.alias)} else {None},
+            Some(qb::SelectItem::Aggregate(item)) => if dimension {None} else {Some(item.alias)},
+            Some(qb::SelectItem::Computed(item)) => if dimension {None} else {Some(item.alias)},
+            _ => None
+        };
+        if !array::any(renames,fn(pair) {pair.1 == binding.name && Some(pair.0) == alias}) {
+            fail!("graph projection slot does not match its declared output",binding.name,binding.index)
+        } else {binding}
+    };
+    let dimensions = array::map(layout.1,fn(binding) {require_binding(binding,True)});
+    let group_rules = array::concat([record_rules,layout.2]);
+    let visible = array::map(dimensions,fn(p) {output(p.name)});
+    # Bind the remaining physical slots after Graph has deduplicated identity
+    # fields. A hidden slot without a determinant remains outside the closure.
+    # For repeated physical names require every possible owner, never guess
+    # an occurrence from the SQL alias allocated by the renderer.
+    let identities = array::flat_map(request.identity,fn(node) {
+        let entity = owner(node);
+        let fields = match entity.group_identity {Some(subject) => subject.fields,None => entity.grain_fields};
+        array::map(fields,fn(i) {(entity.fields[i].column,physical(node,i))})
+    });
+    let hidden = array::flat_map(array::enumerate(grouping),fn(entry) {
+        if entry.0 < layout.0 {[]} else {match entry.1 {
+            qb::Expr::Column(ref) => {
+                let candidates = array::flat_map(identities,fn(field) {if field.0 == ref.column {[field.1]} else {[]}});
+                if candidates == [] {[]} else {[fd::rule(candidates,[slot(entry.0)])]}
+            }, _ => []
+        }}
+    });
+    let actual = array::map(array::enumerate(grouping),fn(entry) {slot(entry.0)});
+    let proof = array::concat([dependencies,group_rules,hidden]);
+    let covered = visible != [] && fd::entails(proof,visible,actual) && fd::entails(proof,actual,visible);
+    let bindings = match ast.plan {
+        qb::QueryPlan::Rows(plan) => if !covered || measures == [] {[]} else {
+            let outputs = array::flat_map(array::enumerate(measures),fn(entry) {
+                let id = entry.1;
+                let index = match array::get(reductions,entry.0) {
+                    Some(i) => i,None => fail!("graph measure has no physical projection slot",id)
+                };
+                let sensitive = match plan.projection[index] {
+                    qb::SelectItem::Aggregate(call) => !call.distinct && (call.function == qb::AggregateFunction::Sum ||
+                        call.function == qb::AggregateFunction::Avg || call.function == qb::AggregateFunction::Count), _ => False
+                };
+                let deps = if sensitive {array::concat([group_rules,edsl::graph_record_dependencies(payload,outer_nodes,request.edges,context,[id.node])])} else {[]};
+                let allowed = array::flat_map(dimensions,fn(axis) {
+                    if !sensitive || fd::entails(deps,[output(axis.name),fd::Attribute::Record(id.node)],[fd::Attribute::Row]) {
+                        [axis.name]
+                    } else {[]}
+                });
+                array::flat_map(request.projections,fn(p) {
+                    if p.kind == "measure" && p.node == id.node && p.id == id.measure {
+                        [require_binding({index,name:p.name,allowed}.ty!(ObservationBinding),False)]
+                    } else {[]}
+                })
+            });
+            array::concat([dimensions,outputs])
+        }, _ => []
+    };
+    # A finite output domain bounds groups only with the same coverage witness.
     let finite_group_bound: Option(Int) = match ast.plan {
-        qb::QueryPlan::Rows(plan) => if plan.grouping == [] || request.identity != [] || plan.partition != None {
+        qb::QueryPlan::Rows(plan) => if !covered || plan.grouping == [] || plan.partition != None {
             None
         } else {
-            if array::length(keys) != array::length(plan.grouping) {
-                None
-            } else {
-                array::fold(keys, Some(1), fn(bound, key) {
-                    let source = match array::find(request.nodes, fn(n) { n.id == key.node }) {
-                        Some(value) => value,
-                        None => fail!("Missing checked grouping source")
+            array::fold(keys, Some(1), fn(bound, key) {
+                let owner = owner(key.node);
+                let dimension = match array::find(payload.dimensions, fn(d) {
+                    d.entity == owner.index && d.id == key.id
+                }) {
+                    Some(value) => value,
+                    None => fail!("Missing checked grouping dimension")
+                };
+                let column = match array::find(public_columns, fn(c) { c.name == key.name }) {
+                    Some(value) => value,
+                    None => fail!("Missing checked grouping column")
+                };
+                let size_opt: Option(Int) = if column.logical == "Bool" {
+                    Some(2 + if column.nullable { 1 } else { 0 })
+                } else if dimension.half_open || dimension.canonical_values == [] || dimension.value_type == None {
+                    None
+                } else {
+                    let values = array::map(dimension.canonical_values, fn(v) { v.id });
+                    let domain = match dimension.fallback {
+                        Some(value) => array::push(values, value),
+                        None => values
                     };
-                    let owner = match array::find(payload.entities, fn(e) { e.id == source.entity }) {
-                        Some(value) => value,
-                        None => fail!("Missing checked grouping owner")
-                    };
-                    let dimension = match array::find(payload.dimensions, fn(d) {
-                        d.entity == owner.index && d.id == key.id
-                    }) {
-                        Some(value) => value,
-                        None => fail!("Missing checked grouping dimension")
-                    };
-                    let column = match array::find(public_columns, fn(c) { c.name == key.name }) {
-                        Some(value) => value,
-                        None => fail!("Missing checked grouping column")
-                    };
-                    let size_opt: Option(Int) = if column.logical == "Bool" {
-                        Some(2 + if column.nullable { 1 } else { 0 })
-                    } else if dimension.half_open || dimension.canonical_values == [] || dimension.value_type == None {
-                        None
-                    } else {
-                        let values = array::map(dimension.canonical_values, fn(v) { v.id });
-                        let domain = match dimension.fallback {
-                            Some(value) => array::push(values, value),
-                            None => values
-                        };
-                        let unique = distinct_by(domain, fn(v) { v });
-                        Some(array::length(unique) + if column.nullable { 1 } else { 0 })
-                    };
-                    match (bound, size_opt) {
-                        # Keep multiplication within a safe finite sentinel; the protocol enforces row_budget.
-                        (Some(n), Some(size)) => if n <= 1000000 / size { Some(n * size) } else { None },
-                        _ => None
-                    }
-                })
-            }
+                    let unique = distinct_by(domain, fn(v) { v });
+                    Some(array::length(unique) + if column.nullable { 1 } else { 0 })
+                };
+                match (bound, size_opt) {
+                    # Keep multiplication within a safe finite sentinel; the protocol enforces row_budget.
+                    (Some(n), Some(size)) => if n <= 1000000 / size { Some(n * size) } else { None },
+                    _ => None
+                }
+            })
         },
         _ => None
     };
@@ -1826,7 +1974,7 @@ def check_type_with_result_encoding: Fn(edsl::PreparedPayload, Array(Dataset), A
             },
             key_columns
         }.ty!(Template)
-    ), dependencies)
+    ), dependencies, {ast,bindings,epoch:epoch_columns,covered}.ty!(VerifiedPlan))
 };
 def check_type: Fn(edsl::PreparedPayload, Array(Dataset), Request, Dialect) -> Value = fn(payload, catalog, request, dialect) {
     let published_types = collect(payload, "").types;

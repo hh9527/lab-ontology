@@ -30,3 +30,11 @@
 | 次要 | 黄色 |
 | 警告 | 蓝色 |
 | 已清除 | 绿色或灰色 |
+
+## 组件身份与宿主
+
+`DISKS`、`FANS`、`POWER_SUPPLIES`、`POWER_SUPPLY_MODULES`、`CHASSIS` 和 `OPTICAL_MODULES` 各自在集合内用 `(resource_domain, component_id)` 识别组件。`component_id` 来自来源表的记录键，跨域可能重号。`device_id` 是可空的宿主设备引用，同一宿主上的多个组件分别计数。
+
+按参照硬盘查同容量硬盘时，用 `component_name` 定位参照盘，按 `capacity`（MB）比较服务器盘和存储盘。仅当来源域和组件键都相同时才排除自身，保留同宿主的其他盘以及跨域同键的盘。`name` 是宿主名。
+
+参照查询 `ref` 投影 `resource_domain`、`component_id` 和 `capacity` 后，候选盘 `d` 可用 `filter(exists(d.capacity, ref.capacity)) |> filter(!exists(ref))` 匹配容量并按完整身份排除参照盘。

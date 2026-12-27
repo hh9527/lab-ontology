@@ -1,5 +1,7 @@
 # 查询协议的投影表达式、排序、分组、窗口与分页管线。
 use crate::union_keys as uk;
+use crate::operator_contract as operators;
+use crate::protocol_wire::{stage_shape};
 use crate::virtual_subdatasets as virtual;
 use crate::abstract_union as abstract_union;
 use crate::union_lowering as union_lowering;
@@ -23,7 +25,7 @@ use crate::diagnostics as diag;
 use crate::type_capabilities as capabilities;
 use crate::typed_expression::{
     instant_millis, is_literal_false, is_literal_true,
-    Parameter, read_parameter, Binary, Call, Unary, decode_conversion, source_quant, wire_kind, comparison_filter_op, filter_sql_operator, CheckedExpression,
+    Parameter, read_parameter, Binary, Call, Unary, apply_operator, wire_kind, filter_sql_operator, CheckedExpression,
     ExpressionOperator, Phase, check_expression, check_filter, boolean_expression, operator_expression, scalar_sql,
     numeric_storage, measure_matches_unit_literal
 };
@@ -36,7 +38,7 @@ use std::string as string;
 use std::hash as hash;
 use std::value::{Value};
 
-use crate::protocol_wire::{Aggregation, CalendarPart, CheckedLeaf, CheckedTemplate, CountDistinct, DiagRelationParam, Envelope, Field, Group, Intent, Member, Membership, Node, Ordering, Output, OverviewSpec, PartKey, Pivot, ProjectedStage, Receipt, Record, Step, Take, Term, TopProbe, UnionTemplate, UtcBucket, VIEWPORT_DEFAULT_LIMIT, VIEWPORT_MAX_LIMIT, ViewportContract, ZonedUtcBucket, available_rank_name, check_leaf, compose_inputs, filter_bounds, infer_facts_for_columns, parameter_logical, scalar_aggregate};
+use crate::protocol_wire::{rank_observations, wide_slots, partition_counts, partition_duty, DerivedScalar, ObservationSlot, ReductionSlot, Aggregation, AggregateFeature, CalendarPart, CheckedLeaf, CheckedTemplate, CountDistinct, DiagRelationParam, Envelope, Field, Group, Intent, Member, Membership, Node, Ordering, Output, OverviewSpec, PartKey, Pivot, ProjectedStage, Receipt, Record, Step, Take, Term, TopProbe, UnionTemplate, UtcBucket, VIEWPORT_DEFAULT_LIMIT, VIEWPORT_MAX_LIMIT, ViewportContract, ZonedUtcBucket, available_rank_name, check_leaf, compose_inputs, filter_bounds, infer_facts_for_columns, parameter_logical, scalar_aggregate};
 use crate::protocol_cast::{RowAlignment};
 
 pub type ProjectionAlignment = struct {
@@ -105,14 +107,16 @@ def render_projected_order: Fn(Array(ProjectedOrderTerm)) -> String = fn(terms) 
     string::join(array::map(terms, fn(term) { `\{term.key}\{term.suffix}` }), ", ")
 };
 
-def remap_projected_order: Fn(Ordering, Array(Field)) -> Option(Ordering) = fn(order, fields) {
+# Only validated output references reach a projected ordering.
+def ordered_columns: Fn(Array(Term)) -> Array(String) = fn(terms) {
+    array::map(terms, fn(term) { codec::decode@[Output](term.value).unwrap!().name })
+};
+
+def remap_projected_order: Fn(Ordering, Array((String,String))) -> Option(Ordering) = fn(order, aliases) {
     let terms = array::flat_map(order.terms, fn(term) {
         let source = codec::decode@[Output](term.value).unwrap!();
-        match array::find(fields, fn(field) {
-            wire_kind(field.value) == "output" &&
-                codec::decode@[Output](field.value).unwrap!().name == source.name
-        }) {
-            Some(field) => [term <~ {value:codec::encode(source <~ {name:field.name})}],
+        match array::find(aliases, fn(pair) { pair.1 == source.name }) {
+            Some(pair) => [term <~ {value:codec::encode(source <~ {name:pair.0})}],
             None => []
         }
     });
@@ -149,14 +153,52 @@ fn(result, tail, order, dialect, quote, explicit_nulls) {
         summary: ps::infer_summary(ps::SummaryOp::OrderBy, [result.summary])
     }, Some(input))
 };
+def mapped_expression: Fn(Value, Membership, CheckedExpression(String), Array(typed::TypeRef)) -> CheckedExpression(String) =
+fn(body, predicate, operand, published_types) {
+    if operand.logical != predicate.logical {
+        fail!(
+            "semantic comparison requires an output column of the same business type",
+            predicate.value
+        )
+    } else { () };
+    if predicate.op != edsl::FilterOp::Eq && predicate.op != edsl::FilterOp::Ne {
+        fail!("semantic member comparison requires Eq or Ne", body)
+    } else { () };
+    let enum_ref = match array::find(published_types, fn(t) { t.logical == operand.logical && t.storage == operand.storage }) {
+        Some(t) => t,
+        None => fail!("semantic comparison requires a published enum type", body)
+    };
+    let variant = match array::find(enum_ref.enum_variants, fn(v) { v.name == predicate.member && !v.has_payload }) {
+        Some(v) => v,
+        None => fail!("unknown unit member of enum type", body)
+    };
+    let literal = match operand.storage {
+        intent::ResultType::Int => match variant.itag {
+            Some(n) => `\{n}`,
+            None => fail!("missing enum integer tag", body)
+        },
+        intent::ResultType::String => {
+            let label = string::replace(variant.name, "'", "''");
+            `'\{label}'`
+        },
+        _ => fail!("unsupported enum storage for projected comparison", body)
+    };
+    let op_sql = filter_sql_operator(predicate.op, body);
+    boolean_expression(`(\{operand.plan} \{op_sql} \{literal})`, operand.nullable)
+};
+
+def column_expression: Fn(ps::ColumnSummary, String) -> CheckedExpression(String) = fn(column, plan) {
+    {plan, encoding:column.wire_encoding, logical:column.logical, storage:column.storage,
+        nullable:column.nullable, measure:column.measure}
+};
+
 def projected_atom: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String) -> CheckedExpression(String) =
 fn(body, columns, published_types, quote) {
     match wire_kind(body) {
         "output" => {
             let output = codec::decode@[Output](body).unwrap!();
             match array::find(columns, fn(column) { column.name == output.name }) {
-                Some(column) => {plan: quote(column.name), encoding: column.wire_encoding, logical: column.logical,
-                    storage: column.storage, nullable: column.nullable, measure: column.measure},
+                Some(column) => column_expression(column, quote(column.name)),
                 None => fail!("projected expression references an unknown column", body)
             }
         },
@@ -173,36 +215,7 @@ fn(body, columns, published_types, quote) {
         "mapped_comparison" => {
             let predicate = codec::decode@[Membership](body).unwrap!();
             let operand = projected_atom(predicate.value, columns, published_types, quote);
-            if operand.logical != predicate.logical {
-                fail!(
-                    "semantic comparison requires an output column of the same business type",
-                    predicate.value
-                )
-            } else { () };
-            if predicate.op != edsl::FilterOp::Eq && predicate.op != edsl::FilterOp::Ne {
-                fail!("semantic member comparison requires Eq or Ne", body)
-            } else { () };
-            let enum_ref = match array::find(published_types, fn(t) { t.logical == operand.logical && t.storage == operand.storage }) {
-                Some(t) => t,
-                None => fail!("semantic comparison requires a published enum type", body)
-            };
-            let variant = match array::find(enum_ref.enum_variants, fn(v) { v.name == predicate.member && !v.has_payload }) {
-                Some(v) => v,
-                None => fail!("unknown unit member of enum type", body)
-            };
-            let literal = match operand.storage {
-                intent::ResultType::Int => match variant.itag {
-                    Some(n) => `\{n}`,
-                    None => fail!("missing enum integer tag", body)
-                },
-                intent::ResultType::String => {
-                    let label = string::replace(variant.name, "'", "''");
-                    `'\{label}'`
-                },
-                _ => fail!("unsupported enum storage for projected comparison", body)
-            };
-            let op_sql = filter_sql_operator(predicate.op, body);
-            boolean_expression(`(\{operand.plan} \{op_sql} \{literal})`, operand.nullable)
+            mapped_expression(body, predicate, operand, published_types)
         },
         "call" => {
             let call = codec::decode@[Call](body).unwrap!();
@@ -229,24 +242,10 @@ def instant_utc: Fn(CheckedExpression(String), Value, typed::Dialect) -> Checked
     } else { fail!("time operation requires an Instant (EpochMillis, DateTimeUtc or DateTimeTz)", body) }
 };
 
-def projected_expression: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset)) -> CheckedExpression(String) =
-fn(body, columns, published_types, quote, dialect, catalog) {
-    if wire_kind(body) == "utc_bucket" || wire_kind(body) == "calendar_bucket" {
-        calendar_key(body, columns, quote, dialect)
-    } else if wire_kind(body) == "call" && codec::decode@[Call](body).unwrap!().name == "to_datetime_utc" {
-        let call = codec::decode@[Call](body).unwrap!();
-        if array::length(call.args) != 1 { fail!("to_datetime_utc requires one column", body) } else { () };
-        let input = projected_atom(call.args[0], columns, published_types, quote);
-        instant_utc(input, body, dialect)
-    } else {
-        check_expression(Phase::Row, body, published_types, fn(value) { projected_atom(value, columns, published_types, quote) }, scalar_sql(dialect, catalog))
-    }
-};
-
 def raw_projected_filter_sql: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset)) -> String =
 fn(body, columns, published_types, quote, dialect, catalog) {
     check_filter(check_expression(Phase::Predicate, body, published_types,
-        fn(value) { projected_atom(value, columns, published_types, quote) }, scalar_sql(dialect, catalog)), body)
+        fn(value) { row_expression(value,columns,published_types,quote,dialect,catalog).expr }, scalar_sql(dialect, catalog)), body)
 };
 
 def invert_binary_op: Fn(String) -> Option(String) = fn(op) {
@@ -305,10 +304,13 @@ fn(cond, negate, columns, published_types, quote, catalog) {
 def uql_filter_sql: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, Array(typed::Dataset)) -> String =
 fn(body, columns, published_types, quote, catalog) {
     let fallback = fn() { raw_projected_filter_sql(body, columns, published_types, quote, typed::Dialect::Uql, catalog) };
+    let true_default = fn(v:Value) {
+        is_literal_true(v) || (wire_kind(v) == "bool_const" && codec::decode@[union_lowering::BoolConstExpr](v).unwrap!().value)
+    };
     let default_with = fn(value: Value, want_true: Bool) {
         match operator_expression(value) {
             Some(expr) => if expr.operator == ExpressionOperator::Default &&
-                (if want_true { is_literal_true(expr.operands[1]) } else { is_literal_false(expr.operands[1]) }) {
+                (if want_true { true_default(expr.operands[1]) } else { is_literal_false(expr.operands[1]) }) {
                 Some(expr.operands[0])
             } else { None },
             None => None,
@@ -334,7 +336,7 @@ fn(body, columns, published_types, quote, catalog) {
                 },
                 ExpressionOperator::Default =>
                     if is_literal_false(ops[1]) { recurse(ops[0]) }
-                    else if is_literal_true(ops[1]) { expand_or_fallback(ops[0], False) }
+                    else if true_default(ops[1]) { expand_or_fallback(ops[0], False) }
                     else { fallback() },
                 ExpressionOperator::Compare(edsl::FilterOp::Eq) =>
                     if is_literal_false(ops[1]) || is_literal_false(ops[0]) {
@@ -415,50 +417,57 @@ fn(name, checked, published_types) {
 };
 
 type ExpressionFeatures = struct {
+    weighted:Array(ScalarFeature),
+    orders:Array(Array(String)),
     free_inputs: Array(String),
     alias: Option(String),
     mask: Option(String),
-    aggregate: Bool,
-    scalar: Bool,
-    materialize: Bool
+    aggregate: Bool
 };
 
-# Free inputs are recursive up to the aggregate boundary. Within that boundary
-# the aggregate checker validates operands against the input relation.
-def expression_features: Fn(Value) -> ExpressionFeatures = fn(value) {
-    let leaf: ExpressionFeatures = {
-        free_inputs: [], alias: None, mask: None, aggregate: False, scalar: True, materialize: False
-    };
-    let combine = fn(args: Array(Value), preserves_mask: Bool) {
-        let children = array::map(args, expression_features);
-        let free_inputs = ps::dedup_strings(array::flat_map(children, fn(child) { child.free_inputs }));
-        let aggregate = array::any(children, fn(child) { child.aggregate });
-        let scalar = array::all(children, fn(child) { child.scalar });
-        let mask = if preserves_mask && array::length(children) == 1 { children[0].mask } else { None };
-        leaf <~ {free_inputs, aggregate, scalar, mask, materialize: True}
-    };
-    match wire_kind(value) {
-        "output" => {
-            let name = codec::decode@[Output](value).unwrap!().name;
-            leaf <~ {free_inputs: [name], alias: Some(name), mask: Some(name)}
-        },
-        "parameter" => leaf,
-        "calendar_part" => combine([codec::decode@[PartKey](value).unwrap!().value], True),
-        "utc_bucket" => combine([codec::decode@[UtcBucket](value).unwrap!().value], True),
-        "calendar_bucket" => combine([codec::decode@[ZonedUtcBucket](value).unwrap!().value], True),
-        "fixed_bucket" => combine([codec::decode@[FixedBucket](value).unwrap!().value], False),
-        _ => match decode_conversion(value) {
-            Some((inner, _)) => combine([inner], True),
-            None => match operator_expression(value) {
-            Some(expression) => combine(expression.operands, expression.operator == ExpressionOperator::Not),
-            None => if wire_kind(value) == "call" {
-                let call = codec::decode@[Call](value).unwrap!();
-                if call.name == "to_datetime_utc" { combine(call.args, True) }
-                else if array::any(["count", "count_if", "count_distinct", "sum", "avg", "min", "max"], fn(name) { name == call.name }) {
-                    leaf <~ {aggregate: True, scalar: False}
-                } else { leaf <~ {scalar: False} }
-            } else { leaf <~ {scalar: False} }
-        } }
+type CheckedProjection = struct {
+    expr: CheckedExpression(String),
+    features: ExpressionFeatures,
+    column: Option(ps::ColumnSummary)
+};
+
+def leaf_features: Fn(Option(String), Bool) -> ExpressionFeatures = fn(alias, aggregate) {
+    {orders:[],weighted:[],free_inputs:match alias { Some(name) => [name], None => [] }, alias, mask:alias, aggregate}
+};
+
+def derived_features: Fn(Array(ExpressionFeatures), Bool) -> ExpressionFeatures = fn(children, preserves_mask) {
+    let free_inputs = ps::dedup_strings(array::flat_map(children, fn(child) { child.free_inputs }));
+    let aggregate = array::any(children, fn(child) { child.aggregate });
+    let mask = if preserves_mask && array::length(children) == 1 { children[0].mask } else { None };
+    {orders:array::flat_map(children,fn(child) {child.orders}),weighted:array::flat_map(children,fn(child) {child.weighted}),free_inputs, alias:None, aggregate, mask}
+};
+
+# Row and grouped operators consume the same checked children. Aggregate atoms
+# bind their own inputs and do not expose those inputs as free group columns.
+def check_projection: Fn(Phase, Value, Array(typed::TypeRef), typed::Dialect, Array(typed::Dataset), Fn(Value) -> CheckedProjection) -> CheckedProjection =
+fn(phase, value, published_types, dialect, catalog, atom) {
+    match operator_expression(value) {
+        None => atom(value),
+        Some(op) => {
+            let children = array::map(op.operands, fn(child) {
+                check_projection(phase, child, published_types, dialect, catalog, atom)
+            });
+            let args = array::map(children, fn(child) { child.expr });
+            # Strict arithmetic propagates the remaining operands' nulls.
+            # Row removal is exclusively the job of explicit restrictions.
+            let evaluation = match op.operator {
+                ExpressionOperator::Arithmetic(_) => if phase == Phase::Row {Phase::Scalar} else {phase},
+                _ => phase
+            };
+            let expr = apply_operator(evaluation, op.operator, args, published_types, False, value, op.operands, scalar_sql(dialect, catalog));
+            let preserves = match op.operator {
+                ExpressionOperator::Not => True,
+                ExpressionOperator::ConvertUnit(_) => True,
+                _ => False
+            };
+            let features = derived_features(array::map(children, fn(child) { child.features }), preserves);
+            {expr, features, column:None}
+        }
     }
 };
 
@@ -470,7 +479,7 @@ type ProjectionEvidence = struct {
 
 def projection_evidence: Fn(ExpressionFeatures, Fn(String) -> Option(String)) -> ProjectionEvidence = fn(features, resolve) {
     let alias = match features.alias { Some(name) => resolve(name), None => None };
-    let inputs = if features.scalar && features.alias == None {
+    let inputs = if !features.aggregate && features.alias == None {
         let resolved = array::flat_map(features.free_inputs, fn(name) {
             match resolve(name) { Some(source) => [source], None => [] }
         });
@@ -479,28 +488,99 @@ def projection_evidence: Fn(ExpressionFeatures, Fn(String) -> Option(String)) ->
         } else { None }
     } else { None };
     let mask = match features.mask {
-        Some(name) => if features.scalar && features.alias == None { resolve(name) } else { None },
+        Some(name) => if !features.aggregate && features.alias == None { resolve(name) } else { None },
         None => None
     };
     {alias, inputs, mask}
 };
 
-# A grouping expression is an extension of the input relation. Use the same
-# scalar, nullability and value domain as an explicitly named projection.
-def computed_column: Fn(String, Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset)) -> (String, ps::ColumnSummary) =
+# A row expression carries both its checked value and the proof needed by
+# consumers. Only aliases preserve identity. Derived values carry dependencies
+# and, when proven, the null mask of their source.
+type ScalarFeature = struct { column: ps::ColumnSummary, evidence: ProjectionEvidence };
+type CheckedScalar = struct { feature: ScalarFeature, value: String };
+
+def row_scalar: Fn(String, Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset)) -> CheckedScalar =
 fn(name, value, columns, published_types, quote, dialect, catalog) {
-    let (checked, bound) = if wire_kind(value) == "calendar_part" {
-        let (result, size) = calendar_part(value, columns, quote, dialect);
-        (result, Some(size))
-    } else if wire_kind(value) == "fixed_bucket" {
-        let (result, size) = fixed_bucket_key(value, columns, quote, dialect);
-        (result, Some(size))
-    } else { (projected_expression(value, columns, published_types, quote, dialect, catalog), None) };
-    let column = expression_column(name, checked, published_types);
-    (checked.plan, match bound {
-        Some(size) => column <~ {domain:ps::ValueDomain::Bounded(size)},
-        None => column
+    let checked = row_expression(value, columns, published_types, quote, dialect, catalog);
+    let evidence = projection_evidence(checked.features, fn(key) { Some(key) });
+    let column = match checked.column {
+        Some(c) => c <~ {name},
+        None => expression_column(name, checked.expr, published_types)
+    };
+    {feature: {column, evidence}, value: checked.expr.plan}
+};
+
+def row_expression: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset)) -> CheckedProjection =
+fn(value, columns, published_types, quote, dialect, catalog) {
+    let child = fn(body: Value) { row_expression(body, columns, published_types, quote, dialect, catalog) };
+    check_projection(Phase::Row, value, published_types, dialect, catalog, fn(body) {
+        let kind = wire_kind(body);
+        if kind == "calendar_part" || kind == "fixed_bucket" {
+            let part = kind == "calendar_part";
+            let input = child(if part { codec::decode@[PartKey](body).unwrap!().value }
+                else { codec::decode@[FixedBucket](body).unwrap!().value });
+            let (expr, size) = if part { calendar_part(body, input.expr, columns, quote, dialect) }
+                else { fixed_bucket_key(body, input.expr, columns, quote, dialect) };
+            let column = expression_column("", expr, published_types) <~ {domain:ps::ValueDomain::Bounded(size)};
+            {expr, features:derived_features([input.features], part), column:Some(column)}.ty!(CheckedProjection)
+        } else if kind == "utc_bucket" || kind == "calendar_bucket" {
+            let input = child(if kind == "utc_bucket" { codec::decode@[UtcBucket](body).unwrap!().value }
+                else { codec::decode@[ZonedUtcBucket](body).unwrap!().value });
+            let expr = calendar_key(body, input.expr, columns, quote, dialect);
+            {expr, features:derived_features([input.features], True), column:None}.ty!(CheckedProjection)
+        } else if kind == "call" && codec::decode@[Call](body).unwrap!().name == "to_datetime_utc" {
+            let call = codec::decode@[Call](body).unwrap!();
+            if array::length(call.args) != 1 { fail!("to_datetime_utc requires one column", body) } else { () };
+            let input = child(call.args[0]);
+            let expr = instant_utc(input.expr, body, dialect);
+            {expr, features:derived_features([input.features], True), column:None}.ty!(CheckedProjection)
+        } else if kind == "mapped_comparison" {
+            let predicate = codec::decode@[Membership](body).unwrap!();
+            let input = child(predicate.value);
+            let expr = mapped_expression(body, predicate, input.expr, published_types);
+            {expr, features:derived_features([input.features], False), column:None}.ty!(CheckedProjection)
+        } else {
+            if kind == "output" {
+                let key = codec::decode@[Output](body).unwrap!().name;
+                let column = match array::find(columns, fn(c) { c.name == key }) {
+                    Some(c) => c,
+                    None => fail!("projected expression references an unknown column", body)
+                };
+                let expr = column_expression(column, quote(key));
+                {expr, features:leaf_features(Some(key), False), column:Some(column)}.ty!(CheckedProjection)
+            } else {
+                let expr = projected_atom(body, columns, published_types, quote);
+                {expr, features:leaf_features(None, False), column:None}.ty!(CheckedProjection)
+            }
+        }
     })
+};
+
+# Extend the proof only. The SQL expression can stay inline, including when
+# the operand has several inputs. A synthetic name must not shadow a column.
+def operand_proof: Fn(ps::PlanSummary, ScalarFeature) -> (ps::PlanSummary,String) = fn(summary, feature) {
+    match feature.evidence.alias {
+        Some(key) => (summary,key),
+        None => match feature.evidence.inputs {
+            None => fail!("missing row expression evidence",feature.column.name),
+            Some(names) => {
+                def available: Fn(Int) -> String = fn(i) {
+                    let key = `__operand_\{i}`;
+                    if array::any(summary.columns, fn(c) { c.name == key }) { available(i + 1) } else { key }
+                };
+                let name = available(0);
+                let enriched = ps::extend_with_mask(summary, feature.column <~ {name},
+                    array::map(names, fd::Attribute::Column), feature.evidence.mask);
+                (enriched,name)
+            }
+        }
+    }
+};
+
+def operand_safe: Fn(ps::PlanSummary, Array(String), ScalarFeature) -> Bool = fn(summary, keys, feature) {
+    let (proof,key) = operand_proof(summary,feature);
+    ps::aggregate_safe(proof,keys,key)
 };
 
 def mean_column: Fn(String, ps::ColumnSummary, String, String, typed::Dialect, Array(typed::TypeRef), String) -> (String, ps::ColumnSummary) =
@@ -519,70 +599,338 @@ fn(name, column, operand, window, dialect, published_types, site) {
     }.ty!(ps::ColumnSummary))
 };
 
-def project_rows: Fn(CheckedTemplate, Step, qb::PlanProfile, Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset)) -> CheckedTemplate =
-fn(input, step, profile, published_types, quote, dialect, catalog) {
+# The surface and the protocol use the same binding for lowered expressions.
+# Unknown inputs cannot establish row locality. Population atoms refer to the
+# current input as a whole, even when every operand is a plain column alias.
+pub type ExpressionDependency = struct {
+    free_inputs:Option(Array(String)), population:Array(Value),
+    # restrictions are input values to test before evaluation. required
+    # applies only to the final value after evaluation (including a window).
+    restrictions:Array(Value), required:Bool, keep_null:Bool
+};
+pub type BoundExpression = struct {feature:ExpressionDependency, value:Value};
+
+def combine_dependencies: Fn(Array(BoundExpression)) -> ExpressionDependency = fn(children) {
+    let unknown = array::any(children,fn(child) {child.feature.free_inputs == None});
+    let free_inputs = if unknown {None} else {
+        Some(ps::dedup_strings(array::flat_map(children,fn(child) {
+            match child.feature.free_inputs {Some(names) => names, None => []}
+        })))
+    };
+    let population = array::flat_map(children,fn(child) {child.feature.population});
+    let restrictions = array::flat_map(children,fn(child) {
+        if child.feature.required {array::push(child.feature.restrictions,child.value)}
+        else {child.feature.restrictions}
+    });
+    {free_inputs,population,restrictions,required:False,keep_null:False}
+};
+
+# Rebuild a decoded scalar with bound operands, retaining type and site metadata.
+pub def replace_operands: Fn(Value,Array(Value)) -> Value = fn(value,args) {
+    match value {
+        Value::Object(fields) => match wire_kind(value) {
+            "binary" => Value::Object(dict::merge(fields,{left:args[0],right:args[1]})),
+            "call" => Value::Object(dict::merge(fields,{args:Value::Array(args)})),
+            _ => Value::Object(dict::merge(fields,{value:args[0]}))
+        },
+        _ => fail!("invalid projected expression",value)
+    }
+};
+
+# Time atoms bind one row operand. Origin and zone are checked parameter
+# slots. Unit, width, count and site metadata never name observation columns.
+pub def time_operand: Fn(Value) -> Option(Value) = fn(value) {
+    match wire_kind(value) {
+        "calendar_part" => Some(codec::decode@[PartKey](value).unwrap!().value),
+        "fixed_bucket" => Some(codec::decode@[FixedBucket](value).unwrap!().value),
+        "utc_bucket" => Some(codec::decode@[UtcBucket](value).unwrap!().value),
+        "calendar_bucket" => Some(codec::decode@[ZonedUtcBucket](value).unwrap!().value),
+        "call" => {
+            let call = codec::decode@[Call](value).unwrap!();
+            if call.name != "to_datetime_utc" {None} else if array::length(call.args) == 1 {
+                Some(call.args[0])
+            } else {fail!("to_datetime_utc requires one column",value)}
+        },
+        _ => None
+    }
+};
+
+pub def bind_expression: Fn(Value) -> BoundExpression = fn(value) {
+    let plain = combine_dependencies([]);
+    match operator_expression(value) {
+        Some(op) => {
+            let children = array::map(op.operands,bind_expression);
+            let feature = combine_dependencies(children);
+            if feature.restrictions == [] { {feature,value} } else {
+                # Only eagerly evaluated operands contribute unconditional
+                # requirements. Branches and short-circuit paths need guards.
+                let eager = match op.operator {
+                    ExpressionOperator::Conditional => False,
+                    ExpressionOperator::Default => False,
+                    ExpressionOperator::Alternative => False,
+                    ExpressionOperator::And => False,
+                    ExpressionOperator::Or => False,
+                    _ => True
+                };
+                if !eager || feature.population != [] {
+                    fail!("cannot move deny_none across a conditional or population dependency. 请先分步投影。",value)
+                } else { () };
+                let args = array::map(children,fn(child) {child.value});
+                let rewritten = replace_operands(value,args);
+                {feature,value:rewritten}
+            }
+        },
+        None => match time_operand(value) {
+            Some(operand) => {
+                let child = bind_expression(operand);
+                let feature = combine_dependencies([child]);
+                if feature.restrictions != [] && feature.population != [] {
+                    fail!("cannot move deny_none across a population dependency. 请先分步投影。",value)
+                } else { () };
+                {feature,value:replace_operands(value,[child.value])}
+            },
+            None => bind_leaf(value,plain)
+        }
+    }
+};
+
+def bind_leaf: Fn(Value,ExpressionDependency) -> BoundExpression = fn(value,plain) {
+    match wire_kind(value) {
+        "output" => {
+            let column = codec::decode@[Output](value).unwrap!().name;
+            {feature:plain <~ {free_inputs:Some([column])},value}
+        },
+        "parameter" => {feature:plain,value},
+        "bool_const" => {feature:plain,value},
+        "mapped_comparison" => {
+            let child = bind_expression(codec::decode@[Membership](value).unwrap!().value);
+            if child.feature.required || child.feature.restrictions != [] {fail!("apply deny_none to the projected value before membership",value)} else { () };
+            {feature:child.feature,value}
+        },
+        "call" => {
+            let call = codec::decode@[Call](value).unwrap!();
+            if call.name == "deny_none" {
+                if array::length(call.args) != 1 {fail!("deny_none requires one operand",value)} else { () };
+                let child = bind_expression(call.args[0]);
+                if child.feature.required {fail!("duplicate deny_none",value)} else { () };
+                child <~ {feature:child.feature <~ {required:True}}
+            } else if scalar_aggregate(call.name) != None {
+                let children = array::map(call.args,bind_expression);
+                let feature = combine_dependencies(children);
+                if feature.population != [] || feature.restrictions != [] {
+                    fail!("aggregate operands require a separate projection for population or row restrictions",value)
+                } else { () };
+                {feature:feature <~ {population:[value]},value}
+            } else { {feature:plain <~ {free_inputs:None},value} }
+        },
+        _ => {feature:plain <~ {free_inputs:None},value}
+    }
+};
+
+# Predicate null policy controls the truth of a missing comparison, never
+# the row population from which a threshold is computed.
+pub def bind_filter_expression: Fn(Value) -> BoundExpression = fn(body) {
+    let policy = if wire_kind(body) == "call" {
+        let call = codec::decode@[Call](body).unwrap!();
+        if call.name == "allow_none" || call.name == "deny_none" {
+            if array::length(call.args) != 1 {fail!("predicate policy requires one operand",body)} else { () };
+            Some((call.args[0],call.name == "allow_none"))
+        } else {None}
+    } else {None};
+    match policy {
+        Some(pair) => {
+            let bound = bind_expression(pair.0);
+            bound <~ {feature:bound.feature <~ {keep_null:pair.1}}
+        },
+        None => bind_expression(body)
+    }
+};
+
+# Both projected analytics and predicate thresholds bind operands against the
+# same observation relation. No window is a function of its row's free columns.
+def population_value: Fn(String,Value,CheckedTemplate,qb::PlanProfile,Array(typed::TypeRef),Fn(String) -> String,typed::Dialect,Array(typed::Dataset),Bool) -> CheckedProjection =
+fn(name,site,input,profile,published_types,quote,dialect,catalog,projecting) {
+    let call = codec::decode@[Call](site).unwrap!();
+    let (aggregate,calculation) = match scalar_aggregate(call.name) {
+        Some(op) => op, None => fail!("unsupported population aggregate",site)
+    };
+    if projecting && (call.name != "avg" || array::length(call.args) != 2) {
+        fail!(diag::format("partition-avg-arguments", "逐行投影中的 avg 需要数值列和分区列。",
+            "逐行投影保留原有明细行。", "使用 avg($.数值列, $.分区列)，每组只需一行时先 group_by 再用 avg($.数值列)。"), call.name)
+    } else if array::length(call.args) < 1 || array::length(call.args) > 2 {
+        fail!("relative filter requires a value and an optional partition key",site)
+    } else { () };
+    if !array::any(profile.allowed_aggregates,fn(op) {op == aggregate}) ||
+        !array::any(profile.allowed_operators,fn(op) {op == qb::Operator::Partition}) {
+        fail!(`population aggregate requires Partition and \{call.name} capabilities`,site)
+    } else { () };
+    let bind = fn(value:Value) {row_scalar(name,value,input.summary.columns,published_types,quote,dialect,catalog)};
+    let operand = bind(call.args[0]);
+    let measure = operand.feature.column;
+    let key = if array::length(call.args) == 2 {Some(bind(call.args[1]))} else {None};
+    if calculation == quantity::Calculation::Sum || calculation == quantity::Calculation::Mean {
+        let (proof,keys) = match key {
+            Some(k) => {let (summary,column) = operand_proof(input.summary,k.feature); (summary,[column])},
+            None => (input.summary,[])
+        };
+        if !operand_safe(proof,keys,operand.feature) {
+            fail!(diag::format("aggregate-input-grain","无法证明总体聚合的输入粒度。",
+                "关联可能让同一条来源记录重复参与计算。","请在关联前按所需粒度聚合。"),site)
+        } else { () }
+    } else { () };
+    let window = match key {Some(k) => ` OVER (PARTITION BY \{k.value})`, None => " OVER ()"};
+    let (sql,column) = if calculation == quantity::Calculation::Mean {
+        mean_column(name,measure,operand.value,window,dialect,published_types,call.name)
+    } else {
+        let tz = measure.logical == "DateTimeTz";
+        let caps = capabilities::infer_for_measure(measure.measure,measure.logical,measure.storage,published_types);
+        let allowed = if tz {calculation == quantity::Calculation::Min || calculation == quantity::Calculation::Max}
+            else {caps.ordered && capabilities::permits(caps,calculation)};
+        if !allowed {fail!(`relative filter requires a measure supporting \{call.name}`,site)} else { () };
+        let arg = if tz {instant_millis(dialect,column_expression(measure,operand.value),site)} else {operand.value};
+        let result = if tz {measure <~ {logical:"EpochMillis",storage:intent::ResultType::EpochMillis,wire_encoding:None}} else {measure};
+        (`\{call.name}(\{arg})\{window}`,result <~ {nullable:True,domain:ps::ValueDomain::Infinite,entity:None,origin:ps::ColumnOrigin::None})
+    };
+    {expr:column_expression(column,sql),features:leaf_features(None,True),column:Some(column)}
+};
+
+def observation_binding: Fn(Aggregation,String) -> Option(ObservationSlot) = fn(proof,name) {
+    match array::find(proof.feature.series,fn(key) {key.0 == name}) {
+        Some(key) => array::find(proof.value.slots,fn(slot) {slot.name == key.1}),
+        None => match array::find(proof.value.derived,fn(slot) {slot.name == name}) {
+            Some(slot) => Some({name,sql:slot.sql,source:None}.ty!(ObservationSlot)),None => None
+        }
+    }
+};
+
+# Rewrite one scalar layer. Aggregate operands belong to the input relation,
+# even when an operand is structurally equal to a materialized grouping key.
+def map_scalar_operands: Fn(Value,Fn(Value) -> Value) -> Value = fn(value,bind) {
+    match wire_kind(value) {
+        "call" => {
+            let call = codec::decode@[Call](value).unwrap!();
+            if scalar_aggregate(call.name) != None || call.name == "count" || call.name == "count_if" ||
+                call.name == "count_distinct" || call.name == "latest" {value}
+            else {replace_operands(value,array::map(call.args,bind))}
+        },
+        "mapped_comparison" => replace_operands(value,[bind(codec::decode@[Membership](value).unwrap!().value)]),
+        _ => match operator_expression(value) {
+            Some(op) => replace_operands(value,array::map(op.operands,bind)),
+            None => match time_operand(value) {
+                Some(operand) => replace_operands(value,[bind(operand)]),None => value
+            }
+        }
+    }
+};
+
+# Keep the expression in stable grouping coordinates. A current output name
+# may later denote a different key, a measure or no visible column at all.
+def group_expression: Fn(Aggregation,Value) -> Value = fn(proof,value) {
+    if wire_kind(value) != "output" {
+        map_scalar_operands(value,fn(child) {group_expression(proof,child)})
+    } else {
+        let column = codec::decode@[Output](value).unwrap!();
+        match array::find(proof.feature.series,fn(key) {key.0 == column.name}) {
+            Some(key) => match value {
+                Value::Object(fields) => Value::Object(dict::merge(fields,{name:Value::String(key.1)})),
+                _ => fail!("invalid grouping output",value)
+            },
+            None => match array::find(proof.value.derived,fn(d) {d.name == column.name}) {
+                Some(d) => d.expression,None => fail!("unbound grouping input",value)
+            }
+        }
+    }
+};
+
+# Infer only facts about still-visible aliases of the original grouping keys.
+# The predicate's null policy is part of the expression being substituted.
+def group_filter_facts: Fn(Option(Aggregation),BoundExpression,Value,Array(ps::ColumnSummary),Array(typed::TypeRef)) -> Array(ps::Constraint) =
+fn(evidence,bound,body,columns,published) {
+    match (evidence,bound.feature.free_inputs) {
+        (Some(proof),Some(inputs)) => if proof.source == None || proof.value.derived == [] ||
+            !array::all(inputs,fn(name) {observation_binding(proof,name) != None}) {[]} else {
+            infer_facts_for_columns(group_expression(proof,body),fn(arg) {
+                if wire_kind(arg) != "output" {None} else {
+                    let key = codec::decode@[Output](arg).unwrap!().name;
+                    match array::find(proof.feature.series,fn(pair) {pair.1 == key}) {
+                        Some(pair) => Some(pair.0),None => None
+                    }
+                }
+            },columns,published)
+        },
+        _ => []
+    }
+};
+
+# A scalar can run before grouping exactly when every free input has an
+# observation binding. Render against the input environment, before aliases
+# shadow names. No computed predicate can stand in for an original axis.
+def project_rows: Fn(CheckedTemplate, Step, qb::PlanProfile, Array(typed::TypeRef), Fn(String) -> String, typed::Dialect, Array(typed::Dataset),Option(Aggregation)) -> (CheckedTemplate, Array((String,String)),Array(DerivedScalar)) =
+fn(input, step, profile, published_types, quote, dialect, catalog, evidence) {
     let fields = codec::decode@[Record](step.body).unwrap!().fields;
     if fields == [] || !array::any(profile.allowed_operators, fn(op) { op == qb::Operator::Project }) {
         fail!("row projection requires projected fields and model project capability", step.body)
     } else { () };
-    let source = fn(value: Value) {
-        let output = codec::decode@[Output](value).unwrap!();
-        match array::find(input.summary.columns, fn(column) { column.name == output.name }) {
-            Some(column) => column,
-            None => fail!("projected expression references an unknown column", value)
-        }
-    };
     let projected = array::map(fields, fn(field) {
         if !qb::is_sql_identifier(field.name) || array::length(array::filter(fields, fn(other) { other.name == field.name })) != 1 {
             fail!("row projection names must be unique identifiers", field.value)
         } else { () };
-        let evidence = projection_evidence(expression_features(field.value), fn(name) { Some(name) });
-        match evidence.alias {
-            Some(name) => {
-                let column = source(field.value);
-                (quote(name), column <~ {name: field.name}, evidence)
-            },
-            None => if wire_kind(field.value) == "call" && codec::decode@[Call](field.value).unwrap!().name == "avg" {
-                let call = codec::decode@[Call](field.value).unwrap!();
-                if array::length(call.args) != 2 || !array::all(call.args, fn(arg) { wire_kind(arg) == "output" }) {
-                    fail!(diag::format("partition-avg-arguments", "逐行投影中的 avg 需要数值列和分区列。",
-                        "逐行投影保留原有明细行。", "使用 avg($.数值列, $.分区列)，每组只需一行时先 group_by 再用 avg($.数值列)。"), call.name)
-                } else { () };
-                if !array::any(profile.allowed_operators, fn(op) { op == qb::Operator::Partition }) ||
-                    !array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Avg }) {
-                    fail!("partitioned avg requires Partition and Avg capabilities", call.name)
-                } else { () };
-                let measure = source(call.args[0]);
-                let key = source(call.args[1]);
-                if !ps::aggregate_safe(input.summary, [key.name], measure.name) {
-                    fail!(diag::format("aggregate-input-grain", "无法证明分区均值的输入粒度。",
-                        `关联可能重复计算 \{measure.name}。`, "请在关联前按所需粒度聚合。"), call.name)
-                } else { () };
-                let window = ` OVER (PARTITION BY \{quote(key.name)})`;
-                let (sql, column) = mean_column(field.name, measure, quote(measure.name), window, dialect, published_types, call.name);
-                (sql, column, evidence)
-            } else {
-                let (sql, column) = computed_column(field.name, field.value, input.summary.columns, published_types, quote, dialect, catalog);
-                (sql, column, evidence)
-            }
+        let bound = bind_expression(field.value);
+        if bound.feature.population == [] {
+            row_scalar(field.name, bound.value, input.summary.columns, published_types, quote, dialect, catalog)
+        } else {
+            let checked = check_projection(Phase::Row,bound.value,published_types,dialect,catalog,fn(atom) {
+                if array::any(bound.feature.population,fn(site) {site == atom}) {
+                    population_value(field.name,atom,input,profile,published_types,quote,dialect,catalog,True)
+                } else {row_expression(atom,input.summary.columns,published_types,quote,dialect,catalog)}
+            });
+            let column = match checked.column {Some(c) => c, None => expression_column(field.name,checked.expr,published_types)};
+            let evidence = projection_evidence(checked.features,fn(key) {Some(key)});
+            {value:checked.expr.plan,feature:{column,evidence}}.ty!(CheckedScalar)
         }
     });
     let computed = array::flat_map(projected, fn(item) {
-        match item.2.inputs { Some(names) => [(item.1.name, names)], None => [] }
+        match item.feature.evidence.inputs { Some(names) => [(item.feature.column.name, names)], None => [] }
     });
     let masks = array::flat_map(projected, fn(item) {
-        match item.2.mask { Some(source) => [(source, item.1.name)], None => [] }
+        match item.feature.evidence.mask { Some(source) => [(source, item.feature.column.name)], None => [] }
     });
-    let summary = ps::project_with_masks(input.summary, array::map(projected, fn(item) { (item.1, item.2.alias) }), computed, masks);
-    let select = string::join(array::map(projected, fn(item) { `\{item.0} AS \{quote(item.1.name)}` }), ", ");
-    input <~ {
+    let summary = ps::project_with_masks(input.summary, array::map(projected, fn(item) { (item.feature.column, item.feature.evidence.alias) }), computed, masks);
+    let select = string::join(array::map(projected, fn(item) { `\{item.value} AS \{quote(item.feature.column.name)}` }), ", ");
+    let aliases = array::flat_map(projected, fn(item) {
+        match item.feature.evidence.alias { Some(name) => [(item.feature.column.name,name)], None => [] }
+    });
+    let result = input <~ {
         summary,
         template: input.template <~ {
             sql: rel::project(input.template.sql, select, "__dari_projected"),
             order_clause: None,
             total_sql: None
         }
-    }
+    };
+    let derived = match evidence {
+        None => [],
+        Some(proof) => if proof.source == None {[]} else {
+            let resolve = fn(name:String) {observation_binding(proof,name)};
+            array::flat_map(array::enumerate(projected),fn(entry) {
+                let field = fields[entry.0];
+                let feature = entry.1.feature.evidence;
+                match (feature.alias,feature.inputs) {
+                    (Some(alias),_) => match array::find(proof.value.derived,fn(slot) {slot.name == alias}) {
+                        Some(slot) => [slot <~ {name:field.name}],None => []
+                    },
+                    (None,Some(names)) => if !array::all(names,fn(name) {resolve(name) != None}) {[]} else {
+                        let scalar = row_expression(field.value,input.summary.columns,published_types,fn(name) {
+                            match resolve(name) {Some(slot) => slot.sql,None => fail!("unbound observation scalar",field.value)}
+                        },dialect,catalog);
+                        [{name:field.name,sql:`(\{scalar.expr.plan})`,expression:group_expression(proof,field.value)}.ty!(DerivedScalar)]
+                    },
+                    _ => []
+                }
+            })
+        }
+    };
+    (result, aliases, derived)
 };
 
 type IdentityLookup = struct { identity: String, domain: String, label: String };
@@ -638,6 +986,9 @@ fn(scope, payload, catalog, relations, envelope, step, ranked, receipt, publishe
                 match array::find(ranked.summary.columns, fn(c) { c.name == col_name }) {
                     Some(c) => match c.origin {
                         ps::ColumnOrigin::Member(m) => m,
+                        # The outer lookup compares both values with SQL equality.
+                        # An absent component cannot match a target or prove existence.
+                        ps::ColumnOrigin::GuardedMember(m) => m,
                         _ => fail!("identity lookup requires a direct source key", step.body)
                     },
                     None => fail!("identity lookup requires the selected key to trace to a model member", col_name)
@@ -795,8 +1146,6 @@ fn(scope, payload, catalog, relations, envelope, step, ranked, receipt, publishe
             total_sql: None,
             order_clause
         },
-        pivot: None,
-        pivot_rank: None,
         summary: if order_clause == None { summary <~ {ordered: False} } else { summary }
     }
 };
@@ -819,7 +1168,10 @@ def predicate_facts: Fn(Value, Array(ps::ColumnSummary), Array(typed::TypeRef)) 
 
 pub def projected_identities: Fn(Array(typed::Dataset), Array(RowAlignment), Array(ps::ColumnSummary)) -> Array(ps::DatasetIdentity) = fn(catalog, casts, columns) {
     let collections = array::map(casts, fn(c) {
-        {target:c.target, keys:c.identity_keys, logical:c.identity_type, identity:c.identity_name}.ty!(ps::CollectionIdentity)
+        # Composite component keys belong to the target row type. The owner
+        # identity type is shared by unrelated component collections.
+        let logical = if array::any(c.identity_keys, fn(k) { k == c.identity_name }) { c.identity_type } else { c.target };
+        {target:c.target, keys:c.identity_keys, logical, identity:c.identity_name}.ty!(ps::CollectionIdentity)
     });
     ps::dataset_identities(catalog, collections, columns)
 };
@@ -850,8 +1202,9 @@ pub def fresh_group_name: Fn(Array(Field), String) -> String = fn(fields, base) 
 };
 
 # A named input restricts identity discovery to its visible columns.
-def identity_columns: Fn(Array(typed::Dataset), Array(RowAlignment), Array(ps::ColumnSummary), Array(String), String, Value, Bool) -> Array(String) =
-fn(catalog, casts, columns, scope, operation, site, explicit_policy) {
+def identity_columns: Fn(Array(typed::Dataset), Array(RowAlignment), ps::PlanSummary, Array(String), String, Value, Bool) -> Array(String) =
+fn(catalog, casts, summary, scope, operation, site, explicit_policy) {
+    let columns = summary.columns;
     let candidates = if scope == [] { columns } else {
         array::filter(columns, fn(column) { array::any(scope, fn(key) {
             key == column.name || (string::starts_with(key, "@") && key != "@" && string::starts_with(`@\{column.name}`, key))
@@ -865,7 +1218,7 @@ fn(catalog, casts, columns, scope, operation, site, explicit_policy) {
     else { () };
     let visible = array::concat([matches[0].columns, visible_variant(casts, candidates, matches[0].columns)]);
     array::map(visible, fn(c) {
-        if c.nullable && !explicit_policy { fail!(`身份\{operation}键 \{c.name} 可空，请先用 deny_none 排除空键或显式指定\{operation}列。`, site) }
+        if !explicit_policy && !ps::proves_present(summary,c.name) { fail!(`身份\{operation}键 \{c.name} 可空，请先用 deny_none 排除空键或显式指定\{operation}列。`, site) }
         else { c.name }
     })
 };
@@ -873,13 +1226,14 @@ fn(catalog, casts, columns, scope, operation, site, explicit_policy) {
 pub type IdentityColumn = struct {kind:String, name:String, site:Value};
 type ProjectedIdentity = struct { kind: String, columns: Array(String), policy: String };
 
-def projected_group_keys: Fn(Step, Array(typed::Dataset), Array(RowAlignment), Array(ps::ColumnSummary)) -> Step =
-fn(step, catalog, casts, columns) {
+def projected_group_keys: Fn(Step, Array(typed::Dataset), Array(RowAlignment), ps::PlanSummary) -> Step =
+fn(step, catalog, casts, summary) {
+    let columns = summary.columns;
     let record = codec::decode@[Record](step.body).unwrap!();
     let record = record <~ {fields:array::map(record.fields, fn(f) {
         if wire_kind(f.value) != "identity_column" { f } else {
             let key = codec::decode@[IdentityColumn](f.value).unwrap!();
-            if array::any(columns, fn(c) { c.name == key.name && c.nullable }) {
+            if !ps::proves_present(summary,key.name) {
                 fail!(diag::format("identity-null-policy", "Optional identity requires allow_none or deny_none",
                     "可选关联可能没有匹配身份。", "保留空身份组用 allow_none，排除未匹配行用 deny_none。"), key.site)
             } else { f <~ {value:codec::encode({kind:"output",name:key.name}.ty!(Output))} }
@@ -894,7 +1248,7 @@ fn(step, catalog, casts, columns) {
                 fail!("unknown projected identity scope", field.value)
             } else { () };
             if id.policy != "default" && id.policy != "allow_none" && id.policy != "deny_none" { fail!("invalid identity null policy", field.value) } else { () };
-            let keys = identity_columns(catalog, casts, columns, id.columns, "分组", field.value, id.policy != "default");
+            let keys = identity_columns(catalog, casts, summary, id.columns, "分组", field.value, id.policy != "default");
             array::fold(keys, acc, fn(result, name) {
                 let output = codec::encode({kind:"output", name}.ty!(Output));
                 let value = if id.policy == "deny_none" && array::any(columns, fn(c) { c.name == name && c.nullable }) {
@@ -907,7 +1261,11 @@ fn(step, catalog, casts, columns) {
     }
 };
 
-def rank_projected: Fn(CheckedTemplate, Step, qb::PlanProfile, typed::Dialect, Int, Fn(String) -> String) -> (CheckedTemplate, Bool) =
+def covers_rows: Fn(ps::RowBound,Int) -> Bool = fn(bound,limit) {
+    match ps::row_bound_to_option(bound) { Some(n) => n <= limit, None => False }
+};
+
+def rank_projected: Fn(CheckedTemplate, Step, qb::PlanProfile, typed::Dialect, Int, Fn(String) -> String) -> (CheckedTemplate, Bool, Bool) =
 fn(input, step, profile, dialect, row_budget, quote) {
     let columns = input.summary.columns;
     if !array::any(profile.allowed_operators, fn(op) { op == qb::Operator::Partition }) {
@@ -962,7 +1320,7 @@ fn(input, step, profile, dialect, row_budget, quote) {
         `, \{total}, CASE WHEN \{total} < \{count} THEN \{total} ELSE \{count} END AS \{fetched}`
     } else { "" };
     let extra_columns = if counted {
-        array::map(["partition_total_count", "partition_fetched_count"], fn(name) {
+        array::map(partition_counts, fn(name) {
             {
                 name,
                 storage: intent::ResultType::Int,
@@ -981,25 +1339,26 @@ fn(input, step, profile, dialect, row_budget, quote) {
         [input.summary]
     );
     let wide = step.kind == "wide_per";
+    let complete = !wide && (covers_rows(input.summary.row_bound,count) || ps::is_unique(input.summary,spec.keys));
+    let next_summary = if complete { next_summary <~ {min_rows:input.summary.min_rows} } else { next_summary };
     let extra = if wide { `, \{rank}` } else { counted_projection };
     let rows = rel::render(input.template.sql, RelPlan::Partition({columns: columns_sql, partition: keys, ranking, rank, counts: counts_sql, extra, count}.ty!(rel::Series)));
     # One source row per ordinal. Each conditional aggregate selects at most one value.
     let (rows, next_summary) = if !wide { (rows, next_summary) } else {
         let is_key = fn(c: ps::ColumnSummary) { array::any(spec.keys, fn(k) { k == c.name }) };
-        let groups = array::filter(columns, is_key);
+        let groups = array::map(spec.keys,fn(key) {
+            match array::find(columns,fn(c) {c.name == key}) {
+                Some(column) => column, None => fail!("wide_per requires projected keys",step.body)
+            }
+        });
         let values = array::filter(columns, fn(c) { !is_key(c) });
-        if values == [] || array::length(groups) != array::length(spec.keys) || counted ||
-            array::length(values) * count + array::length(groups) > row_budget {
-            fail!(`wide_per requires distinct partition keys, value columns and at most \{row_budget} output columns`, step.body)
-        } else { () };
-        let slots = array::flat_map(edsl::int_range(count), fn(i) {
-            array::map(values, fn(c) {
-                let name = `\{c.name}_\{i + 1}`;
-                if array::any(groups, fn(g) { g.name == name }) { fail!(`wide_per column conflict: \{name}`, step.body) } else { () };
-                let extract = if dialect == typed::Dialect::Postgres { `(array_agg(\{quote(c.name)}) FILTER (WHERE \{rank} = \{i + 1}))[1]` }
-                    else { `MAX(CASE WHEN \{rank} = \{i + 1} THEN \{quote(c.name)} END)` };
-                (`\{extract} AS \{quote(name)}`, c <~ {name, nullable: c.nullable || i > 0, entity:None, origin: ps::ColumnOrigin::None})
-            })
+        if counted {fail!("wide_per requires uncounted partition rows",step.body)} else { () };
+        let layout = wide_slots(spec.keys,array::map(values,fn(c) {c.name}),count,row_budget,step.body);
+        let slots = array::map(layout,fn(slot) {
+            let c = values[slot.input];
+            let extract = if dialect == typed::Dialect::Postgres { `(array_agg(\{quote(c.name)}) FILTER (WHERE \{rank} = \{slot.ordinal}))[1]` }
+                else { `MAX(CASE WHEN \{rank} = \{slot.ordinal} THEN \{quote(c.name)} END)` };
+            (`\{extract} AS \{quote(slot.name)}`, c <~ {name:slot.name, nullable:c.nullable || slot.ordinal > 1,entity:None,origin:ps::ColumnOrigin::None})
         });
         let projection = string::join(array::map(slots, fn(item) { item.0 }), ", ");
         let summary = ps::infer_summary(ps::SummaryOp::GroupProject({
@@ -1016,148 +1375,39 @@ fn(input, step, profile, dialect, row_budget, quote) {
             order_clause: None,
             total_sql: None
         },
-        pivot: input.pivot,
-        pivot_rank: input.pivot_rank,
         summary: next_summary
-    }, counted)
+    }, counted, complete)
 };
 
-def relative_operand: Fn(Value) -> (Value, Bool) = fn(body) {
-    if wire_kind(body) == "call" {
-        let call = codec::decode@[Call](body).unwrap!();
-        if (call.name == "allow_none" || call.name == "deny_none") && array::length(call.args) == 1 {
-            (call.args[0], call.name == "allow_none")
-        } else { (body, False) }
-    } else { (body, False) }
-};
-
-def relative_predicate: Fn(Value) -> Bool = fn(body) {
-    let value = relative_operand(body).0;
-    if wire_kind(value) != "binary" { False } else {
-        let right = codec::decode@[Binary](value).unwrap!().right;
-        wire_kind(right) == "call" && scalar_aggregate(codec::decode@[Call](right).unwrap!().name) != None
-    }
-};
-
-def filter_relative: Fn(String, CheckedTemplate, Value, qb::PlanProfile, typed::Dialect, Array(typed::TypeRef), Fn(String) -> String, Array(typed::Dataset)) -> CheckedTemplate =
-fn(name, input, body, profile, dialect, published_types, quote, catalog) {
+# Evaluate every threshold over the same unfiltered input before evaluating
+# any part of the predicate. Private slots cannot be referenced by user names.
+def filter_population: Fn(String, CheckedTemplate, BoundExpression, qb::PlanProfile, typed::Dialect, Array(typed::TypeRef), Fn(String) -> String, Array(typed::Dataset)) -> CheckedTemplate =
+fn(name,input,bound,profile,dialect,published_types,quote,catalog) {
     let columns = input.summary.columns;
-    let input_sql = input.template.sql;
-    let (operand, keep_null) = relative_operand(body);
-    let predicate = codec::decode@[Binary](operand).unwrap!();
-    let left = codec::decode@[Output](predicate.left).unwrap!();
-    let call = codec::decode@[Call](predicate.right).unwrap!();
-    let (aggregate, calculation) = match scalar_aggregate(call.name) {
-        Some(operation) => operation,
-        None => fail!("unsupported relative aggregate", predicate.right)
-    };
-    if left.kind != "output" || array::length(call.args) < 1 || array::length(call.args) > 2 ||
-        !array::all(call.args, fn(arg) { wire_kind(arg) == "output" }) {
-        fail!("relative filter requires a projected column and an optional partition column", body)
-    } else if !array::any(profile.allowed_aggregates, fn(op) { op == aggregate }) {
-        fail!(`the model query profile does not allow \{call.name}`, predicate.right)
-    } else { () };
-    let right = codec::decode@[Output](call.args[0]).unwrap!();
-    let column = fn(key: Output) {
-        match array::find(columns, fn(c) { key.kind == "output" && c.name == key.name }) {
-            Some(c) => c,
-            None => fail!("relative filter requires a projected column", key.name),
+    let windows = array::fold(bound.feature.population, [].ty!(Array((Value,String,CheckedProjection))), fn(slots,site) {
+        if array::any(slots,fn(slot) {slot.0 == site}) {slots} else {
+            let key = available_rank_name(`__dari_rel_agg_\{array::length(slots)}`,columns);
+            let checked = population_value(key,site,input,profile,published_types,quote,dialect,catalog,False);
+            array::push(slots,(site,key,checked))
+        }
+    });
+    let additions = string::join(array::map(windows,fn(slot) {`\{slot.2.expr.plan} AS \{quote(slot.1)}`}),", ");
+    let sql = rel::project(input.template.sql,`*, \{additions}`,"__dari_population");
+    let atom = fn(value:Value) {
+        match array::find(windows,fn(slot) {slot.0 == value}) {
+            Some(slot) => slot.2.expr <~ {plan:quote(slot.1)},
+            None => row_expression(value,columns,published_types,quote,dialect,catalog).expr
         }
     };
-    let a = column(left);
-    let b = column(right);
-    let tz_pair = a.logical == "DateTimeTz" && b.logical == "DateTimeTz";
-    let caps = capabilities::infer_for_measure(b.measure, b.logical, b.storage, published_types);
-    let allowed = if tz_pair {
-        calculation == quantity::Calculation::Min || calculation == quantity::Calculation::Max
-    } else {
-        caps.ordered && capabilities::permits(caps, calculation)
+    let checked = check_expression(Phase::Predicate,bound.value,published_types,atom,scalar_sql(dialect,catalog));
+    let predicate = check_filter(checked,bound.value);
+    let condition = if bound.feature.keep_null {`CASE WHEN NOT (\{predicate}) THEN FALSE ELSE TRUE END`} else {predicate};
+    let visible = string::join(array::map(columns,fn(c) {quote(c.name)}),", ");
+    let template = input.template <~ {
+        prefix:rel::publish_with_hint(input.template.prefix,name,sql,dialect == typed::Dialect::Sqlite),
+        sql:`SELECT \{visible} FROM \{name} WHERE \{condition}`,order_clause:None,total_sql:None
     };
-    let comparison = match comparison_filter_op(predicate.op) {
-        Some(op) => op,
-        None => fail!("unsupported comparison", body)
-    };
-    let qa = source_quant(a.measure, a.logical, a.storage);
-    let qb = source_quant(b.measure, b.logical, b.storage);
-    let compatible = match (qa, qb) {
-        (Some(x), Some(y)) => if x != quantity::Quant::Scalar && y != quantity::Quant::Scalar {
-            quantity::conversion_factor(x, y) == Some(1.0)
-        } else if comparison == edsl::FilterOp::Eq || comparison == edsl::FilterOp::Ne {
-            typed::comparable_logical(catalog, comparison, a.logical, b.logical) && a.storage == b.storage && quantity::same_measure(a.measure, b.measure)
-        } else { a.logical == b.logical && quantity::same_measure(a.measure, b.measure) },
-        _ => (if comparison == edsl::FilterOp::Eq || comparison == edsl::FilterOp::Ne {
-            typed::comparable_logical(catalog, comparison, a.logical, b.logical) && a.storage == b.storage
-        } else { a.logical == b.logical }) && quantity::same_measure(a.measure, b.measure),
-    };
-    if !allowed || !compatible || a.wire_encoding != b.wire_encoding {
-        fail!(`relative filter requires comparable columns of the same business type and encoding supporting \{call.name}`, body)
-    } else { () };
-    let op = filter_sql_operator(comparison, body);
-    let field = quote(a.name);
-    let measure = quote(b.name);
-    let partition = if array::length(call.args) == 2 {
-        let key = column(codec::decode@[Output](call.args[1]).unwrap!());
-        let name = quote(key.name);
-        ` WHERE inner_rows.\{name} = outer_rows.\{name} OR (inner_rows.\{name} IS NULL AND outer_rows.\{name} IS NULL)`
-    } else { "" };
-    let instant_expr = fn(alias: String, col: ps::ColumnSummary, value: Value) {
-        let qualified = `\{alias}.\{quote(col.name)}`;
-        if tz_pair {
-            instant_millis(dialect, {plan: qualified, encoding: col.wire_encoding, logical: col.logical,
-                storage: col.storage, nullable: col.nullable, measure: col.measure}, value)
-        } else {
-            qualified
-        }
-    };
-    let next_summary = ps::infer_summary(ps::SummaryOp::Filter, [input.summary]);
-    if dialect == typed::Dialect::Uql {
-        let win_clause = if array::length(call.args) == 2 {
-            let key = column(codec::decode@[Output](call.args[1]).unwrap!());
-            `OVER (PARTITION BY rel_src.\{quote(key.name)})`
-        } else {
-            "OVER ()"
-        };
-        let agg_alias = available_rank_name("__dari_rel_agg", columns);
-        let q_agg = quote(agg_alias);
-        let win_measure = instant_expr("rel_src", b, call.args[0]);
-        let outer_field = instant_expr("outer_rows", a, predicate.left);
-        let win_sql = `SELECT rel_src.*, \{call.name}(\{win_measure}) \{win_clause} AS \{q_agg} FROM \{rel::from_source(input_sql, "rel_src")}`;
-        let projected_cols = string::join(array::map(columns, fn(c) { `outer_rows.\{quote(c.name)}` }), ", ");
-        let cond = `\{outer_field} \{op} outer_rows.\{q_agg}`;
-        let predicate_sql = if keep_null { `(CASE WHEN NOT (\{cond}) THEN FALSE ELSE TRUE END)` } else { cond };
-        {
-            template: input.template <~ {
-                prefix: rel::publish_with_hint(input.template.prefix, name, win_sql, False),
-                sql: `SELECT \{projected_cols} FROM \{name} AS outer_rows WHERE \{predicate_sql}`,
-                order_clause: None,
-                total_sql: None
-            },
-            pivot: input.pivot,
-            pivot_rank: input.pivot_rank,
-            summary: next_summary
-        }
-    } else {
-        let sql = if tz_pair {
-            let outer_field = instant_expr("outer_rows", a, predicate.left);
-            let inner_measure = instant_expr("inner_rows", b, call.args[0]);
-            let condition = `\{outer_field} \{op} (SELECT \{call.name}(\{inner_measure}) FROM \{name} AS inner_rows\{partition})`;
-            let predicate_sql = if keep_null { `COALESCE(\{condition}, TRUE)` } else { condition };
-            `SELECT * FROM \{name} AS outer_rows WHERE \{predicate_sql}`
-        } else {
-            rel::render("", RelPlan::RelativeFilter({name, field, op, measure, aggregate:call.name, partition, keep_null}.ty!(rel::Relative)))
-        };
-        {
-            template: input.template <~ {
-                prefix: rel::publish_with_hint(input.template.prefix, name, input_sql, dialect == typed::Dialect::Sqlite),
-                sql,
-                order_clause: None,
-                total_sql: None
-            },
-            pivot: input.pivot,
-            pivot_rank: input.pivot_rank,
-            summary: next_summary
-        }
-    }
+    input <~ {template,summary:ps::infer_summary(ps::SummaryOp::Filter,[input.summary])}
 };
 
 pub def display_group_column: Fn(String, Array(ps::ColumnSummary), Array(Field)) -> String = fn(name, columns, groups) {
@@ -1173,77 +1423,356 @@ pub def display_group_column: Fn(String, Array(ps::ColumnSummary), Array(Field))
             Some(c) => match c.origin {
                 ps::ColumnOrigin::Member(m) => m.member,
                 ps::ColumnOrigin::CastField(cf) => cf.field,
-                ps::ColumnOrigin::None => name
+                _ => name
             },
             None => name
         }
     } else { name }
 };
 
-def project_group: Fn(
-    CheckedTemplate, Step, Step, qb::PlanProfile, typed::Dialect, Array(typed::TypeRef), Fn(String) -> String, Array(typed::Dataset)
-) -> CheckedTemplate = fn(input, group_step, project_step, profile, dialect, published_types, quote, catalog) {
-    let columns = input.summary.columns;
-    let input_sql = input.template.sql;
-    let groups = codec::decode@[Record](group_step.body).unwrap!().fields;
-    let missing = fn(name: String) {
-        let aliases = string::join(array::map(groups, fn(g) { g.name }), ", ");
-        `Unknown grouped column \{name}. Group aliases [\{aliases}]. 若要读取分组前的属性，请引用原输入节点，分组键必须能唯一确定该属性。`
-    };
+# Group formation binds keys and computes the grain before any consumer is
+# known. The observation relation is private until a reduction consumes it.
+type BoundGroupKey = struct {feature:ps::GroupKeyRef, column:ps::ColumnSummary, value:String, null_inputs:Array(String)};
+type GroupFeature = struct {
+    bindings:Array((String,BoundGroupKey)), grouping:Array(String), basis:Array(String)
+};
+type GroupValue = struct {
+    source:CheckedTemplate, keys:Array(Field), expressions:Array((String,Value)), site:Value
+};
+type GroupInput = struct {feature:GroupFeature, value:GroupValue};
+
+def missing_group_column: Fn(Array(Field),String) -> String = fn(groups,name) {
+    let aliases = string::join(array::map(groups, fn(g) { g.name }), ", ");
+    `Unknown grouped column \{name}. Group aliases [\{aliases}]. 若要读取分组前的属性，请引用原输入节点，分组键必须能唯一确定该属性。`
+};
+def bind_group_key: Fn(Array(ps::ColumnSummary),Array(Field),Fn(String) -> String,Value) -> BoundGroupKey =
+fn(columns,groups,quote,value) {
     let source = fn(value: Value) {
         let key = codec::decode@[Output](value).unwrap!();
         match array::find(columns, fn(c) { key.kind == "output" && c.name == key.name }) {
             Some(c) => c,
-            None => fail!(missing(key.name), value)
+            None => fail!(missing_group_column(groups,key.name), value)
         }
     };
+    if wire_kind(value) != "call" {
+        let column = source(value);
+        {value:quote(column.name), column, feature:{column:column.name, normalized:False},
+            null_inputs:if column.nullable {[column.name]} else {[]}}
+    } else {
+        let call = codec::decode@[Call](value).unwrap!();
+        if call.name != "dimension_null_key" || array::length(call.args) < 2 {
+            fail!("invalid nullable dimension grouping key", value)
+        } else { () };
+        let column = source(call.args[0]);
+        let guards = array::flat_map(array::enumerate(call.args), fn(entry) {
+            if entry.0 == 0 { [] } else {
+                let arg = entry.1;
+                let missing = source(arg);
+                if !missing.nullable { fail!("dimension null check requires a nullable column", arg) }
+                else { [missing.name] }
+            }
+        });
+        let condition = string::join(array::map(guards,fn(n) {`\{quote(n)} IS NULL`}), " OR ");
+        let origin = match column.origin {
+            ps::ColumnOrigin::Member(m) => ps::ColumnOrigin::GuardedMember(m),
+            ps::ColumnOrigin::GuardedMember(m) => ps::ColumnOrigin::GuardedMember(m),
+            _ => ps::ColumnOrigin::None
+        };
+        {value:`CASE WHEN \{condition} THEN NULL ELSE \{quote(column.name)} END`,
+            column:column <~ {nullable:True,origin,entity:None},
+            null_inputs:if column.nullable {array::push(guards,column.name)} else {guards},
+            feature:{column:column.name, normalized:True}}
+    }
+};
+
+def form_groups: Fn(CheckedTemplate,Step,Array(typed::TypeRef),Fn(String) -> String,typed::Dialect,Array(typed::Dataset),Array(RowAlignment)) -> GroupInput =
+fn(result,group_step,published_types,quote,dialect,catalog,casts) {
+    let grouping = if wire_kind(group_step.body) == "call" {
+        let call = codec::decode@[Call](group_step.body).unwrap!();
+        if call.name != "identity" { fail!("unknown grouping expression", group_step.body) } else { () };
+        let scope = array::map(call.args, fn(arg) { codec::decode@[Output](arg).unwrap!().name });
+        let keys = identity_columns(catalog, casts, result.summary, scope, "分组", group_step.body, False);
+        let fields = array::map(keys, fn(name) {
+            {name, value:codec::encode({kind:"output", name}.ty!(Output))}.ty!(Field)
+        });
+        group_step <~ {body:codec::encode({kind:"record", fields}.ty!(Record))}
+    } else { projected_group_keys(group_step, catalog, casts, result.summary) };
+    let (prepared, prepared_group, key_exprs) = prepare_keys(result, grouping, published_types, quote, dialect, catalog);
+    let (group, required) = required_columns(prepared_group);
+    let source = require_present(prepared, required, presence_restrictions(prepared.summary,required), quote);
+    let keys = codec::decode@[Record](group.body).unwrap!().fields;
+    let names = array::map(keys,fn(key) { key.name });
+    if array::length(names) != array::length(ps::dedup_strings(names)) {
+        fail!("duplicate group key",group_step.body)
+    } else { () };
+    let bindings = array::map(keys,fn(key) {
+        (key.name,bind_group_key(source.summary.columns,keys,quote,key.value))
+    });
+    # Null-normalized dimensions are separate slots, even for the same column.
+    let grouping = ps::dedup_strings(array::flat_map(bindings,fn(binding) {
+        let key = binding.1.feature;
+        if key.normalized { [] } else { [key.column] }
+    }));
+    let basis = ps::independent_columns(source.summary,grouping,catalog);
+    {feature:{bindings,grouping,basis},value:{source,keys,expressions:key_exprs,site:group_step.body}}
+};
+
+def project_group: Fn(
+    GroupInput, Step, qb::PlanProfile, typed::Dialect, Array(typed::TypeRef), Fn(String) -> String, Array(typed::Dataset)
+) -> (CheckedTemplate,Aggregation) = fn(grouped, project_step, profile, dialect, published_types, quote, catalog) {
+    let input = grouped.value.source;
+    let columns = input.summary.columns;
+    let input_sql = input.template.sql;
+    let groups = grouped.value.keys;
+    let bound_groups = grouped.feature.bindings;
+    let grouping = grouped.feature.grouping;
+    let basis = grouped.feature.basis;
+    let named_keys = array::map(bound_groups,fn(binding) {binding.0});
+    let normalized_groups = array::filter(bound_groups,fn(binding) {binding.1.feature.normalized});
+    let missing = fn(name:String) {missing_group_column(groups,name)};
+    let group_key = fn(value:Value) {bind_group_key(columns,groups,quote,value)};
     let fields = codec::decode@[Record](project_step.body).unwrap!().fields;
     if fields == [] { fail!("Grouped projection requires output columns", project_step.body) } else { () };
-    let projected = array::map(fields, fn(field) { (field, expression_features(field.value)) });
-    let grouping = ps::dedup_strings(array::flat_map(groups, fn(g) {
-        if wire_kind(g.value) == "output" { [source(g.value).name] } else { [] }
-    }));
-    let basis = ps::independent_columns(input.summary, grouping, catalog);
-    let independent = array::filter(groups, fn(g) {
-        wire_kind(g.value) != "output" || array::any(basis, fn(name) { name == source(g.value).name })
-    });
-    let projected_keys = array::flat_map(independent, fn(g) {
-        match array::find(projected, fn(item) { item.1.alias == Some(g.name) }) {
-            Some(item) => [item.0.name],
-            None => []
-        }
-    });
-    let key_columns = if array::length(projected_keys) == array::length(independent) {
-        Some(projected_keys)
-    } else { None };
-    let group_key = fn(value: Value) {
-        if wire_kind(value) != "call" {
-            let column = source(value);
-            (quote(column.name), column, {column: column.name, normalized: False}.ty!(ps::GroupKeyRef))
-        } else {
-            let call = codec::decode@[Call](value).unwrap!();
-            if call.name != "dimension_null_key" || array::length(call.args) < 2 {
-                fail!("invalid nullable dimension grouping key", value)
-            } else { () };
-            let column = source(call.args[0]);
-            let conditions = array::flat_map(array::enumerate(call.args), fn(entry) {
-                if entry.0 == 0 { [] } else {
-                    let arg = entry.1;
-                    let missing = source(arg);
-                    if !missing.nullable { fail!("dimension null check requires a nullable column", arg) }
-                    else { [`\{quote(missing.name)} IS NULL`] }
-                }
-            });
-            let condition = string::join(conditions, " OR ");
-            (`CASE WHEN \{condition} THEN NULL ELSE \{quote(column.name)} END`,
-                column <~ {nullable: True, origin: ps::ColumnOrigin::None},
-                {column: column.name, normalized: True}.ty!(ps::GroupKeyRef))
+    # Counts observe joined rows. Only source-weighted aggregates need a
+    # proof that each contributing source record occurs once per group.
+    let require_multiplicity_safe = fn(agg_name: String, site: Value) {
+        match input.summary.duplicate_multiplicity {
+            Some(relation) => fail!(
+                diag::format_with_params(
+                    "multipath-connect-usage",
+                    "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
+                    `组合多路径关系 \{relation} 会沿多条路径扇出，聚合仅支持 count_distinct、min 或 max，不能使用 \{agg_name}。`,
+                    "请改用 count_distinct(...) 统计唯一实体，或改用 min/max。",
+                    codec::encode({relation}.ty!(DiagRelationParam))
+                ),
+                site
+            ),
+            None => (),
         }
     };
+    let measure_column = fn(agg: Call, arg: Value, check_grain: Bool) {
+        let operand = row_scalar(agg.name, arg, columns, published_types, quote, dialect, catalog);
+        let column = operand.feature.column;
+        if check_grain && !operand_safe(input.summary, grouping, operand.feature) {
+            let field = match column.origin {
+                ps::ColumnOrigin::Member(m) => `\{m.dataset}.\{m.member}`,
+                ps::ColumnOrigin::CastField(c) => `\{c.target}.\{c.field}`,
+                _ => display_group_column(match operand.feature.evidence.alias {Some(n) => n, None => column.name}, columns, groups),
+            };
+            let keys = if named_keys == [] { "空分组键" } else { string::join(named_keys, "、") };
+            fail!(diag::format(
+                "aggregate-input-grain",
+                `关联可能展开记录，无法证明 \{agg.name} 的输入粒度。`,
+                `聚合字段为 \{field}，当前分组键为 \{keys}。无法证明每条输入记录在组内只贡献一次。`,
+                "若关联仅用于筛选，请让两侧保留同一业务身份的完整键，并用 filter(exists(right)) 筛选。若需取右侧列，请先分别按所需粒度聚合并投影身份键。保留同一身份多行的一侧作为左侧，connect 的右侧每个关联键最多一行。"
+            ), arg)
+        } else { () };
+        (operand.value, column)
+    };
+    # A clock belongs to one model occurrence. All of its tie columns
+    # must still be direct bindings of that same occurrence.
+    let rank = available_rank_name("__latest_row",columns);
+    let ordered_atom = fn(value:Value,name:String) {
+        let call = codec::decode@[Call](value).unwrap!();
+        if array::length(call.args) != 1 || !array::any(profile.allowed_aggregates,fn(op) {op == qb::AggregateFunction::Latest}) {
+            fail!("expected a supported ordered observation",value)
+        } else {()};
+        let (sql,column) = measure_column(call,call.args[0],False);
+        let origin = match column.origin {
+            ps::ColumnOrigin::Member(m) => m,_ => fail!("latest requires a direct model observation",value)
+        };
+        let keys = match array::find(catalog,fn(d) {d.symbol == origin.dataset && origin.direct_member &&
+            array::any(d.members,fn(m) {m.symbol == origin.member && m.latest})}) {
+            Some(d) => match d.sample_keys {Some(keys) => keys,None => []},None => []
+        };
+        let order = array::map(keys,fn(key) {
+            match array::find(columns,fn(c) {match c.origin {
+                ps::ColumnOrigin::Member(m) => m.direct_member && m.dataset == origin.dataset && m.node == origin.node && m.member == key,
+                _ => False
+            }}) {Some(c) => c.name,None => fail!("missing bound sample clock or tie column",value)}
+        });
+        if order == [] || !ps::is_unique(input.summary,array::concat([grouping,order])) {
+            fail!("latest requires a model observation with a complete sample grain",value)
+        } else {()};
+        let clock = quote(order[0]);
+        let plan = `MAX(CASE WHEN \{quote(rank)} = 1 AND \{clock} IS NOT NULL THEN \{sql} END)`;
+        (plan,column <~ {name,nullable:True,entity:None,origin:ps::ColumnOrigin::None,domain:ps::ValueDomain::Infinite},[order])
+    };
+    let aggregate_atom = fn(value: Value, name: String) {
+        if wire_kind(value) == "parameter" {
+            let parameter = read_parameter(value);
+            let logical = parameter_logical(parameter);
+            (`:__dari_\{parameter.index}`, {
+                name,
+                storage: parameter.input_type,
+                logical,
+                wire_encoding: None,
+                nullable: parameter.nullable,
+                measure: None,
+                domain: if logical == "Bool" { ps::ValueDomain::Finite(["True", "False"]) } else { ps::ValueDomain::Infinite },
+                order_strategy: ps::order_strategy_for(logical, parameter.input_type, published_types),
+                entity:None, origin: ps::ColumnOrigin::None
+            }.ty!(ps::ColumnSummary))
+        } else if wire_kind(value) == "output" {
+            let key = codec::decode@[Output](value).unwrap!();
+            let resolved = match array::find(bound_groups, fn(g) { g.0 == key.name }) {
+                Some(g) => g.1,
+                None => group_key(value)
+            };
+            (resolved.value, resolved.column <~ {name})
+        } else {
+            let agg = codec::decode@[Call](value).unwrap!();
+            let count = agg.kind == "call" && agg.args == [] && agg.name == "count";
+            let sum = agg.kind == "call" && agg.name == "sum" && array::length(agg.args) == 1;
+            let result: ps::ColumnSummary = {
+                name,
+                storage: intent::ResultType::Int,
+                logical: "Int",
+                wire_encoding: None,
+                nullable: False,
+                measure: None,
+                domain: ps::ValueDomain::Infinite,
+                order_strategy: ps::OrderStrategy::Direct,
+                entity:None, origin: ps::ColumnOrigin::Count
+            };
+            if count && array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Count }) {
+                require_multiplicity_safe("count", value);
+                (`COUNT(*)`, result)
+            } else if agg.name == "count" && array::length(agg.args) == 1 &&
+                array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Count }) {
+                require_multiplicity_safe("count", value);
+                let operand = row_scalar(name, agg.args[0], columns, published_types, quote, dialect, catalog);
+                (`COUNT(\{operand.value})`, result)
+            } else if agg.name == "count_if" && array::length(agg.args) == 1 &&
+                array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Count }) {
+                require_multiplicity_safe("count_if", value);
+                let predicate = projected_filter_sql(agg.args[0], columns, published_types, quote, dialect, catalog);
+                (`COUNT(CASE WHEN \{predicate} THEN 1 END)`, result)
+            } else if agg.name == "count_distinct" && array::length(agg.args) == 1 {
+                if !profile.allow_distinct || !array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Count }) {
+                    fail!("grouped count_distinct requires count and distinct capabilities", value)
+                } else { () };
+                let operand = row_scalar(name, agg.args[0], columns, published_types, quote, dialect, catalog);
+                (`COUNT(DISTINCT \{operand.value})`, result)
+            } else if sum && array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Sum }) {
+                require_multiplicity_safe("sum", value);
+                let (operand_sql, column) = measure_column(agg, agg.args[0], True);
+                let storage = column.storage;
+                if !capabilities::permits(capabilities::infer_for_measure(column.measure, column.logical, storage, published_types), quantity::Calculation::Sum) {
+                    let subj = match column.measure { Some(m) => `\{m.metric} (\{quantity::quant_name(m.quant)})`, None => column.logical };
+                    let quant = match column.measure {
+                        Some(m) => Some(m.quant),
+                        None => quantity::parse_quant(column.logical),
+                    };
+                    let ratio = quant == Some(quantity::Quant::Percent) || quant == Some(quantity::Quant::Ratio);
+                    fail!(
+                        diag::format(
+                            "aggregate-capability",
+                            `sum requires Sum, got \{subj}`,
+                            if ratio {
+                                `\{subj} 是比例度量，未声明 Sum。在 Percent 与 Ratio 之间换算仍无法求和。`
+                            } else {
+                                `\{subj} 未声明求和所需的 Sum 能力。`
+                            },
+                            if ratio {
+                                "请确认业务口径：各项等权平均可用支持 Mean 的观测值计算 avg；整体利用率应分别汇总可加的分子与分母后求比值；总量应使用可加指标。"
+                            } else {
+                                "请选择声明了 Sum 能力的输入列，或按业务口径采用该列支持的聚合。"
+                            }
+                        ),
+                        agg.args[0]
+                    )
+                } else { () };
+                let total = `SUM(\{operand_sql})`;
+                let expression = if dialect == typed::Dialect::Postgres {
+                    match storage {
+                        intent::ResultType::Int => `CAST(\{total} AS BIGINT)`,
+                        _ => `CAST(\{total} AS DOUBLE PRECISION)`,
+                    }
+                } else { total };
+                (`\{expression}`, column <~ {name, nullable: True, domain: ps::ValueDomain::Infinite, entity:None, origin: ps::ColumnOrigin::None})
+            } else if agg.kind == "call" && agg.name == "avg" && array::length(agg.args) == 1 &&
+                array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Avg }) {
+                require_multiplicity_safe("avg", value);
+                let (operand_sql, column) = measure_column(agg, agg.args[0], True);
+                mean_column(name, column, operand_sql, "", dialect, published_types, agg.name)
+            } else if (agg.name == "min" || agg.name == "max") && array::length(agg.args) == 1 {
+                let (operand_sql, column) = measure_column(agg, agg.args[0], False);
+                let policy = if agg.name == "min" { quantity::Calculation::Min } else { quantity::Calculation::Max };
+                let capability = if agg.name == "min" { qb::AggregateFunction::Min } else { qb::AggregateFunction::Max };
+                if !capabilities::permits(capabilities::infer_for_measure(column.measure, column.logical, column.storage, published_types), policy) {
+                    fail!(
+                        diag::format(
+                            "aggregate-capability",
+                            `\{agg.name} requires \{if agg.name == "min" { "Min" } else { "Max" }}, got \{column.logical}`,
+                            `列 \{display_group_column(column.name, columns, groups)} 未声明所需的极值能力。`,
+                            "若要展示实体属性，可按绑定节点的身份分组并直接投影该属性。若要计算极值，请选择声明了相应能力的列。"
+                        ),
+                        agg.args[0]
+                    )
+                } else if !array::any(profile.allowed_aggregates, fn(op) { op == capability }) {
+                    fail!(`the model query profile does not allow \{agg.name}`, value)
+                } else { () };
+                let operator = if agg.name == "min" { "MIN" } else { "MAX" };
+                (`\{operator}(\{operand_sql})`, column <~ {name, nullable: True, domain: ps::ValueDomain::Infinite, entity:None, origin: ps::ColumnOrigin::None})
+            } else {
+                fail!("unsupported grouped aggregate", value)
+            }
+        }
+    };
+    let projected = array::map(fields, fn(field) {
+        if !qb::is_sql_identifier(field.name) ||
+            array::length(array::filter(fields, fn(other) { other.name == field.name })) != 1 {
+            fail!("union_all output names must be unique identifiers", field.value)
+        } else { () };
+        let checked = check_projection(Phase::Group, field.value, published_types, dialect, catalog, fn(operand) {
+            let (sql,column,orders) = if wire_kind(operand) == "call" && codec::decode@[Call](operand).unwrap!().name == "latest" {
+                ordered_atom(operand,field.name)
+            } else {
+                let (sql,column) = aggregate_atom(operand,field.name);
+                (sql,column,[])
+            };
+            let expr = column_expression(column, sql);
+            let features = match wire_kind(operand) {
+                "output" => leaf_features(Some(codec::decode@[Output](operand).unwrap!().name), False),
+                "parameter" => leaf_features(None, False),
+                _ => leaf_features(None, True)
+            };
+            let weighted = if wire_kind(operand) == "call" {
+                let call = codec::decode@[Call](operand).unwrap!();
+                if call.name == "sum" || call.name == "avg" {
+                    [row_scalar(call.name,call.args[0],columns,published_types,quote,dialect,catalog).feature]
+                } else {[]}
+            } else {[]};
+            let features = features <~ {weighted,orders};
+            {expr, features, column:Some(column)}.ty!(CheckedProjection)
+        });
+        let column = match checked.column {
+            Some(c) => c,
+            None => expression_column(field.name, checked.expr, published_types)
+        };
+        (field, checked.features, (checked.expr.plan, column))
+    });
+    let direct_keys = array::flat_map(basis, fn(name) {
+        match array::find(projected, fn(item) {
+            array::any(bound_groups, fn(binding) {
+                let key = binding.1.feature;
+                !key.normalized && key.column == name && item.1.alias == Some(binding.0)
+            })
+        }) { Some(item) => [item.0.name], None => [] }
+    });
+    let normalized_keys = array::flat_map(normalized_groups, fn(g) {
+        match array::find(projected, fn(item) { item.1.alias == Some(g.0) }) {
+            Some(item) => [item.0.name], None => []
+        }
+    });
+    let key_columns = if array::length(direct_keys) == array::length(basis) &&
+        array::length(normalized_keys) == array::length(normalized_groups) {
+        Some(array::concat([direct_keys,normalized_keys]))
+    } else { None };
     if groups == [] && !array::any(projected, fn(item) { item.1.aggregate }) {
         fail!("an empty group key requires an aggregate", project_step.body)
     } else { () };
-    let named_keys = array::map(groups, fn(g) { g.name });
     let dependent = ps::dedup_strings(array::flat_map(projected, fn(item) {
         array::flat_map(item.1.free_inputs, fn(name) {
             if array::any(named_keys, fn(key) { key == name }) { [] }
@@ -1312,236 +1841,19 @@ def project_group: Fn(
     let groups = array::concat([groups, array::map(dependent, fn(name) {
         {name, value:codec::encode({kind:"output",name}.ty!(Output))}.ty!(Field)
     })]);
-    let resolved_groups = array::map(groups, fn(field) { (field.name, group_key(field.value)) });
-    let keys = ps::dedup_strings(array::map(resolved_groups, fn(entry) { entry.1.0 }));
-    let key_refs = array::flat_map(resolved_groups, fn(entry) {
-        if array::any(independent, fn(field) { field.name == entry.0 }) { [entry.1.2] } else { [] }
-    });
-    # Counts observe joined rows. Only source-weighted aggregates need a
-    # proof that each contributing source record occurs once per group.
-    let float_sql_type = match dialect {
-        typed::Dialect::Sqlite => "REAL",
-        typed::Dialect::Postgres => "DOUBLE PRECISION",
-        typed::Dialect::Uql => "DOUBLE",
-    };
-    let require_multiplicity_safe = fn(agg_name: String, site: Value) {
-        match input.summary.duplicate_multiplicity {
-            Some(relation) => fail!(
-                diag::format_with_params(
-                    "multipath-connect-usage",
-                    "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
-                    `组合多路径关系 \{relation} 会沿多条路径扇出，聚合仅支持 count_distinct、min 或 max，不能使用 \{agg_name}。`,
-                    "请改用 count_distinct(...) 统计唯一实体，或改用 min/max。",
-                    codec::encode({relation}.ty!(DiagRelationParam))
-                ),
-                site
-            ),
-            None => (),
-        }
-    };
-    let measure_column = fn(agg: Call, arg: Value, check_grain: Bool) {
-        let base = fn(node_val: Value) {
-            let column = source(node_val);
-            if check_grain && !ps::aggregate_safe(input.summary, grouping, column.name) {
-                let field = match column.origin {
-                    ps::ColumnOrigin::Member(m) => `\{m.dataset}.\{m.member}`,
-                    ps::ColumnOrigin::CastField(c) => `\{c.target}.\{c.field}`,
-                    ps::ColumnOrigin::None => display_group_column(column.name, columns, groups),
-                };
-                let keys = if named_keys == [] { "空分组键" } else { string::join(named_keys, "、") };
-                fail!(diag::format(
-                    "aggregate-input-grain",
-                    `关联可能展开记录，无法证明 \{agg.name} 的输入粒度。`,
-                    `聚合字段为 \{field}，当前分组键为 \{keys}。无法证明每条输入记录在组内只贡献一次。`,
-                    "若关联仅用于筛选，请让两侧保留同一业务身份的完整键，并用 filter(exists(right)) 筛选。若需取右侧列，请先分别按所需粒度聚合并投影身份键。保留同一身份多行的一侧作为左侧，connect 的右侧每个关联键最多一行。"
-                ), arg)
-            } else { column }
-        };
-        match decode_conversion(arg) {
-            None => {
-                let col = base(arg);
-                (quote(col.name), col)
-            },
-            Some((inner, target_unit)) => {
-                let col = base(inner);
-                if col.wire_encoding != None {
-                    fail!("convert! requires a directly numeric encoding", inner)
-                } else { () };
-                let src_q = match source_quant(col.measure, col.logical, col.storage) {
-                    Some(q) => q,
-                    None => fail!("convert! requires a numeric column or quantity with unit", inner)
-                };
-                let target_q = match quantity::parse_quant(target_unit) {
-                    Some(q) => q,
-                    None => fail!(`unknown target unit '\{target_unit}'`, arg)
-                };
-                let factor = match quantity::conversion_factor(src_q, target_q) {
-                    Some(f) => if f > 0.0 && f <= 1.7976931348623157e308 { f } else {
-                        fail!("convert! requires a positive finite conversion factor", arg)
-                    },
-                    None => fail!(`cannot convert unit \{quantity::quant_name(src_q)} to \{target_unit}: incompatible dimensional families`, arg)
-                };
-                let expr = if factor == 1.0 { quote(col.name) } else { qb::quantity_scale_sql(quote(col.name), factor, float_sql_type) };
-                let next_measure = match col.measure { Some(m) => Some(m <~ {quant: target_q}), None => None };
-                # 与 typed_expression 的 convert! 保持一致：带度量元信息时逻辑类型为 Float，等比转换保留原逻辑名。
-                let next_logical = match next_measure { Some(_) => "Float", None => target_unit };
-                let next_col = if factor == 1.0 && col.measure != None {
-                    col <~ {measure: next_measure}
-                } else {
-                    col <~ {
-                        storage: intent::ResultType::Float,
-                        logical: next_logical,
-                        measure: next_measure,
-                        order_strategy: ps::order_strategy_for_measure(next_measure, next_logical, intent::ResultType::Float, published_types)
-                    }
-                };
-                (expr, next_col)
-            }
-        }
-    };
-    let aggregate_atom = fn(value: Value, name: String) {
-        if wire_kind(value) == "parameter" {
-            let parameter = read_parameter(value);
-            let logical = parameter_logical(parameter);
-            (`:__dari_\{parameter.index}`, {
-                name,
-                storage: parameter.input_type,
-                logical,
-                wire_encoding: None,
-                nullable: parameter.nullable,
-                measure: None,
-                domain: if logical == "Bool" { ps::ValueDomain::Finite(["True", "False"]) } else { ps::ValueDomain::Infinite },
-                order_strategy: ps::order_strategy_for(logical, parameter.input_type, published_types),
-                entity:None, origin: ps::ColumnOrigin::None
-            }.ty!(ps::ColumnSummary))
-        } else if wire_kind(value) == "output" {
-            let key = codec::decode@[Output](value).unwrap!();
-            let resolved = match array::find(resolved_groups, fn(g) { g.0 == key.name }) {
-                Some(g) => g.1,
-                None => fail!(missing(key.name), value)
-            };
-            (resolved.0, resolved.1 <~ {name})
-        } else {
-            let agg = codec::decode@[Call](value).unwrap!();
-            let count = agg.kind == "call" && agg.args == [] && agg.name == "count";
-            let sum = agg.kind == "call" && agg.name == "sum" && array::length(agg.args) == 1;
-            let result: ps::ColumnSummary = {
-                name,
-                storage: intent::ResultType::Int,
-                logical: "Int",
-                wire_encoding: None,
-                nullable: False,
-                measure: None,
-                domain: ps::ValueDomain::Infinite,
-                order_strategy: ps::OrderStrategy::Direct,
-                entity:None, origin: ps::ColumnOrigin::None
-            };
-            if count && array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Count }) {
-                require_multiplicity_safe("count", value);
-                (`COUNT(*)`, result)
-            } else if agg.name == "count" && array::length(agg.args) == 1 &&
-                array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Count }) {
-                require_multiplicity_safe("count", value);
-                let column = source(agg.args[0]);
-                (`COUNT(\{quote(column.name)})`, result)
-            } else if agg.name == "count_if" && array::length(agg.args) == 1 &&
-                array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Count }) {
-                require_multiplicity_safe("count_if", value);
-                let predicate = projected_filter_sql(agg.args[0], columns, published_types, quote, dialect, catalog);
-                (`COUNT(CASE WHEN \{predicate} THEN 1 END)`, result)
-            } else if agg.name == "count_distinct" && array::length(agg.args) == 1 {
-                if !profile.allow_distinct || !array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Count }) {
-                    fail!("grouped count_distinct requires count and distinct capabilities", value)
-                } else { () };
-                let column = source(agg.args[0]);
-                (`COUNT(DISTINCT \{quote(column.name)})`, result)
-            } else if sum && array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Sum }) {
-                require_multiplicity_safe("sum", value);
-                let (operand_sql, column) = measure_column(agg, agg.args[0], True);
-                let storage = column.storage;
-                if !capabilities::permits(capabilities::infer_for_measure(column.measure, column.logical, storage, published_types), quantity::Calculation::Sum) {
-                    let subj = match column.measure { Some(m) => `\{m.metric} (\{quantity::quant_name(m.quant)})`, None => column.logical };
-                    let quant = match column.measure {
-                        Some(m) => Some(m.quant),
-                        None => quantity::parse_quant(column.logical),
-                    };
-                    let ratio = quant == Some(quantity::Quant::Percent) || quant == Some(quantity::Quant::Ratio);
-                    fail!(
-                        diag::format(
-                            "aggregate-capability",
-                            `sum requires Sum, got \{subj}`,
-                            if ratio {
-                                `\{subj} 是比例度量，未声明 Sum。在 Percent 与 Ratio 之间换算仍无法求和。`
-                            } else {
-                                `\{subj} 未声明求和所需的 Sum 能力。`
-                            },
-                            if ratio {
-                                "请确认业务口径：各项等权平均可用支持 Mean 的观测值计算 avg；整体利用率应分别汇总可加的分子与分母后求比值；总量应使用可加指标。"
-                            } else {
-                                "请选择声明了 Sum 能力的输入列，或按业务口径采用该列支持的聚合。"
-                            }
-                        ),
-                        agg.args[0]
-                    )
-                } else { () };
-                let total = `SUM(\{operand_sql})`;
-                let expression = if dialect == typed::Dialect::Postgres {
-                    match storage {
-                        intent::ResultType::Int => `CAST(\{total} AS BIGINT)`,
-                        _ => `CAST(\{total} AS DOUBLE PRECISION)`,
-                    }
-                } else { total };
-                (`\{expression}`, column <~ {name, nullable: True, domain: ps::ValueDomain::Infinite, entity:None, origin: ps::ColumnOrigin::None})
-            } else if agg.kind == "call" && agg.name == "avg" && array::length(agg.args) == 1 &&
-                array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Avg }) {
-                require_multiplicity_safe("avg", value);
-                let (operand_sql, column) = measure_column(agg, agg.args[0], True);
-                mean_column(name, column, operand_sql, "", dialect, published_types, agg.name)
-            } else if (agg.name == "min" || agg.name == "max") && array::length(agg.args) == 1 {
-                let (operand_sql, column) = measure_column(agg, agg.args[0], False);
-                let policy = if agg.name == "min" { quantity::Calculation::Min } else { quantity::Calculation::Max };
-                let capability = if agg.name == "min" { qb::AggregateFunction::Min } else { qb::AggregateFunction::Max };
-                if !capabilities::permits(capabilities::infer_for_measure(column.measure, column.logical, column.storage, published_types), policy) {
-                    fail!(
-                        diag::format(
-                            "aggregate-capability",
-                            `\{agg.name} requires \{if agg.name == "min" { "Min" } else { "Max" }}, got \{column.logical}`,
-                            `列 \{display_group_column(column.name, columns, groups)} 未声明所需的极值能力。`,
-                            "若要展示实体属性，可按绑定节点的身份分组并直接投影该属性。若要计算极值，请选择声明了相应能力的列。"
-                        ),
-                        agg.args[0]
-                    )
-                } else if !array::any(profile.allowed_aggregates, fn(op) { op == capability }) {
-                    fail!(`the model query profile does not allow \{agg.name}`, value)
-                } else { () };
-                let operator = if agg.name == "min" { "MIN" } else { "MAX" };
-                (`\{operator}(\{operand_sql})`, column <~ {name, nullable: True, domain: ps::ValueDomain::Infinite, entity:None, origin: ps::ColumnOrigin::None})
-            } else {
-                fail!("unsupported grouped aggregate", value)
-            }
-        }
-    };
-    let render = fn(value: Value, name: String) {
-        if decode_conversion(value) == None && operator_expression(value) == None { aggregate_atom(value, name) } else {
-            let checked = check_expression(Phase::Group, value, published_types,
-                fn(operand) {
-                    let (sql, column) = aggregate_atom(operand, name);
-                    {plan: sql, logical: column.logical, storage: column.storage, encoding: column.wire_encoding,
-                        nullable: column.nullable, measure: column.measure}.ty!(CheckedExpression(String))
-                }, scalar_sql(dialect, catalog));
-            (checked.plan, expression_column(name, checked, published_types))
-        }
-    };
+    let resolved_groups = array::concat([bound_groups, array::map(dependent, fn(name) {
+        (name, group_key(codec::encode({kind:"output",name}.ty!(Output))))
+    })]);
+    let keys = ps::dedup_strings(array::map(resolved_groups, fn(entry) { entry.1.value }));
+    let key_refs = array::concat([
+        array::map(basis, fn(column) { {column,normalized:False}.ty!(ps::GroupKeyRef) }),
+        array::map(normalized_groups, fn(binding) { binding.1.feature })
+    ]);
     let output = array::map(array::enumerate(projected), fn(entry) {
-        let (field, features) = entry.1;
-        if !qb::is_sql_identifier(field.name) ||
-            array::length(array::filter(fields, fn(other) { other.name == field.name })) != 1 {
-            fail!("union_all output names must be unique identifiers", field.value)
-        } else { () };
-        let rendered = render(field.value, field.name);
+        let (field, features, rendered) = entry.1;
         # OneQuery can lose an internal CASE column when a grouped projection uses it
         # inside another CASE. Materialize the label against the checked group inputs.
-        let input_alias = if dialect == typed::Dialect::Uql && keys != [] && features.scalar &&
+        let input_alias = if dialect == typed::Dialect::Uql && keys != [] &&
             !features.aggregate && features.free_inputs != [] {
             match operator_expression(field.value) {
                 Some(expr) => if expr.operator == ExpressionOperator::Conditional {
@@ -1559,9 +1871,18 @@ def project_group: Fn(
     let computed = array::flat_map(output, fn(item) {
         match item.2 { Some(entry) => [entry], None => [] }
     });
+    # Rank the original rows once. Ordinary reductions still consume every
+    # row and evaluate their own operands inside the aggregate.
+    let orders = array::flat_map(projected,fn(item) {item.1.orders});
+    let input_sql = if orders == [] {input_sql} else {
+        if !array::all(orders,fn(order) {order == orders[0]}) {
+            fail!("incompatible sample orders",project_step.body)
+        } else {()};
+        rank_observations(input_sql,keys,orders[0],rank,quote)
+    };
     let group_input = if computed == [] { input_sql } else {
         let carried = array::map(columns, fn(column) { quote(column.name) });
-        let selected = array::concat([carried, array::map(computed, fn(entry) { entry.1 })]);
+        let selected = array::concat([carried,if orders == [] {[]} else {[quote(rank)]},array::map(computed, fn(entry) { entry.1 })]);
         rel::project(input_sql, string::join(selected, ", "), "__dari_group_input")
     };
     # The original keys still define the groups and their uniqueness evidence.
@@ -1581,7 +1902,7 @@ def project_group: Fn(
     let sql = rel::render(group_input, RelPlan::Group((projection, clauses)));
     let resolve = fn(name: String) {
         match array::find(resolved_groups, fn(g) { g.0 == name }) {
-            Some(g) => if g.1.2.normalized { None } else { Some(g.1.2.column) },
+            Some(g) => if g.1.feature.normalized { None } else { Some(g.1.feature.column) },
             None => None
         }
     };
@@ -1604,24 +1925,58 @@ def project_group: Fn(
         }.ty!(ps::GroupProjectSummary)),
         [input.summary]
     );
-    {
+    let series = array::flat_map(projected, fn(item) {
+        match item.1.alias {
+            Some(key) => if array::any(groups, fn(g) { g.name == key }) { [(item.0.name,key)] } else { [] },
+            None => []
+        }
+    });
+    # Each normalized key is NULL iff any of its nullable inputs is NULL.
+    # Only equal sets share a mask. They are not aliases of the raw members.
+    let next_summary = if normalized_groups == [] {next_summary} else {
+        let masks = array::flat_map(series,fn(entry) {
+            match array::find(bound_groups,fn(g) {g.0 == entry.1}) {
+                Some(g) => if g.1.null_inputs != [] {[(entry.0,g.1.null_inputs)]} else {[]},
+                None => []
+            }
+        });
+        ps::project_null_sets(input.summary,next_summary,masks)
+    };
+    let slots = array::map(resolved_groups,fn(binding) {
+        let source = if binding.1.feature.normalized {None} else {Some(binding.1.feature.column)};
+        {name:binding.0,sql:binding.1.value,source}.ty!(ObservationSlot)
+    });
+    let outputs = array::flat_map(projected,fn(item) {
+        if item.1.aggregate && item.1.free_inputs == [] {
+            let allowed = array::flat_map(slots,fn(slot) {
+                let keys = match slot.source {Some(name) => [name],None => []};
+                if array::all(item.1.weighted,fn(feature) {operand_safe(input.summary,keys,feature)}) &&
+                    array::all(item.1.orders,fn(order) {ps::is_unique(input.summary,array::concat([keys,order]))}) {[slot.name]} else {[]}
+            });
+            let order = match array::get(item.1.orders,0) {Some(names) => names,None => []};
+            [{name:item.0.name,sql:item.2.0,order,rank,allowed}.ty!(ReductionSlot)]
+        } else {[]}
+    });
+    let measures = array::map(outputs,fn(o) {o.name});
+    let proof: Aggregation = {source:Some(input), feature:{series,measures}, value:{outputs,slots,derived:[]}};
+    let result: CheckedTemplate = {
         template: input.template <~ {
             sql,
             order_clause: None,
             total_sql: None
         },
-        pivot: input.pivot,
-        pivot_rank: input.pivot_rank,
         summary: next_summary
-    }
+    };
+    (result,proof)
 };
 
 pub def count_projected_distinct: Fn(String, Array(ps::ColumnSummary), Step, qb::PlanProfile, Fn(String) -> String) -> (String, ps::ColumnSummary) =
 fn(sql, columns, step, profile, quote) {
     let selected = codec::decode@[CountDistinct](step.body).unwrap!();
-    if !profile.allow_distinct || !qb::is_sql_identifier(selected.column) ||
+    if !profile.allow_distinct || !array::any(profile.allowed_aggregates, fn(op) { op == qb::AggregateFunction::Count }) ||
+        !qb::is_sql_identifier(selected.column) ||
         !array::any(columns, fn(column) { column.name == selected.column }) {
-        fail!("count_distinct requires a projected column and distinct capability", step.body)
+        fail!("count_distinct requires a projected column and count and distinct capabilities", step.body)
     } else { () };
     let output: ps::ColumnSummary = {
         name: "count",
@@ -1632,7 +1987,7 @@ fn(sql, columns, step, profile, quote) {
         measure: None,
         domain: ps::ValueDomain::Infinite,
         order_strategy: ps::OrderStrategy::Direct,
-        entity:None, origin: ps::ColumnOrigin::None
+        entity:None, origin: ps::ColumnOrigin::Count
     };
     (rel::project(sql, `COUNT(DISTINCT \{quote(selected.column)}) AS \{quote("count")}`, "__dari_population"), output)
 };
@@ -1645,13 +2000,13 @@ type FixedBucket = struct {kind: String, value: Value, origin: Value, width: Int
 
 # The window is half open. Outside it the key is null, so the caller can
 # explicitly retain that group or discard it before aggregation.
-def fixed_bucket_key: Fn(Value, Array(ps::ColumnSummary), Fn(String) -> String, typed::Dialect) -> (CheckedExpression(String), Int) =
-fn(value, columns, quote, dialect) {
+def fixed_bucket_key: Fn(Value, CheckedExpression(String), Array(ps::ColumnSummary), Fn(String) -> String, typed::Dialect) -> (CheckedExpression(String), Int) =
+fn(value, input, columns, quote, dialect) {
     let spec = codec::decode@[FixedBucket](value).unwrap!();
     if spec.width <= 0 || spec.count <= 0 || spec.width > 9007199254740991 / spec.count {
         fail!("fixed_bucket requires a positive exact window", value)
     } else { () };
-    let time = instant_utc(projected_expression(spec.value, columns, [], quote, dialect, []), spec.value, dialect);
+    let time = instant_utc(input, spec.value, dialect);
     let start = projected_atom(spec.origin, columns, [], quote);
     if time.storage != intent::ResultType::DateTimeUtc || start.storage != intent::ResultType::DateTimeUtc ||
         start.nullable || wire_kind(spec.origin) != "parameter" {
@@ -1691,10 +2046,9 @@ def bucket_zone: Fn(Value, Array(ps::ColumnSummary), Fn(String) -> String) -> St
     } else { parameter.plan }
 };
 
-def calendar_part: Fn(Value, Array(ps::ColumnSummary), Fn(String) -> String, typed::Dialect) -> (CheckedExpression(String), Int) =
-fn(value, columns, quote, dialect) {
+def calendar_part: Fn(Value, CheckedExpression(String), Array(ps::ColumnSummary), Fn(String) -> String, typed::Dialect) -> (CheckedExpression(String), Int) =
+fn(value, input, columns, quote, dialect) {
     let key = codec::decode@[PartKey](value).unwrap!();
-    let input = projected_expression(key.value, columns, [], quote, dialect, []);
     let source = instant_utc(input, key.value, dialect);
     let zone = match key.timeZone { Some(tz) => bucket_zone(tz, columns, quote), None => "'UTC'" };
     let (part, name, size) = match key.unit {
@@ -1716,8 +2070,8 @@ fn(value, columns, quote, dialect) {
     (source <~ {plan, encoding:None, storage:intent::ResultType::Int, logical:"Int"}, size)
 };
 
-def calendar_key: Fn(Value, Array(ps::ColumnSummary), Fn(String) -> String, typed::Dialect) -> CheckedExpression(String) =
-fn(value, columns, quote, dialect) {
+def calendar_key: Fn(Value, CheckedExpression(String), Array(ps::ColumnSummary), Fn(String) -> String, typed::Dialect) -> CheckedExpression(String) =
+fn(value, input, columns, quote, dialect) {
     let (time, unit, zone) = if wire_kind(value) == "calendar_bucket" {
         let bucket = codec::decode@[ZonedUtcBucket](value).unwrap!();
         (bucket.value, bucket.unit, Some(bucket_zone(bucket.timeZone, columns, quote)))
@@ -1725,7 +2079,6 @@ fn(value, columns, quote, dialect) {
         let bucket = codec::decode@[UtcBucket](value).unwrap!();
         (bucket.value, bucket.unit, None)
     };
-    let input = projected_expression(time, columns, [], quote, dialect, []);
     let source = instant_utc(input, time, dialect);
     if source.storage != intent::ResultType::DateTimeUtc {
         fail!("calendar grouping requires a DateTimeUtc column and a calendar unit", value)
@@ -1746,7 +2099,7 @@ fn(value, columns, quote, dialect) {
             None => {
                 let (operand, subject) = if wire_kind(time) == "call" {
                     let call = codec::decode@[Call](time).unwrap!();
-                    if call.name == "to_datetime_utc" {
+                    if call.name == "to_datetime_utc" && wire_kind(call.args[0]) == "output" {
                         (projected_atom(call.args[0], columns, [], quote), call.args[0])
                     } else { (input, time) }
                 } else { (input, time) };
@@ -1761,36 +2114,7 @@ def rewrite_group_key_exprs: Fn(Value, Array((String, Value))) -> Value = fn(val
     if key_exprs == [] { value } else {
         match array::find(key_exprs, fn(item) { item.1 == value }) {
             Some(hit) => codec::encode({kind: "output", name: hit.0}.ty!(Output)),
-            None => match value {
-                Value::Object(m) => {
-                    let kind = wire_kind(value);
-                    if kind == "call" {
-                        let call = codec::decode@[Call](value).unwrap!();
-                        if array::any(["count", "count_if", "count_distinct", "sum", "avg", "min", "max"], fn(agg) { agg == call.name }) {
-                            value
-                        } else {
-                            let next_args = array::map(call.args, fn(arg) { rewrite_group_key_exprs(arg, key_exprs) });
-                            Value::Object(dict::merge(m, dict::from_pairs([("args", Value::Array(next_args))])))
-                        }
-                    } else if kind == "binary" {
-                        let with_left = match dict::get(m, "left") {
-                            Some(left) => dict::merge(m, dict::from_pairs([("left", rewrite_group_key_exprs(left, key_exprs))])),
-                            None => m
-                        };
-                        let with_right = match dict::get(with_left, "right") {
-                            Some(right) => dict::merge(with_left, dict::from_pairs([("right", rewrite_group_key_exprs(right, key_exprs))])),
-                            None => with_left
-                        };
-                        Value::Object(with_right)
-                    } else if kind == "unary" || kind == "convert" {
-                        match dict::get(m, "value") {
-                            Some(inner) => Value::Object(dict::merge(m, dict::from_pairs([("value", rewrite_group_key_exprs(inner, key_exprs))]))),
-                            None => value
-                        }
-                    } else { value }
-                },
-                _ => value
-            }
+            None => map_scalar_operands(value,fn(child) {rewrite_group_key_exprs(child,key_exprs)})
         }
     }
 };
@@ -1801,25 +2125,28 @@ fn(input, step, published_types, quote, dialect, catalog) {
     let columns = input.summary.columns;
     let computed = array::flat_map(array::enumerate(record.fields), fn(entry) {
         let field = entry.1;
-        let policy = if wire_kind(field.value) == "call" {
-            let call = codec::decode@[Call](field.value).unwrap!();
-            if call.name == "deny_none" && array::length(call.args) == 1 { Some(call) } else { None }
-        } else { None };
-        let value = match policy { Some(call) => call.args[0], None => field.value };
-        let features = expression_features(value);
-        if !features.materialize { [] } else {
+        let bound = bind_expression(field.value);
+        if bound.feature.restrictions != [] || bound.feature.population != [] {
+            fail!("group keys require a separate projection for input restrictions or population dependencies",field.value)
+        } else { () };
+        let value = bound.value;
+        let normalized = wire_kind(value) == "call" && codec::decode@[Call](value).unwrap!().name == "dimension_null_key";
+        if normalized { [] } else {
             def available: Fn(Int) -> String = fn(n) {
                 let alias = `__dari_key_\{entry.0}_\{n}`;
                 if array::any(columns, fn(c) { c.name == alias }) { available(n + 1) } else { alias }
             };
             let alias = available(0);
             let key = codec::encode({kind: "output", name: alias}.ty!(Output));
-            let body = match policy {
-                Some(call) => codec::encode(call <~ {args: [key]}),
-                None => key
-            };
-            let (sql, column) = computed_column(alias, value, columns, published_types, quote, dialect, catalog);
-            [(entry.0, column, `\{sql} AS \{quote(alias)}`, body, features, field.name, value)]
+            let body = if bound.feature.required {
+                codec::encode({kind:"call",name:"deny_none",args:[key]}.ty!(Call))
+            } else { key };
+            let checked = row_scalar(alias, value, columns, published_types, quote, dialect, catalog);
+            let evidence = checked.feature.evidence;
+            match evidence.inputs {
+                Some(inputs) => [(entry.0, checked.feature.column, `\{checked.value} AS \{quote(alias)}`, body, (inputs,evidence.mask), field.name, value)],
+                None => []
+            }
         }
     });
     if computed == [] { (input, step, []) } else {
@@ -1832,7 +2159,7 @@ fn(input, step, published_types, quote, dialect, catalog) {
         let key_exprs = array::map(computed, fn(item) { (item.5, item.6) });
         let result = input <~ {
             summary: array::fold(computed, input.summary, fn(acc, item) {
-                ps::extend_with_mask(acc, item.1, array::map(item.4.free_inputs, fd::Attribute::Column), item.4.mask)
+                ps::extend_with_mask(acc, item.1, array::map(item.4.0, fd::Attribute::Column), item.4.1)
             }),
             template: input.template <~ {
                 sql: rel::project(input.template.sql, `*, \{additions}`, "__dari_keys")
@@ -1842,100 +2169,161 @@ fn(input, step, published_types, quote, dialect, catalog) {
     }
 };
 
-def required_columns: Fn(Step) -> (Step, Array((String, Value))) = fn(step) {
-    let record = codec::decode@[Record](step.body).unwrap!();
-    let result = array::fold(record.fields, ([], []), fn(state, field) {
-        let call = if wire_kind(field.value) == "call" {
-            Some(codec::decode@[Call](field.value).unwrap!())
-        } else { None };
-        match call {
-            Some(policy) => if policy.name == "deny_none" {
-                if array::length(policy.args) != 1 { fail!("deny_none requires one operand", field.value) } else { () };
-                let value = policy.args[0];
-                let name = if step.kind == "group_by" {
-                    if wire_kind(value) != "output" { fail!("deny_none requires a projected group column", value) }
-                    else { codec::decode@[Output](value).unwrap!().name }
-                } else { field.name };
-                (array::push(state.0, field <~ {value}), array::push(state.1, (name, field.value)))
-            } else { (array::push(state.0, field), state.1) },
-            None => (array::push(state.0, field), state.1)
-        }
-    });
-    if result.1 == [] { (step, []) }
-    else { (step <~ {body: codec::encode(record <~ {fields: result.0})}, result.1) }
+def reads_population: Fn(ExpressionDependency,Array(String)) -> Bool = fn(feature,columns) {
+    operators::population_read(feature.population != [],feature.free_inputs,columns)
 };
 
-def require_present: Fn(CheckedTemplate, Array((String, Value)), Fn(String) -> String) -> CheckedTemplate =
-fn(input, required, quote) {
-    if required == [] { input } else {
-        let conditions = array::map(required, fn(pair) {
-            match array::find(input.summary.columns, fn(c) { c.name == pair.0 }) {
-                None => fail!("deny_none references an unknown column", pair.1),
-                Some(c) => if !c.nullable {
-                    fail!(`deny_none requires Option(T); \{c.name} is already nonnullable`, pair.1)
-                } else { `\{quote(c.name)} IS NOT NULL` }
-            }
+# Bind each input restriction in the original scope. A computed operand is
+# materialized once under a private name. The consumer then sees an ordinary
+# non-null column, just as it would after an explicit intermediate projection.
+def restrict_inputs: Fn(CheckedTemplate,Step,Array(typed::TypeRef),Fn(String) -> String,typed::Dialect,Array(typed::Dataset),Array(String)) -> (CheckedTemplate,Step,Array((String,Value)),Array(String)) =
+fn(input,step,published_types,quote,dialect,catalog,population_columns) {
+    let record = codec::decode@[Record](step.body).unwrap!();
+    let slots = array::map(record.fields,fn(field) {bind_expression(field.value)});
+    # Resolve in the input namespace before introducing private operands or
+    # shadowing names. A total projection may still export a window value.
+    let dependent = array::flat_map(array::enumerate(slots),fn(entry) {
+        if reads_population(entry.1.feature,population_columns) {[record.fields[entry.0].name]} else {[]}
+    });
+    let restrictions = array::fold(array::flat_map(slots,fn(slot) {slot.feature.restrictions}),[].ty!(Array(Value)),fn(acc,value) {
+        if array::any(acc,fn(old) {old == value}) {acc} else {array::push(acc,value)}
+    });
+    if restrictions == [] {(input,step,[],dependent)} else {
+        if array::any(slots,fn(slot) {slot.feature.population != []}) {
+            fail!("cannot apply an input restriction across a population evaluation. 请先分步投影。",step.body)
+        } else { () };
+        # Resolve every user reference before introducing private operands.
+        # An unbound name must never be captured by the extended scope.
+        if !array::all(slots,fn(slot) {match slot.feature.free_inputs {
+            None => False,
+            Some(names) => array::all(names,fn(name) {
+                array::any(input.summary.columns,fn(column) {column.name == name})
+            })
+        }}) { fail!("cannot prove input scope for restricted projection",step.body) } else { () };
+        let bindings = array::map(array::enumerate(restrictions),fn(entry) {
+            let key = available_rank_name(`__dari_required_\{entry.0}`,input.summary.columns);
+            let checked = row_scalar(key,entry.1,input.summary.columns,published_types,quote,dialect,catalog);
+            let name = match checked.feature.evidence.alias {Some(alias) => alias, None => key};
+            (name,entry.1,checked)
         });
-        let summary = ps::infer_summary(ps::SummaryOp::RequirePresent(array::map(required, fn(pair) { pair.0 })), [input.summary]);
-        let columns = summary.columns;
-        let predicate = string::join(conditions, " AND ");
-        input <~ {
-            summary,
-            template: input.template <~ {
-                sql: rel::render(input.template.sql, RelPlan::Filter(predicate))
-            }
+        let additions = array::filter(bindings,fn(item) {item.2.feature.evidence.alias == None});
+        let prepared = if additions == [] {input} else {
+            let summary = array::fold(additions,input.summary,fn(summary,item) {
+                let feature = item.2.feature;
+                match feature.evidence.inputs {
+                    None => fail!("cannot prove row-local restriction",item.1),
+                    Some(names) => ps::extend_with_mask(summary,feature.column,array::map(names,fd::Attribute::Column),feature.evidence.mask)
+                }
+            });
+            let extra = string::join(array::map(additions,fn(item) {`\{item.2.value} AS \{quote(item.0)}`}),", ");
+            let sql = rel::project(input.template.sql,`*, \{extra}`,"__dari_operands");
+            input <~ {summary,template:input.template <~ {sql}}
+        };
+        let required = array::map(bindings,fn(item) {(item.0,item.1)});
+        let active = presence_restrictions(prepared.summary,required);
+        let restricted = require_present(prepared,required,active,quote);
+        let fields = array::map(array::enumerate(record.fields),fn(entry) {
+            let bound = slots[entry.0];
+            let term = rewrite_group_key_exprs(bound.value,required);
+            let discharged = array::any(required,fn(pair) {pair.1 == bound.value});
+            let value = if bound.feature.required && !discharged {
+                codec::encode({kind:"call",name:"deny_none",args:[term]}.ty!(Call))
+            } else {term};
+            entry.1 <~ {value}
+        });
+        (restricted,step <~ {body:codec::encode(record <~ {fields})},active,dependent)
+    }
+};
+
+def required_columns: Fn(Step) -> (Step, Array((String, Value))) = fn(step) {
+    let record = codec::decode@[Record](step.body).unwrap!();
+    let slots = array::map(record.fields,fn(field) { (field,bind_expression(field.value)) });
+    let required = array::flat_map(slots,fn(slot) {
+        let bound = slot.1;
+        if bound.feature.restrictions != [] {fail!("grouped restrictions require a separate input projection",slot.0.value)} else { () };
+        if !bound.feature.required { [] } else {
+            let name = if step.kind != "group_by" {slot.0.name} else {
+                if wire_kind(bound.value) != "output" {fail!("group restriction requires a materialized key",slot.0.value)}
+                else {codec::decode@[Output](bound.value).unwrap!().name}
+            };
+            [(name,slot.0.value)]
         }
+    });
+    if required == [] { (step, []) } else {
+        let fields = array::map(slots,fn(slot) {slot.0 <~ {value:slot.1.value}});
+        (step <~ {body:codec::encode(record <~ {fields})},required)
+    }
+};
+
+# Requiring an already proven Option narrows its declared type only. No
+# selection predicate is introduced into the SQL or the observation plan.
+def presence_restrictions: Fn(ps::PlanSummary,Array((String,Value))) -> Array((String,Value)) = fn(summary,required) {
+    array::filter(required,fn(pair) {
+        match array::find(summary.columns,fn(c) {c.name == pair.0}) {
+            None => fail!("deny_none references an unknown column",pair.1),
+            Some(c) => if !c.nullable {
+                fail!(`deny_none requires Option(T); \{c.name} is already nonnullable`,pair.1)
+            } else {!ps::proves_present(summary,c.name)}
+        }
+    })
+};
+
+def require_present: Fn(CheckedTemplate, Array((String, Value)), Array((String, Value)), Fn(String) -> String) -> CheckedTemplate =
+fn(input, required, active, quote) {
+    if required == [] { input } else {
+        let summary = ps::infer_summary(ps::SummaryOp::RequirePresent(array::map(required, fn(pair) { pair.0 })), [input.summary]);
+        let template = if active == [] {input.template} else {
+            let predicate = string::join(array::map(active,fn(pair) {`\{quote(pair.0)} IS NOT NULL`})," AND ");
+            input.template <~ {sql:rel::render(input.template.sql,RelPlan::Filter(predicate))}
+        };
+        input <~ {summary,template}
     }
 };
 
 # Complete a single closed enumeration from its declared values. The
 # filtered input may be empty, so its bound cannot cap the completed rows.
-def complete_groups: Fn(CheckedTemplate, Step, Step, Array(typed::TypeRef), Int, Fn(String) -> String) -> CheckedTemplate =
-fn(input, group, projection, published, row_budget, quote) {
-    let keys = codec::decode@[Record](group.body).unwrap!().fields;
-    let fields = codec::decode@[Record](projection.body).unwrap!().fields;
-    let dimensions = array::filter(fields, fn(f) { wire_kind(f.value) == "output" });
-    if array::length(keys) != 1 || array::length(dimensions) != 1 {
-        fail!("include_empty requires one projected enum key and counts", group.body)
+def complete_groups: Fn(CheckedTemplate, AggregateFeature, Value, Array(typed::TypeRef), Int, Fn(String) -> String) -> CheckedTemplate =
+fn(input, feature, site, published, row_budget, quote) {
+    # Repeated or dependent grouping slots do not change the output grain.
+    # A prior count used as a key is not a count of the current groups.
+    if array::length(feature.series) != 1 {
+        fail!("include_empty requires one projected enum key and counts", site)
     } else { () };
-    let key = dimensions[0].name;
+    let key = feature.series[0].0;
     if !ps::is_unique(input.summary, [key]) {
-        fail!("include_empty requires grouping directly by the projected enum key", group.body)
+        fail!("include_empty requires grouping directly by the projected enum key", site)
     } else { () };
     let column = match array::find(input.summary.columns, fn(c) { c.name == key }) {
-        Some(c) => c, None => fail!("missing grouped key", group.body)
+        Some(c) => c, None => fail!("missing grouped key", site)
     };
     let enum_ref = match array::find(published, fn(t) { t.logical == column.logical && t.storage == column.storage }) {
-        Some(t) => t, None => fail!("include_empty requires a closed enum", group.body)
+        Some(t) => t, None => fail!("include_empty requires a closed enum", site)
     };
     let variants = enum_ref.enum_variants;
     if variants == [] || array::any(variants, fn(v) { v.has_payload }) || array::length(variants) > row_budget {
-        fail!("include_empty requires a finite payload-free enum within the result bound", group.body)
+        fail!("include_empty requires a finite payload-free enum within the result bound", site)
     } else { () };
     let quoted = quote(key);
     let rows = array::map(variants, fn(v) {
         let literal = match column.storage {
             intent::ResultType::Int => match v.itag {
                 Some(n) => `\{n}`,
-                None => fail!("missing enum integer tag", group.body)
+                None => fail!("missing enum integer tag", site)
             },
             intent::ResultType::String => {
                 let label = string::replace(v.name, "'", "''");
                 `'\{label}'`
             },
-            _ => fail!("unsupported enum storage for include_empty", group.body)
+            _ => fail!("unsupported enum storage for include_empty", site)
         };
         `SELECT \{literal} AS \{quoted}`
     });
-    let outputs = array::map(fields, fn(field) {
+    let outputs = array::map(input.summary.columns, fn(field) {
         let name = quote(field.name);
-        if field.name == key { `d.\{name} AS \{name}` } else {
-            if wire_kind(field.value) != "call" { fail!("include_empty requires count aggregates", field.value) } else { () };
-            let aggregate = codec::decode@[Call](field.value).unwrap!();
-            if aggregate.name != "count" && aggregate.name != "count_if" && aggregate.name != "count_distinct" {
-                fail!("include_empty requires count, count_if or count_distinct", field.value)
-            } else { `COALESCE(g.\{name}, 0) AS \{name}` }
-        }
+        if field.name == key { `d.\{name} AS \{name}` }
+        else if field.origin == ps::ColumnOrigin::Count && array::any(feature.measures, fn(m) { m == field.name }) {
+            `COALESCE(g.\{name}, 0) AS \{name}`
+        } else { fail!("include_empty requires count, count_if or count_distinct", site) }
     });
     let domain = string::join(rows, " UNION ALL ");
     let select = string::join(outputs, ", ");
@@ -1953,7 +2341,7 @@ fn(input, group, projection, published, row_budget, quote) {
 
 type ProjectedOp = enum {
     IncludeEmpty(Step),
-    Aggregate((Step,Step)),
+    GroupBy(Step),
     Project(Step),
     Filter(Step),
     OrderBy(Step),
@@ -1968,6 +2356,7 @@ type ProjectedOp = enum {
 def parse_projected_op: Fn(Step) -> ProjectedOp = fn(step) {
     match step.kind {
         "include_empty" => ProjectedOp::IncludeEmpty(step),
+        "group_by" => ProjectedOp::GroupBy(step),
         "project" => ProjectedOp::Project(step),
         "filter" => ProjectedOp::Filter(step),
         "order_by" => ProjectedOp::OrderBy(step),
@@ -1983,44 +2372,116 @@ def parse_projected_op: Fn(Step) -> ProjectedOp = fn(step) {
     }
 };
 
-# Bind the surface group_by/project pair once. Every operation below
-# consumes and produces a complete relation, including a change of grain.
-def relation_ops: Fn(Array(Step)) -> Array(ProjectedOp) = fn(steps) {
-    array::flat_map(array::enumerate(steps), fn(entry) {
-        let step = entry.1;
-        if step.kind == "group_by" {
-            match array::get(steps,entry.0 + 1) {
-                Some(next) => if next.kind == "project" { [ProjectedOp::Aggregate((step,next))] }
-                    else { fail!("group_by must be followed by project", next.body) },
-                None => fail!("group_by must be followed by project", step.body)
-            }
-        } else if entry.0 > 0 && steps[entry.0 - 1].kind == "group_by" { [] }
-        else { [parse_projected_op(step)] }
-    })
+type RelationInput = enum { Rows(ProjectedStage), Groups(GroupInput) };
+type ProjectionBinding = struct {
+    derived:Array(DerivedScalar), guards:Array((String,Value)), aliases:Array((String,String)), required:Array((String,Value))
 };
+type AggregateBinding = enum {Unbound,Projection(ProjectionBinding),Predicate((Array(String),Value))};
+type RelationTransition = struct {effect:operators::Effect, next:RelationInput, binding:AggregateBinding};
 
 # A change of grain retains the checked source needed to recompute a
 # window statistic. Sorting or renaming the outputs does not change it.
 # An output restriction can preserve the group key and count semantics
 # without preserving the population needed to replay the aggregate.
 
-def project_aggregation: Fn(Option(Aggregation), Array(Field)) -> Option(Aggregation) = fn(evidence, fields) {
+def project_aggregation: Fn(Option(Aggregation), ProjectionBinding) -> Option(Aggregation) = fn(evidence, projection) {
     match evidence {
         None => None,
-        Some(aggregate) => {
-            let record = codec::decode@[Record](aggregate.projection.body).unwrap!();
-            let projected = array::flat_map(fields, fn(field) {
-                if wire_kind(field.value) != "output" { [] } else {
-                    let source = codec::decode@[Output](field.value).unwrap!().name;
-                    match array::find(record.fields, fn(f) { f.name == source }) {
-                        Some(original) => [original <~ {name:field.name}], None => []
-                    }
+        Some(proof) => {
+            let aliases = projection.aliases;
+            let series = array::flat_map(aliases, fn(pair) {
+                match array::find(proof.feature.series, fn(key) { key.0 == pair.1 }) {
+                    Some(key) => [(pair.0,key.1)], None => []
                 }
             });
-            if array::length(projected) != array::length(fields) { None } else {
-                let projection = aggregate.projection <~ {body:codec::encode(record <~ {fields:projected})};
-                Some(aggregate <~ {projection})
+            let measures = array::flat_map(aliases, fn(pair) {
+                if array::any(proof.feature.measures, fn(name) { name == pair.1 }) { [pair.0] } else { [] }
+            });
+            let outputs = array::flat_map(aliases, fn(pair) {
+                match array::find(proof.value.outputs, fn(field) { field.name == pair.1 }) {
+                    Some(field) => [field <~ {name:pair.0}], None => []
+                }
+            });
+            Some(proof <~ {feature:{series,measures}, value:proof.value <~ {outputs,derived:if proof.source == None {[]} else {projection.derived}}})
+        }
+    }
+};
+
+# Selection commutes with grouping only for a predicate constant on each
+# group. Bind its free columns through the current series aliases, then
+# render in the original observation scope. Never filter bucket averages.
+def restrict_observations: Fn(Option(Aggregation),Array(String),Value,Array(ps::ColumnSummary),Array(typed::TypeRef),typed::Dialect,Array(typed::Dataset)) -> Option(Aggregation) =
+fn(evidence,inputs,body,columns,published_types,dialect,catalog) {
+    match evidence {
+        None => None,
+        Some(proof) => match proof.source {
+            None => evidence,
+            Some(source) => {
+                let resolve = fn(name:String) {observation_binding(proof,name)};
+                if !array::all(inputs,fn(name) {resolve(name) != None}) {Some(proof <~ {source:None})} else {
+                    let predicate = projected_filter_sql(body,columns,published_types,fn(name) {match resolve(name) {
+                        Some(slot) => slot.sql,None => fail!("unbound observation predicate input")
+                    }},dialect,catalog);
+                    let infer = fn(value:Value) {infer_facts_for_columns(value,fn(arg) {
+                        if wire_kind(arg) != "output" {None} else {match resolve(codec::decode@[Output](arg).unwrap!().name) {
+                            Some(slot) => slot.source,None => None
+                        }}
+                    },source.summary.columns,published_types)};
+                    let bounds = array::concat([source.summary.shared_bounds,filter_bounds(body,infer,False)]);
+                    let summary = ps::refine(source.summary <~ {ordered:False,min_rows:0,shared_bounds:bounds},infer(body));
+                    let sql = rel::render(source.template.sql,RelPlan::Filter(predicate));
+                    let template = source.template <~ {sql,order_clause:None,total_sql:None};
+                    Some(proof <~ {source:Some(source <~ {template,summary})})
+                }
             }
+        }
+    }
+};
+
+def require_observations: Fn(Option(Aggregation),Array(Value),Array(ps::ColumnSummary),Array(typed::TypeRef),typed::Dialect,Array(typed::Dataset)) -> Option(Aggregation) =
+fn(evidence,required,columns,published_types,dialect,catalog) {
+    array::fold(required,evidence,fn(current,value) {
+        let bound = bind_expression(value);
+        # A population expression cannot be evaluated on individual observations.
+        if operators::filter_effect(bound.feature.population != []) == operators::Effect::Select {None} else {match bound.feature.free_inputs {
+            Some(inputs) => {
+                let body = codec::encode({kind:"call",name:"is_some",args:[bound.value]}.ty!(Call));
+                restrict_observations(current,inputs,body,columns,published_types,dialect,catalog)
+            },
+            # Unknown scalar dependencies invalidate only the replay source.
+            None => match current {Some(proof) => Some(proof <~ {source:None}),None => None}
+        }}
+    })
+};
+
+# A binding describes this operator only. Observations have already been
+# restricted by preceding operators, so no step may recover a discarded scan.
+def advance_aggregation: Fn(Option(Aggregation),operators::Population,AggregateBinding,
+    Array(ps::ColumnSummary),Array(typed::TypeRef),typed::Dialect,Array(typed::Dataset)) -> Option(Aggregation) =
+fn(evidence,population,binding,columns,published_types,dialect,catalog) {
+    let predicate = match binding {
+        AggregateBinding::Projection(p) => p.guards != [] || p.required != [],
+        AggregateBinding::Predicate(_) => True,
+        AggregateBinding::Unbound => False
+    };
+    match operators::aggregate_action(population,predicate) {
+        operators::AggregateAction::Drop => None,
+        operators::AggregateAction::Carry => match binding {
+            AggregateBinding::Projection(p) => project_aggregation(evidence,p),
+            _ => evidence
+        },
+        operators::AggregateAction::FeatureOnly => match evidence {
+            None => None,
+            Some(proof) => Some(proof <~ {source:None})
+        },
+        operators::AggregateAction::Rebind => match binding {
+            AggregateBinding::Projection(p) => {
+                let required = array::map(array::concat([p.guards,p.required]),fn(pair) {pair.1});
+                let restricted = require_observations(evidence,required,columns,published_types,dialect,catalog);
+                project_aggregation(restricted,p)
+            },
+            AggregateBinding::Predicate(pair) => restrict_observations(evidence,pair.0,pair.1,columns,published_types,dialect,catalog),
+            AggregateBinding::Unbound => None
         }
     }
 };
@@ -2036,7 +2497,7 @@ def limit_projected: Fn(UnionTemplate, Option(String), Int) -> String = fn(templ
 };
 
 pub def start_projected: Fn(CheckedTemplate) -> ProjectedStage = fn(result) {
-    {result, counted_partition:None, ranked_order:None, order_input:None, tail:None, aggregation:None, pivot:None, viewport:None, overview:None, top_probe:None, union_rows:False}
+    {result, population_columns:[], counted_partition:None, ranked_order:None, order_input:None, tail:None, aggregation:None, pivot:None, viewport:None, overview:None, top_probe:None, union_rows:False}
 };
 
 # A second ordering key avoids the single-text-key TopN rewrite over UQL unions.
@@ -2049,7 +2510,7 @@ def union_page_tiebreaker: Fn(ps::PlanSummary, Ordering) -> Option(Term) = fn(su
             match ps::result_key(summary) {
                 Some(keys) => if array::length(keys) == 1 {
                     match column(keys[0]) {
-                        Some(key) => if !key.nullable && key.order_strategy == ps::OrderStrategy::Direct {
+                        Some(key) => if ps::proves_present(summary,key.name) && key.order_strategy == ps::OrderStrategy::Direct {
                             Some({direction:qb::Ordering::Asc, value:codec::encode(
                                 {kind:"output", name:key.name}.ty!(Output))}.ty!(Term))
                         } else { None },
@@ -2107,55 +2568,120 @@ fn(stage, dialect, quote, offset, limit) {
     }
 };
 
+# The wire protocol also accepts a model member as an ordering term. Resolve
+# it against the published columns, never against the scan's project syntax.
+def bind_order_members: Fn(Array(ps::ColumnSummary), Step) -> Step = fn(columns, step) {
+    let bind = fn(term: Term) {
+        if wire_kind(term.value) != "member" { term } else {
+            let key = codec::decode@[Member](term.value).unwrap!();
+            let column = match array::find(columns, fn(c) {
+                match c.origin {
+                    ps::ColumnOrigin::Member(m) => m.node == key.node && m.member == key.member,
+                    _ => False
+                }
+            }) {
+                Some(c) => c,
+                None => fail!("ordering requires a projected output", term.value)
+            };
+            term <~ {value:codec::encode({kind:"output", name:column.name}.ty!(Output))}
+        }
+    };
+    if step.kind == "order_by" {
+        let order = codec::decode@[Ordering](step.body).unwrap!();
+        let terms = array::map(order.terms, bind);
+        if terms == order.terms { step } else { step <~ {body:codec::encode(order <~ {terms})} }
+    } else {
+        let take = codec::decode@[Take](step.body).unwrap!();
+        match take.tie_break {
+            None => step,
+            Some(terms) => {
+                let bound = array::map(terms, bind);
+                if bound == terms { step } else { step <~ {body:codec::encode(take <~ {tie_break:Some(bound)})} }
+            }
+        }
+    }
+};
+
+pub def require_resolved_population: Fn(ps::PlanSummary, Value) -> () = fn(summary,site) {
+    match summary.duplicate_multiplicity {
+        None => (),
+        Some(relation) => fail!(diag::format_with_params("multipath-connect-usage",
+            "A multi-path connection requires a duplicate-insensitive reduction",
+            `多路径关系 \{relation} 可能重复产生同一对端点，不能直接截取或展示。`,
+            diag::multipath_guidance,codec::encode({relation}.ty!(DiagRelationParam))),site)
+    }
+};
+
+def consume_groups: Fn(GroupInput,Step,qb::PlanProfile,typed::Dialect,Array(typed::TypeRef),Fn(String) -> String,Array(typed::Dataset)) -> ProjectedStage =
+fn(grouped_input,step,profile,dialect,published_types,quote,catalog) {
+    let key_exprs = grouped_input.value.expressions;
+    let rewritten_proj = if key_exprs == [] {
+        step
+    } else {
+        let proj_rec = codec::decode@[Record](step.body).unwrap!();
+        let next_fields = array::map(proj_rec.fields, fn(field) {
+            field <~ {value: rewrite_group_key_exprs(field.value, key_exprs)}
+        });
+        step <~ {body: codec::encode(proj_rec <~ {fields: next_fields})}
+    };
+    let (projection, required) = required_columns(rewritten_proj);
+    let (grouped,proof) = project_group(grouped_input,projection,profile,dialect,published_types,quote,catalog);
+    let active = presence_restrictions(grouped.summary,required);
+    let required_outputs = array::map(active,fn(pair) {codec::encode({kind:"output",name:pair.0}.ty!(Output))});
+    let aggregation = require_observations(Some(proof),required_outputs,grouped.summary.columns,published_types,dialect,catalog);
+    start_projected(grouped) <~ {result:require_present(grouped,required,active,quote), aggregation}
+};
+
+def overview_time_axis: Fn(ps::ColumnSummary) -> Bool = fn(c) {
+    c.logical == "EpochMillis" || c.logical == "DateTimeUtc" || c.logical == "DateTimeTz"
+};
+
+# Both viewport layouts emit MIN/AVG/MAX over each selected value.
+pub def supports_overview: Fn(ps::ColumnSummary,Array(typed::TypeRef)) -> Bool = fn(metric,published_types) {
+    let caps = capabilities::infer_for_measure(metric.measure,metric.logical,metric.storage,published_types);
+    !overview_time_axis(metric) && caps.numeric && caps.mean != None && array::all([
+        quantity::Calculation::Compare,quantity::Calculation::Min,quantity::Calculation::Max,quantity::Calculation::Mean
+    ],fn(op) {capabilities::permits(caps,op)}) && !array::any(published_types,fn(t) {
+        t.logical == metric.logical && (t.enum_variants != [] || t.reference_target != None || t.identity_domain != None || t.time_role != None || t.is_ipv4)
+    })
+};
+
 pub def finish_projected: Fn(
     String, ProjectedStage, Array(Step), qb::PlanProfile, typed::Dialect, Array(typed::TypeRef), Int, Fn(String) -> String, Array(typed::Dataset), Array(RowAlignment)
 ) -> ProjectedStage = fn(scope, input, steps, profile, dialect, published_types, row_budget, quote, catalog, casts) {
+    finish_projected_effects(scope,input,steps,profile,dialect,published_types,row_budget,quote,catalog,casts).0
+};
+
+# Nested inputs own their step scopes. Export only this fold's proofs.
+pub def finish_projected_effects: Fn(
+    String, ProjectedStage, Array(Step), qb::PlanProfile, typed::Dialect, Array(typed::TypeRef), Int, Fn(String) -> String, Array(typed::Dataset), Array(RowAlignment)
+) -> (ProjectedStage,Array((String,operators::Effect))) = fn(scope, input, steps, profile, dialect, published_types, row_budget, quote, catalog, casts) {
     let explicit_nulls = dialect != typed::Dialect::Sqlite;
-    let state = array::fold(array::enumerate(relation_ops(steps)), input, fn(previous, entry) {
+    let apply_rows = fn(previous:ProjectedStage, entry:(Int,Step)) {
         let result = previous.result;
         let stage = start_projected(result) <~ {counted_partition:previous.counted_partition};
-        let op = entry.1;
-        if previous.pivot != None && match op { ProjectedOp::Viewport(_) => False, _ => True } { fail!("pivot is terminal") } else { () };
-        if previous.viewport != None { fail!("fit_to_view() is terminal") } else { () };
-        # Counts belong to exactly the selected rows. Only row-preserving
-        # transforms and a proved complete final selection retain them.
-        match previous.counted_partition {
-            Some(partition) => match op {
-                ProjectedOp::Project(_) => (), ProjectedOp::OrderBy(_) => (), ProjectedOp::Take(_) => (),
-                _ => fail!("truncate_per counts describe the selected rows. Use top_per before changing the population", partition.body)
-            },
-            None => ()
+        let effect = operators::effect(entry.1.kind);
+        let _ = operators::next_shape(stage_shape(previous),effect);
+        let op = parse_projected_op(entry.1);
+        # Refine a conservative effect only after the operator proves that
+        # the actual selection or deduplication retains every occurrence.
+        let retained = fn(complete:Bool) { if complete {operators::Effect::Forward} else {effect} };
+        let bind = fn(proved:operators::Effect, next:ProjectedStage, binding:AggregateBinding) {
+            {effect:proved,next:RelationInput::Rows(next),binding}.ty!(RelationTransition)
+        };
+        let emit = fn(proved:operators::Effect, next:ProjectedStage) {bind(proved,next,AggregateBinding::Unbound)};
+        let rows = fn(next:ProjectedStage) { emit(effect,next) };
+        match op {
+            ProjectedOp::Take(s) => require_resolved_population(result.summary,s.body),
+            ProjectedOp::TopPer(s) => require_resolved_population(result.summary,s.body),
+            ProjectedOp::Pivot(s) => require_resolved_population(result.summary,s.body),
+            ProjectedOp::Viewport(s) => require_resolved_population(result.summary,s.body),
+            _ => ()
         };
         match op {
-            ProjectedOp::Aggregate(pair) => {
-                let group_step = pair.0;
-                let grouping = if wire_kind(group_step.body) == "call" {
-                    let call = codec::decode@[Call](group_step.body).unwrap!();
-                    if call.name != "identity" { fail!("unknown grouping expression", group_step.body) } else { () };
-                    let scope = array::map(call.args, fn(arg) { codec::decode@[Output](arg).unwrap!().name });
-                    let keys = identity_columns(catalog, casts, result.summary.columns, scope, "分组", group_step.body, False);
-                    let fields = array::map(keys, fn(name) {
-                        {name, value:codec::encode({kind:"output", name}.ty!(Output))}.ty!(Field)
-                    });
-                    group_step <~ {body:codec::encode({kind:"record", fields}.ty!(Record))}
-                } else { projected_group_keys(group_step, catalog, casts, result.summary.columns) };
-                let (prepared, prepared_group, key_exprs) = prepare_keys(result, grouping, published_types, quote, dialect, catalog);
-                let (group, required) = required_columns(prepared_group);
-                let source = require_present(prepared, required, quote);
-                let rewritten_proj = if key_exprs == [] {
-                    pair.1
-                } else {
-                    let proj_rec = codec::decode@[Record](pair.1.body).unwrap!();
-                    let next_fields = array::map(proj_rec.fields, fn(field) {
-                        field <~ {value: rewrite_group_key_exprs(field.value, key_exprs)}
-                    });
-                    pair.1 <~ {body: codec::encode(proj_rec <~ {fields: next_fields})}
-                };
-                let (projection, required) = required_columns(rewritten_proj);
-                let grouped = project_group(source,group,projection,profile,dialect,published_types,quote,catalog);
-                let replay = if required == [] { Some(source) } else { None };
-                let aggregation = Some({source:replay, group, projection}.ty!(Aggregation));
-                stage <~ {result:require_present(grouped,required,quote), aggregation}
+            ProjectedOp::GroupBy(step) => {
+                let groups = form_groups(result,step,published_types,quote,dialect,catalog,casts);
+                {effect,next:RelationInput::Groups(groups),binding:AggregateBinding::Unbound}.ty!(RelationTransition)
             },
             ProjectedOp::Project(projection) => {
                 let record = codec::decode@[Record](projection.body).unwrap!();
@@ -2172,23 +2698,25 @@ pub def finish_projected: Fn(
                     });
                     projection <~ {body:codec::encode(record <~ {fields})}
                 } else { projection };
+                let original = codec::decode@[Record](projection.body).unwrap!().fields;
+                let (source,projection,guards,dependent) = restrict_inputs(result,projection,published_types,quote,dialect,catalog,previous.population_columns);
                 let (proj_step, required) = required_columns(projection);
-                let projected = project_rows(result, proj_step, profile, published_types, quote, dialect, catalog);
-                let fields = codec::decode@[Record](proj_step.body).unwrap!().fields;
+                let (projected,aliases,derived) = project_rows(source, proj_step, profile, published_types, quote, dialect, catalog,previous.aggregation);
+                let active = presence_restrictions(projected.summary,required);
+                let total = guards == [] && active == [];
                 let remapped_order = match previous.ranked_order {
-                    Some(order) => if result.summary.ordered && required == [] { remap_projected_order(order, fields) } else { None },
+                    Some(order) => if result.summary.ordered && total { remap_projected_order(order, aliases) } else { None },
                     None => None
                 };
-                let (selected, order_input, next_probe) = if result.template.total_sql != None && previous.ranked_order != None && required == [] && array::all(fields, fn(f) { wire_kind(f.value) == "output" }) {
+                let (selected, order_input, next_probe) = if result.template.total_sql != None && previous.ranked_order != None && total && array::length(aliases) == array::length(projected.summary.columns) {
                     # Qualify input columns even if a new alias shadows a hidden ordering key.
                     let order = match previous.ranked_order { Some(order) => order, None => fail!("missing selection order", proj_step.body) };
                     let columns = result.summary.columns;
                     let terms = projected_order_terms(order, columns, quote, explicit_nulls, False);
                     let uql_enum = dialect == typed::Dialect::Uql && array::any(terms, fn(t) { t.enum_rank });
                     let sql = if uql_enum {
-                        let selection = string::join(array::map(fields, fn(field) {
-                            let source = codec::decode@[Output](field.value).unwrap!();
-                            `__dari_ordered.\{quote(source.name)} AS \{quote(field.name)}`
+                        let selection = string::join(array::map(aliases, fn(pair) {
+                            `__dari_ordered.\{quote(pair.1)} AS \{quote(pair.0)}`
                         }), ", ");
                         materialize_projected_order(result.template.sql, terms, columns, quote, Some(selection))
                     } else {
@@ -2201,10 +2729,8 @@ pub def finish_projected: Fn(
                         Some(probe) => {
                             let mapped = array::map(array::enumerate(probe.keys), fn(entry) {
                                 let k = entry.1;
-                                match array::find(fields, fn(field) {
-                                    codec::decode@[Output](field.value).unwrap!().name == k
-                                }) {
-                                    Some(field) => (field.name, field.name, ""),
+                                match array::find(aliases, fn(pair) { pair.1 == k }) {
+                                    Some(pair) => (pair.0, pair.0, ""),
                                     None => {
                                         let alias = available_rank_name(`__dari_tie_\{entry.0}`, projected.summary.columns);
                                         let prefix = if uql_enum { "__dari_ordered" } else { "__dari_projected" };
@@ -2216,16 +2742,14 @@ pub def finish_projected: Fn(
                                 if item.2 == "" { [] } else { [item.2] }
                             });
                             let probe_sql = if uql_enum {
-                                let base_select = array::map(fields, fn(field) {
-                                    let source = codec::decode@[Output](field.value).unwrap!();
-                                    `__dari_ordered.\{quote(source.name)} AS \{quote(field.name)}`
+                                let base_select = array::map(aliases, fn(pair) {
+                                    `__dari_ordered.\{quote(pair.1)} AS \{quote(pair.0)}`
                                 });
                                 let selection = string::join(array::concat([base_select, extra_selects]), ", ");
                                 materialize_projected_order(probe.probe_sql, terms, columns, quote, Some(selection))
                             } else {
-                                let base_select = array::map(fields, fn(field) {
-                                    let source = codec::decode@[Output](field.value).unwrap!();
-                                    `__dari_projected.\{quote(source.name)} AS \{quote(field.name)}`
+                                let base_select = array::map(aliases, fn(pair) {
+                                    `__dari_projected.\{quote(pair.1)} AS \{quote(pair.0)}`
                                 });
                                 let selection = string::join(array::concat([base_select, extra_selects]), ", ");
                                 let clause = render_projected_order(projected_order_terms(order, columns,
@@ -2263,22 +2787,21 @@ pub def finish_projected: Fn(
                     }
                 };
                 if stage.counted_partition != None {
-                    let record = codec::decode@[Record](proj_step.body).unwrap!();
-                    if required != [] || !array::all(["partition_total_count", "partition_fetched_count"], fn(name) {
-                        array::any(record.fields, fn(field) {
-                            field.name == name && wire_kind(field.value) == "output" &&
-                                codec::decode@[Output](field.value).unwrap!().name == name
-                        })
+                    if !array::all(partition_counts, fn(name) {
+                        array::any(aliases, fn(pair) { pair.0 == name && pair.1 == name })
                     }) {
                         fail!("truncate_per projection must preserve both partition_total_count and partition_fetched_count and all selected rows", proj_step.body)
                     } else { () }
                 } else { () };
-                let aggregation = match project_aggregation(previous.aggregation, fields) {
-                    Some(proof) => if required == [] { Some(proof) } else { Some(proof <~ {source:None}) },
-                    None => None
-                };
-                stage <~ {result:require_present(selected, required, quote), ranked_order:remapped_order, aggregation, order_input, top_probe:next_probe,
-                    union_rows:previous.union_rows}
+                let requirements = array::map(active,fn(pair) {match array::find(original,fn(field) {field.name == pair.0}) {
+                    Some(field) => (pair.0,field.value),None => fail!("missing projected expression",pair.1)
+                }});
+                let binding = AggregateBinding::Projection({guards,aliases,derived,required:requirements}.ty!(ProjectionBinding));
+                let selected_rows = array::any(guards,fn(g) {reads_population(bind_expression(g.1).feature,previous.population_columns)}) ||
+                    array::any(active,fn(a) {array::any(dependent,fn(name) {name == a.0})});
+                let proved = if selected_rows {operators::Effect::Select} else {operators::projection(total)};
+                bind(proved,stage <~ {population_columns:dependent,result:require_present(selected, required, active, quote), ranked_order:remapped_order, order_input, top_probe:next_probe,
+                    union_rows:previous.union_rows},binding)
             },
             ProjectedOp::IncludeEmpty(step) => match previous.aggregation {
                 Some(proof) => {
@@ -2286,24 +2809,25 @@ pub def finish_projected: Fn(
                         Some(raw_sql) => result <~ {template: result.template <~ {sql: raw_sql, order_clause: None}},
                         None => result
                     };
-                    stage <~ {result:complete_groups(unordered,proof.group,proof.projection,published_types,row_budget,quote)}
+                    rows(stage <~ {result:complete_groups(unordered,proof.feature,step.body,published_types,row_budget,quote)})
                 },
                 None => fail!("include_empty requires a grouped enum key and counts",step.body)
             },
-            ProjectedOp::Pivot(step) => previous <~ {pivot:Some(step)},
-            ProjectedOp::OrderBy(order_step) => {
+            ProjectedOp::Pivot(step) => rows(previous <~ {pivot:Some(step)}),
+            ProjectedOp::OrderBy(raw) => {
+                let order_step = bind_order_members(result.summary.columns,raw);
                 let order = codec::decode@[Ordering](order_step.body).unwrap!();
                 if order.terms == [] { fail!("order_by requires a sort key", order_step.body) } else { () };
                 let (ordered, order_input) = order_projected(result, previous.tail, order, dialect, quote, explicit_nulls);
-                stage <~ {
-                    aggregation: previous.aggregation,
+                rows(stage <~ {
                     ranked_order: Some(order),
                     order_input,
                     result: ordered,
                     union_rows:previous.union_rows
-                }
+                })
             },
-            ProjectedOp::Take(take_step) => {
+            ProjectedOp::Take(raw) => {
+                let take_step = bind_order_members(result.summary.columns,raw);
                 if result.template.order_clause == None && !ps::at_most_one(result.summary.row_bound) {
                     fail!("row selection requires order_by unless the input is bounded to one row", take_step.body)
                 } else { () };
@@ -2318,21 +2842,13 @@ pub def finish_projected: Fn(
                     fail!("tie-breaker terms require order_by", take_step.body)
                 } else { () };
                 let order_names = match previous.ranked_order {
-                    Some(order) => ps::dedup_strings(array::flat_map(order.terms, fn(term) {
-                        if wire_kind(term.value) == "output" {
-                            [codec::decode@[Output](term.value).unwrap!().name]
-                        } else { [] }
-                    })),
+                    Some(order) => ps::dedup_strings(ordered_columns(order.terms)),
                     None => []
                 };
                 let explicit_tie_rendered = if explicit_ties != [] {
                     projected_order_terms({terms: explicit_ties}.ty!(Ordering), result.summary.columns, quote, explicit_nulls, False)
                 } else { [] };
-                let explicit_tie_names = array::flat_map(explicit_ties, fn(term) {
-                    if wire_kind(term.value) == "output" {
-                        [codec::decode@[Output](term.value).unwrap!().name]
-                    } else { [] }
-                });
+                let explicit_tie_names = ordered_columns(explicit_ties);
                 let covered = array::concat([order_names, explicit_tie_names]);
                 let auto_tie_names = if !ordinal && (take.check_tie == Some(True) || explicit_ties != []) && result.template.order_clause != None && !ps::is_unique(result.summary, covered) {
                     match ps::result_key(result.summary) {
@@ -2396,13 +2912,9 @@ pub def finish_projected: Fn(
                     }
                 };
                 let selected = page(limit);
-                let may_have_extra_row = match result.summary.row_bound {
-                    ps::RowBound::Zero => False,
-                    ps::RowBound::AtMost(rows) => rows > limit,
-                    ps::RowBound::Unbounded => True
-                };
+                let complete = operators::selection_complete(ps::row_bound_to_option(result.summary.row_bound),count,ordinal);
                 let can_tie = !ordinal && take.check_tie == Some(True) && order_names != [] &&
-                    may_have_extra_row && !ps::is_unique(result.summary, order_names);
+                    !complete && !ps::is_unique(result.summary, order_names);
                 let top_probe = if can_tie {
                     let probe_sql = page(limit + 1);
                     Some({limit, keys: order_names, display_keys: order_names, probe_sql}.ty!(TopProbe))
@@ -2412,7 +2924,7 @@ pub def finish_projected: Fn(
                     None => None
                 };
                 match stage.counted_partition {
-                    Some(partition) => check_partition_limit(result.summary.row_bound,Some(limit),partition.body),
+                    Some(partition) => check_partition_limit(result.summary.row_bound,Some(limit),partition.origin.body),
                     None => ()
                 };
                 let next_summary = ps::infer_summary(
@@ -2423,13 +2935,17 @@ pub def finish_projected: Fn(
                     Some(input) => input,
                     None => result.template.sql,
                 };
-                stage <~ {counted_partition:None, ranked_order:full_order, top_probe, result: result <~ {
+                let duty = match stage.counted_partition {
+                    Some(active) => Some(active <~ {covered:complete}), None => None
+                };
+                emit(retained(complete),stage <~ {counted_partition:duty,
+                    ranked_order:full_order, top_probe, result: result <~ {
                     template: template <~ {
                         sql: if ordinal { rel::render(selected, RelPlan::Skip(count - 1)) } else { selected },
                         total_sql: Some(rel::render(count_input, RelPlan::Count))
                     },
                     summary: next_summary
-                }}
+                }})
             },
             ProjectedOp::Viewport(viewport_step) => {
                 let effective_max = if VIEWPORT_MAX_LIMIT < row_budget { VIEWPORT_MAX_LIMIT } else { row_budget };
@@ -2454,12 +2970,11 @@ pub def finish_projected: Fn(
                         }
                     };
                     let contract: ViewportContract = { default_limit: effective_default, max_limit: effective_max, has_overview: False, business_pivot };
-                    stage <~ {
+                    rows(stage <~ {
                         pivot: Some(pivot_step),
-                        aggregation: previous.aggregation,
                         viewport: Some(contract),
                         result
-                    }
+                    })
                 },
                 None => {
                 if priority != None {fail!("viewport columns requires pivot",viewport_step.body)} else { () };
@@ -2469,18 +2984,14 @@ pub def finish_projected: Fn(
                             "viewport-ordering",
                             "fit_to_view() requires order_by unless the input is bounded to one row",
                             "视图滑窗输出需要显式排序确定展示顺序（除非结果已证明至多一行）",
-                            ""
+                            "在 fit_to_view() 前用 order_by(...) 按已投影的列排序。"
                         ),
                         viewport_step.body
                     )
                 } else { () };
                 let tie_names = match (previous.ranked_order, result.template.order_clause) {
                     (Some(order), Some(_)) => {
-                        let ordered_names = array::flat_map(order.terms, fn(term) {
-                            if wire_kind(term.value) == "output" {
-                                [codec::decode@[Output](term.value).unwrap!().name]
-                            } else { [] }
-                        });
+                        let ordered_names = ordered_columns(order.terms);
                         if ps::is_unique(result.summary, ordered_names) { [] } else {
                             match ps::result_key(result.summary) {
                                 Some(keys) => array::filter(keys, fn(name) {
@@ -2525,14 +3036,11 @@ pub def finish_projected: Fn(
                     Some(input) => input,
                     None => result.template.sql,
                 };
-                let is_temporal = fn(c: ps::ColumnSummary) {
-                    c.logical == "EpochMillis" || c.logical == "DateTimeUtc" || c.logical == "DateTimeTz"
-                };
                 let numeric_cols = array::flat_map(result.summary.columns, fn(c) {
-                    if !is_temporal(c) && (c.storage == intent::ResultType::Int || c.storage == intent::ResultType::Float) { [c.name] } else { [] }
+                    if supports_overview(c,published_types) { [c.name] } else { [] }
                 });
                 let axis_cols = array::flat_map(result.summary.columns, fn(c) {
-                    if is_temporal(c) { [c.name] } else { [] }
+                    if overview_time_axis(c) { [c.name] } else { [] }
                 });
                 let overview = match (next_clause, numeric_cols) {
                     (Some(clause), nums) => if nums == [] { None } else {
@@ -2598,7 +3106,7 @@ pub def finish_projected: Fn(
                 };
                 let next_summary = ps::infer_summary(ps::SummaryOp::Take(effective_max), [result.summary]) <~ { min_rows: 0 };
                 let contract: ViewportContract = { default_limit: effective_default, max_limit: effective_max, has_overview: overview != None, business_pivot:None };
-                stage <~ {
+                rows(stage <~ {
                     viewport: Some(contract),
                     overview,
                     result: result <~ {
@@ -2609,65 +3117,140 @@ pub def finish_projected: Fn(
                         },
                         summary: next_summary
                     }
-                }
+                })
                 }
                 }
             },
             ProjectedOp::Filter(filter_step) => {
-                if relative_predicate(filter_step.body) {
-                    let filtered = filter_relative(`\{scope}_relative_\{entry.0}`, result, filter_step.body, profile, dialect, published_types, quote, catalog);
-                    stage <~ {result:filtered, union_rows:previous.union_rows}
+                let bound = bind_filter_expression(filter_step.body);
+                if bound.feature.required || bound.feature.restrictions != [] {
+                    fail!("predicate restrictions require a separate input projection",filter_step.body)
+                } else { () };
+                let filter_effect = operators::filter_effect(reads_population(bound.feature,previous.population_columns));
+                # Only fresh window atoms need SQL materialization.
+                if bound.feature.population != [] {
+                    let filtered = filter_population(`\{scope}_relative_\{entry.0}`, result, bound, profile, dialect, published_types, quote, catalog);
+                    emit(filter_effect,stage <~ {result:filtered, union_rows:previous.union_rows})
                 } else {
-                    let predicate = projected_filter_sql(filter_step.body, result.summary.columns, published_types, quote, dialect, catalog);
+                    # The row filter and both replay plans must agree on UNKNOWN.
+                    let condition = if bound.feature.keep_null {
+                        let fallback = codec::encode({kind:"bool_const",value:True}.ty!(union_lowering::BoolConstExpr));
+                        codec::encode({kind:"call",name:"unwrap_or",args:[bound.value,fallback]}.ty!(Call))
+                    } else {bound.value};
+                    let predicate = projected_filter_sql(condition, result.summary.columns, published_types, quote, dialect, catalog);
                     let infer = fn(value: Value) { predicate_facts(value, result.summary.columns, published_types) };
                     let bounds = filter_bounds(filter_step.body, infer, False);
-                    let next_summary = ps::refine(result.summary <~ {shared_bounds:array::concat([result.summary.shared_bounds, bounds])}, infer(filter_step.body));
+                    let facts = group_filter_facts(previous.aggregation,bound,condition,result.summary.columns,published_types);
+                    let next_summary = ps::refine(result.summary <~ {shared_bounds:array::concat([result.summary.shared_bounds, bounds])}, array::concat([infer(filter_step.body),facts]));
                     let input = rel::tail(result.template.sql, previous.tail);
                     let tail = input <~ {predicates:array::concat([input.predicates, [`(\{predicate})`]])};
                     let template = result.template <~ {sql:rel::select_tail(tail, None), order_clause:None, total_sql:None};
-                    stage <~ {tail:Some(tail), result:result <~ {template, summary:next_summary}, union_rows:previous.union_rows}
+                    let binding = match bound.feature.free_inputs {
+                        None => AggregateBinding::Unbound,
+                        Some(inputs) => AggregateBinding::Predicate((inputs,condition))
+                    };
+                    bind(filter_effect,stage <~ {tail:Some(tail),result:result <~ {template,summary:next_summary},union_rows:previous.union_rows},binding)
                 }
             },
             ProjectedOp::CountDistinct(distinct_step) => {
                 let (sql, output_col) = count_projected_distinct(result.template.sql, result.summary.columns, distinct_step, profile, quote);
                 let next_summary = ps::infer_summary(ps::SummaryOp::CountDistinct(output_col), [result.summary]);
-                stage <~ { result: result <~ {
+                rows(stage <~ { result: result <~ {
                     template: result.template <~ {
                         sql,
                         order_clause: None,
                         total_sql: None
                     },
                     summary: next_summary
-                }}
+                }})
             },
             ProjectedOp::Distinct(distinct_step) => {
                 if !profile.allow_distinct {
                     fail!("model query profile does not allow distinct", distinct_step.body)
                 } else { () };
-                let next_summary = ps::infer_summary(ps::SummaryOp::Distinct, [result.summary]);
-                stage <~ {result: result <~ {
+                # DISTINCT on a proven key preserves every row, including
+                # the lower bound and the original aggregate population.
+                let names = array::map(result.summary.columns, fn(c) { c.name });
+                let unique = ps::is_unique(result.summary, names);
+                let next_summary = if unique { result.summary <~ {ordered:False} }
+                    else { ps::infer_summary(ps::SummaryOp::Distinct, [result.summary]) };
+                emit(operators::distinct_effect(unique),stage <~ {result: result <~ {
                     template: result.template <~ {
                         order_clause: None,
                         total_sql: None,
                         sql: rel::render(result.template.sql, RelPlan::Distinct)
                     },
                     summary: next_summary
-                }}
+                }})
             },
             ProjectedOp::TopPer(top_step) => {
                 let partition = codec::decode@[typed::Partition](top_step.body).unwrap!();
                 let top_step = if partition.by_identity == Some(True) {
-                    let keys = identity_columns(catalog, casts, result.summary.columns, partition.keys, "分区", top_step.body, False);
+                    let keys = identity_columns(catalog, casts, result.summary, partition.keys, "分区", top_step.body, False);
                     top_step <~ {body:codec::encode(partition <~ {keys})}
                 } else { top_step };
-                let (ranked, counted) = rank_projected(result, top_step, profile, dialect, row_budget, quote);
-                stage <~ {result:ranked, counted_partition:if counted { Some(top_step) } else { None }}
+                let (ranked, counted, complete) = rank_projected(result, top_step, profile, dialect, row_budget, quote);
+                # Even a complete counted partition produces two columns.
+                # Navigation may elide a Forward step, never an extension.
+                let proved = if complete && counted {operators::Effect::Extend} else {retained(complete)};
+                emit(proved,stage <~ {result:ranked,
+                    counted_partition:partition_duty(previous.counted_partition,top_step,counted)})
             }
         }
+    };
+    # A covering limit satisfies the display bound. It does not authorize
+    # later operators to discard selected rows or replace count columns.
+    let initial = (RelationInput::Rows(input),[].ty!(Array((String,operators::Effect))));
+    let (output,effects) = array::fold(array::enumerate(steps), initial, fn(current, entry) {
+        let transition = match current.0 {
+            RelationInput::Rows(previous) => {
+                let transition = apply_rows(previous,entry);
+                let basis = operators::initial(False) <~ {shape:stage_shape(previous)};
+                let features = operators::transform(basis,transition.effect);
+                # Count columns witness exactly the selected partition rows.
+                # A closed display or any unproved change invalidates that witness.
+                match previous.counted_partition {
+                    None => (),
+                    Some(partition) => {
+                        if features.shape != operators::Shape::Table || !operators::preserves_population(features) {
+                            fail!("truncate_per counts describe the selected rows. Use top_per before changing the population", partition.origin.body)
+                        } else { () }
+                    }
+                };
+                match transition.next {
+                    RelationInput::Groups(_) => transition,
+                    RelationInput::Rows(next) => {
+                        if stage_shape(next) != features.shape {fail!("operator returned an inconsistent result shape",entry.1.body)} else { () };
+                        let aggregation = advance_aggregation(previous.aggregation,features.population,transition.binding,
+                            previous.result.summary.columns,published_types,dialect,catalog);
+                        let population_columns = match transition.binding {
+                            AggregateBinding::Projection(_) => next.population_columns,
+                            _ => if features.same_grain {previous.population_columns} else {[]}
+                        };
+                        transition <~ {next:RelationInput::Rows(next <~ {aggregation,population_columns})}
+                    }
+                }
+            },
+            RelationInput::Groups(groups) => match parse_projected_op(entry.1) {
+                ProjectedOp::Project(step) => {
+                    let next = consume_groups(groups,step,profile,dialect,published_types,quote,catalog);
+                    {effect:operators::Effect::Group,next:RelationInput::Rows(next),binding:AggregateBinding::Unbound}.ty!(RelationTransition)
+                },
+                _ => fail!("operator requires rows. 请先用 project 将分组归约为行。",entry.1.body)
+            }
+        };
+        (transition.next,array::push(current.1,(entry.1.id,transition.effect)))
     });
-    match state.counted_partition {
-        Some(step) => fail!("truncate_per requires a final order_by and top or truncate", step.body),
+    let state = match output {
+        RelationInput::Rows(rows) => rows,
+        RelationInput::Groups(groups) => fail!("unconsumed group_by. 请用 project 输出每组的键或聚合值。",groups.value.site)
+    };
+    let result = match state.counted_partition {
+        Some(duty) => if duty.covered {state <~ {counted_partition:None}} else {
+            fail!("truncate_per requires a final order_by and top or truncate", duty.origin.body)
+        },
         None => state
-    }
+    };
+    (result,effects)
 };
 

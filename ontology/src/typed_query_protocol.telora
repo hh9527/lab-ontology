@@ -1,5 +1,7 @@
 # 查询协议顶层入口：表拼接、身份连接、扫描准备与对外检查函数。
 use crate::union_keys as uk;
+use crate::operator_contract as operators;
+use crate::protocol_wire::{checked_shape,stage_shape};
 use crate::virtual_subdatasets as virtual;
 use crate::abstract_union as abstract_union;
 use crate::union_lowering as union_lowering;
@@ -20,7 +22,7 @@ use crate::intent as intent;
 use crate::query as qb;
 use crate::quantity as quantity;
 use crate::diagnostics as diag;
-use crate::type_capabilities as capabilities;
+use crate::protocol_projected::{supports_overview};
 use crate::typed_expression::{
     instant_millis, is_literal_false, is_literal_true,
     Parameter, read_parameter, Binary, Call, Unary, decode_conversion, source_quant, wire_kind, comparison_filter_op, filter_sql_operator, CheckedExpression,
@@ -36,9 +38,9 @@ use std::string as string;
 use std::hash as hash;
 use std::value::{Value};
 
-use crate::protocol_wire::{diagnostic_site, CheckedLeaf, CheckedTemplate, Connect, CountDistinct, DiagRelationParam, DiagRowBoundParam, Envelope, Field, Inputs, Intent, Member, Membership, Node, Ordering, Output, OverviewSpec, Pivot, PlanNode, ProjectedStage, Receipt, Record, RelExpr, RelSource, Scan, Step, Take, Term, UnionLeaf, check_leaf, check_pivot_rank, pivot_summary, compose_inputs, decode_plan, encode_checked_plan, envelope_row_budget, finish_template, require_alignment, to_wire_column};
-use crate::protocol_cast::{CastTarget, cast_projection, cast_result, lower_cast, project_cast, relation_rows};
-use crate::protocol_projected::{IdentityColumn, count_projected_distinct, display_group_column, finish_projected, fresh_group_name, identity_lookup, projected_identities, start_projected, visible_variant};
+use crate::protocol_wire::{PartitionDuty, partition_duty, relation_of, ProofInput, proof, Proof, diagnostic_site, CheckedLeaf, CheckedTemplate, Connect, CountDistinct, DiagRelationParam, DiagRowBoundParam, Envelope, Field, Inputs, Intent, Member, Membership, Node, Ordering, Output, OverviewSpec, Pivot, PlanNode, ProjectedStage, Receipt, Record, RelExpr, RelSource, Scan, Step, Take, Term, UnionLeaf, check_leaf, check_pivot_rank, window_replay, pivot_summary, compose_inputs, decode_plan, encode_checked_plan, envelope_row_budget, finish_template, alignment_scope, to_wire_column};
+use crate::protocol_cast::{CastTarget, cast_result, lower_cast, project_cast, relation_rows};
+use crate::protocol_projected::{bind_expression, replace_operands, require_resolved_population, count_projected_distinct, display_group_column, finish_projected, finish_projected_effects, fresh_group_name, identity_lookup, projected_identities, start_projected, visible_variant};
 
 # 保持 typed_query_protocol 的对外导出契约。
 pub use crate::protocol_wire::{require_v4, RelationPathSpec};
@@ -201,15 +203,20 @@ fn(payload, catalog, relations, types, envelope, contract, symbol, navigation_ro
         let b = endpoint(if forward { edge.to } else { edge.from }, right);
         array::flat_map(a, fn(x) { array::map(b, fn(y) { (forward, x, y) }) })
     });
-    if array::length(options) != 1 { fail!("该关系需要两侧各保留一个可确定方向的端点完整身份。", diagnostic_site(site)) } else { () };
+    if array::length(options) != 1 {
+        let at = diagnostic_site(site);
+        fail!(diag::at(at,"relation-endpoint-mismatch","该关系需要两侧各保留一个可确定方向的端点完整身份。",
+            if options == [] {"输入缺少关系端点的完整身份，或身份与所选角色不匹配。"} else {"输入中存在多个可能的端点组合。"},
+            "请核对导航角色，并在两侧投影中保留对应端点的全部身份列。"),at)
+    } else { () };
     let forward = options[0].0;
     let a = options[0].1;
     let b = options[0].2;
-    let parts = fn(node: String, pairs: Array((ps::ColumnSummary, String))) {
+    let parts = fn(node: String, input: ps::PlanSummary, pairs: Array((ps::ColumnSummary, String))) {
         array::map(array::enumerate(pairs), fn(item) {
             let column = item.1.0;
             let member = item.1.1;
-            if column.nullable {
+            if !ps::proves_present(input,column.name) {
                 let (reason, optional_peer) = match column.origin {
                     ps::ColumnOrigin::Member(origin) => (
                         `该端点键来自 \{origin.dataset}.\{origin.member}，继续导航需要非空的端点身份。`,
@@ -233,8 +240,8 @@ fn(payload, catalog, relations, types, envelope, contract, symbol, navigation_ro
             (column, field, `bridge.\{quote(name)} = \{node}.\{quote(column.name)}`)
         })
     };
-    let left_parts = parts("l", a.1);
-    let right_parts = parts("r", b.1);
+    let left_parts = parts("l", left, a.1);
+    let right_parts = parts("r", right, b.1);
     let fields = array::concat([left_parts, right_parts]);
     let record = {kind:"record", fields:array::map(fields, fn(f) { f.1 })}.ty!(Record);
     let checked = relation_rows(payload, catalog, relations, types, envelope, contract, symbol, forward, a.0, b.0, record);
@@ -265,19 +272,14 @@ fn(scope, left, right, step, requested, receipt, dialect, quote, catalog, casts,
     let source = rel::input_name(scope, 0);
     let peer = rel::input_name(scope, 1);
     let bridge_name = rel::input_name(scope, 2);
-    if left.leaf.pivot != None || right.leaf.pivot != None {
+    if checked_shape(left) != operators::Shape::Table || checked_shape(right) != operators::Shape::Table {
         fail!("关联需要两张已经投影的普通结果表。", step.body)
     } else { () };
     let bridge = match requested.relation {
         None => None,
         Some(symbol) => Some(relation_bridge(payload, catalog, relations, types, envelope, receipt.contractId, symbol, requested.navigation_role, left.summary, right.summary, step.body, quote))
     };
-    let spec = match bridge {
-        Some(_) => requested <~ {keys:[]},
-        None => if array::length(requested.keys) > 0 { requested } else {
-            requested <~ {keys: inferred_keys(catalog, casts, left.summary, right.summary, step.body)}
-        }
-    };
+    let spec = match bridge {Some(_) => requested <~ {keys:[]},None => requested};
     let field = fn(columns: Array(ps::ColumnSummary), name: String) {
         match array::find(columns, fn(column) { column.name == name }) {
             Some(column) => column,
@@ -298,15 +300,14 @@ fn(scope, left, right, step, requested, receipt, dialect, quote, catalog, casts,
     }), " AND ") };
     let left_join = spec.mode == "left_join" || spec.mode == "expand_optional";
     let taking_columns = left_join || spec.mode == "inner_join" || spec.mode == "expand";
-    let expand = spec.mode == "expand" || spec.mode == "expand_optional" ||
+    let fanout = spec.mode == "expand" || spec.mode == "expand_optional" ||
         (taking_columns && match bridge { Some(b) => b.many, None => False });
-    let inner_join = spec.mode == "inner_join" && !expand;
     let right_keys = match bridge { Some(b) => b.right_keys, None => array::map(spec.keys, fn(key) { key.right }) };
     let appended = array::filter(right.summary.columns, fn(c) {
         !array::any(spec.keys, fn(k) { k.left == k.right && k.right == c.name })
     });
     if taking_columns {
-        if !expand && !ps::is_unique(right.summary, right_keys) {
+        if !fanout && !ps::is_unique(right.summary, right_keys) {
             let keys = string::join(right_keys, ", ");
             fail!(diag::format(
                 "identity-join-right-not-unique",
@@ -328,11 +329,19 @@ fn(scope, left, right, step, requested, receipt, dialect, quote, catalog, casts,
     } else if spec.mode != "semi_join" && spec.mode != "anti_join" {
         fail!("unsupported identity join mode", step.body)
     } else { () };
+    # The preceding uniqueness check discharges the single-match obligation
+    # for ordinary joins. A multi-valued bridge still changes the grain.
+    let effect = if taking_columns {operators::join(!fanout,left_join)}
+        else if spec.marker != None {operators::Effect::Extend}
+        else {operators::effect(spec.mode)};
+    let output = operators::transform(operators::initial(False),effect);
+    let expand = !output.same_grain;
+    let inner_join = taking_columns && !expand && !operators::preserves_population(output);
     let lhs = string::join(array::map(spec.keys, fn(key) { `l.\{quote(key.left)}` }), ", ");
     let rhs = string::join(array::map(spec.keys, fn(key) { `r.\{quote(key.right)}` }), ", ");
     # NOT IN is not the complement of IN when either key contains NULL.
     let nullable_key = array::any(spec.keys, fn(key) {
-        field(left.summary.columns, key.left).nullable || field(right.summary.columns, key.right).nullable
+        !ps::proves_present(left.summary,key.left) || !ps::proves_present(right.summary,key.right)
     });
     # Marking is a scalar extension of the left row. It proves neither a
     # match nor a tighter row bound until the enclosing predicate is evaluated.
@@ -433,13 +442,13 @@ fn(scope, left, right, step, requested, receipt, dialect, quote, catalog, casts,
             ps::ColumnOrigin::CastField(f) => c <~ {origin:ps::ColumnOrigin::CastField(f <~ {source:`right_\{f.source}`})},
             ps::ColumnOrigin::Member(m) => c <~ {origin:ps::ColumnOrigin::Member(m <~ {node:`right_\{step.id}_\{m.node}`, is_root:False,
                 required_node:!left_join && m.required_node})},
+            ps::ColumnOrigin::GuardedMember(m) => c <~ {origin:ps::ColumnOrigin::GuardedMember(m <~ {
+                node:`right_\{step.id}_\{m.node}`,is_root:False,required_node:!left_join && m.required_node})},
             _ => c
         }
     });
-    let left_columns = array::map(left.summary.columns, fn(column) {
-        let c = if spec.mode == "inner_join" && array::any(spec.keys, fn(key) { key.left == column.name }) {
-            column <~ {nullable:False}
-        } else { column };
+    # Match facts belong to surviving factors. Keep the declared Option type.
+    let left_columns = array::map(left.summary.columns, fn(c) {
         match c.origin {
             ps::ColumnOrigin::CastField(f) => c <~ {origin:ps::ColumnOrigin::CastField(f <~ {source:`left_\{f.source}`})},
             _ => c
@@ -477,8 +486,6 @@ fn(scope, left, right, step, requested, receipt, dialect, quote, catalog, casts,
             total_sql: None,
             sql
         },
-        pivot: None,
-        pivot_rank: None,
         summary
     }
 };
@@ -588,8 +595,7 @@ def scan_projection: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(type
                 columns: array::map(columns, to_wire_column),
                 sql: rel::project(leaf_checked.leaf.sql, select, quote("union_branch"))
             },
-            continuation:None,
-            pivot_rank: leaf_checked.pivot_rank,
+            navigation:[],continuation:None,
             pivot_packed: leaf_checked.pivot_packed,
             viewport: None,
             overview: None,
@@ -718,8 +724,6 @@ def compose_tables: Fn(String, Array(Value), Array(CheckedLeaf), Array(RowAlignm
             total_sql: None,
             order_clause: if array::length(checked) == 1 { first.leaf.order_clause } else { None }
         },
-        pivot: None,
-        pivot_rank: None,
         summary: union_summary
     }
 };
@@ -748,218 +752,113 @@ def lower_relation_path_connects: Fn(
     Array(typed::Relation),
     Array(RelationPathSpec)
 ) -> RelExpr = fn(expr, catalog, relations, relation_paths) {
-    if relation_paths == [] { expr } else {
-        let lower_branch = fn(branch: Value) {
-            let plan = decode_plan(branch);
-            let lowered = lower_relation_path_connects(plan, catalog, relations, relation_paths);
-            if lowered == plan { branch } else {
-                let encoded_source = match lowered.source {
-                    RelSource::Scan(s) => codec::encode(s),
-                    RelSource::Derived(v) => codec::encode({kind: "regroup", inputs: [v]}.ty!(Inputs)),
-                    RelSource::UnionAll(vs) => codec::encode({kind: "union_all", inputs: vs}.ty!(Inputs)),
-                    RelSource::FanoutUnion((rel, vs)) => codec::encode({kind: "fanout_union_all", relation: rel, inputs: vs}.ty!(FanoutInputs)),
-                    RelSource::Join(pair) => codec::encode({kind: "identity_join", inputs: [pair.0, pair.1]}.ty!(Inputs)),
-                    RelSource::Lookup(v) => codec::encode({kind: "lookup_identity", inputs: [v]}.ty!(Inputs)),
-                };
-                codec::encode({source: encoded_source, steps: lowered.steps}.ty!(PlanNode))
-            }
-        };
-        let has_group_by = array::length(expr.steps) > 0 && expr.steps[0].kind == "group_by";
-        match expr.source {
-            RelSource::Derived(branch) => {
-                if !has_group_by {
-                    expr <~ {source: RelSource::Derived(lower_branch(branch))}
-                } else {
-                    let branch_plan = decode_plan(branch);
-                    match branch_plan.source {
-                        RelSource::Scan(scan) => {
-                            let hit = array::find(
-                                array::enumerate(branch_plan.steps),
-                                fn(entry) {
-                                    if entry.1.kind != "connect" { False } else {
-                                        let c = codec::decode@[Connect](entry.1.body).unwrap!();
-                                        array::any(relation_paths, fn(rp) { rp.symbol == c.relation })
-                                    }
-                                }
-                            );
-                            match hit {
-                                None => expr,
-                                Some(entry) => {
-                                    let step_idx = entry.0;
-                                    let step = entry.1;
-                                    let c = codec::decode@[Connect](step.body).unwrap!();
-                                    if c.allow_missing == Some(True) {
-                                        fail!(
-                                            diag::format_with_params(
-                                                "multipath-connect-usage",
-                                                "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
-                                                `组合多路径关系 \{c.relation} 会沿多条路径扇出，不能使用 allow_none。`,
-                                                "",
-                                                codec::encode({relation: c.relation}.ty!(DiagRelationParam))
-                                            ),
-                                            step.body
-                                        )
-                                    } else { () };
-                                    if c.from != scan.root {
-                                        fail!("Multi-path relation requires the source as the query root", step.body)
-                                    } else { () };
-                                    let rp = match array::find(relation_paths, fn(item) { item.symbol == c.relation }) {
-                                        Some(item) => item,
-                                        None => fail!("unknown relation path", c.relation),
-                                    };
-                                    let new_branches = array::map(
-                                        rp.paths,
-                                        fn(pair) {
-                                            let first = match array::find(relations, fn(r) { r.symbol == pair.0 }) {
-                                                Some(r) => r,
-                                                None => fail!("Invalid model relationship path", rp.symbol, pair.0),
-                                            };
-                                            let second = match array::find(relations, fn(r) { r.symbol == pair.1 }) {
-                                                Some(r) => r,
-                                                None => fail!("Invalid model relationship path", rp.symbol, pair.1),
-                                            };
-                                            let mid_ds = match array::find(catalog, fn(d) { d.id == first.to }) {
-                                                Some(d) => d,
-                                                None => fail!("Invalid model relationship path", rp.symbol, first.to),
-                                            };
-                                            if first.from != rp.from || second.to != rp.to || first.to != second.from {
-                                                fail!("Invalid model relationship path", rp.symbol)
-                                            } else { () };
-                                            let mid_id = `__rp_\{step_idx}`;
-                                            let mid_node = {id: mid_id, dataset: mid_ds.symbol, union: None}.ty!(union_lowering::Node);
-                                            let new_scan = scan <~ {nodes: array::push(scan.nodes, mid_node)};
-                                            let s0 = {
-                                                id: `\{step.id}__rp_0`,
-                                                kind: "connect",
-                                                body: codec::encode({
-                                                    relation: pair.0,
-                                                    from: c.from,
-                                                    to: mid_id,
-                                                    required: Some(True),
-                                                    allow_missing: None,
-                                                }.ty!(Connect)),
-                                            }.ty!(Step);
-                                            let s1 = {
-                                                id: `\{step.id}__rp_1`,
-                                                kind: "connect",
-                                                body: codec::encode({
-                                                    relation: pair.1,
-                                                    from: mid_id,
-                                                    to: c.to,
-                                                    required: Some(True),
-                                                    allow_missing: None,
-                                                }.ty!(Connect)),
-                                            }.ty!(Step);
-                                            let new_steps = array::flat_map(
-                                                array::enumerate(branch_plan.steps),
-                                                fn(se) {
-                                                    if se.0 == step_idx { [s0, s1] } else { [se.1] }
-                                                }
-                                            );
-                                            codec::encode({source: codec::encode(new_scan), steps: new_steps}.ty!(PlanNode))
-                                        }
-                                    );
-                                    if array::length(new_branches) == 1 {
-                                        expr <~ {source: RelSource::Derived(new_branches[0])}
-                                    } else {
-                                        # 将多路径扇出语义写入 RelSource，由 PlanSummary::duplicate_multiplicity 统一传递至聚合安全性校验。
-                                        expr <~ {source: RelSource::FanoutUnion((rp.symbol, new_branches))}
-                                    }
-                                },
-                            }
-                        },
-                        _ => expr <~ {source: RelSource::Derived(lower_branch(branch))},
+    # Each child lowers its own path. Multiplicity is a result feature,
+    # independent of which consumer eventually discharges the obligation.
+    if relation_paths == [] { expr } else {match expr.source {
+        RelSource::Scan(scan) => {
+            let hit = array::find(
+                array::enumerate(expr.steps),
+                fn(entry) {
+                    if entry.1.kind != "connect" { False } else {
+                        let c = codec::decode@[Connect](entry.1.body).unwrap!();
+                        array::any(relation_paths, fn(rp) { rp.symbol == c.relation })
                     }
                 }
-            },
-            RelSource::UnionAll(branches) => expr <~ {source: RelSource::UnionAll(array::map(branches, lower_branch))},
-            RelSource::FanoutUnion((rel, branches)) => expr <~ {source: RelSource::FanoutUnion((rel, array::map(branches, lower_branch)))},
-            RelSource::Join(pair) => expr <~ {source: RelSource::Join((lower_branch(pair.0), lower_branch(pair.1)))},
-            RelSource::Lookup(inner) => expr <~ {source: RelSource::Lookup(lower_branch(inner))},
-            RelSource::Scan(_) => expr,
-        }
-    }
-};
-
-type GroupIdentity = struct { site:Option(Value), kind: String, node: String, policy: String };
-
-# A semi/anti join filters the left rows without changing their columns.
-# Follow only that input, keeping the predicates and their peers in place.
-def grouping_scan: Fn(PlanNode) -> (PlanNode,Fn(PlanNode) -> PlanNode) = fn(branch) {
-    let kind = wire_kind(branch.source);
-    if kind == "scan" {(branch,fn(node:PlanNode) {node})}
-    else if kind == "identity_join" && array::length(branch.steps) == 1 && branch.steps[0].kind == "identity_join" {
-        let join = codec::decode@[IdentityJoin](branch.steps[0].body).unwrap!();
-        let pair = codec::decode@[Inputs](branch.source).unwrap!();
-        if array::length(pair.inputs) != 2 || join.keys == [] || join.marker != None || (join.mode != "exists" && join.mode != "not_exists") {
-            fail!("identity grouping requires a row-preserving projection of the left input",branch.source)
-        } else { () };
-        let (leaf,rebuild) = grouping_scan(codec::decode@[PlanNode](pair.inputs[0]).unwrap!());
-        (leaf,fn(node:PlanNode) {
-            branch <~ {source:codec::encode(pair <~ {inputs:[codec::encode(rebuild(node)),pair.inputs[1]]})}
-        })
-    } else {fail!("identity grouping requires a scan projection",branch.source)}
-};
-
-# Resolve identity members in the scan's scope before union lowering or
-# projection can discard them. Only the model supplies physical key columns.
-def expand_group_identities: Fn(RelExpr, uk::Catalog, Array(typed::Dataset)) -> RelExpr = fn(plan, scope, catalog) {
-    match (plan.source, array::get(plan.steps, 0)) {
-        (RelSource::Derived(input), Some(group)) => if group.kind != "group_by" || wire_kind(group.body) != "record" { plan } else {
-            let record = codec::decode@[Record](group.body).unwrap!();
-            let identities = array::filter(record.fields, fn(f) { wire_kind(f.value) == "identity" });
-            let names = array::map(record.fields, fn(f) { f.name });
-            if ps::dedup_strings(names) != names { fail!("duplicate grouping alias", group.body) } else { () };
-            if identities == [] { plan } else {
-                let (branch,rebuild) = grouping_scan(codec::decode@[PlanNode](input).unwrap!());
-                let scan = codec::decode@[Scan](branch.source).unwrap!();
-                let last = array::length(branch.steps) - 1;
-                let project = match array::get(branch.steps, last) {
-                    Some(p) => p,
-                    None => fail!("identity grouping requires a scan projection", group.body)
-                };
-                if scan.kind != "scan" || project.kind != "project" || wire_kind(project.body) != "record" {
-                    fail!("identity grouping requires a scan projection", group.body)
-                } else { () };
-                let projection = codec::decode@[Record](project.body).unwrap!();
-                let dimensions = array::filter(record.fields, fn(f) { wire_kind(f.value) != "identity" });
-                let expanded = array::fold(identities, (projection.fields, dimensions), fn(state, field) {
-                    let id = codec::decode@[GroupIdentity](field.value).unwrap!();
-                    let node = match array::find(scan.nodes, fn(n) { n.id == id.node }) {
-                        Some(n) => n,
-                        None => fail!("unknown grouped node", field.value)
+            );
+            match hit {
+                None => expr,
+                Some(entry) => {
+                    let step_idx = entry.0;
+                    let step = entry.1;
+                    let c = codec::decode@[Connect](step.body).unwrap!();
+                    if c.allow_missing == Some(True) {
+                        fail!(
+                            diag::format_with_params(
+                                "multipath-connect-usage",
+                                "A multi-path connection requires deny_none and grouping with a distinct count of the complete source key",
+                                `组合多路径关系 \{c.relation} 会沿多条路径扇出，不能使用 allow_none。`,
+                                diag::multipath_guidance,
+                                codec::encode({relation: c.relation}.ty!(DiagRelationParam))
+                            ),
+                            step.body
+                        )
+                    } else { () };
+                    if c.from != scan.root {
+                        fail!("Multi-path relation requires the source as the query root", step.body)
+                    } else { () };
+                    let rp = match array::find(relation_paths, fn(item) { item.symbol == c.relation }) {
+                        Some(item) => item,
+                        None => fail!("unknown relation path", c.relation),
                     };
-                    if id.policy != "default" && id.policy != "allow_none" && id.policy != "deny_none" { fail!("invalid identity null policy", field.value) } else { () };
-                    let keys = union_lowering::group_members(scope, catalog, node);
-                    if keys == [] { fail!("identity grouping requires a complete published key", field.value) } else { () };
-                    array::fold(keys, state, fn(acc, key) {
-                        let member = codec::encode({kind:"member", node:id.node, member:key}.ty!(Member));
-                        let value = if id.policy == "deny_none" {
-                            codec::encode({kind:"call", name:"deny_none", args:[member]}.ty!(Call))
-                        } else { member };
-                        let existing = array::find(acc.0, fn(f) { f.value == member || f.value == value });
-                        let name = match existing { Some(f) => f.name, None => fresh_group_name(acc.0, `identity_input_\{array::length(acc.0)}`) };
-                        let inputs = match existing {
-                            Some(_) => array::map(acc.0, fn(f) { if f.name == name { f <~ {value} } else { f } }),
-                            None => array::push(acc.0, {name, value}.ty!(Field))
-                        };
-                        let output = if id.policy == "default" {
-                            codec::encode({kind:"identity_column",name,site:diagnostic_site(field.value)}.ty!(IdentityColumn))
-                        } else { codec::encode({kind:"output",name}.ty!(Output)) };
-                        (inputs, array::push(acc.1, {name:fresh_group_name(acc.1, name), value:output}.ty!(Field)))
-                    })
-                });
-                let steps = array::map(array::enumerate(branch.steps), fn(item) {
-                    if item.0 == last { project <~ {body:codec::encode(projection <~ {fields:expanded.0})} } else { item.1 }
-                });
-                let source = RelSource::Derived(codec::encode(rebuild(branch <~ {steps})));
-                plan <~ {source, steps:array::map(plan.steps, fn(s) {
-                    if s.id == group.id { s <~ {body:codec::encode(record <~ {fields:expanded.1})} } else { s }
-                })}
+                    # Only the scan belongs to each physical path. A selection or
+                    # another projection consumes the combined relation once.
+                    let empty = [].ty!(Array(Step));
+                    let (prefix,suffix,_) = array::fold(expr.steps,(empty,empty,False),fn(a,s) {
+                        if a.2 {(a.0,array::push(a.1,s),True)} else {(array::push(a.0,s),a.1,s.kind == "project")}
+                    });
+                    let new_branches = array::map(
+                        rp.paths,
+                        fn(pair) {
+                            let first = match array::find(relations, fn(r) { r.symbol == pair.0 }) {
+                                Some(r) => r,
+                                None => fail!("Invalid model relationship path", rp.symbol, pair.0),
+                            };
+                            let second = match array::find(relations, fn(r) { r.symbol == pair.1 }) {
+                                Some(r) => r,
+                                None => fail!("Invalid model relationship path", rp.symbol, pair.1),
+                            };
+                            let mid_ds = match array::find(catalog, fn(d) { d.id == first.to }) {
+                                Some(d) => d,
+                                None => fail!("Invalid model relationship path", rp.symbol, first.to),
+                            };
+                            if first.from != rp.from || second.to != rp.to || first.to != second.from {
+                                fail!("Invalid model relationship path", rp.symbol)
+                            } else { () };
+                            let mid_id = `__rp_\{step_idx}`;
+                            let mid_node = {id: mid_id, dataset: mid_ds.symbol, union: None}.ty!(union_lowering::Node);
+                            let new_scan = scan <~ {nodes: array::push(scan.nodes, mid_node)};
+                            let s0 = {
+                                id: `\{step.id}__rp_0`,
+                                kind: "connect",
+                                body: codec::encode({
+                                    relation: pair.0,
+                                    from: c.from,
+                                    to: mid_id,
+                                    required: Some(True),
+                                    allow_missing: None,
+                                }.ty!(Connect)),
+                            }.ty!(Step);
+                            let s1 = {
+                                id: `\{step.id}__rp_1`,
+                                kind: "connect",
+                                body: codec::encode({
+                                    relation: pair.1,
+                                    from: mid_id,
+                                    to: c.to,
+                                    required: Some(True),
+                                    allow_missing: None,
+                                }.ty!(Connect)),
+                            }.ty!(Step);
+                            let new_steps = array::flat_map(
+                                array::enumerate(prefix),
+                                fn(se) {
+                                    if se.0 == step_idx { [s0, s1] } else { [se.1] }
+                                }
+                            );
+                            codec::encode({source: codec::encode(new_scan), steps: new_steps}.ty!(PlanNode))
+                        }
+                    );
+                    if new_branches == [] {fail!("empty relation path",c.relation)}
+                    else if array::length(new_branches) == 1 {
+                        {source:RelSource::Derived(new_branches[0]),steps:suffix}.ty!(RelExpr)
+                    } else {
+                        {source:RelSource::FanoutUnion((rp.symbol,new_branches)),steps:suffix}.ty!(RelExpr)
+                    }
+                }
             }
         },
-        _ => plan
-    }
+        _ => expr
+    }}
 };
 
 type RankInput = struct { projection: Record, node: Option(String) };
@@ -980,160 +879,289 @@ def rank_members: Fn(Record, String, Array(String), String) -> (Record, Array(St
     (record <~ {fields:result.0}, result.1)
 };
 
-# Split at the last post-ranking edge. The left child retains every earlier
-# operation, so a filter or a preceding fan-out cannot move across the rank.
-def lower_ranked_scan: Fn(RelExpr, uk::Catalog, Array(typed::Dataset), Array(typed::Relation)) -> RelExpr = fn(plan, scope, catalog, relations) {
-    let indexed = array::enumerate(plan.steps);
-    match (plan.source, array::find(indexed, fn(item) { item.1.kind == "rank_input" })) {
-        (RelSource::Scan(scan), Some(input)) => {
-            if array::any(indexed, fn(item) { item.0 != input.0 && item.1.kind == "rank_input" }) {
-                fail!("duplicate rank_input", input.1.body)
+# A producer owns its projected columns and the operators applied to that
+# relation before the next expansion. An endpoint stays bound to its original
+# producer even if a later edge fans out from another endpoint.
+type RankProducer = struct {
+    before:Array(Step), output:Step, fields:Record, after:Array(Step),
+    expansion:Option((Scan,Step)), peers:Array((String,Field)), aligned:Bool
+};
+# Bind member leaves to private scan slots. An output reference from the
+# caller cannot name one of these slots. The normal scalar binder supplies
+# totality and population evidence after this change of scope.
+def rank_operand: Fn(Value,Option(String),Array(Field)) -> (Array(Field),Value) = fn(value,owner,slots) {
+    match operator_expression(value) {
+        Some(op) => {
+            let (fields,args) = array::fold(op.operands,(slots,[].ty!(Array(Value))),fn(acc,arg) {
+                let (fields,term) = rank_operand(arg,owner,acc.0);
+                (fields,array::push(acc.1,term))
+            });
+            (fields,replace_operands(value,args))
+        },
+        None => match wire_kind(value) {
+            "member" => {
+                let m = codec::decode@[Member](value).unwrap!();
+                if owner != None && owner != Some(m.node) {fail!("ranked peer export references another endpoint",value)} else { () };
+                let (fields,names) = rank_members({kind:"record",fields:slots}.ty!(Record),m.node,[m.member],"rank_operand");
+                (fields.fields,codec::encode({kind:"output",name:names[0]}.ty!(Output)))
+            },
+            "mapped_comparison" => {
+                let term = codec::decode@[Membership](value).unwrap!();
+                let (fields,arg) = rank_operand(term.value,owner,slots);
+                (fields,codec::encode(term <~ {value:arg}))
+            },
+            "output" => fail!("ranking producer cannot read projected outputs",value),
+            _ => (slots,value)
+        }
+    }
+};
+
+def rank_leaf: Fn(Scan,RankProducer) -> Value = fn(source,p) {
+    let leaf = fn(fields:Array(Field)) {
+        let steps = array::push(p.before,p.output <~ {body:codec::encode(p.fields <~ {fields})});
+        codec::encode({source:codec::encode(source),steps}.ty!(PlanNode))
+    };
+    let exports = array::concat([array::map(p.fields.fields,fn(f) {(None.ty!(Option(String)),f)}),
+        array::map(p.peers,fn(pair) {(Some(pair.0),pair.1)})]);
+    # Preserve the scan ABI for a direct layout, including alignment slots.
+    let direct = array::all(exports,fn(e) {wire_kind(e.1.value) == "member" &&
+        (e.0 == None || e.0 == Some(codec::decode@[Member](e.1.value).unwrap!().node))});
+    if direct || (p.peers == [] && p.aligned) {
+        leaf(array::map(exports,fn(e) {e.1}))
+    } else {
+        let empty = [].ty!(Array(Field));
+        let (slots,fields) = array::fold(exports,(empty,empty),fn(acc,e) {
+            let (slots,value) = rank_operand(e.1.value,e.0,acc.0);
+            let bound = bind_expression(value);
+            let f = bound.feature;
+            if f.free_inputs == None || f.population != [] || f.required || f.restrictions != [] {
+                fail!("ranking exports require a total row-local expression",e.1.value)
             } else { () };
-            # Validate before splitting, which removes every occurrence of a peer id.
-            if array::any(scan.nodes, fn(n) {
-                array::length(array::filter(scan.nodes, fn(other) { other.id == n.id })) != 1
-            }) { fail!("duplicate ranking node", scan.root) } else { () };
-            let rank = match array::get(plan.steps, input.0 + 1) {
-                Some(s) => s, None => fail!("missing partition ranking", input.1.body)
-            };
-            if rank.kind != "top_per" || scan.pair != None { fail!("rank_input requires top_per on a scan", rank.body) } else { () };
-            let spec = codec::decode@[typed::Partition](rank.body).unwrap!();
-            let binding = codec::decode@[RankInput](input.1.body).unwrap!();
-            let node = fn(id: String) {
-                match array::find(scan.nodes, fn(n) { n.id == id }) {
-                    Some(n) => n, None => fail!("unknown ranking node", id)
+            (slots,array::push(acc.1,e.1 <~ {value:bound.value}))
+        });
+        let input = codec::encode({kind:"regroup",inputs:[leaf(slots)]}.ty!(Inputs));
+        let projection = p.output <~ {id:`bound_\{p.output.id}`,body:codec::encode(p.fields <~ {fields})};
+        codec::encode({source:input,steps:[projection]}.ty!(PlanNode))
+    }
+};
+
+type RankFlow = struct {
+    prefix:Array(Step), identity:Option(Array(String)), ranked:Bool, producers:Array(RankProducer),
+    owners:Array((String,Int)), edge:Option((Int,Step,Connect)), cast:Option(Step),
+    duty:Option(PartitionDuty), aligned:Bool, present:Array(String)
+};
+def rank_producer: Fn(Array(RankProducer),Int,RankProducer) -> Array(RankProducer) = fn(xs,index,item) {
+    match array::set(xs,index,item) {
+        Some(updated) => updated, None => fail!("unknown ranking producer",item.output.body)
+    }
+};
+def scan_node: Fn(Scan,String) -> Node = fn(scan,id) {
+    match array::find(scan.nodes,fn(n) {n.id == id}) {
+        Some(n) => n, None => fail!("unknown scan node",id)
+    }
+};
+def concrete_edge: Fn(Array(typed::Dataset),Array(typed::Relation),String,Bool,Node,Node,Array(String)) -> operators::Edge =
+fn(catalog,relations,symbol,forward,anchor,peer,present) {
+    let endpoint = fn(n:Node) {
+        array::find(catalog,fn(d) {n.union == None && d.symbol == n.dataset})
+    };
+    match (endpoint(anchor),endpoint(peer)) {
+        (Some(a),Some(b)) => operators::bound_edge(relations,symbol,forward,a.id,b.id,
+            array::any(present,fn(id) {id == anchor.id})),
+        _ => operators::unknown_edge
+    }
+};
+def rank_expand: Fn(RankFlow,Scan,Int,Step,Connect,Step,uk::Catalog,Array(typed::Dataset),Array(typed::Relation)) -> RankFlow =
+fn(flow,scan,index,link,edge,output,scope,catalog,relations) {
+    let left = array::find(flow.owners,fn(e) {e.0 == edge.from});
+    let right = array::find(flow.owners,fn(e) {e.0 == edge.to});
+    if edge.required == Some(True) && edge.allow_missing == Some(True) {fail!("conflicting ranked connect null policies",link.body)} else { () };
+    let (forward, owner) = match (left,right) {
+        (Some(binding),None) => (True,binding.1),
+        (None,Some(binding)) => (False,binding.1),
+        _ => fail!("ranked connect requires one bound endpoint and one new endpoint with a single null policy",link.body)
+    };
+    let anchor = scan_node(scan,if forward {edge.from} else {edge.to});
+    let peer = scan_node(scan,if forward {edge.to} else {edge.from});
+    let evidence = concrete_edge(catalog,relations,edge.relation,forward,anchor,peer,flow.present);
+    let optional = edge.allow_missing == Some(True);
+    let present = if optional && !evidence.guaranteed {flow.present} else {array::push(flow.present,peer.id)};
+    if flow.duty != None {
+        let rows = operators::transform(operators::initial(False),operators::edge_effect(evidence,optional));
+        if !operators::preserves_population(rows) || flow.cast != None {
+            fail!("connect may change truncate_per counts. Use top_per before connect",link.body)
+        } else { () };
+        # Exactly one output per input commutes with partition ranking. Keep
+        # the count and its final limit in one stage, without a second scan.
+        let projection = codec::decode@[Record](output.body).unwrap!();
+        if projection.kind != "record" {fail!("ranked peer requires a record",output.body)} else { () };
+        let origin = flow.producers[owner];
+        let peers = array::concat([origin.peers,array::map(projection.fields,fn(f) {(peer.id,f)})]);
+        let updated = origin <~ {before:array::push(origin.before,link),peers};
+        let producers = rank_producer(flow.producers,owner,updated);
+        let owners = array::push(flow.owners,(peer.id,owner));
+        flow <~ {producers,owners,present,edge:None}
+    } else {
+        let alignment = match flow.cast {
+            None => [].ty!(Array(Step)),
+            Some(cast) => {
+                let target = codec::decode@[CastTarget](cast.body).unwrap!();
+                if target.node != Some(peer.id) {fail!("ranked alignment requires the connected endpoint",cast.body)} else { () };
+                let original = {root:anchor.id,nodes:[anchor,peer],pair:None,steps:[link]}.ty!(Intent);
+                let _bound = alignment_scope(original,peer.id,relations,[],cast.body);
+                [cast]
+            }
+        };
+        let many = if array::any(relations,fn(r) {r.symbol == edge.relation}) {
+            !evidence.at_most_one
+        } else if array::any(scope.unions,fn(u) {
+            u.id == scan_node(scan,edge.from).dataset && array::any(u.relations,fn(r) {r.symbol == edge.relation})
+        }) {False} else {fail!("unknown ranked relation",link.body)};
+        let grain = match array::find(catalog,fn(d) {d.symbol == anchor.dataset}) {
+            Some(d) => match d.grain_keys {Some(keys) => keys,None => []},
+            None => match array::find(scope.unions,fn(u) {u.id == anchor.dataset}) {
+                Some(u) => u.identityKeys, None => []
+            }
+        };
+        let origin = flow.producers[owner];
+        let (left_fields,left_names) = rank_members(origin.fields,anchor.id,grain,`rank_left_\{index}`);
+        let (fields,right_names) = rank_members(codec::decode@[Record](output.body).unwrap!(),anchor.id,grain,`rank_right_\{index}`);
+        let producers = rank_producer(flow.producers,owner,origin <~ {fields:left_fields});
+        let branch = scan <~ {root:if many {peer.id} else {anchor.id},nodes:[anchor,peer]};
+        let matched = link <~ {body:codec::encode(edge <~ {required:Some(True),allow_missing:None})};
+        let keys = array::map(array::enumerate(left_names),fn(key) { {left:key.1,right:right_names[key.0]}.ty!(IdentityKey) });
+        let join = {site:None,keys,mode:if edge.allow_missing == Some(True) {"expand_optional"} else {"expand"},relation:None,navigation_role:None,marker:None,min_count:None,strip_peers:None,policy:None}.ty!(IdentityJoin);
+        let step = link <~ {kind:"identity_join",body:codec::encode(join)};
+        let producer:RankProducer = {before:array::concat([[matched],alignment]),output,fields,after:[],expansion:Some((branch,step)),peers:[],aligned:flow.cast != None};
+        let owners = array::push(flow.owners,(peer.id,array::length(producers)));
+        flow <~ {owners,present,producers:array::push(producers,producer),edge:None,cast:None}
+    }
+};
+def rank_align_root: Fn(RankFlow,Step,Step) -> RankFlow = fn(flow,cast,output) {
+    let target = codec::decode@[CastTarget](cast.body).unwrap!();
+    if array::length(flow.producers) != 1 || target.keep_keys != None || flow.duty != None {
+        fail!("ranked alignment requires a final projection after top_per",cast.body)
+    } else { () };
+    let root = flow.producers[0];
+    let visible = codec::decode@[Record](output.body).unwrap!();
+    let kept = array::map(array::enumerate(root.fields.fields),fn(e) {e.1 <~ {name:`dari_cast_peer_\{e.0}`}});
+    let aliases = array::map(array::enumerate(kept),fn(e) {
+        let value = codec::encode({kind:"output",name:e.1.name}.ty!(Output));
+        {name:root.fields.fields[e.0].name,value}.ty!(Field)
+    });
+    let fields = visible <~ {fields:array::concat([visible.fields,aliases])};
+    let before = array::push(root.before,cast <~ {body:codec::encode(target <~ {keep_keys:Some(kept)})});
+    let final = array::map(visible.fields,fn(f) {f <~ {value:codec::encode({kind:"output",name:f.name}.ty!(Output))}});
+    let after = array::push(root.after,output <~ {body:codec::encode(visible <~ {fields:final})});
+    flow <~ {producers:[root <~ {before,fields,after,aligned:True}],cast:None,aligned:True}
+};
+def rank_identity_after: Fn(Option(Array(String)),Step) -> Option(Array(String)) = fn(identity,step) {
+    match identity {
+        None => None,
+        Some(keys) => if step.kind == "project" {
+            let fields = codec::decode@[Record](step.body).unwrap!().fields;
+            Some(array::map(keys,fn(key) {
+                match array::find(fields,fn(f) {wire_kind(f.value) == "output" && codec::decode@[Output](f.value).unwrap!().name == key}) {
+                    Some(f) => f.name,
+                    None => if array::any(fields,fn(f) {f.name == "@"}) {key} else {fail!("ranking projection lost identity",step.body)}
                 }
-            };
-            let links = array::filter(indexed, fn(item) { item.0 > input.0 && item.1.kind == "connect" });
-            let segment = fn(start: Int, end: Int) {
-                array::flat_map(indexed, fn(item) { if item.0 >= start && item.0 < end { [item.1] } else { [] } })
-            };
-            if links == [] {
-                let (projection, partition) = match binding.node {
-                    None => (binding.projection, rank),
-                    Some(id) => {
-                        if spec.keys != [] || spec.by_identity == Some(True) { fail!("ambiguous rank identity", rank.body) } else { () };
-                        let keys = union_lowering::group_members(scope, catalog, node(id));
-                        let (fields, names) = rank_members(binding.projection, id, keys, "rank_identity");
-                        (fields, rank <~ {body:codec::encode(spec <~ {keys:names})})
-                    }
-                };
-                let tail = segment(input.0 + 2, array::length(indexed));
-                let (steps, after) = match array::find(array::enumerate(tail), fn(e) { e.1.kind == "cast_as" }) {
-                    None => {
-                        let project = input.1 <~ {kind:"project", body:codec::encode(projection)};
-                        (array::push(segment(0, input.0), project), tail)
-                    },
-                    Some(entry) => {
-                        let cast = entry.1;
-                        let target = codec::decode@[CastTarget](cast.body).unwrap!();
-                        if array::length(tail) != entry.0+2 || tail[entry.0+1].kind != "project" || target.keep_keys != None || spec.count_rows == Some(True) {
-                            fail!("ranked alignment requires a final projection after top_per", cast.body)
-                        } else { () };
-                        let output = tail[entry.0+1];
-                        let visible = codec::decode@[Record](output.body).unwrap!();
-                        let kept = array::map(array::enumerate(projection.fields), fn(e) {
-                            e.1 <~ {name:`dari_cast_peer_\{e.0}`}
-                        });
-                        let aliases = array::map(array::enumerate(kept), fn(e) {
-                            let value = codec::encode({kind:"output",name:e.1.name}.ty!(Output));
-                            {name:projection.fields[e.0].name,value}.ty!(Field)
-                        });
-                        let fields = array::concat([visible.fields,aliases]);
-                        let steps = array::concat([segment(0,input.0),[
-                            cast <~ {body:codec::encode(target <~ {keep_keys:Some(kept)})},
-                            input.1 <~ {kind:"project", body:codec::encode(visible <~ {fields})}
-                        ]]);
-                        let final = array::map(visible.fields, fn(f) { f <~ {value:codec::encode({kind:"output",name:f.name}.ty!(Output))} });
-                        (steps, array::push(segment(input.0+2,input.0+2+entry.0),output <~ {body:codec::encode(visible <~ {fields:final})}))
-                    }
-                };
-                let leaf = codec::encode({source:codec::encode(scan), steps}.ty!(PlanNode));
-                {source:RelSource::Derived(leaf), steps:array::concat([[partition], after])}.ty!(RelExpr)
-            } else {
-                let last = links[array::length(links) - 1];
-                if spec.count_rows == Some(True) { fail!("connect may change truncate_per counts. Use top_per before connect", last.1.body) } else { () };
-                let edge = codec::decode@[Connect](last.1.body).unwrap!();
-                let prior = segment(0, last.0);
-                let bound = fn(id: String, end: Int) {
-                    id == scan.root || array::any(segment(0, end), fn(s) {
-                        if s.kind != "connect" { False } else {
-                            let c = codec::decode@[Connect](s.body).unwrap!();
-                            c.from == id || c.to == id
+            }))
+        } else {
+            let facts = operators::transform(operators::initial(True),operators::effect(step.kind));
+            if facts.same_grain && facts.shape == operators::Shape::Table {identity} else {fail!("ranking lost identity",step.body)}
+        }
+    }
+};
+# Decode the wire framing once. Proofs consume the current bindings, grain and
+# outstanding count obligation. No prior step is inspected to infer these facts.
+def lower_ranked_scan: Fn(RelExpr, uk::Catalog, Array(typed::Dataset), Array(typed::Relation)) -> RelExpr = fn(plan, scope, catalog, relations) {
+    match plan.source {
+        RelSource::Scan(scan) => {
+            let initial:RankFlow = {prefix:[],identity:None,ranked:False,producers:[],owners:[(scan.root,0)],edge:None,cast:None,duty:None,aligned:False,present:[scan.root]};
+            let result = array::fold(array::enumerate(plan.steps),initial,fn(flow,item) {
+                let step = item.1;
+                if step.kind == "rank_input" {
+                    if flow.producers != [] {fail!("duplicate rank_input",step.body)} else { () };
+                    if array::any(scan.nodes,fn(n) {
+                        array::length(array::filter(scan.nodes,fn(other) {other.id == n.id})) != 1
+                    }) {fail!("duplicate ranking node",scan.root)} else { () };
+                    let binding = codec::decode@[RankInput](step.body).unwrap!();
+                    # The scan exports a relation. Its optional identity is an
+                    # input feature, not a constraint on the next operator.
+                    if scan.pair != None || binding.projection.kind != "record" {fail!("rank_input requires a scan projection",step.body)} else { () };
+                    let (fields,identity) = match binding.node {
+                        None => (binding.projection,None),
+                        Some(id) => {
+                            let keys = union_lowering::group_members(scope,catalog,scan_node(scan,id));
+                            let (fields,names) = rank_members(binding.projection,id,keys,"rank_identity");
+                            (fields,Some(names))
                         }
-                    })
-                };
-                if bound(edge.from, last.0) == bound(edge.to, last.0) || (edge.required == Some(True) && edge.allow_missing == Some(True)) {
-                    fail!("ranked connect requires one bound endpoint and one new endpoint with a single null policy", last.1.body)
-                } else { () };
-                let forward = bound(edge.from, last.0);
-                let anchor = node(if forward { edge.from } else { edge.to });
-                let peer = node(if forward { edge.to } else { edge.from });
-                let alignment = match array::get(plan.steps, last.0 + 1) {
-                    Some(s) => if s.kind == "cast_as" { [s] } else { [] }, None => []
-                };
-                let optional = edge.allow_missing == Some(True);
-                if alignment != [] {
-                    let target = codec::decode@[CastTarget](alignment[0].body).unwrap!();
-                    if target.node != Some(peer.id) { fail!("ranked alignment requires the connected endpoint", alignment[0].body) }
-                    else {
-                        let original = {root:anchor.id, nodes:[anchor, peer], pair:None, steps:[last.1]}.ty!(Intent);
-                        require_alignment(original, peer.id, relations, [], alignment[0].body)
+                    };
+                    let root:RankProducer = {before:flow.prefix,output:step <~ {kind:"project"},fields,after:[],expansion:None,peers:[],aligned:False};
+                    flow <~ {prefix:[],identity,producers:[root]}
+                } else if flow.producers == [] {
+                    let (owners,present) = if step.kind == "connect" {
+                        let edge = codec::decode@[Connect](step.body).unwrap!();
+                        let forward = array::any(flow.owners,fn(o) {o.0 == edge.from});
+                        let anchor = scan_node(scan,if forward {edge.from} else {edge.to});
+                        let peer = scan_node(scan,if forward {edge.to} else {edge.from});
+                        let evidence = concrete_edge(catalog,relations,edge.relation,forward,anchor,peer,flow.present);
+                        let present = if edge.required == Some(True) || evidence.guaranteed {
+                            ps::dedup_strings(array::concat([flow.present,[edge.from,edge.to]]))
+                        } else {flow.present};
+                        (array::concat([flow.owners,[(edge.from,0),(edge.to,0)]]),present)
+                    } else {(flow.owners,flow.present)};
+                    flow <~ {owners,present,prefix:array::push(flow.prefix,step)}
+                } else if flow.aligned {fail!("ranked alignment requires a final projection after top_per",step.body)}
+                else if step.kind == "cast_as" && flow.cast == None {flow <~ {cast:Some(step)}}
+                else if flow.edge != None || flow.cast != None {
+                    if step.kind != "project" {fail!("expected ranked endpoint projection",step.body)} else { () };
+                    match (flow.edge,flow.cast) {
+                        (Some(edge),_) => rank_expand(flow,scan,edge.0,edge.1,edge.2,step,scope,catalog,relations),
+                        (None,Some(cast)) => rank_align_root(flow,cast,step),
+                        _ => fail!("missing ranking producer",step.body)
                     }
-                } else { () };
-                let end = last.0 + 1 + array::length(alignment);
-                let output = match array::get(plan.steps, end) {
-                    Some(s) => s, None => fail!("missing ranked endpoint projection", last.1.body)
-                };
-                if output.kind != "project" { fail!("expected ranked endpoint projection", output.body) } else { () };
-                # Public edges must retain the original root. The union planner resolves
-                # member-specific direction, required traits and missing implementations.
-                let many = match array::find(relations, fn(r) { r.symbol == edge.relation }) {
-                    Some(r) => {
-                        let cardinality = if forward { r.toCardinality } else { r.fromCardinality };
-                        cardinality == edsl::Cardinality::Many0 || cardinality == edsl::Cardinality::Many1
-                    },
-                    None => if array::any(scope.unions, fn(u) {
-                        u.id == node(edge.from).dataset && array::any(u.relations, fn(r) { r.symbol == edge.relation })
-                    }) { False } else { fail!("unknown ranked relation", last.1.body) }
-                };
-                let grain = match array::find(catalog, fn(d) { d.symbol == anchor.dataset }) {
-                    Some(d) => match d.grain_keys { Some(keys) => keys, None => [] },
-                    None => match array::find(scope.unions, fn(u) { u.id == anchor.dataset }) {
-                        Some(u) => u.identityKeys, None => []
-                    }
-                };
-                let initial = bound(anchor.id, input.0);
-                let producer = if initial { input.0 } else {
-                    match array::find(links, fn(item) {
-                        let c = codec::decode@[Connect](item.1.body).unwrap!();
-                        item.0 < last.0 && (c.from == anchor.id || c.to == anchor.id)
-                    }) {
-                        Some(item) => item.0 + 1,
-                        None => fail!("missing ranked anchor", last.1.body)
-                    }
-                };
-                let origin = if producer == input.0 { binding.projection } else {
-                    codec::decode@[Record](prior[producer].body).unwrap!()
-                };
-                let (left_fields, left_names) = rank_members(origin, anchor.id, grain, `rank_left_\{last.0}`);
-                let (right_fields, right_names) = rank_members(codec::decode@[Record](output.body).unwrap!(), anchor.id, grain, `rank_right_\{last.0}`);
-                let left_scan = scan <~ {nodes:array::filter(scan.nodes, fn(n) { n.id != peer.id })};
-                let left_steps = array::map(array::enumerate(prior), fn(item) {
-                    if item.0 != producer { item.1 } else {
-                        let body = if producer == input.0 { codec::encode(binding <~ {projection:left_fields}) } else { codec::encode(left_fields) };
-                        item.1 <~ {body}
+                } else if step.kind == "connect" {
+                    let edge = codec::decode@[Connect](step.body).unwrap!();
+                    flow <~ {edge:Some((item.0,step,edge))}
+                } else {
+                    let (step,identity,duty,ranked) = if step.kind == "top_per" || step.kind == "wide_per" {
+                        let spec = codec::decode@[typed::Partition](step.body).unwrap!();
+                        let bound = match flow.identity {
+                            None => step,
+                            Some(keys) => {
+                                if spec.keys != [] || spec.by_identity == Some(True) {fail!("ambiguous rank identity",step.body)} else { () };
+                                step <~ {body:codec::encode(spec <~ {keys})}
+                            }
+                        };
+                        (bound,None,partition_duty(flow.duty,bound,spec.count_rows == Some(True)),True)
+                    } else {
+                        (step,rank_identity_after(flow.identity,step),flow.duty,flow.ranked)
+                    };
+                    let index = array::length(flow.producers)-1;
+                    let producer = flow.producers[index];
+                    let updated = producer <~ {after:array::push(producer.after,step)};
+                    flow <~ {identity,duty,ranked,producers:rank_producer(flow.producers,index,updated)}
+                }
+            });
+            if result.producers != [] && !result.ranked {fail!("missing partition ranking",scan.root)} else { () };
+            if result.edge != None || result.cast != None {fail!("missing ranked endpoint projection",scan.root)} else { () };
+            if result.producers == [] {plan} else {
+                let nodes = array::filter(scan.nodes,fn(n) {!array::any(result.owners,fn(e) {e.0 == n.id && e.1 != 0})});
+                let root = result.producers[0];
+                let base = rank_leaf(scan <~ {nodes},root);
+                let first:PlanNode = {source:codec::encode({kind:"regroup",inputs:[base]}.ty!(Inputs)),steps:root.after};
+                let lowered = array::fold(result.producers,first,fn(left,p) {
+                    match p.expansion {
+                        None => left,
+                        Some(pair) => {
+                            let inputs = [codec::encode(left),rank_leaf(pair.0,p)];
+                            let source = codec::encode({kind:"identity_join",inputs}.ty!(Inputs));
+                            {source,steps:array::concat([[pair.1],p.after])}.ty!(PlanNode)
+                        }
                     }
                 });
-                let left = codec::encode({source:codec::encode(left_scan), steps:left_steps}.ty!(PlanNode));
-                let right_scan = scan <~ {root:if many { peer.id } else { anchor.id }, nodes:[anchor,peer]};
-                let matched = last.1 <~ {body:codec::encode(edge <~ {required:Some(True), allow_missing:None})};
-                let right_steps = array::concat([[matched], alignment, [output <~ {body:codec::encode(right_fields)}]]);
-                let right = codec::encode({source:codec::encode(right_scan), steps:right_steps}.ty!(PlanNode));
-                let keys = array::map(array::enumerate(left_names), fn(key) { {left:key.1, right:right_names[key.0]}.ty!(IdentityKey) });
-                let join = {site:None,keys, mode:if optional { "expand_optional" } else { "expand" }, relation:None, navigation_role:None, marker:None, min_count:None, strip_peers:None, policy:None}.ty!(IdentityJoin);
-                let step = last.1 <~ {kind:"identity_join", body:codec::encode(join)};
-                {source:RelSource::Join((left,right)), steps:array::concat([[step],segment(end+1,array::length(indexed))])}.ty!(RelExpr)
+                relation_of(lowered)
             }
         },
         _ => plan
@@ -1229,119 +1257,294 @@ def prepare_scan: Fn(RelExpr, uk::Catalog, Array(typed::Dataset)) -> RelExpr = f
     }
 };
 
-# Projected navigation keeps the original collection selection (including its
-# traits) even through intervening filters, ranks and output aliases.
-def navigation_nodes: Fn(Value) -> Array(Node) = fn(input) {
-    match decode_plan(input).source {
-        RelSource::Scan(scan) => scan.nodes,
-        RelSource::Derived(value) => navigation_nodes(value),
-        RelSource::Join(pair) => array::concat([navigation_nodes(pair.0), navigation_nodes(pair.1)]),
-        RelSource::Lookup(value) => navigation_nodes(value),
-        RelSource::UnionAll(_) => [],
-        RelSource::FanoutUnion(_) => []
+# A producer exports a bound endpoint or its first invalidation. Physical
+# slots are indexed by relation scope, never by a guessed pipeline depth.
+type Transport = struct {projection:Option(Record),elide:Bool};
+type AnchorTemplate = struct {
+    peer:Node,nodes:Array(Node),features:operators::Features,visible:Option(Array(String)),
+    reserved:Array(Field),slots:Dict(Dict(Transport))
+};
+type Navigation = enum {Available(AnchorTemplate),Lost((String,Value))};
+type NavigationRequest = struct {nodes:Array(Node),symbol:String,role:Option(String),site:Value};
+type NavigationDemand = struct {anchor:Node,edge:Connect,bindings:Array(Field),template:AnchorTemplate,site:Value};
+type Endpoint = struct {peer:Node,anchor:Array(ps::ColumnSummary),features:operators::Features};
+type ProvenRelation = struct {checked:CheckedLeaf,endpoint:Option(Endpoint),route:Navigation};
+def population_outputs: Fn(CheckedLeaf) -> Array(String) = fn(checked) {
+    match checked.continuation {Some(stage) => stage.population_columns,None => []}
+};
+type AnchorSlots = struct {peer:Node,bindings:Array(Field),features:operators::Features};
+
+# A union edge must discharge the same directional bounds on every possible
+# selected member. Trait selection can narrow this conservative superset.
+def scan_edge: Fn(uk::Catalog,Array(typed::Dataset),Array(typed::Relation),Connect,Bool,Node,Node,Array(String)) -> operators::Edge =
+fn(scope,catalog,relations,edge,forward,anchor,peer,present) {
+    let union = array::find(scope.unions,fn(u) {u.id == anchor.dataset});
+    let target = array::find(catalog,fn(d) {d.symbol == peer.dataset && peer.union == None});
+    match (union,target) {
+        (Some(u),Some(d)) => {
+            let matches = array::filter(u.relations,fn(r) {forward && r.symbol == edge.relation && r.peer == d.id});
+            let selected = match anchor.union {Some(spec) => spec.datasets,None => None};
+            let members = match selected {
+                Some(names) => if names == [] {u.members} else {
+                    array::filter(u.members,fn(m) {array::any(catalog,fn(ds) {
+                        ds.id == m.dataset && array::any(names,fn(name) {name == ds.symbol})
+                    })})
+                },
+                None => u.members
+            };
+            if array::length(matches) != 1 || members == [] {operators::unknown_edge} else {
+                let exists = array::any(present,fn(id) {id == anchor.id});
+                array::fold(members,{at_most_one:True,guaranteed:True}.ty!(operators::Edge),fn(acc,m) {
+                    let mapping = array::filter(matches[0].members,fn(r) {r.dataset == m.dataset});
+                    let bound = if array::length(mapping) != 1 {operators::unknown_edge}
+                        else if mapping[0].absent == Some(True) {{at_most_one:True,guaranteed:False}.ty!(operators::Edge)}
+                        else {match mapping[0].relation {
+                            Some(symbol) => operators::bound_edge(relations,symbol,!mapping[0].reversed,m.dataset,d.id,exists),
+                            None => operators::unknown_edge
+                        }};
+                    {at_most_one:acc.at_most_one && bound.at_most_one,guaranteed:acc.guaranteed && bound.guaranteed}.ty!(operators::Edge)
+                })
+            }
+        },
+        _ => concrete_edge(catalog,relations,edge.relation,forward,anchor,peer,present)
     }
 };
 
-def navigation_detail: Fn(Value, Value, Step, uk::Catalog, Array(typed::Dataset)) -> (Value, Array(String)) =
-fn(left, right, step, scope, catalog) {
-    let spec = codec::decode@[IdentityJoin](step.body).unwrap!();
-    let symbol = match spec.relation { Some(s) => s, None => fail!("missing navigation relation", step.body) };
-    let input = decode_plan(right);
-    let scan = match input.source { RelSource::Scan(s) => s, _ => fail!("expected navigation target", right) };
-    let ids = array::map(input.steps, fn(s) { s.id });
-    if ids != ps::dedup_strings(ids) || array::any(ids, fn(id) { id == "" }) {
-        fail!("query step identities must be nonempty and unique", step.body)
-    } else { () };
-    if array::length(scan.nodes) != 1 || scan.root != scan.nodes[0].id || scan.pair != None ||
-        input.steps == [] || input.steps[array::length(input.steps)-1].kind != "project" || spec.keys != [] ||
-        array::any(array::enumerate(input.steps), fn(e) { e.0 < array::length(input.steps)-1 && e.1.kind != "filter" }) {
-        fail!("expected a single navigation target projection without join overrides", step.body)
-    } else { () };
-    let peer = scan.nodes[0];
+# The injected anchor is private. Check references against the authored
+# environment before adding any synthetic fields, even inside predicates.
+def navigation_visible: Fn(Value, Array(Node), Option(Array(String))) -> Bool = fn(value, peer, columns) {
+    match value {
+        Value::Array(xs) => array::all(xs,fn(x) {navigation_visible(x,peer,columns)}),
+        Value::Object(o) => match dict::get(o,"kind") {
+            Some(Value::String("member")) => columns == None && array::any(peer,fn(n) {dict::get(o,"node") == Some(Value::String(n.id))}),
+            Some(Value::String("identity_members")) => columns == None && array::any(peer,fn(n) {dict::get(o,"node") == Some(Value::String(n.id))}),
+            Some(Value::String("output")) => match columns {
+                Some(names) => array::any(names,fn(n) {dict::get(o,"name") == Some(Value::String(n))}),
+                None => False
+            },
+            _ => array::all(dict::pairs(o),fn(p) {navigation_visible(p.1,peer,columns)})
+        },
+        _ => True
+    }
+};
+
+# Consume the verified extension schema, including labels added by Lookup.
+# An extension never restores an endpoint that was already lost.
+def extend_navigation: Fn(Navigation,ps::PlanSummary,ps::PlanSummary) -> Navigation = fn(route,before,after) {
+    match route {
+        Navigation::Lost(_) => route,
+        Navigation::Available(input) => {
+            let added = array::filter(after.columns,fn(c) { !array::any(before.columns,fn(old) {old.name == c.name}) });
+            let names = array::map(added,fn(c) {c.name});
+            let fields = array::map(names,fn(name) {
+                {name,value:codec::encode({kind:"output",name}.ty!(Output))}.ty!(Field)
+            });
+            Navigation::Available(input <~ {reserved:array::concat([input.reserved,fields]),
+                visible:match input.visible {Some(existing) => Some(array::concat([existing,names])),None => None}})
+        }
+    }
+};
+
+# Lowered helper steps have private IDs. A refinement is valid only for
+# the corresponding authored operation in this scope. Native operations
+# without a refinement retain their conservative contract.
+def bind_navigation: Fn(String,Navigation,RelExpr,Array(Step),Array((String,operators::Effect)),Bool,uk::Catalog,Array(typed::Dataset),Array(typed::Relation)) -> Navigation =
+fn(layer,inherited,authored,lowered,local,grouped,scope,catalog,relations) {
+    let kinds = dict::from_pairs(array::map(lowered,fn(s) {(s.id,s.kind)}));
+    let proved = dict::from_pairs(local);
+    let roots = match authored.source {RelSource::Scan(scan) => [scan.root],_ => []};
+    let source = match authored.source {
+        RelSource::Scan(scan) => if scan.pair != None {
+            Navigation::Lost(("navigation requires a single target endpoint: pair has two roots",codec::encode(scan)))
+        } else {
+            Navigation::Available({peer:scan_node(scan,scan.root),nodes:scan.nodes,features:operators::initial(True),
+                visible:None,reserved:[],slots:dict::from_pairs([])}.ty!(AnchorTemplate))
+        },
+        _ => inherited
+    };
+    let result = array::fold(authored.steps,(roots,roots,[].ty!(Array((String,Transport))),source),fn(state,op) {
+        let base = operators::effect(op.kind);
+        let (bound,present,effect) = match authored.source {
+            RelSource::Scan(scan) => if (op.kind == "connect" || op.kind == "connect_default") && scan.pair == None {
+                let edge = codec::decode@[Connect](op.body).unwrap!();
+                let forward = array::any(state.0,fn(id) {id == edge.from});
+                let reverse = array::any(state.0,fn(id) {id == edge.to});
+                if forward == reverse {(state.0,state.1,base)} else {
+                    let anchor = scan_node(scan,if forward {edge.from} else {edge.to});
+                    let peer = scan_node(scan,if forward {edge.to} else {edge.from});
+                    let proof = scan_edge(scope,catalog,relations,edge,forward,anchor,peer,state.1);
+                    let optional = edge.allow_missing == Some(True);
+                    let present = if optional && !proof.guaranteed {state.1} else {array::push(state.1,peer.id)};
+                    (array::push(state.0,peer.id),present,operators::anchored_edge(proof,optional))
+                }
+            } else {(state.0,state.1,base)},
+            _ => (state.0,state.1,base)
+        };
+        let effect = match dict::get(proved,op.id) {
+            Some(actual) => if dict::get(kinds,op.id) == Some(op.kind) {actual} else {effect},
+            None => if grouped && operators::rebinds(base) {operators::Effect::Group} else {effect}
+        };
+        let elide = effect == operators::Effect::Forward && base != effect;
+        let projection = if operators::rebinds(effect) && wire_kind(op.body) == "record" {
+            Some(codec::decode@[Record](op.body).unwrap!())
+        } else {None};
+        let next = match state.3 {
+            Navigation::Lost(_) => state.3,
+            Navigation::Available(input) => {
+                let features = operators::transform(input.features,effect);
+                if !operators::can_navigate(features) {
+                    Navigation::Lost((`navigation cannot preserve endpoint rows through \{op.kind}`,op.body))
+                } else if operators::rebinds(effect) && projection == None {
+                    Navigation::Lost(("navigation requires a row projection",op.body))
+                } else if !navigation_visible(op.body,input.nodes,input.visible) {
+                    Navigation::Lost(("navigation requires visible target columns",op.body))
+                } else {
+                    let visible = match projection {
+                        Some(record) => Some(array::map(record.fields,fn(f) {f.name})),
+                        None => input.visible
+                    };
+                    Navigation::Available(input <~ {features,visible})
+                }
+            }
+        };
+        (bound,present,array::push(state.2,(op.id,{projection,elide}.ty!(Transport))),next)
+    });
+    match result.3 {
+        Navigation::Lost(_) => result.3,
+        Navigation::Available(binding) => Navigation::Available(binding <~ {
+            slots:dict::merge(binding.slots,dict::from_pairs([(layer,dict::from_pairs(result.2))]))
+        })
+    }
+};
+
+# Replay only fills projection slots already declared by the producer.
+def transport_anchor: Fn(AnchorSlots,Transport,Array(Field),Step) -> (AnchorSlots,Step) = fn(slots,transport,reserved,op) {
+    match transport.projection {
+        None => (slots,op),
+        Some(record) => {
+            let (fields,bindings) = array::fold(slots.bindings,(record.fields,[].ty!(Array(Field))),fn(acc,b) {
+                let name = fresh_group_name(array::concat([acc.0,reserved]),b.name);
+                let value = codec::encode({kind:"output",name}.ty!(Output));
+                (array::push(acc.0,b <~ {name}),array::push(acc.1,{name,value}.ty!(Field)))
+            });
+            (slots <~ {bindings},op <~ {body:codec::encode(record <~ {fields})})
+        }
+    }
+};
+
+def bind_endpoint: Fn(NavigationRequest,Navigation,uk::Catalog,Array(typed::Dataset)) -> NavigationDemand =
+fn(demand,route,scope,catalog) {
+    let template = match route {
+        Navigation::Lost(reason) => fail!(reason.0,reason.1),
+        Navigation::Available(proof) => proof
+    };
+    if template.visible == None {fail!("navigation requires target column evidence",demand.site)} else { () };
+    let nodes = demand.nodes;
+    let symbol = demand.symbol;
+    let peer = template.peer;
     let dataset_id = fn(n: Node) {
         match array::find(catalog, fn(d) { d.symbol == n.dataset }) { Some(d) => d.id, None => n.dataset }
     };
-    let owns = fn(a: Node, b: Node) {
+    let owns = fn(a: Node, b: Node, forward: Bool) {
         array::any(scope.unions, fn(u) { u.id == a.dataset && array::any(u.relations, fn(r) {
-            r.symbol == symbol && r.peer == dataset_id(b) && match spec.navigation_role {
+            r.symbol == symbol && r.peer == dataset_id(b) && match demand.role {
                 None => True,
-                Some(role) => (if a.id == peer.id && a.dataset == peer.dataset { r.to_role } else { r.from_role }) == Some(role)
+                Some(role) => (if forward { r.from_role } else { r.to_role }) == Some(role)
             }
         }) })
     };
-    let nodes = navigation_nodes(left);
-    let direct = array::filter(nodes, fn(n) { owns(n, peer) || owns(peer, n) });
-    # A reference to a public row type can navigate its published roles. The
-    # identity join still has to prove the reference keys on the left input.
-    let candidates = if direct != [] { direct } else {
-        array::flat_map(nodes, fn(n) {
-            array::flat_map(scope.unions, fn(u) {
-                if !array::any(scope.unions, fn(source) {source.id == n.dataset && source.referenceTarget == Some(u.rowType)}) { [] } else {
-                    let target = n <~ {dataset:u.id,union:Some({id:u.id,traits:None,require_all:None,datasets:None,optional_traits:None,branch_filters:None}.ty!(union_lowering::UnionNodeSpec))};
-                    if owns(target,peer) { [target] } else { [] }
-                }
+    # A positive identity match can bind a concrete collection with its own
+    # trait selection. A type reference is a fallback, never a second binding
+    # or a way to bypass the collection's declared capabilities.
+    let match_sources = fn(sources:Array(Node)) {
+        array::flat_map(template.nodes,fn(target) {
+            array::flat_map(sources,fn(n) {
+                array::concat([if owns(n,target,True) {[(n,True,target.id)]} else {[]},
+                    if owns(target,n,False) {[(n,False,target.id)]} else {[]}])
             })
         })
     };
-    if array::length(candidates) != 1 { fail!("navigation requires one published relation source", step.body) } else { () };
-    let anchor = candidates[0] <~ {id:if peer.id == "anchor" { "anchor_1" } else { "anchor" }};
-    let forward = owns(anchor, peer);
+    let direct = match_sources(nodes);
+    let candidates = if direct != [] {direct} else {
+        match_sources(array::flat_map(nodes,fn(n) {
+            array::flat_map(scope.unions,fn(u) {
+                if !array::any(scope.unions,fn(source) {source.id == n.dataset && source.referenceTarget == Some(u.rowType)}) {[]}
+                else {[n <~ {dataset:u.id,union:Some({id:u.id,traits:None,require_all:None,datasets:None,optional_traits:None,branch_filters:None}.ty!(union_lowering::UnionNodeSpec))}]}
+            })
+        }))
+    };
+    if array::length(candidates) != 1 || !array::all(candidates,fn(c) {c.2 == peer.id}) {
+        fail!("navigation requires one published relation at the proven target grain",demand.site)
+    } else { () };
+    let anchor_id = array::fold(template.nodes,"anchor",fn(name,unused) {
+        if array::any(template.nodes,fn(n) {n.id == name}) {`\{name}_`} else {name}
+    });
+    let anchor = candidates[0].0 <~ {id:anchor_id};
+    let forward = candidates[0].1;
     let edge = {required:Some(True), allow_missing:None, relation:symbol,
         from:if forward { anchor.id } else { peer.id }, to:if forward { peer.id } else { anchor.id }}.ty!(Connect);
-    let edge_id = array::fold(ids, "navigation_edge", fn(candidate, unused) {
-        if array::any(ids, fn(id) { id == candidate }) { `\{candidate}_` } else { candidate }
-    });
-    let connection = {id:edge_id, kind:"connect", body:codec::encode(edge)}.ty!(Step);
-    let projection = input.steps[array::length(input.steps)-1];
-    let record = codec::decode@[Record](projection.body).unwrap!();
     let keys = match array::find(scope.unions, fn(u) { u.id == anchor.dataset }) {
         Some(u) => u.identityKeys,
         None => union_lowering::group_members(scope, catalog, anchor)
     };
-    let (fields, names) = rank_members(record, anchor.id, keys, "navigation_anchor");
-    let detail = scan <~ {root:anchor.id, nodes:[anchor,peer]};
-    let steps = array::concat([[connection],array::filter(input.steps, fn(s) { s.kind == "filter" }),[projection <~ {body:codec::encode(fields)}]]);
-    (codec::encode({source:codec::encode(detail), steps}.ty!(PlanNode)), names)
+    if keys == [] {fail!("navigation requires a complete published anchor key",demand.site)} else { () };
+    let bindings = array::map(array::enumerate(keys),fn(k) {
+        let value = codec::encode({kind:"member",node:anchor.id,member:k.1}.ty!(Member));
+        {name:`navigation_anchor_\{k.0}`,value}.ty!(Field)
+    });
+    {anchor,edge,bindings,template,site:demand.site}
+};
+
+def endpoint_slots: Fn(ProvenRelation,Value) -> AnchorSlots = fn(input,site) {
+    let endpoint = match input.endpoint {Some(e) => e,None => fail!("missing target endpoint evidence",site)};
+    let bindings = array::map(endpoint.anchor,fn(c) {
+        {name:c.name,value:codec::encode({kind:"output",name:c.name}.ty!(Output))}.ty!(Field)
+    });
+    {peer:endpoint.peer,bindings,features:endpoint.features}.ty!(AnchorSlots)
 };
 
 # Result conversions consume the completed relation. They never limit or reorder it.
-def result_conversion: Fn(String) -> Bool = fn(kind) {
-    kind == "into_opt" || kind == "into_one" || kind == "into_scalar"
-};
-
-def count_result: Fn(Array(Step)) -> Bool = fn(steps) {
-    match array::get(steps, array::length(steps) - 1) {
-        Some(last) => if last.kind == "count_distinct" { True }
-        else if last.kind == "project" {
-            let fields = codec::decode@[Record](last.body).unwrap!().fields;
-            array::length(fields) == 1 && wire_kind(fields[0].value) == "call" &&
-                codec::decode@[Call](fields[0].value).unwrap!().name == "count"
-        } else { False },
-        None => False,
-    }
-};
-
-def check_result: Fn(CheckedLeaf, Step, Array(Step)) -> CheckedLeaf = fn(checked, step, steps) {
-    let leaf = checked.leaf;
-    if leaf.container != "table" || leaf.pivot != None || checked.viewport != None {
-        fail!(`\{step.kind} requires Table(Schema)`, step.body)
+def bind_result: Fn(RelExpr,Bool) -> (RelExpr,Option(Step)) = fn(input,outermost) {
+    # Bind the conversion once, in forward order. Its identity and body
+    # belong to the receipt even though it emits no SQL step.
+    let ids = array::map(input.steps,fn(step) {step.id});
+    if ids != ps::dedup_strings(ids) || array::any(ids,fn(id) {id == ""}) {
+        fail!("query step identities must be nonempty and unique")
     } else { () };
+    let terminal = array::fold(input.steps,None.ty!(Option(Step)),fn(bound,step) {
+        if bound != None {fail!("result conversion must terminate the outermost query",step.body)}
+        else if operators::effect(step.kind) != operators::Effect::Result {None}
+        else {
+            if !outermost {fail!("result conversion must terminate the outermost query",step.body)} else { () };
+            if step.body != Value::Object({}) {fail!("result conversion accepts no arguments",step.body)} else { () };
+            Some(step)
+        }
+    });
+    if terminal == None {(input,None)}
+    else {(input <~ {steps:array::slice(input.steps,0,array::length(input.steps)-1)},terminal)}
+};
+
+def check_result: Fn(CheckedLeaf, Step, Option(Value)) -> CheckedLeaf = fn(checked, step, site) {
+    let origin = match site { Some(node) => node, None => step.body };
+    let leaf = checked.leaf;
+    let _ = operators::next_shape(checked_shape(checked),operators::Effect::Result);
     let summary = checked.summary;
     if step.kind == "into_opt" {
-        if !ps::at_most_one(summary.row_bound) {
-            fail!(diag::format("optional-row-bound", "into_opt requires a proven result bound <= 1",
+        if !ps::proves_single_row(summary.min_rows,summary.row_bound,True) {
+            fail!(diag::at(origin,"optional-row-bound", "into_opt requires a proven result bound <= 1",
                 "无法证明输入表至多返回一行。", "按业务排序取首行可用 order_by(...) |> top(1)。汇总全部输入时用空键分组和聚合投影。"), step.body)
         } else { () }
-    } else if summary.min_rows != 1 || summary.row_bound != ps::RowBound::AtMost(1) {
+    } else if !ps::proves_single_row(summary.min_rows,summary.row_bound,False) {
         let optional = summary.row_bound == ps::RowBound::AtMost(1);
-        fail!(diag::format("exact-row-bound",
+        fail!(diag::at(origin,"exact-row-bound",
             if optional { `\{step.kind} requires a proven exact bound 1..=1; got 0..=1` } else { `\{step.kind} requires a proven exact bound 1..=1` },
             if optional { "输入至多一行，但可能为空。top(1)、nth 或聚合后的筛选都可能返回零行。" } else { "无法证明输入表恒为一行。" },
             if ps::at_most_one(summary.row_bound) { "改用 into_opt()，再用 map_opt 或 if let Some(row) 处理空结果。" }
             else { "全表汇总可用 group_by({}) 后聚合。若按排序取首行，使用 order_by(...) |> top(1) |> into_opt()。" }), step.body)
     } else { () };
-    if step.kind == "into_scalar" && (!count_result(steps) || array::length(leaf.columns) != 1 || leaf.columns[0].name != "count" ||
-        leaf.columns[0].nullable || leaf.columns[0].logical != "Int" || summary.columns[0].storage != intent::ResultType::Int) {
+    if step.kind == "into_scalar" && (array::length(summary.columns) != 1 ||
+        summary.columns[0].origin != ps::ColumnOrigin::Count || summary.columns[0].nullable ||
+        summary.columns[0].logical != "Int" || summary.columns[0].storage != intent::ResultType::Int) {
         fail!("Model result must be a single exact count column", step.body)
     } else { () };
     let receipt = leaf.receipt <~ {consumedStepIds:array::push(leaf.receipt.consumedStepIds, step.id)};
@@ -1352,11 +1555,12 @@ type NavigationStep = struct { role: String, anchor: String, edge: Value };
 
 # Parent rewrites inspect child scans before check_plan_internal visits them.
 # Resolve the whole input tree first. Keep the authored envelope for the receipt.
-def resolve_scan_roles: Fn(Value, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), uk::Catalog) -> Value =
-fn(input, catalog, relations, paths, scope) {
-    let plan = codec::decode@[PlanNode](input).unwrap!();
+def resolve_scan_roles: Fn(PlanNode, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), uk::Catalog) -> PlanNode =
+fn(plan, catalog, relations, paths, scope) {
     if wire_kind(plan.source) != "scan" {
-        let visit = fn(child: Value) { resolve_scan_roles(child, catalog, relations, paths, scope) };
+        let visit = fn(child: Value) {
+            codec::encode(resolve_scan_roles(codec::decode@[PlanNode](child).unwrap!(),catalog,relations,paths,scope))
+        };
         let source = if wire_kind(plan.source) == "fanout_union_all" {
             let group = codec::decode@[FanoutInputs](plan.source).unwrap!();
             codec::encode(group <~ {inputs:array::map(group.inputs, visit)})
@@ -1364,7 +1568,7 @@ fn(input, catalog, relations, paths, scope) {
             let group = codec::decode@[Inputs](plan.source).unwrap!();
             codec::encode(group <~ {inputs:array::map(group.inputs, visit)})
         };
-        codec::encode(plan <~ {source})
+        plan <~ {source}
     } else {
         let scan = codec::decode@[Scan](plan.source).unwrap!();
         let roots = match scan.pair { Some(pair) => [pair.left, pair.right], None => [scan.root] };
@@ -1419,94 +1623,197 @@ fn(input, catalog, relations, paths, scope) {
             } else { state.0 };
             (bound, array::push(state.1, checked))
         });
-        codec::encode(plan <~ {steps:result.1})
+        plan <~ {steps:result.1}
     }
 };
 
-def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), uk::Catalog, Envelope, RelExpr, union_lowering::Demand) -> CheckedLeaf = fn(scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, union_catalog, envelope, authored, consumers) {
-    array::fold(authored.steps, [].ty!(Array(String)), fn(ids, step) {
-        if step.id == "" || array::any(ids, fn(id) { id == step.id }) {
-            fail!("query step identities must be nonempty and unique", step.body)
-        } else { array::push(ids, step.id) }
-    });
-    if array::any(authored.steps, fn(step) { result_conversion(step.kind) }) {
-        fail!("result conversion must terminate the outermost query", envelope.intent)
+# A pair rank computes a comparison across two populations in GraphPair.
+# Ordinary ordering and slicing consume the projected relation, regardless
+# of whether another operation follows or boundary ties were requested.
+def scan_selection: Fn(RelExpr) -> RelExpr = fn(plan) {
+    match plan.source {
+        RelSource::Scan(scan) => {
+            let empty = [].ty!(Array(Step));
+            let (prefix, suffix, pair_rank) = array::fold(plan.steps, (empty, empty, False), fn(state, step) {
+                let (prefix, suffix, pair_rank) = state;
+                if suffix != [] { (prefix, array::push(suffix, step), False) } else {
+                    let rank = if scan.pair != None && step.kind == "order_by" {
+                        let order = codec::decode@[Ordering](step.body).unwrap!();
+                        array::length(order.terms) == 1 && wire_kind(order.terms[0].value) == "call"
+                    } else { False };
+                    let projected = match step.kind {
+                        "order_by" => !rank,
+                        "take" => !pair_rank,
+                        "nth" => True,
+                        "top_per" => True,
+                        "wide_per" => True,
+                        "viewport" => True,
+                        # Packing budgets do not affect the proof of the input relation.
+                        "pivot" => True,
+                        _ => False
+                    };
+                    if projected { (prefix, [step], False) }
+                    else { (array::push(prefix, step), empty, pair_rank || rank) }
+                }
+            });
+            if suffix == [] { plan } else {
+                let input = codec::encode({source:codec::encode(scan), steps:prefix}.ty!(PlanNode));
+                {source:RelSource::Derived(input), steps:suffix}.ty!(RelExpr)
+            }
+        },
+        _ => plan
+    }
+};
+
+type PivotEvidence = struct {key:pivot_sql::AxisOrder,index:pivot_sql::AxisOrder,overview:Bool};
+
+# Diagnostic witnesses only. A retained grouping slot can explain a lost
+# projection key, but cannot establish uniqueness of the current relation.
+def pivot_key_diagnostic: Fn(ProjectedStage,Array(String)) -> String = fn(stage,axes) {
+    let summary = stage.result.summary;
+    let detail = match ps::keys(summary) {
+        Some(keys) => {
+            let missing = array::filter(keys,fn(k) {!ps::determines_column(summary,axes,k,[])});
+            if missing == [] {""} else {`当前唯一键中，两轴尚不能确定的列为 \{string::join(missing,", ")}。`}
+        },
+        None => match stage.aggregation {
+            None => "",
+            Some(proof) => {
+                let bound = array::flat_map(proof.feature.series,fn(pair) {
+                    if array::any(axes,fn(axis) {axis == pair.0}) {[pair.1]} else {[]}
+                });
+                let omitted = array::flat_map(proof.value.slots,fn(slot) {
+                    if array::any(bound,fn(key) {key == slot.name}) || string::starts_with(slot.name,"__dari_") {[]}
+                    else {[slot.name]}
+                });
+                # A matching label alone proves nothing about an expression.
+                let same_name = fn(k:String) {array::any(axes,fn(axis) {axis == k})};
+                let missing = array::filter(omitted,fn(k) {!same_name(k)});
+                let ambiguous = array::filter(omitted,same_name);
+                let gap = if missing == [] {""} else {`两轴未直接覆盖的分组列为 \{string::join(missing,", ")}。`};
+                if ambiguous == [] {gap} else {`\{gap}尚未证明轴 \{string::join(ambiguous,", ")} 与同名分组列等价。`}
+            }
+        }
+    };
+    diag::format("pivot-coordinate-uniqueness",
+        `grouped pivot axes must determine the complete projected group key. Axes: \{string::join(axes,", ")}`,
+        `当前输出缺少每对透视坐标至多一行的唯一性证明。\{detail}`,
+        "若需区分各组，请保留能唯一标识分组的列并用作透视轴。若要合并同一坐标的记录，请从原始数据按两轴分组后重新聚合。")
+};
+
+def prove_pivot: Fn(Pivot,ProjectedStage,Array(typed::TypeRef),Int,Bool,Value) -> PivotEvidence =
+fn(pivot,stage,published_types,row_budget,viewport,site) {
+    let summary = stage.result.summary;
+    let columns = summary.columns;
+    if pivot.index == pivot.columns || pivot.index == pivot.values || pivot.columns == pivot.values {
+        fail!("pivot index, columns and values must be distinct", site)
     } else { () };
+    if pivot.max_columns < 1 || pivot.max_columns > row_budget {
+        fail!(`pivot max_columns must be in 1..\{row_budget}`, site)
+    } else { () };
+    match viewport {
+        False => if match pivot.max_rows { Some(mr) => mr < 1 || mr > row_budget, None => True } {
+            fail!(`pivot max_rows and max_columns must each be in 1..\{row_budget}`, site)
+        } else { () },
+        True => match pivot.max_rows {
+            Some(mr) => if mr < 1 || mr > row_budget {
+                fail!(`pivot max_rows must be in 1..\{row_budget}`, site)
+            } else { () },
+            None => ()
+        }
+    };
+    if !array::any([None, Some("SumDescKeyAsc"), Some("WindowMeasureDescKeyAsc"), Some("FirstLastDeclineDescKeyAsc")], fn(mode) { mode == pivot.rank_columns }) {
+        fail!("unsupported pivot rank_columns", site)
+    } else { () };
+    let axes = [pivot.index, pivot.columns];
+    let names = array::map(columns, fn(c) { c.name });
+    if array::length(names) != 3 || !array::all([pivot.index, pivot.columns, pivot.values], fn(key) {
+        array::any(names, fn(name) { name == key })
+    }) {
+        fail!(`grouped pivot requires three projected columns (\{pivot.index}, \{pivot.columns}, \{pivot.values}), got \{string::join(names, ", ")}`, site)
+    } else { () };
+    check_pivot_rank(pivot, columns, published_types, site);
+    let nullable_axes = array::filter(axes, fn(key) {
+        !ps::proves_present(summary, key)
+    });
+    if nullable_axes != [] {
+        fail!(`pivot requires nonnullable axes. Nullable: \{string::join(nullable_axes, ", ")}`, site)
+    } else { () };
+    if !ps::is_unique(summary, axes) {
+        fail!(pivot_key_diagnostic(stage,axes),site)
+    } else { () };
+    let find = fn(name:String) { match array::find(columns,fn(c) {c.name == name}) {Some(c) => c,None => fail!("missing pivot column",site)} };
+    let axis = fn(name:String) {
+        let column = find(name);
+        let ranks = match column.order_strategy {
+            ps::OrderStrategy::Direct => [],
+            ps::OrderStrategy::EnumCase(labels) => if labels == [] {fail!("empty enum order",site)} else {labels},
+            _ => fail!(diag::format("business-ordering",`Cannot order pivot axis \{name}`,
+                `透视轴 \{name} 的类型 \{column.logical} 缺少业务顺序或 Compare 能力。`,
+                "选择可排序的轴，或为枚举声明 order_by_itag 和唯一整数标签。"),site)
+        };
+        {text:column.storage == intent::ResultType::String,ranks}.ty!(pivot_sql::AxisOrder)
+    };
+    let overview = supports_overview(find(pivot.values),published_types);
+    {key:axis(pivot.columns),index:axis(pivot.index),overview}
+};
+
+def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), uk::Catalog, Envelope, RelExpr, union_lowering::Demand, Option(NavigationDemand),Bool) -> ProvenRelation = fn(scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, union_catalog, envelope, authored, consumers, navigation_demand,defer_pivot) {
     let authored_ids = array::map(authored.steps, fn(step) { step.id });
+    let prove_input = fn(index:Int,branch:Value,usage:union_lowering::Demand,need:Option(NavigationDemand),continuing:Bool) {
+        let (child,_) = bind_result(decode_plan(branch),False);
+        let input = check_plan_internal(rel::input_name(scope,index),payload,catalog,relations,relation_paths,contract_id,
+            casts,alignments,published_types,union_catalog,envelope <~ {intent:branch},child,usage,need,continuing);
+        let shape = checked_shape(input.checked);
+        if operators::accepts_input(shape,continuing && input.checked.continuation != None) {input}
+        else {fail!("continued query requires a table input",branch)}
+    };
+    # A derived producer receives an already proved child, never its step
+    # history. Reuse that child for SQL composition rather than checking twice.
+    let (authored,endpoint_slots_out,proved_input) = match navigation_demand {
+        None => (authored,None,None),
+        Some(need) => {
+            let (source,prefix,slots,proved) = match authored.source {
+                RelSource::Scan(scan) => {
+                    let id = array::fold(authored_ids,"navigation_edge",fn(candidate,unused) {
+                        if array::any(authored_ids,fn(n) {n == candidate}) {`\{candidate}_`} else {candidate}
+                    });
+                    let edge = {id,kind:"connect",body:codec::encode(need.edge)}.ty!(Step);
+                    let detail = scan <~ {root:need.anchor.id,nodes:array::concat([[need.anchor],scan.nodes])};
+                    let slots:AnchorSlots = {peer:need.template.peer,bindings:need.bindings,features:need.template.features};
+                    (RelSource::Scan(detail),[edge],slots,None)
+                },
+                RelSource::Derived(branch) => {
+                    let input = prove_input(0,branch,union_lowering::input_demand(authored.steps,consumers),Some(need),False);
+                    (authored.source,[],endpoint_slots(input,need.site),Some(input))
+                },
+                RelSource::Lookup(branch) => {
+                    let input = prove_input(0,branch,union_lowering::observable_values,Some(need),False);
+                    (authored.source,[],endpoint_slots(input,need.site),Some(input))
+                },
+                _ => fail!("invalid physical navigation template",need.site)
+            };
+            let slots_by_id = match dict::get(need.template.slots,scope) {
+                Some(layer) => layer, None => fail!("missing navigation replay scope",need.site)
+            };
+            let (slots,steps) = array::fold(authored.steps,(slots,prefix),fn(state,op) {
+                let proof = match dict::get(slots_by_id,op.id) {
+                    Some(bound) => bound,None => fail!("missing navigation replay slot",op.body)
+                };
+                let (next,physical) = transport_anchor(state.0,proof,need.template.reserved,op);
+                (next,if proof.elide {state.1} else {array::push(state.1,physical)})
+            });
+            ({source,steps}.ty!(RelExpr),Some(slots),proved)
+        }
+    };
     # Lower AbstractDataset unions before deriving scan boundaries so viewport,
     # pivot, distinct and all post-projection operators share one legality path.
     let ranked = lower_ranked_scan(prepare_scan(authored, union_catalog, catalog), union_catalog, catalog, relations);
-    let grouped = expand_group_identities(ranked, union_catalog, catalog);
-    let after_unions = if union_catalog.unions == [] { grouped } else {
-        union_lowering::lower_with_consumers(grouped, consumers, union_catalog, catalog, relations, cast_info_list(casts))
+    let after_unions = if union_catalog.unions == [] { ranked } else {
+        union_lowering::lower_with_consumers(ranked, consumers, union_catalog, catalog, relations, cast_info_list(casts))
     };
     let lowered_unions = lower_relation_path_connects(after_unions, catalog, relations, relation_paths);
-    # A scan binds model members. Once columns have names, positional
-    # selection and bare sorting consume the same relation as a derived input.
-    let request = match lowered_unions.source {
-        RelSource::Scan(scan) => {
-            let has_viewport = array::any(lowered_unions.steps, fn(step) { step.kind == "viewport" });
-            let derived = fn(step: Step) { step.kind == "nth" || step.kind == "top_per" || step.kind == "wide_per" || step.kind == "viewport" || (has_viewport && step.kind == "pivot") };
-            let sorted = match array::get(lowered_unions.steps, array::length(lowered_unions.steps) - 1) {
-                Some(last) => last.kind == "order_by", None => False
-            };
-            let take_needs_derived = scan.pair == None &&
-                array::any(lowered_unions.steps, fn(step) {
-                    if step.kind != "take" { False } else {
-                        let t = codec::decode@[Take](step.body).unwrap!();
-                        t.check_tie == Some(True) || t.tie_break != None
-                    }
-                }) &&
-                array::all(lowered_unions.steps, fn(step) {
-                    if step.kind == "order_by" {
-                        let ord = codec::decode@[Ordering](step.body).unwrap!();
-                        array::all(ord.terms, fn(term) { wire_kind(term.value) == "output" })
-                    } else if step.kind == "take" {
-                        let t = codec::decode@[Take](step.body).unwrap!();
-                        match t.tie_break {
-                            Some(ts) => array::all(ts, fn(term) { wire_kind(term.value) == "output" }),
-                            None => True
-                        }
-                    } else { True }
-                }) &&
-                (array::any(lowered_unions.steps, fn(step) { step.kind == "group_by" || step.kind == "group_by_identity" }) ||
-                 !array::any(lowered_unions.steps, fn(step) {
-                    if step.kind != "connect" { False } else {
-                        let c = codec::decode@[Connect](step.body).unwrap!();
-                        let from_ds = match array::find(scan.nodes, fn(n) { n.id == c.from }) {
-                            Some(n) => match array::find(catalog, fn(d) { d.symbol == n.dataset }) {
-                                Some(d) => Some(d.id),
-                                None => None
-                            },
-                            None => None
-                        };
-                        match array::find(relations, fn(r) { r.symbol == c.relation }) {
-                            Some(rel) => {
-                                let many_to = rel.toCardinality == edsl::Cardinality::Many0 || rel.toCardinality == edsl::Cardinality::Many1;
-                                let many_from = rel.fromCardinality == edsl::Cardinality::Many0 || rel.fromCardinality == edsl::Cardinality::Many1;
-                                if rel.from == rel.to { many_to || many_from }
-                                else if from_ds == Some(rel.from) { many_to }
-                                else { many_from }
-                            },
-                            None => True
-                        }
-                    }
-                }));
-            if sorted || take_needs_derived || array::any(lowered_unions.steps, derived) {
-                let boundary = match array::find(array::enumerate(lowered_unions.steps), fn(entry) {
-                    entry.1.kind == "order_by" || derived(entry.1) || (take_needs_derived && entry.1.kind == "take")
-                }) { Some(entry) => entry.0, None => fail!("missing selection", envelope.intent) };
-                let split = fn(before: Bool) {
-                    array::flat_map(array::enumerate(lowered_unions.steps), fn(entry) {
-                        if (entry.0 < boundary) == before { [entry.1] } else { [] }
-                    })
-                };
-                let input = codec::encode({source:codec::encode(scan), steps:split(True)}.ty!(PlanNode));
-                {source:RelSource::Derived(input), steps:split(False)}.ty!(RelExpr)
-            } else { lowered_unions }
-        },
-        _ => lowered_unions
-    };
+    let request = scan_selection(lowered_unions);
     let row_budget = envelope_row_budget(envelope);
     let dialect = match envelope.dialect { Some(d) => d, None => typed::Dialect::Sqlite };
     let uql = envelope.dialect == Some(typed::Dialect::Uql);
@@ -1515,18 +1822,22 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
     } else {
         fn(name) { `"\{name}"` }
     };
-    let child = fn(index: Int, branch: Value) {
+    let child_proof = fn(index: Int, branch: Value) {
         let consumers = match request.source {
             RelSource::Derived(_) => union_lowering::input_demand(request.steps, consumers),
             _ => union_lowering::observable_values
         };
-        let input = check_plan_internal(rel::input_name(scope, index), payload, catalog, relations, relation_paths, contract_id,
-            casts, alignments, published_types, union_catalog, envelope <~ {intent:branch}, decode_plan(branch), consumers);
-        if input.leaf.pivot != None || input.leaf.container == "viewport" {
-            fail!("continued query requires a table input", branch)
-        } else { input }
+        match proved_input {
+            Some(checked) => checked,
+            None => prove_input(index,branch,consumers,None,match request.source {
+                RelSource::Derived(_) => navigation_demand == None, _ => False
+            })
+        }
     };
-    let checked_plan = match request.source {
+    let child = fn(index:Int,branch:Value) {child_proof(index,branch).checked};
+    let unavailable = fn(reason:String) {Navigation::Lost((reason,envelope.intent))};
+    let empty = unavailable("navigation requires a bound target endpoint");
+    let (checked_plan,route) = match request.source {
         RelSource::Scan(scan) => {
             let request = {root:scan.root, nodes:scan.nodes, pair:scan.pair, steps:request.steps}.ty!(Intent);
             let size = array::length(request.steps);
@@ -1536,17 +1847,12 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             };
             let source = match count_step {
                 None => request,
-                Some(step) => {
-                    if size < 2 || request.pair != None || request.steps[size - 2].kind != "project" {
-                        fail!("count_distinct requires an unbounded projected model query", step.body)
-                    } else { () };
-                    request <~ {steps: array::filter(request.steps, fn(previous) { previous.id != step.id })}
-                }
+                Some(step) => request <~ {steps: array::filter(request.steps, fn(previous) { previous.id != step.id })}
             };
             let (lowered_source, mapping) = lower_cast(source, casts, relations, relation_paths);
             # UQL can rewrite the direct source outer join for the counted dimension.
             let counted_column = match count_step {
-                Some(step) => if mapping == None {
+                Some(step) => if mapping == None && request.pair == None {
                     Some(codec::decode@[CountDistinct](step.body).unwrap!().column)
                 } else { None },
                 None => None,
@@ -1554,12 +1860,23 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             let leaf_envelope = if mapping == None && count_step == None { envelope }
                 else { envelope <~ {intent: codec::encode(lowered_source)} };
             let checked = scan_projection(payload, catalog, relations, relation_paths, contract_id, published_types, leaf_envelope, lowered_source, count_step == None, counted_column, dialect);
-            if mapping == None && count_step == None && lowered_unions == authored {
+            # Bind native observations once, in the producer's CTE namespace.
+            # Later continuations already own their template and parameters.
+            let checked = match checked.continuation {
+                None => checked,
+                Some(stage) => if mapping != None || count_step != None {
+                    checked <~ {continuation:None}
+                } else {
+                    let result = compose_tables(scope,[leaf_envelope.intent],[checked],casts,alignments,checked.leaf.receipt,dialect,None);
+                    checked <~ {continuation:Some(stage <~ {result})}
+                }
+            };
+            let result = if mapping == None && count_step == None && lowered_unions == authored {
                 checked
             } else {
                 let projected = match mapping {
                     None => checked,
-                    Some(_) => project_cast(payload, casts, mapping, cast_result(checked, mapping, dialect, cast_projection(source) != None, published_types, catalog), source, dialect, catalog, published_types, relations, envelope, scope),
+                    Some(binding) => project_cast(payload, binding, cast_result(checked, Some(binding.mapping), dialect, binding.projection != None, published_types, catalog), source, dialect, catalog, published_types, relations, envelope, scope),
                 };
                 let receipt = {contractId: contract_id, inputDigest: hash::sha256(json::stringify(envelope.intent)),
                     consumedStepIds: authored_ids}.ty!(Receipt);
@@ -1583,108 +1900,65 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         }
                     },
                 }
-            }
+            };
+            let grouped = match checked.continuation {Some(stage) => stage.aggregation != None,None => False};
+            let route = if navigation_demand != None {empty} else {
+                bind_navigation(scope,empty,authored,[],[],grouped,union_catalog,catalog,relations)
+            };
+            (result,route)
         },
         source => {
             let finish = fn(planned: ProjectedStage) {
                 let result = planned.result;
-                let columns = result.summary.columns;
-                match planned.pivot {
+                if defer_pivot && stage_shape(planned) == operators::Shape::Pivot {
+                    # Pass the bound, unpacked matrix to the continuation. The
+                    # next operator consumes its shape before any rendering.
+                    finish_template(result) <~ {continuation:Some(planned)}
+                } else {match planned.pivot {
                 Some(step) => {
                     let pivot = codec::decode@[Pivot](step.body).unwrap!();
-                    if pivot.index == pivot.columns || pivot.index == pivot.values || pivot.columns == pivot.values {
-                        fail!("pivot index, columns and values must be distinct", step.body)
-                    } else { () };
-                    if pivot.max_columns < 1 || pivot.max_columns > row_budget {
-                        fail!(`pivot max_columns must be in 1..\{row_budget}`, step.body)
-                    } else { () };
+                    let evidence = prove_pivot(pivot,planned,published_types,row_budget,planned.viewport != None,step.body);
                     match planned.viewport {
-                        None => if match pivot.max_rows { Some(mr) => mr < 1 || mr > row_budget, None => True } {
-                            fail!(`pivot max_rows and max_columns must each be in 1..\{row_budget}`, step.body)
-                        } else { () },
-                        Some(_) => match pivot.max_rows {
-                            Some(mr) => if mr < 1 || mr > row_budget {
-                                fail!(`pivot max_rows must be in 1..\{row_budget}`, step.body)
-                            } else { () },
+                        Some(vp) => match vp.business_pivot {
+                            Some(original) => {
+                                prove_pivot(original,planned,published_types,row_budget,True,step.body);
+                                if original.index != pivot.index || original.columns != pivot.columns || original.values != pivot.values ||
+                                    original.max_rows != pivot.max_rows || pivot.max_columns > original.max_columns ||
+                                    (original.rank_columns != None && original.rank_columns != pivot.rank_columns) {
+                                    fail!("viewport must preserve the business pivot axes, values and ranking within its budget",step.body)
+                                } else { () }
+                            },
                             None => ()
-                        }
+                        },
+                        None => ()
                     };
-                    if !array::any([None, Some("SumDescKeyAsc"), Some("WindowMeasureDescKeyAsc"), Some("FirstLastDeclineDescKeyAsc")], fn(mode) { mode == pivot.rank_columns }) {
-                        fail!("unsupported pivot rank_columns", step.body)
-                    } else { () };
-                    let axes = [pivot.index, pivot.columns];
-                    let names = array::map(columns, fn(c) { c.name });
-                    if array::length(names) != 3 || !array::all([pivot.index, pivot.columns, pivot.values], fn(key) {
-                        array::any(names, fn(name) { name == key })
-                    }) {
-                        fail!(`grouped pivot requires three projected columns (\{pivot.index}, \{pivot.columns}, \{pivot.values}), got \{string::join(names, ", ")}`, step.body)
-                    } else { () };
-                    check_pivot_rank(pivot, columns, published_types, step.body);
-                    let nullable_axes = array::filter(axes, fn(key) {
-                        array::any(columns, fn(c) { c.name == key && c.nullable })
-                    });
-                    if nullable_axes != [] {
-                        fail!(`pivot requires nonnullable axes. Nullable: \{string::join(nullable_axes, ", ")}`, step.body)
-                    } else { () };
-                    if !ps::is_unique(result.summary, axes) {
-                        let keys = match ps::keys(result.summary) { Some(keys) => string::join(keys, ", "), None => "unknown" };
-                        fail!(`grouped pivot axes must determine the complete projected group key. Axes: \{pivot.index}, \{pivot.columns}. Key: \{keys}`, step.body)
-                    } else { () };
                     let rank_parts = if pivot.rank_columns == Some("WindowMeasureDescKeyAsc") {
                         let proof = match planned.aggregation {
                             Some(proof) => proof,
                             None => fail!("window ranking requires the original observations and series aggregate", step.body)
                         };
-                        let original_group = proof.group;
-                        let original_project = proof.projection;
-                        let group = codec::decode@[Record](original_group.body).unwrap!();
-                        let project = codec::decode@[Record](original_project.body).unwrap!();
-                        let series = match array::find(project.fields, fn(field) { field.name == pivot.columns }) {
-                            Some(field) => if wire_kind(field.value) == "output" {
-                                codec::decode@[Output](field.value).unwrap!().name
-                            } else { fail!("window ranking requires a projected series key", field.value) },
-                            None => fail!("missing pivot series key", step.body),
-                        };
-                        if !array::any(group.fields, fn(field) { field.name == series }) {
-                            fail!("window ranking requires grouping by the series key", step.body)
-                        } else { () };
-                        let group_step = original_group <~ {body: codec::encode(group <~ {
-                            fields: array::filter(group.fields, fn(field) { field.name == series })
-                        })};
-                        let project_step = original_project <~ {body: codec::encode(project <~ {
-                            fields: array::filter(project.fields, fn(field) { field.name != pivot.index })
-                        })};
+                        let rank_scope = `\{scope}_rank`;
+                        let observations = window_replay(proof,pivot,step.body,result.summary.columns,dialect);
                         let output = fn(name: String) { codec::encode({kind: "output", name}.ty!(Output)) };
                         let order = {terms: [
                             {direction: qb::Ordering::Desc, value: output(pivot.values)}.ty!(Term),
                             {direction: qb::Ordering::Asc, value: output(pivot.columns)}.ty!(Term)
                         ]}.ty!(Ordering);
-                        let rank_steps = [group_step, project_step,
+                        let rank_steps = [
                             {id: "pivot_order", kind: "order_by", body: codec::encode(order)}.ty!(Step),
                             {id: "pivot_take", kind: "take", body: codec::encode({count: pivot.max_columns, check_tie: None, tie_break: None}.ty!(Take))}.ty!(Step)
                         ];
-                        let observations = match proof.source {
-                            Some(input) => input,
-                            None => fail!("window ranking requires the original observation population", step.body)
-                        };
-                        let ranking = finish_projected(`\{scope}_rank`,start_projected(observations),rank_steps,payload.profile,
+                        let ranking = finish_projected(rank_scope,start_projected(observations),rank_steps,payload.profile,
                             dialect,published_types,row_budget,quote,catalog,casts);
                         Some((ranking.result.template.prefix, ranking.result.template.sql, None))
                     } else { None };
-                    let text_key = array::any(columns, fn(c) { c.name == pivot.columns && c.storage == intent::ResultType::String });
-                    let text_index = array::any(columns, fn(c) { c.name == pivot.index && c.storage == intent::ResultType::String });
                     match planned.viewport {
                         Some(vp) => {
-                            let val_numeric = array::any(columns, fn(c) {
-                                c.name == pivot.values &&
-                                (c.storage == intent::ResultType::Int || c.storage == intent::ResultType::Float) &&
-                                c.logical != "EpochMillis" && c.logical != "DateTimeUtc" && c.logical != "DateTimeTz"
-                            });
-                            let (packed_prefix, packed_sql, packed_bindings, total_sql, ov_sql) = pivot_sql::render_viewport(
+                            let (packed_prefix, packed_sql, packed_bindings, total_sql, ov_sql) = pivot_sql::render_viewport_ordered(
                                 result.template.prefix, result.template.sql, None,
                                 pivot.index, pivot.columns, pivot.values,
                                 pivot.max_columns, pivot.rank_columns,
-                                rank_parts, dialect, text_key, text_index, val_numeric
+                                rank_parts, dialect, evidence.key, evidence.index, evidence.overview
                             );
                             let effective_max_rows = match pivot.max_rows {
                                 Some(mr) => if mr < vp.max_limit { mr } else { vp.max_limit },
@@ -1716,16 +1990,16 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                                 max_limit: effective_max_rows,
                                 has_overview: overview != None
                             };
-                            {continuation: None, leaf: packed_leaf, pivot_rank: None, pivot_packed: Some(True), viewport: Some(final_vp), overview, top_probe: None, summary: next_summary}
+                            {navigation:[],continuation: None, leaf: packed_leaf, pivot_packed: Some(True), viewport: Some(final_vp), overview, top_probe: None, summary: next_summary}
                         },
                         None => {
                             let resolved_max_rows = match pivot.max_rows { Some(mr) => mr, None => fail!("pivot requires max_rows", step.body) };
                             let next_summary = pivot_summary(result.summary, pivot, resolved_max_rows);
-                            let (packed_prefix, packed_sql, packed_bindings) = pivot_sql::render(
+                            let (packed_prefix, packed_sql, packed_bindings) = pivot_sql::render_ordered(
                                 result.template.prefix, result.template.sql, None,
                                 pivot.index, pivot.columns, pivot.values,
                                 resolved_max_rows, pivot.max_columns, pivot.rank_columns,
-                                rank_parts, dialect, text_key, text_index
+                                rank_parts, dialect, evidence.key, evidence.index
                             );
                             let packed_leaf: UnionLeaf = {
                                 container: "table",
@@ -1741,7 +2015,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                                 prefix: Some(packed_prefix),
                                 order_clause: result.template.order_clause
                             };
-                            {continuation: None, leaf: packed_leaf, pivot_rank: None, pivot_packed: Some(True), viewport: None, overview: None, top_probe: None, summary: next_summary}
+                            {navigation:[],continuation: None, leaf: packed_leaf, pivot_packed: Some(True), viewport: None, overview: None, top_probe: None, summary: next_summary}
                         }
                     }
                 },
@@ -1756,7 +2030,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         None => finished <~ {continuation:Some(planned), top_probe:planned.top_probe},
                     }
                 },
-                }
+                }}
             };
             let receipt = {contractId: contract_id, inputDigest: hash::sha256(json::stringify(envelope.intent)),
                 consumedStepIds: authored_ids}.ty!(Receipt);
@@ -1770,7 +2044,7 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
             let remaining = fn() { array::flat_map(array::enumerate(request.steps), fn(entry) {
                 if entry.0 == 0 { [] } else { [entry.1] }
             }) };
-            let (initial, steps) = match source {
+            let (initial, steps, navigation, inherited) = match source {
                 RelSource::Join((left, right)) => {
                     let step = request.steps[0];
                     let spec = codec::decode@[IdentityJoin](step.body).unwrap!();
@@ -1803,24 +2077,63 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                     } else { () };
                     let lhs = child(0,left);
                     let (rhs, operation) = if public_edge {
-                        let (detail, names) = navigation_detail(left, right, step, union_catalog, catalog);
-                        let rhs = child(1, detail);
-                        let columns = array::filter(rhs.summary.columns, fn(c) { array::any(names, fn(name) { name == c.name }) });
-                        let keys = inferred_keys(catalog, casts, lhs.summary, rhs.summary <~ {columns}, step.body);
-                        if array::any(keys, fn(k) { array::any(lhs.summary.columns, fn(c) { c.name == k.left && c.nullable }) }) {
-                            fail!("可空的端点身份不能继续导航，请先用 deny_none 排除空键。", step.body)
+                        if spec.keys != [] {fail!("navigation cannot override inferred keys",step.body)} else { () };
+                        let symbol = match spec.relation {Some(s) => s,None => fail!("missing navigation relation",step.body)};
+                        let logical = prove_input(1,right,union_lowering::observable_values,None,False);
+                        let demand = {nodes:lhs.navigation,symbol,role:spec.navigation_role,site:step.body}.ty!(NavigationRequest);
+                        let need = bind_endpoint(demand,logical.route,union_catalog,catalog);
+                        # Replaying a target under an injected anchor can change
+                        # a window value even when the projection kept every row.
+                        # Check the exported schema only when navigation consumes it.
+                        if population_outputs(logical.checked) != [] {
+                            fail!("navigation cannot recompute population-dependent target columns",step.body)
+                        } else { () };
+                        let target = prove_input(1,right,union_lowering::observable_values,Some(need),False);
+                        let endpoint = match target.endpoint {Some(e) => e,None => fail!("missing target endpoint evidence",step.body)};
+                        let rhs = target.checked;
+                        let keys = inferred_keys(catalog,casts,lhs.summary,rhs.summary <~ {columns:endpoint.anchor},step.body);
+                        if !operators::can_navigate(endpoint.features) || keys == [] ||
+                            array::any(keys, fn(k) { !ps::proves_present(lhs.summary,k.left) || !ps::proves_present(rhs.summary,k.right) }) {
+                            fail!("可空的端点身份不能继续导航，请先用 is_some 筛选或用 deny_none 排除空键。", step.body)
                         } else { () };
                         let mode = if existence { spec.mode } else if spec.mode == "left_join" { "expand_optional" } else { "expand" };
                         (rhs, spec <~ {keys, relation:None, mode})
                     } else { (child(1,right), spec) };
-                    (start_projected(identity_join(scope, lhs, rhs, step, operation, receipt, dialect, quote, catalog, casts, payload, relations, published_types, envelope)), remaining())
+                    let operation = if operation.relation == None && operation.keys == [] {
+                        operation <~ {keys:inferred_keys(catalog,casts,lhs.summary,rhs.summary,step.body)}
+                    } else {operation};
+                    # A positive identity match can refine a reference to a
+                    # selected collection. A marker, anti-join or partial key cannot.
+                    let peers = if !existence {rhs.navigation}
+                        else if mode != "semi_join" || spec.marker != None || spec.relation != None {[]}
+                        else {
+                            let matched = array::filter(rhs.summary.columns,fn(c) {
+                                array::any(operation.keys,fn(k) {k.right == c.name})
+                            });
+                            let identities = projected_identities(catalog,casts,matched);
+                            array::filter(rhs.navigation,fn(n) {
+                                array::any(identities,fn(identity) {identity.primary && array::any(identity.columns,fn(c) {
+                                    match c.origin {
+                                        ps::ColumnOrigin::CastField(f) => array::any(union_catalog.unions,fn(u) {u.id == n.dataset && u.rowType == f.target}),
+                                        ps::ColumnOrigin::Member(m) => m.dataset == n.dataset,
+                                        _ => False
+                                    }
+                                })})
+                            })
+                        };
+                    let navigation = array::concat([lhs.navigation,peers]);
+                    (start_projected(identity_join(scope, lhs, rhs, step, operation, receipt, dialect, quote, catalog, casts, payload, relations, published_types, envelope)), remaining(), navigation,unavailable("navigation join lacks a unique preserved endpoint"))
                 },
                 RelSource::Lookup(input) => {
-                    (start_projected(identity_lookup(scope, payload, catalog, relations, envelope, request.steps[0], child(0,input), receipt, published_types, quote, casts)), remaining())
+                    let prior = child_proof(0,input);
+                    let checked = prior.checked;
+                    let lookup = identity_lookup(scope,payload,catalog,relations,envelope,request.steps[0],checked,receipt,published_types,quote,casts);
+                    (start_projected(lookup) <~ {population_columns:population_outputs(checked)},remaining(),checked.navigation,extend_navigation(prior.route,checked.summary,lookup.summary))
                 },
                 RelSource::Scan(_) => fail!("unexpected scan in derived relation", envelope.intent),
                 RelSource::Derived(input) => {
-                    let checked = child(0,input);
+                    let prior = child_proof(0,input);
+                    let checked = prior.checked;
                     let stage = match checked.continuation {
                         Some(stage) => {
                             let template = stage.result.template <~ {receipt};
@@ -1828,62 +2141,92 @@ def check_plan_internal: Fn(String, edsl::PreparedPayload, Array(typed::Dataset)
                         },
                         None => tables([input], [checked], None)
                     };
-                    (stage, request.steps)
+                    (stage,request.steps,checked.navigation,match authored.source {RelSource::Derived(_) => prior.route,_ => empty})
                 },
                 RelSource::UnionAll(branches) => {
                     let inputs = array::map(array::enumerate(branches), fn(entry) { child(entry.0,entry.1) });
-                    (tables(branches, inputs, None) <~ {union_rows:True}, request.steps)
+                    (tables(branches, inputs, None) <~ {union_rows:True}, request.steps, [],unavailable("navigation union lacks a common bound endpoint"))
                 },
                 RelSource::FanoutUnion((relation, branches)) => {
                     let inputs = array::map(array::enumerate(branches), fn(entry) { child(entry.0,entry.1) });
-                    (tables(branches, inputs, Some(relation)) <~ {union_rows:True}, request.steps)
+                    (tables(branches, inputs, Some(relation)) <~ {union_rows:True}, request.steps, [],unavailable("navigation union lacks a common bound endpoint"))
                 }
             };
-            finish(finish_projected(scope, initial, steps, payload.profile, dialect, published_types, row_budget, quote, catalog, casts))
+            # Selection ranks the current relation, including repeated root
+            # records after a fan-out. Only a proved result key can discharge
+            # the tie check. The same summary survives a projection or regroup.
+            let (planned,local) = finish_projected_effects(scope,initial,steps,payload.profile,dialect,published_types,row_budget,quote,catalog,casts);
+            # Successful lookup proves a unique target per disjoint domain.
+            # Its left join retains every input row, including unmatched keys.
+            let local = match source {
+                RelSource::Lookup(_) => array::push(local,(request.steps[0].id,operators::Effect::RetainEndpoint)),
+                _ => local
+            };
+            let route = if navigation_demand != None {empty} else {
+                bind_navigation(scope,inherited,authored,request.steps,local,False,union_catalog,catalog,relations)
+            };
+            (finish(planned) <~ {navigation},route)
         }
     };
-    checked_plan
+    match endpoint_slots_out {
+        Some(slots) => {
+            let anchor = array::map(slots.bindings,fn(b) {
+                match array::find(checked_plan.summary.columns,fn(c) {c.name == b.name}) {
+                    Some(c) => c, None => fail!("navigation lost an anchor column",envelope.intent)
+                }
+            });
+            let endpoint = {peer:slots.peer,anchor,features:slots.features}.ty!(Endpoint);
+            {checked:checked_plan <~ {navigation:[slots.peer]},endpoint:Some(endpoint),route}.ty!(ProvenRelation)
+        },
+        None => {
+            let checked = match authored.source {
+                RelSource::Scan(scan) => checked_plan <~ {navigation:scan.nodes},
+                _ => checked_plan
+            };
+            {checked,endpoint:None,route}.ty!(ProvenRelation)
+        }
+    }
 };
 
 pub def check_with_union_catalog: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), uk::Catalog, Value) -> Value =
     fn(payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, union_catalog, input) {
-        let envelope = codec::decode@[Envelope](input).unwrap!();
+        encode_checked_plan(prove_with_union_catalog(payload,catalog,relations,relation_paths,contract_id,casts,alignments,published_types,union_catalog,ProofInput::Protocol(codec::decode@[Envelope](input).unwrap!())))
+    };
+
+pub def prove_with_union_catalog: Fn(edsl::PreparedPayload, Array(typed::Dataset), Array(typed::Relation), Array(RelationPathSpec), String, Array(RowAlignment), Array(ProjectionAlignment), Array(typed::TypeRef), uk::Catalog, ProofInput) -> Proof =
+    fn(payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, union_catalog, request) {
+        # The receipt always hashes the original intent before role resolution.
+        let (envelope,root,site) = match request {
+            ProofInput::Surface(q) => ({intent:codec::encode(q.plan),dialect:Some(q.dialect),max_rows:q.max_rows}.ty!(Envelope),q.plan,q.site),
+            ProofInput::Protocol(e) => (e,codec::decode@[PlanNode](e.intent).unwrap!(),None)
+        };
         let row_budget = envelope_row_budget(envelope);
-        let authored = decode_plan(resolve_scan_roles(envelope.intent, catalog, relations, relation_paths, union_catalog));
-        let terminal = match array::get(authored.steps, array::length(authored.steps) - 1) {
-            Some(step) => if result_conversion(step.kind) { Some(step) } else { None },
-            None => None,
-        };
-        let relation = match terminal {
-            None => authored,
-            Some(step) => {
-                let rest = array::filter(authored.steps, fn(s) { s.id != step.id });
-                if step.id == "" || array::length(rest) + 1 != array::length(authored.steps) {
-                    fail!("query step identities must be nonempty and unique", step.body)
-                } else { () };
-                if step.body != Value::Object({}) { fail!("result conversion accepts no arguments", step.body) } else { () };
-                authored <~ {steps:rest}
-            },
-        };
-        let plan = check_plan_internal(rel::root_scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, union_catalog, envelope, relation, union_lowering::observable_values);
-        let checked = match terminal { Some(step) => check_result(plan, step, relation.steps), None => plan };
-        let encode = fn() {
-            match (terminal, encode_checked_plan(checked)) {
-                (Some(step), Value::Object(fields)) => Value::Object(dict::merge(fields, {result_kind:Value::String(step.kind)})),
-                (_, value) => value,
-            }
-        };
+        let checks = match request {ProofInput::Surface(q) => q.checks, ProofInput::Protocol(_) => []};
+        array::fold(checks,(),fn(unused,input) {
+            let (relation,_) = bind_result(relation_of(resolve_scan_roles(input,catalog,relations,relation_paths,union_catalog)),False);
+            let _ = check_plan_internal(rel::root_scope,payload,catalog,relations,relation_paths,contract_id,casts,alignments,published_types,union_catalog,
+                envelope <~ {intent:codec::encode(input)},relation,union_lowering::observable_values,None,False);
+            ()
+        });
+        let authored = relation_of(resolve_scan_roles(root, catalog, relations, relation_paths, union_catalog));
+        let (relation,terminal) = bind_result(authored,True);
+        let plan = check_plan_internal(rel::root_scope, payload, catalog, relations, relation_paths, contract_id, casts, alignments, published_types, union_catalog, envelope, relation, union_lowering::observable_values,None,False).checked;
+        require_resolved_population(plan.summary,envelope.intent);
+        let checked = match terminal { Some(step) => check_result(plan, step, site), None => plan };
+        let finish = fn() {proof(checked,match terminal {Some(step) => Some(step.kind),None => None},envelope.intent)};
+        let prefix = if array::any(relation.steps,fn(step) {step.kind == "top_per"}) {"top_per 只限制每组的行数。"} else {""};
+        let guidance = `\{prefix}若要分页展示，请在展示分支使用 order_by(...) |> fit_to_view()。若只需前几名，用 order_by(...) |> top(n)，结果上界需在 \{row_budget} 行以内。若只需总数，用 count()。`;
         match checked.summary.row_bound {
-            ps::RowBound::Zero => encode(),
+            ps::RowBound::Zero => finish(),
             ps::RowBound::AtMost(rows) => if rows >= 0 && rows <= row_budget {
-                encode()
+                finish()
             } else {
                 fail!(
                     diag::format_with_params(
                         "remote-row-bound",
                         `remote query requires a proven result bound <= \{row_budget}`,
                         `当前远程查询的静态上界为 \{rows} 行，超出表达范围（<= \{row_budget}）`,
-                        "",
+                        guidance,
                         codec::encode({max_rows: row_budget, actual_rows: Some(rows)}.ty!(DiagRowBoundParam))
                     ),
                     envelope.intent
@@ -1894,7 +2237,7 @@ pub def check_with_union_catalog: Fn(edsl::PreparedPayload, Array(typed::Dataset
                     "remote-row-bound",
                     "remote query requires a proven result bound (unbounded)",
                     "当前远程查询的结果规模无界，尚未落入有限视界",
-                    "",
+                    guidance,
                     codec::encode({max_rows: row_budget, actual_rows: None}.ty!(DiagRowBoundParam))
                 ),
                 envelope.intent
