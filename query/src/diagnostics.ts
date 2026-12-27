@@ -52,14 +52,37 @@ export function repairSuggestion(message:string):string|undefined {
 }
 export function renderDiagnostics(source:string,diagnostics:Diagnostic[],status='CheckFailed'):string {
  const lines=[status,'-'.repeat(status.length),'','## diagnostics'];
- for(const d of diagnostics.slice(0,20)){
+ // Group only the receipt. Keep each source location paired with its asset,
+ // including later occurrences of an error already inside the display limit.
+ const groups:Diagnostic[][]=[];
+ const unknownTypes=new Map<string,Diagnostic[]>();
+ let omitted=0;
+ for(const d of diagnostics){
+  // Older compilers report the whole query as the expression, with a
+  // generic code. The new model identifies the type error directly.
+  const generic=!d.code||d.code==='model-capability'||d.code==='declaration-type';
+  const unknown=d.code==='unknown-type'||(generic&&/^[Uu]nknown type \S/.test(d.message));
+  const merge=unknown&&d.severity!=='warning'&&(d.stage==='model'||d.stage==='type');
+  const key=merge?JSON.stringify([d.stage,d.code,d.message,d.reason,d.suggestion]):undefined;
+  const existing=key&&unknownTypes.get(key);
+  if(existing){existing.push(d);continue;}
+  if(groups.length===20){omitted++;continue;}
+  const group=[d];
+  groups.push(group);
+  if(key)unknownTypes.set(key,group);
+ }
+ function location(d:Diagnostic){
   const prefix=source.slice(0,d.at),line=prefix.split('\n').length,column=d.at-prefix.lastIndexOf('\n');
-  lines.push('- L'+line+':'+column+(d.asset?' ['+d.asset+']':'')+': '+d.message.replace(/[\r\n]+/g,' '));
-  if(d.expression)lines.push('  表达式：'+d.expression.replace(/[\r\n]+/g,' '));
+  return 'L'+line+':'+column+(d.asset?' ['+d.asset+']':'');
+ }
+ for(const group of groups){
+  const d=group[0];
+  lines.push('- '+group.map(location).join('、')+': '+d.message.replace(/[\r\n]+/g,' '));
+  if(d.expression&&group.every(item=>item.expression===d.expression))lines.push('  表达式：'+d.expression.replace(/[\r\n]+/g,' '));
   if(d.reason)lines.push('  原因：'+d.reason.replace(/[\r\n]+/g,' '));
   const suggestion=d.suggestion??repairSuggestion(d.message);if(suggestion)lines.push('  修复建议：'+suggestion);
  }
- if(diagnostics.length>20)lines.push('- 另有 '+(diagnostics.length-20)+' 条'+(status==='Warnings'?'告警':'错误')+'未列出；修复上述问题后再次检查');
+ if(omitted)lines.push('- 另有 '+omitted+' 条'+(status==='Warnings'?'告警':'错误')+'未列出；修复上述问题后再次检查');
  return lines.join('\n');
 }
 export class DiagnosticFailure extends Fault {
