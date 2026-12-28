@@ -462,6 +462,79 @@ def emit_if: Fn(Array(qb::Expr), Arguments) -> Emitted = fn(args, state) {
     }
 };
 
+# OneQuery can treat an empty string comparison operand as NULL.
+def empty_string_inequality: Fn(qb::Expr, Array(qb::Val)) -> Option(qb::ColumnRef) = fn(expr, bindings) {
+    match expr {
+        qb::Expr::Scalar(call) => if call.function == qb::ScalarFunction::Ne && array::length(call.args) == 2 {
+            match (call.args[0], call.args[1]) {
+                (qb::Expr::Column(ref), qb::Expr::AllocatedBind(binding)) =>
+                    if array::get(bindings, binding.index - 1) == Some(qb::Val::String("")) { Some(ref) } else { None },
+                _ => None,
+            }
+        } else { None },
+        _ => None,
+    }
+};
+
+def take_outer_nonempty: Fn(qb::Expr, qb::Exists, Array(qb::Val)) -> Option((qb::ColumnRef, Option(qb::Expr))) =
+fn(expr, ex, bindings) {
+    match empty_string_inequality(expr, bindings) {
+        Some(ref) => if ref.source != ex.source.alias &&
+            array::all(ex.path, fn(join) { join.source.alias != ref.source }) &&
+            array::any(ex.pairs, fn(pair) { pair.left.source == ref.source }) {
+            Some((ref, None))
+        } else { None },
+        None => match expr {
+            qb::Expr::Scalar(call) => if call.function == qb::ScalarFunction::And && array::length(call.args) == 2 {
+                let left = call.args[0];
+                let right = call.args[1];
+                match take_outer_nonempty(left, ex, bindings) {
+                    Some((ref, rest)) => Some((ref, Some(match rest {
+                        Some(tail) => qb::scalar(qb::ScalarFunction::And, [tail, right]),
+                        None => right,
+                    }))),
+                    None => match take_outer_nonempty(right, ex, bindings) {
+                        Some((ref, rest)) => Some((ref, Some(match rest {
+                            Some(tail) => qb::scalar(qb::ScalarFunction::And, [left, tail]),
+                            None => left,
+                        }))),
+                        None => None,
+                    },
+                }
+            } else { None },
+            _ => None,
+        },
+    }
+};
+
+# OneQuery rejects OR-ed EXISTS branches sharing a non-equality correlation.
+# Factor out only a common outer-row guard from plain, positive EXISTS.
+def factor_exists_nonempty: Fn(qb::Expr, Array(qb::Val)) -> Option((qb::ColumnRef, qb::Expr)) = fn(expr, bindings) {
+    match expr {
+        qb::Expr::Exists(ex) => if ex.negated || ex.peer != None || ex.link != None ||
+            ex.alternatives != None || ex.grouping != [] || ex.having != [] {
+            None
+        } else {
+            match ex.filter {
+                Some(filter) => match take_outer_nonempty(filter, ex, bindings) {
+                    Some((ref, remainder)) => Some((ref, qb::Expr::Exists(ex <~ {filter: remainder}))),
+                    None => None,
+                },
+                None => None,
+            }
+        },
+        qb::Expr::Scalar(call) => if call.function == qb::ScalarFunction::Or && array::length(call.args) == 2 {
+            match (factor_exists_nonempty(call.args[0], bindings), factor_exists_nonempty(call.args[1], bindings)) {
+                (Some((left, l)), Some((right, r))) => if left == right {
+                    Some((left, qb::scalar(qb::ScalarFunction::Or, [l, r])))
+                } else { None },
+                _ => None,
+            }
+        } else { None },
+        _ => None,
+    }
+};
+
 pub def emit_expr: Fn(qb::Expr, RenderCtx) -> Emitted = fn(expr, ctx) {
     match expr {
         # Host-bound symbolic parameters stay in text order without adding occurrence bindings.
@@ -490,32 +563,24 @@ pub def emit_expr: Fn(qb::Expr, RenderCtx) -> Emitted = fn(expr, ctx) {
             fail!("binding handle is not registered in builder context", binding)
         },
         qb::Expr::Scalar(call) => match call.function {
-            qb::ScalarFunction::Or => match qb::equality_set(expr) {
-                Some(set) => {
-                    let column_input = match set.input { qb::Expr::Column(_) => True, _ => False };
-                    let all_non_null_binds = array::all(set.values, fn(value) {
-                        match value {
-                            qb::Expr::AllocatedBind(binding) => match array::get(ctx.builder_bindings, binding.index - 1) {
-                                Some(qb::Val::None) => False,
-                                Some(_) => True,
-                                None => False,
-                            },
-                            _ => False,
-                        }
-                    });
-                    if column_input && array::length(set.values) > 1 && all_non_null_binds {
-                        let input = emit_expr(set.input, ctx);
-                        let values = render_exprs(set.values, input.ctx);
-                        {sql: `\{input.sql} IN (\{values.sql})`, ctx: values.ctx}
-                    } else {
-                        let args = emit_n(call.args, 1, ctx);
-                        {sql: scalar_sql(call.function, args.sql), ctx: args.ctx}
-                    }
+            qb::ScalarFunction::Ne => match empty_string_inequality(expr, ctx.builder_bindings) {
+                Some(ref) => {
+                    let column = emit_expr(qb::Expr::Column(ref), ctx);
+                    {sql: `length(\{column.sql}) > 0`, ctx: column.ctx}
                 },
-                None => do {
+                None => {
                     let args = emit_n(call.args, 1, ctx);
                     {sql: scalar_sql(call.function, args.sql), ctx: args.ctx}
                 },
+            },
+            qb::ScalarFunction::Or => match factor_exists_nonempty(expr, ctx.builder_bindings) {
+                Some((ref, remainder)) => {
+                    let column = emit_expr(qb::Expr::Column(ref), ctx);
+                    let branches = emit_expr(remainder, column.ctx);
+                    # EXISTS is two-valued even when the outer column is NULL.
+                    {sql: `(\{column.sql} IS NOT NULL AND length(\{column.sql}) > 0 AND \{branches.sql})`, ctx: branches.ctx}
+                },
+                None => emit_or(expr, call.args, ctx),
             },
             qb::ScalarFunction::If => emit_if(call.args, {sql: [], ctx}),
             qb::ScalarFunction::CheckedParse(kind) => checked_parse_sql(kind, call.args[0], ctx),
@@ -527,6 +592,36 @@ pub def emit_expr: Fn(qb::Expr, RenderCtx) -> Emitted = fn(expr, ctx) {
                 let args = emit_n(call.args, 1, ctx);
                 {sql: scalar_sql(call.function, args.sql), ctx: args.ctx}
             },
+        },
+    }
+};
+
+def emit_or: Fn(qb::Expr, Array(qb::Expr), RenderCtx) -> Emitted = fn(expr, operands, ctx) {
+    match qb::equality_set(expr) {
+        Some(set) => {
+            let column_input = match set.input { qb::Expr::Column(_) => True, _ => False };
+            let all_non_null_binds = array::all(set.values, fn(value) {
+                match value {
+                    qb::Expr::AllocatedBind(binding) => match array::get(ctx.builder_bindings, binding.index - 1) {
+                        Some(qb::Val::None) => False,
+                        Some(_) => True,
+                        None => False,
+                    },
+                    _ => False,
+                }
+            });
+            if column_input && array::length(set.values) > 1 && all_non_null_binds {
+                let input = emit_expr(set.input, ctx);
+                let values = render_exprs(set.values, input.ctx);
+                {sql: `\{input.sql} IN (\{values.sql})`, ctx: values.ctx}
+            } else {
+                let args = emit_n(operands, 1, ctx);
+                {sql: scalar_sql(qb::ScalarFunction::Or, args.sql), ctx: args.ctx}
+            }
+        },
+        None => do {
+            let args = emit_n(operands, 1, ctx);
+            {sql: scalar_sql(qb::ScalarFunction::Or, args.sql), ctx: args.ctx}
         },
     }
 };
