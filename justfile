@@ -37,13 +37,14 @@ build domain="ic": _check_telora
 clean:
     rm -rf dist
 
-# 链接对账与可空性保持单测（零外部依赖）。
+# 链接对账、可空性保持与默认口径一致性单测（零外部依赖）。
 test-link:
-    node --test scripts/tests/check-source-link.test.mjs scripts/tests/check-nullability-preservation.test.mjs
+    node --test scripts/tests/check-source-link.test.mjs scripts/tests/check-nullability-preservation.test.mjs scripts/tests/check-domain-defaults-consistency.test.mjs
 
-# 校验构建产物与源目录契约对齐。
+# 校验构建产物、默认口径一致性与源目录契约对齐。
 check-link:
     node scripts/check-source-link.mjs --contract model_ic/data/generation-contract.json
+    node scripts/check-domain-defaults-consistency.mjs
 
 # 从当前 assembled 模型重新导出生成契约。
 export-contract: _check_telora
