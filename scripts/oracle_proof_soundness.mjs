@@ -104,28 +104,32 @@ function makeDb(name, data) {
     CREATE TABLE p_kpi (dev_id TEXT NOT NULL, ts INTEGER NOT NULL, val INTEGER, PRIMARY KEY (dev_id, ts));
     CREATE TABLE p_edge (dev_id TEXT NOT NULL, site_id TEXT NOT NULL, PRIMARY KEY (dev_id, site_id));
     CREATE TABLE p_raw (k TEXT, v INTEGER);
+    CREATE TABLE p_power (dev_id TEXT NOT NULL, ts INTEGER NOT NULL, watts INTEGER, cpu_pct INTEGER, avg_watts INTEGER, PRIMARY KEY (dev_id, ts));
   `);
   const insSite = db.prepare("INSERT INTO p_site VALUES (?, ?, ?)");
   const insDev = db.prepare("INSERT INTO p_dev VALUES (?, ?, ?, ?, ?, ?)");
   const insKpi = db.prepare("INSERT INTO p_kpi VALUES (?, ?, ?)");
   const insEdge = db.prepare("INSERT INTO p_edge VALUES (?, ?)");
   const insRaw = db.prepare("INSERT INTO p_raw VALUES (?, ?)");
+  const insPower = db.prepare("INSERT INTO p_power VALUES (?, ?, ?, ?, ?)");
   for (const r of data.sites) insSite.run(...r);
   for (const r of data.devs) insDev.run(...r);
   for (const r of data.kpis) insKpi.run(...r);
   for (const r of data.edges) insEdge.run(...r);
   for (const r of data.raws) insRaw.run(...r);
+  for (const r of data.powers) insPower.run(...r);
   return { name, db };
 }
 
 const DBS = [
-  makeDb("empty", { sites: [], devs: [], kpis: [], edges: [], raws: [] }),
+  makeDb("empty", { sites: [], devs: [], kpis: [], edges: [], raws: [], powers: [] }),
   makeDb("single_row", {
     sites: [["S1", "Alpha", "east"]],
     devs: [["d1", "S1", null, "g1", 10, "up"]],
     kpis: [["d1", 1, 10]],
     edges: [["d1", "S1"]],
     raws: [["x", 1]],
+    powers: [["d1", 1, 100, 50, 80]],
   }),
   makeDb("nulls_and_ties", {
     sites: [
@@ -158,6 +162,13 @@ const DBS = [
       [null, null],
       [null, 2],
     ],
+    powers: [
+      ["d1", 1, 100, 40, 90],
+      ["d1", 2, 150, 60, 120],
+      ["d2", 1, 200, null, 180],
+      ["d3", 1, null, 30, null],
+      ["d5", 1, 50, 80, 50],
+    ],
   }),
   makeDb("ambiguous_disj_and_dups", {
     sites: [
@@ -186,6 +197,12 @@ const DBS = [
       ["a", 5],
       ["a", 6],
     ],
+    powers: [
+      ["d1", 1, 100, 50, 100],
+      ["d1", 2, 100, 50, 100],
+      ["d2", 1, 300, 75, 250],
+      ["d3", 1, null, 20, null],
+    ],
   }),
 ];
 
@@ -202,6 +219,13 @@ function tupleKey(row, cols) {
 
 function checkCaseOnDb(c, dbName, db, counters) {
   const errs = [];
+  if (c.is_neg_sentinel) {
+    counters.rejectChecks++;
+    if (c.must_reject_failed) {
+      errs.push(c.obs_error || "UNSOUND: illegal measure reduction was accepted");
+    }
+    return errs;
+  }
   if (c.obs_error) {
     errs.push(`SQL emission error: ${c.obs_error}`);
     return errs;
@@ -346,6 +370,110 @@ function checkCaseOnDb(c, dbName, db, counters) {
     }
   }
 
+  // Measure multiplicity (CONTRIB_AT_MOST_ONCE), exact deduplicated SUM parity, & count_distinct parity
+  if (c.pre_obs_sql && c.measure_agg_mode > 0) {
+    counters.measureChecks++;
+    let preRows;
+    try {
+      preRows = db.prepare(c.pre_obs_sql).all();
+    } catch (e) {
+      errs.push(`pre_obs SQL error: ${e.message}`);
+      return errs;
+    }
+    const kLen = c.pre_obs_key_len;
+    const gLen = c.pre_obs_grp_len;
+    const keyCols = Array.from({ length: kLen }, (_, i) => i);
+    const grpCols = Array.from({ length: gLen }, (_, i) => kLen + i);
+    const valIdx = kLen + gLen;
+
+    const seenByGrp = new Map();
+    const dedupSumByGrp = new Map();
+    const distinctByGrp = new Map();
+
+    if (gLen === 0 && c.measure_agg_mode === 3) {
+      distinctByGrp.set("", new Set());
+    }
+    if (gLen === 0 && c.measure_agg_mode === 1) {
+      dedupSumByGrp.set("", { sum: 0, any: false });
+    }
+
+    for (let r = 0; r < preRows.length; r++) {
+      const pr = preRows[r];
+      const gk = gLen === 0 ? "" : tupleKey(pr, grpCols);
+      const ok = tupleKey(pr, keyCols);
+      const v = pr[`c${valIdx}`];
+
+      if (c.measure_agg_mode === 3) {
+        if (!distinctByGrp.has(gk)) distinctByGrp.set(gk, new Set());
+        if (v !== null && v !== undefined) distinctByGrp.get(gk).add(encodeVal(v));
+      } else {
+        if (v !== null && v !== undefined) {
+          if (!seenByGrp.has(gk)) seenByGrp.set(gk, new Set());
+          const s = seenByGrp.get(gk);
+          if (s.has(ok)) {
+            errs.push(`CONTRIB_AT_MOST_ONCE violation in group=${JSON.stringify(gk)} dup obs_key=${JSON.stringify(ok)}`);
+            break;
+          }
+          s.add(ok);
+          if (c.measure_agg_mode === 1) {
+            if (!dedupSumByGrp.has(gk)) dedupSumByGrp.set(gk, { sum: 0, any: false });
+            const acc = dedupSumByGrp.get(gk);
+            acc.sum += Number(v);
+            acc.any = true;
+          }
+        } else if (c.measure_agg_mode === 1 && !dedupSumByGrp.has(gk)) {
+          dedupSumByGrp.set(gk, { sum: 0, any: false });
+        }
+      }
+    }
+
+    if (errs.length === 0 && (c.measure_agg_mode === 1 || c.measure_agg_mode === 3) && c.measure_agg_col >= 0) {
+      const obsGrpCols = Array.from({ length: gLen }, (_, i) => i);
+      for (let r = 0; r < obsRows.length; r++) {
+        const orow = obsRows[r];
+        const gk = gLen === 0 ? "" : tupleKey(orow, obsGrpCols);
+        const gotRaw = orow[`c${c.measure_agg_col}`];
+        if (c.measure_agg_mode === 1) {
+          const exp = dedupSumByGrp.get(gk);
+          if (!exp || !exp.any) {
+            if (gotRaw !== null && gotRaw !== undefined) {
+              errs.push(`SUM parity violation group=${JSON.stringify(gk)}: expected NULL got ${encodeVal(gotRaw)}`);
+              break;
+            }
+          } else if (gotRaw === null || gotRaw === undefined || Number(gotRaw) !== exp.sum) {
+            errs.push(`SUM parity violation group=${JSON.stringify(gk)}: expected ${exp.sum} got ${encodeVal(gotRaw)}`);
+            break;
+          }
+        } else {
+          const expSet = distinctByGrp.get(gk);
+          const expCount = expSet ? expSet.size : 0;
+          if (gotRaw === null || gotRaw === undefined || Number(gotRaw) !== expCount) {
+            errs.push(`count_distinct parity violation group=${JSON.stringify(gk)}: expected ${expCount} got ${encodeVal(gotRaw)}`);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // count_if bounds: 0 <= count_if <= count_total, never NULL
+  if (c.count_if_col >= 0 && c.count_total_col >= 0) {
+    counters.countIfChecks++;
+    for (let r = 0; r < obsRows.length; r++) {
+      const nif = obsRows[r][`c${c.count_if_col}`];
+      const ntot = obsRows[r][`c${c.count_total_col}`];
+      if (nif === null || nif === undefined || ntot === null || ntot === undefined) {
+        errs.push(`count_if NULL violation row ${r}: n_if=${encodeVal(nif)} n_all=${encodeVal(ntot)}`);
+        break;
+      }
+      const a = Number(nif), b = Number(ntot);
+      if (a < 0 || a > b) {
+        errs.push(`count_if bound violation row ${r}: n_if=${a} n_all=${b}`);
+        break;
+      }
+    }
+  }
+
   return errs;
 }
 
@@ -356,8 +484,8 @@ const { TeloraWasmGc } = await import(
 );
 const rt = new TeloraWasmGc(fs.readFileSync(ORACLE_WASM), fs.readFileSync(HOST_WASM));
 
-const FAMILIES = ["fd_join_ref", "scalar_chain", "bounds_order"];
-const counters = { fdChecks: 0, ukChecks: 0, nullChecks: 0, boundChecks: 0, orderChecks: 0, extChecks: 0 };
+const FAMILIES = ["fd_join_ref", "scalar_chain", "bounds_order", "measure_fanout"];
+const counters = { fdChecks: 0, ukChecks: 0, nullChecks: 0, boundChecks: 0, orderChecks: 0, extChecks: 0, measureChecks: 0, rejectChecks: 0, countIfChecks: 0 };
 const summary = [];
 const allFailures = [];
 let totalCases = 0, totalRuns = 0, totalPassed = 0, totalFailed = 0;
@@ -409,7 +537,7 @@ console.log("--------------------------------------------------------");
 console.log(
   `${"TOTAL".padEnd(13)} ${String(totalCases).padStart(5)}  ${String(totalRuns).padStart(10)}  ${String(totalPassed).padStart(6)}  ${String(totalFailed).padStart(6)}`
 );
-console.log(`Checks exercised: fd=${counters.fdChecks} uk=${counters.ukChecks} null=${counters.nullChecks} bound=${counters.boundChecks} order=${counters.orderChecks} extremum=${counters.extChecks}`);
+console.log(`Checks exercised: fd=${counters.fdChecks} uk=${counters.ukChecks} null=${counters.nullChecks} bound=${counters.boundChecks} order=${counters.orderChecks} extremum=${counters.extChecks} measure=${counters.measureChecks} reject=${counters.rejectChecks} count_if=${counters.countIfChecks}`);
 
 const nonVacuous =
   summary.every((s) => s.cases > 0) &&
@@ -418,7 +546,10 @@ const nonVacuous =
   counters.nullChecks > 0 &&
   counters.boundChecks > 0 &&
   counters.orderChecks > 0 &&
-  counters.extChecks > 0;
+  counters.extChecks > 0 &&
+  counters.measureChecks > 0 &&
+  counters.rejectChecks > 0 &&
+  counters.countIfChecks > 0;
 
 if (allFailures.length > 0) {
   console.log(`\n=== FAILURES (${allFailures.length}) ===`);

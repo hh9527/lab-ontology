@@ -1,23 +1,28 @@
 // Small-scope exhaustive proof-vs-SQLite soundness oracle service.
 // Extracts REAL onto::proof::RelFeatures claims (FDs, unique_keys, nullable_slots,
 // known_null_slots, bounds.upper, into_one/into_opt, ordered_total) and emits
-// both raw SQL and positional-alias observation SQL (c0..c{k-1}) across 3 P0 families:
-//   1. fd_join_ref  - INNER/LEFT joins, single & disjunctive resolve_reference,
-//                     associate_priority, associate_via_dir (N:1 and M:N),
-//                     hidden group keys in reduce_many, distinct
-//   2. scalar_chain - 1/2/3-stage chained project_scalars with Least/Greatest/
-//                     Coalesce/CaseWhen/Add/Div/IsSome/IsNone/DenyNone + post stages
-//   3. bounds_order - DEV (grain 1), KPI (grain 2), NO_GRAIN across filters,
-//                     closed-enum/open group_by, distinct, order_by, slice, top_per
+// both raw SQL and positional-alias observation SQL (c0..c{k-1}) across 4 families:
+//   1. fd_join_ref    - INNER/LEFT joins, single & disjunctive resolve_reference,
+//                       associate_priority, associate_via_dir (N:1 and M:N),
+//                       hidden group keys in reduce_many, distinct
+//   2. scalar_chain   - 1/2/3-stage chained project_scalars with Least/Greatest/
+//                       Coalesce/CaseWhen/Add/Div/IsSome/IsNone/DenyNone + post stages
+//   3. bounds_order   - DEV (grain 1), KPI (grain 2), NO_GRAIN across filters,
+//                       closed-enum/open group_by, distinct, order_by, slice, top_per
+//   4. measure_fanout - CONTRIB_AT_MOST_ONCE multiplicity probe, deduplicated SUM/MEAN
+//                       parity, negative fanout rejections, count_if, count_distinct,
+//                       and 1:N via forward/reverse grain-preservation parity
 
 use std::array as array;
 use std::codec as codec;
 use std::transform_service as service;
 use std::value::{ Value };
 use onto::capability as cap;
+use onto::measure as measure;
 use onto::order as order;
 use onto::predicate as pred;
 use onto::proof as proof;
+use onto::proof_types as ptypes;
 use onto::reference as reference;
 use onto::scalar as scalar;
 use onto::sql as sql;
@@ -53,6 +58,15 @@ type ProofCase = struct {
     check_extremum: Bool,
     ext_lo_col: Int,
     ext_hi_col: Int,
+    pre_obs_sql: String,
+    pre_obs_key_len: Int,
+    pre_obs_grp_len: Int,
+    measure_agg_mode: Int,
+    measure_agg_col: Int,
+    count_if_col: Int,
+    count_total_col: Int,
+    is_neg_sentinel: Bool,
+    must_reject_failed: Bool,
 };
 
 def bstr: Fn(Bool) -> String = fn(b) { if b { "T" } else { "F" } };
@@ -114,6 +128,15 @@ def emit_proof_case_ext: Fn(proof::ProofCtx, Int, sql::SqlEmitCfg, String, Int, 
                             check_extremum: False,
                             ext_lo_col: -1,
                             ext_hi_col: -1,
+                            pre_obs_sql: "",
+                            pre_obs_key_len: 0,
+                            pre_obs_grp_len: 0,
+                            measure_agg_mode: 0,
+                            measure_agg_col: -1,
+                            count_if_col: -1,
+                            count_total_col: -1,
+                            is_neg_sentinel: False,
+                            must_reject_failed: False,
                         }),
                         Ok(braw) => {
                             let alias_items = array::map(array::enumerate(vis), fn(p) {
@@ -190,6 +213,15 @@ def emit_proof_case_ext: Fn(proof::ProofCtx, Int, sql::SqlEmitCfg, String, Int, 
                                 check_extremum: chk_ext,
                                 ext_lo_col: lo_col,
                                 ext_hi_col: hi_col,
+                                pre_obs_sql: "",
+                                pre_obs_key_len: 0,
+                                pre_obs_grp_len: 0,
+                                measure_agg_mode: 0,
+                                measure_agg_col: -1,
+                                count_if_col: -1,
+                                count_total_col: -1,
+                                is_neg_sentinel: False,
+                                must_reject_failed: False,
                             })
                         },
                     }
@@ -242,6 +274,11 @@ def build_model: Fn() -> table::StaticModel = fn() {
             "DevStatus", "up", "down", "maint", // 22..25
             "DEV_SITE", "DEV_KPI", "KPI_DEV", "DEV_EDGE", "EDGE_SITE", // 26..30
             "VIA_KPI_SITE", "VIA_DEV_SITE", // 31, 32
+            "POWER", "p_power",     // 33, 34
+            "watts", "cpu_pct", "avg_watts", // 35, 36, 37
+            "POWER_DEV", "POWER_EDGE", // 38, 39
+            "VIA_POWER_SITE", "VIA_POWER_EDGE_SITE", // 40, 41
+            "VIA_DEV_KPI", // 42
         ],
         datasets: [
             0, 1, table::DS_BASE, -1, 0, 1, 0, 3,
@@ -249,12 +286,14 @@ def build_model: Fn() -> table::StaticModel = fn() {
             4, 5, table::DS_BASE, -1, 2, 2, 9, 3,
             6, 7, table::DS_BASE, -1, 4, 2, 12, 2,
             8, 9, table::DS_BASE, -1, 6, 0, 14, 2,
+            33, 34, table::DS_BASE, -1, 6, 2, 16, 5,
         ],
         dataset_keys: [
             0,      // SITE
             3,      // DEV
             9, 10,  // KPI
             12, 13, // EDGE
+            16, 17, // POWER
         ],
         fields: [
             // SITE (0..2)
@@ -278,14 +317,52 @@ def build_model: Fn() -> table::StaticModel = fn() {
             // NO_GRAIN (14..15)
             4, 20, 20, table::TY_TEXT, 1, 0,
             4, 21, 21, table::TY_INT,  1, 0,
+            // POWER (16..20)
+            5, 13, 13, table::TY_TEXT, 0, 0,
+            5, 19, 19, table::TY_INT,  0, 0,
+            5, 35, 35, table::TY_INT,  1, 1,
+            5, 36, 36, table::TY_INT,  1, 0,
+            5, 37, 37, table::TY_INT,  1, 1,
         ],
-        field_caps: array::init(16, fn(_) { cap::CAP_ALL_DEFAULT }),
+        field_caps: [
+            cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT,
+            cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT,
+            cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT,
+            cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT,
+            cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT,
+            cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT, cap::CAP_ADDITIVE_DEFAULT, cap::CAP_ADDITIVE_DEFAULT, cap::CAP_ADDITIVE_DEFAULT,
+        ],
+        field_stats: [
+            cap::STAT_NONE, cap::STAT_NONE, cap::STAT_NONE,
+            cap::STAT_NONE, cap::STAT_NONE, cap::STAT_NONE, cap::STAT_NONE, cap::STAT_NONE, cap::STAT_NONE,
+            cap::STAT_NONE, cap::STAT_NONE, cap::STAT_NONE,
+            cap::STAT_NONE, cap::STAT_NONE,
+            cap::STAT_NONE, cap::STAT_NONE,
+            cap::STAT_NONE, cap::STAT_NONE, cap::STAT_NONE, cap::STAT_NONE, cap::STAT_MEAN,
+        ],
+        field_unit: [
+            measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE,
+            measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE,
+            measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE,
+            measure::UNIT_NONE, measure::UNIT_NONE,
+            measure::UNIT_NONE, measure::UNIT_NONE,
+            measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_WATTS, measure::UNIT_PERCENT, measure::UNIT_WATTS,
+        ],
+        field_additive_axis: [
+            -1, -1, -1,
+            -1, -1, -1, -1, -1, -1,
+            -1, -1, -1,
+            -1, -1,
+            -1, -1,
+            -1, -1, 16, 16, 16,
+        ],
         field_cmp: [
             order::CMP_TEXT, order::CMP_TEXT, order::CMP_TEXT,
             order::CMP_TEXT, order::CMP_TEXT, order::CMP_TEXT, order::CMP_TEXT, order::CMP_INT, order::CMP_TEXT,
             order::CMP_TEXT, order::CMP_INT, order::CMP_INT,
             order::CMP_TEXT, order::CMP_TEXT,
             order::CMP_TEXT, order::CMP_INT,
+            order::CMP_TEXT, order::CMP_INT, order::CMP_INT, order::CMP_INT, order::CMP_INT,
         ],
         field_enum_map: [
             -1, -1, -1,
@@ -293,6 +370,7 @@ def build_model: Fn() -> table::StaticModel = fn() {
             -1, -1, -1,
             -1, -1,
             -1, -1,
+            -1, -1, -1, -1, -1,
         ],
         enum_maps: [22, 0, 3, -1],
         enum_entries: [23, 23, 24, 24, 25, 25],
@@ -303,6 +381,8 @@ def build_model: Fn() -> table::StaticModel = fn() {
             28, 2, 1, table::CARD_MANY_TO_ONE, 2, 1, 1,
             29, 1, 3, table::CARD_ONE_TO_MANY, 3, 1, 1,
             30, 3, 0, table::CARD_MANY_TO_ONE, 4, 1, 1,
+            38, 5, 1, table::CARD_MANY_TO_ONE, 5, 1, 1,
+            39, 5, 3, table::CARD_ONE_TO_MANY, 6, 1, 1,
         ],
         rel_join_pairs: [
             4, 0,
@@ -310,22 +390,35 @@ def build_model: Fn() -> table::StaticModel = fn() {
             9, 3,
             3, 12,
             13, 0,
+            16, 3,
+            16, 12,
         ],
         rel_via_specs: [
             31, 2, 0, 0, 1,
             32, 1, 0, 1, 1,
+            40, 5, 0, 2, 1,
+            41, 5, 0, 3, 1,
+            42, 1, 2, 4, 1,
         ],
         rel_via_branches: [
             0, 2,
             2, 2,
+            4, 2,
+            6, 2,
+            8, 1,
         ],
         rel_via_hops: [
             0, 2, 0, -1, -1,
             0, 0, 0, -1, -1,
             0, 3, 0, -1, -1,
             0, 4, 0, -1, -1,
+            0, 5, 0, -1, -1,
+            0, 0, 0, -1, -1,
+            0, 6, 0, -1, -1,
+            0, 4, 0, -1, -1,
+            0, 1, 0, -1, -1,
         ],
-        ds_obs_unique: [1, 1, 1, 1, 0],
+        ds_obs_unique: [1, 1, 1, 1, 0, 1],
     }
 };
 
@@ -677,6 +770,435 @@ def build_bounds_order_cases: Fn() -> Array(ProofCase) = fn() {
     })
 };
 
+// ===========================================================================
+// Family 4: measure_fanout (measure, additive_axis, fanout, count_if, count_distinct)
+// ===========================================================================
+
+def mk_neg_sentinel: Fn(String, Bool) -> ProofCase = fn(id, rejected_ok) {
+    {
+        id,
+        sql_raw: "",
+        sql_obs: "",
+        obs_error: if rejected_ok { "" } else { "UNSOUND: illegal measure reduction was accepted" },
+        num_cols: 0,
+        fds: [].ty!(Array(FdClaim)),
+        unique_keys: [].ty!(Array(Array(Int))),
+        nonnull_cols: empty_ints(),
+        known_null_cols: empty_ints(),
+        has_bound_upper: False,
+        bound_upper: 0,
+        into_one_ok: False,
+        into_opt_ok: False,
+        ordered_total: False,
+        order_cols: empty_ints(),
+        has_row_key: False,
+        check_extremum: False,
+        ext_lo_col: -1,
+        ext_hi_col: -1,
+        pre_obs_sql: "",
+        pre_obs_key_len: 0,
+        pre_obs_grp_len: 0,
+        measure_agg_mode: 0,
+        measure_agg_col: -1,
+        count_if_col: -1,
+        count_total_col: -1,
+        is_neg_sentinel: True,
+        must_reject_failed: !rejected_ok,
+    }
+};
+
+def emit_pre_obs_sql: Fn(proof::ProofCtx, Int, Array(Int), Array(Int), Int, sql::SqlEmitCfg) -> String =
+    fn(ctx, rel_id, key_sids, grp_sids, val_sid, cfg) {
+        let all_sids = array::push(array::concat([key_sids, grp_sids]), val_sid);
+        let items = array::map(array::enumerate(all_sids), fn(p) { (p.1, `c\{p.0}`) });
+        match proof::project_aliased(ctx, rel_id, items) {
+            Err(_) => "",
+            Ok((cp, rp)) => match sql::emit_sql_template_cfg(cp, rp, cfg, sql::empty_param_state()) {
+                Err(_) => "",
+                Ok(b) => b.tmpl.sql,
+            },
+        }
+    };
+
+def emit_measure_case: Fn(
+    proof::ProofCtx,
+    Int,
+    Array(Int),
+    Array(Int),
+    Int,
+    Int,
+    String,
+    Int,
+    sql::SqlEmitCfg,
+    String,
+) -> Option(ProofCase) = fn(c0, r0, obs_keys, grps, val_sid, agg_cap, out_nm, mode, cfg, id) {
+    match proof::reduce(c0, r0, agg_cap, grps, Some(val_sid), out_nm) {
+        Err(_) => None.ty!(Option(ProofCase)),
+        Ok((cr, rr)) => match emit_proof_case(cr, rr, cfg, id) {
+            None => None.ty!(Option(ProofCase)),
+            Some(pc) => match proof::rel_at(cr, rr) {
+                Err(_) => Some(pc),
+                Ok(rstate) => {
+                    let pre_sql = emit_pre_obs_sql(c0, r0, obs_keys, grps, val_sid, cfg);
+                    let agg_col = array::length(rstate.features.visible_slots) - 1;
+                    Some(pc <~ {
+                        pre_obs_sql: pre_sql,
+                        pre_obs_key_len: array::length(obs_keys),
+                        pre_obs_grp_len: array::length(grps),
+                        measure_agg_mode: mode,
+                        measure_agg_col: agg_col,
+                    })
+                },
+            },
+        },
+    }
+};
+
+def check_neg_reduce: Fn(proof::ProofCtx, Int, Int, Array(Int), Int, String) -> ProofCase =
+    fn(c0, r0, agg_cap, grps, val_sid, id) {
+        match proof::reduce(c0, r0, agg_cap, grps, Some(val_sid), "bad_m") {
+            Err(_) => mk_neg_sentinel(id, True),
+            Ok(_) => mk_neg_sentinel(id, False),
+        }
+    };
+
+def build_measure_pos_and_neg: Fn(table::StaticModel, sql::SqlEmitCfg) -> Array(ProofCase) =
+    fn(m, cfg) {
+        let base_res = match proof::scan(proof::new_ctx(m), 5) {
+            Err(_) => empty_cases(),
+            Ok((c0, r0)) => match (
+                proof::find_slot(c0, r0, 16), // dev_id
+                proof::find_slot(c0, r0, 17), // ts
+                proof::find_slot(c0, r0, 18), // watts (UNIT_WATTS, STAT_NONE, axis=dev_id)
+                proof::find_slot(c0, r0, 19), // cpu_pct (UNIT_PERCENT, STAT_NONE)
+                proof::find_slot(c0, r0, 20), // avg_watts (UNIT_WATTS, STAT_MEAN)
+            ) {
+                (Some(dev_id), Some(ts), Some(watts), Some(pct), Some(avg_w)) => {
+                    let a0 = empty_cases();
+                    // Positive base cases
+                    let a1 = push_opt_case(a0, emit_measure_case(c0, r0, [dev_id, ts], [ts], watts, cap::CAP_SUM, "s_w", 1, cfg, "measure/base/sum_watts_by_ts"));
+                    let a2 = match proof::filter_const(c0, r0, ts, "=", "1", -1) {
+                        Err(_) => a1,
+                        Ok((cf, rf)) => push_opt_case(a1, emit_measure_case(cf, rf, [dev_id, ts], empty_ints(), watts, cap::CAP_SUM, "s_w", 1, cfg, "measure/base/sum_watts_global_ts1")),
+                    };
+                    let a3 = push_opt_case(a2, emit_measure_case(c0, r0, [dev_id, ts], [ts], watts, cap::CAP_MEAN, "m_w", 2, cfg, "measure/base/mean_watts_by_ts"));
+                    let a4 = push_opt_case(a3, emit_measure_case(c0, r0, [dev_id, ts], [dev_id], watts, cap::CAP_MEAN, "m_w", 2, cfg, "measure/base/mean_watts_by_dev"));
+                    let a5 = push_opt_case(a4, emit_measure_case(c0, r0, [dev_id, ts], empty_ints(), watts, cap::CAP_MEAN, "m_w", 2, cfg, "measure/base/mean_watts_global"));
+                    let a6 = push_opt_case(a5, emit_measure_case(c0, r0, [dev_id, ts], [ts], pct, cap::CAP_MEAN, "m_p", 2, cfg, "measure/base/mean_pct_by_ts"));
+                    let a7 = push_opt_case(a6, emit_measure_case(c0, r0, [dev_id, ts], [ts], pct, cap::CAP_MIN, "mn_p", 2, cfg, "measure/base/min_pct_by_ts"));
+                    let a8 = push_opt_case(a7, emit_measure_case(c0, r0, [dev_id, ts], [ts], pct, cap::CAP_MAX, "mx_p", 2, cfg, "measure/base/max_pct_by_ts"));
+                    let a9 = push_opt_case(a8, emit_measure_case(c0, r0, [dev_id, ts], [ts], avg_w, cap::CAP_MIN, "mn_a", 2, cfg, "measure/base/min_avg_watts"));
+                    let a10 = push_opt_case(a9, emit_measure_case(c0, r0, [dev_id, ts], [ts], avg_w, cap::CAP_MAX, "mx_a", 2, cfg, "measure/base/max_avg_watts"));
+
+                    // Negative base cases (MUST reject!)
+                    let a11 = array::push(a10, check_neg_reduce(c0, r0, cap::CAP_SUM, [dev_id], watts, "measure/neg/sum_watts_by_dev"));
+                    let a12 = array::push(a11, check_neg_reduce(c0, r0, cap::CAP_SUM, empty_ints(), watts, "measure/neg/sum_watts_global_unfixed"));
+                    let a13 = array::push(a12, check_neg_reduce(c0, r0, cap::CAP_SUM, [ts], pct, "measure/neg/sum_pct"));
+                    let a14 = array::push(a13, check_neg_reduce(c0, r0, cap::CAP_SUM, [ts], avg_w, "measure/neg/sum_stat_mean"));
+                    let a15 = array::push(a14, check_neg_reduce(c0, r0, cap::CAP_MEAN, [ts], avg_w, "measure/neg/mean_stat_mean"));
+
+                    // Double reduction: valid SUM -> SUM and invalid MEAN -> MEAN
+                    let a16 = match proof::associate_exact_dir(c0, r0, 5, False, False) {
+                        Err(_) => a15,
+                        Ok((cj, rj)) => match proof::find_slot(cj, rj, 6) {
+                            None => a15,
+                            Some(grp) => {
+                                let d1 = match proof::reduce(cj, rj, cap::CAP_SUM, [grp, ts], Some(watts), "s1") {
+                                    Err(_) => a15,
+                                    Ok((cs1, rs1)) => match proof::rel_at(cs1, rs1) {
+                                        Err(_) => a15,
+                                        Ok(rs1_st) => {
+                                            let s1_sid = rs1_st.features.visible_slots[array::length(rs1_st.features.visible_slots) - 1];
+                                            push_opt_case(a15, emit_measure_case(cs1, rs1, [grp, ts], [ts], s1_sid, cap::CAP_SUM, "s2", 1, cfg, "measure/double/sum_then_sum"))
+                                        },
+                                    },
+                                };
+                                match proof::reduce(cj, rj, cap::CAP_MEAN, [grp], Some(watts), "m1") {
+                                    Err(_) => d1,
+                                    Ok((cm1, rm1)) => match proof::rel_at(cm1, rm1) {
+                                        Err(_) => d1,
+                                        Ok(rm1_st) => {
+                                            let m1_sid = rm1_st.features.visible_slots[array::length(rm1_st.features.visible_slots) - 1];
+                                            array::push(d1, check_neg_reduce(cm1, rm1, cap::CAP_MEAN, empty_ints(), m1_sid, "measure/neg/mean_then_mean"))
+                                        },
+                                    },
+                                }
+                            },
+                        },
+                    };
+
+                    // Grain-preserving N:1 joins (POWER -> DEV INNER/LEFT, VIA_POWER_SITE INNER/LEFT)
+                    let a17 = array::fold([False, True], a16, fn(acc, is_left) {
+                        let tag = `L=\{bstr(is_left)}`;
+                        let b1 = match proof::associate_exact_dir(c0, r0, 5, is_left, False) {
+                            Err(_) => acc,
+                            Ok((cj, rj)) => match proof::find_slot(cj, rj, 6) {
+                                None => acc,
+                                Some(grp) => {
+                                    let x1 = push_opt_case(acc, emit_measure_case(cj, rj, [dev_id, ts], [grp, ts], watts, cap::CAP_SUM, "s_w", 1, cfg, `measure/n1_dev/\{tag}/sum_grp_ts`));
+                                    let x2 = match proof::filter_const(cj, rj, ts, "=", "1", -1) {
+                                        Err(_) => x1,
+                                        Ok((cf, rf)) => push_opt_case(x1, emit_measure_case(cf, rf, [dev_id, ts], [grp], watts, cap::CAP_SUM, "s_w", 1, cfg, `measure/n1_dev/\{tag}/sum_grp_ts1`)),
+                                    };
+                                    push_opt_case(x2, emit_measure_case(cj, rj, [dev_id, ts], [grp], watts, cap::CAP_MEAN, "m_w", 2, cfg, `measure/n1_dev/\{tag}/mean_grp`))
+                                },
+                            },
+                        };
+                        match proof::associate_via_dir(c0, r0, 0, 2, is_left, False) {
+                            Err(_) => b1,
+                            Ok((cv, rv)) => match proof::find_slot(cv, rv, 0) {
+                                None => b1,
+                                Some(site_id) => {
+                                    let x1 = push_opt_case(b1, emit_measure_case(cv, rv, [dev_id, ts], [site_id, ts], watts, cap::CAP_SUM, "s_w", 1, cfg, `measure/via_n1/\{tag}/sum_site_ts`));
+                                    push_opt_case(x1, emit_measure_case(cv, rv, [dev_id, ts], [site_id], watts, cap::CAP_MEAN, "m_w", 2, cfg, `measure/via_n1/\{tag}/mean_site`))
+                                },
+                            },
+                        }
+                    });
+
+                    // Fanout joins (POWER -> EDGE 1:N, VIA_POWER_EDGE_SITE 2-hop M:N): MUST reject SUM/MEAN
+                    // plus fanout recovery via project([dev_id, ts, watts]) |> distinct()
+                    array::fold([False, True], a17, fn(acc, is_left) {
+                        let tag = `L=\{bstr(is_left)}`;
+                        let f1 = match proof::associate_exact_dir(c0, r0, 6, is_left, False) {
+                            Err(_) => acc,
+                            Ok((cf, rf)) => {
+                                let y1 = array::push(acc, check_neg_reduce(cf, rf, cap::CAP_SUM, [ts], watts, `measure/neg/fanout_edge/\{tag}/sum_ts`));
+                                let y2 = array::push(y1, check_neg_reduce(cf, rf, cap::CAP_MEAN, [ts], watts, `measure/neg/fanout_edge/\{tag}/mean_ts`));
+                                match proof::project(cf, rf, [dev_id, ts, watts]) {
+                                    Err(_) => y2,
+                                    Ok((cp, rp)) => match proof::distinct(cp, rp) {
+                                        Err(_) => y2,
+                                        Ok((cd, rd)) => push_opt_case(y2, emit_measure_case(cd, rd, [dev_id, ts], [ts], watts, cap::CAP_SUM, "s_w", 1, cfg, `measure/recover/\{tag}/sum_ts`)),
+                                    },
+                                }
+                            },
+                        };
+                        match proof::associate_via_dir(c0, r0, 0, 3, is_left, False) {
+                            Err(_) => f1,
+                            Ok((cv, rv)) => match proof::find_slot(cv, rv, 0) {
+                                None => f1,
+                                Some(site_id) => {
+                                    let z1 = array::push(f1, check_neg_reduce(cv, rv, cap::CAP_SUM, [site_id, ts], watts, `measure/neg/fanout_via/\{tag}/sum_site_ts`));
+                                    array::push(z1, check_neg_reduce(cv, rv, cap::CAP_MEAN, [site_id], watts, `measure/neg/fanout_via/\{tag}/mean_site`))
+                                },
+                            },
+                        }
+                    })
+                },
+                _ => empty_cases(),
+            },
+        };
+
+        // DEV LEFT JOIN POWER (padded right side probe)
+        match proof::scan(proof::new_ctx(m), 1) {
+            Err(_) => base_res,
+            Ok((cd, rd)) => match proof::scan(cd, 5) {
+                Err(_) => base_res,
+                Ok((cp, rp)) => match (
+                    proof::find_slot(cp, rd, 3),
+                    proof::find_slot(cp, rp, 16),
+                    proof::find_slot(cp, rp, 17),
+                    proof::find_slot(cp, rp, 18),
+                ) {
+                    (Some(d_id), Some(p_id), Some(p_ts), Some(p_w)) => match proof::resolve_reference_mode(cp, rd, rp, [[(d_id, p_id, False)]], [p_id, p_ts, p_w], True) {
+                        Err(_) => base_res,
+                        Ok((cj, rj)) => match (proof::find_slot(cj, rj, 16), proof::find_slot(cj, rj, 17), proof::find_slot(cj, rj, 18)) {
+                            (Some(rj_id), Some(rj_ts), Some(rj_w)) => {
+                                let p1 = push_opt_case(base_res, emit_measure_case(cj, rj, [rj_id, rj_ts], [d_id], rj_w, cap::CAP_MEAN, "m_w", 2, cfg, "measure/padded_left/mean_by_dev"));
+                                push_opt_case(p1, emit_measure_case(cj, rj, [rj_id, rj_ts], [rj_ts], rj_w, cap::CAP_SUM, "s_w", 1, cfg, "measure/padded_left/sum_by_ts"))
+                            },
+                            _ => base_res,
+                        },
+                    },
+                    _ => base_res,
+                },
+            },
+        }
+    };
+
+def emit_count_if_batch: Fn(Array(ProofCase), proof::ProofCtx, Int, Int, Int, Int, Int, Int, Int, sql::SqlEmitCfg, String) -> Array(ProofCase) =
+    fn(acc0, c0, r0, dev_id, grp, p_site, b_site, val, status, cfg, prefix) {
+        let g_modes = [0, 1, 2]; // [], [grp], [dev_id]
+        let p_modes = [0, 1, 2, 3, 4, 5, 6];
+        array::fold(g_modes, acc0, fn(acc1, gm) {
+            let grps = match gm { 0 => empty_ints(), 1 => [grp], _ => [dev_id] };
+            array::fold(p_modes, acc1, fn(acc2, pm) {
+                let sp = match pm {
+                    0 => proof::SqlPred::ConstCmp((status, "=", "up", -1)),
+                    1 => proof::SqlPred::ConstCmp((grp, "!=", "g1", -1)),
+                    2 => proof::SqlPred::IsNull(p_site),
+                    3 => proof::SqlPred::IsNotNull(b_site),
+                    4 => proof::SqlPred::And((proof::SqlPred::IsNotNull(p_site), proof::SqlPred::ConstCmp((val, ">=", "10", -1)))),
+                    5 => proof::SqlPred::Or((proof::SqlPred::IsNull(p_site), proof::SqlPred::ConstCmp((status, "=", "down", -1)))),
+                    _ => proof::SqlPred::Not(proof::SqlPred::ConstCmp((status, "=", "up", -1))),
+                };
+                match proof::reduce_many_cond_checked(
+                    c0, r0, grps, [].ty!(Array((Int, String))),
+                    [(cap::CAP_COUNT, None.ty!(Option(Int)), "n_all")],
+                    [(sp, "n_if")],
+                ) {
+                    Err(_) => acc2,
+                    Ok((cr, rr)) => match emit_proof_case(cr, rr, cfg, `count_if/\{prefix}/g=\{gm}/p=\{pm}`) {
+                        None => acc2,
+                        Some(pc) => {
+                            let k = pc.num_cols;
+                            array::push(acc2, pc <~ { count_total_col: k - 2, count_if_col: k - 1 })
+                        },
+                    },
+                }
+            })
+        })
+    };
+
+def build_count_if_cases: Fn(table::StaticModel, sql::SqlEmitCfg) -> Array(ProofCase) =
+    fn(m, cfg) {
+        let srcs = [0, 1, 2, 3]; // base DEV, DEV->SITE(L), DEV->EDGE(INNER), DEV->EDGE(LEFT)
+        array::fold(srcs, empty_cases(), fn(acc, src) {
+            match proof::scan(proof::new_ctx(m), 1) {
+                Err(_) => acc,
+                Ok((c0, r0)) => {
+                    let joined = match src {
+                        0 => Ok((c0, r0)),
+                        1 => proof::associate_exact_dir(c0, r0, 0, True, False),
+                        2 => proof::associate_exact_dir(c0, r0, 3, False, False),
+                        _ => proof::associate_exact_dir(c0, r0, 3, True, False),
+                    };
+                    match joined {
+                        Err(_) => acc,
+                        Ok((cj, rj)) => match (
+                            proof::find_slot(cj, rj, 3),
+                            proof::find_slot(cj, rj, 6),
+                            proof::find_slot(cj, rj, 4),
+                            proof::find_slot(cj, rj, 5),
+                            proof::find_slot(cj, rj, 7),
+                            proof::find_slot(cj, rj, 8),
+                        ) {
+                            (Some(dev_id), Some(grp), Some(p_site), Some(b_site), Some(val), Some(status)) =>
+                                emit_count_if_batch(acc, cj, rj, dev_id, grp, p_site, b_site, val, status, cfg, `s=\{src}`),
+                            _ => acc,
+                        },
+                    }
+                },
+            }
+        })
+    };
+
+def emit_cd_case: Fn(Array(ProofCase), proof::ProofCtx, Int, Array(Int), Int, sql::SqlEmitCfg, String) -> Array(ProofCase) =
+    fn(acc, c0, r0, grps, target_sid, cfg, id) {
+        match proof::reduce_many_checked(
+            c0, r0, grps, [].ty!(Array((Int, String))),
+            [(ptypes::AGG_COUNT_DISTINCT, Some(target_sid), "cd")],
+        ) {
+            Err(_) => acc,
+            Ok((cr, rr)) => match emit_proof_case(cr, rr, cfg, id) {
+                None => acc,
+                Some(pc) => {
+                    let pre_sql = emit_pre_obs_sql(c0, r0, [target_sid], grps, target_sid, cfg);
+                    array::push(acc, pc <~ {
+                        pre_obs_sql: pre_sql,
+                        pre_obs_key_len: 1,
+                        pre_obs_grp_len: array::length(grps),
+                        measure_agg_mode: 3,
+                        measure_agg_col: pc.num_cols - 1,
+                    })
+                },
+            },
+        }
+    };
+
+def build_count_distinct_cases: Fn(table::StaticModel, sql::SqlEmitCfg) -> Array(ProofCase) =
+    fn(m, cfg) {
+        let srcs = [0, 1, 2, 3, 4, 5]; // DEV->EDGE(I/L), DEV->KPI(I/L), VIA_DEV_SITE(I/L)
+        array::fold(srcs, empty_cases(), fn(acc, src) {
+            match proof::scan(proof::new_ctx(m), 1) {
+                Err(_) => acc,
+                Ok((c0, r0)) => {
+                    let joined = match src {
+                        0 => proof::associate_exact_dir(c0, r0, 3, False, False),
+                        1 => proof::associate_exact_dir(c0, r0, 3, True, False),
+                        2 => proof::associate_exact_dir(c0, r0, 1, False, False),
+                        3 => proof::associate_exact_dir(c0, r0, 1, True, False),
+                        4 => proof::associate_via_dir(c0, r0, 0, 1, False, False),
+                        _ => proof::associate_via_dir(c0, r0, 0, 1, True, False),
+                    };
+                    match joined {
+                        Err(_) => acc,
+                        Ok((cj, rj)) => match (proof::find_slot(cj, rj, 3), proof::find_slot(cj, rj, 6)) {
+                            (Some(dev_id), Some(grp)) => {
+                                let a1 = emit_cd_case(acc, cj, rj, empty_ints(), dev_id, cfg, `cd/s=\{src}/global`);
+                                let a2 = emit_cd_case(a1, cj, rj, [grp], dev_id, cfg, `cd/s=\{src}/by_grp`);
+                                match proof::find_slot(cj, rj, 0) {
+                                    Some(site_id) => emit_cd_case(a2, cj, rj, [site_id], dev_id, cfg, `cd/s=\{src}/by_site`),
+                                    None => a2,
+                                }
+                            },
+                            _ => acc,
+                        },
+                    }
+                },
+            }
+        })
+    };
+
+def build_one_to_many_via_cases: Fn(table::StaticModel, sql::SqlEmitCfg) -> Array(ProofCase) =
+    fn(m, cfg) {
+        // Forward 1:N via (DEV -> KPI, mirrors D5-029.dari): group_count must be accepted and sound
+        let fwd_cases = array::fold([False, True], empty_cases(), fn(acc, is_left) {
+            let tag = `L=\{bstr(is_left)}`;
+            match proof::scan(proof::new_ctx(m), 1) {
+                Err(_) => acc,
+                Ok((c0, r0)) => match proof::associate_via_dir(c0, r0, 0, 4, is_left, False) {
+                    Err(_) => acc,
+                    Ok((cv, rv)) => match proof::find_slot(cv, rv, 3) {
+                        None => acc,
+                        Some(dev_id) => {
+                            let a1 = match proof::group_count(cv, rv, empty_ints(), "cnt") {
+                                Err(_) => acc,
+                                Ok((cg, rg)) => push_opt_case(acc, emit_proof_case(cg, rg, cfg, `via_1n/fwd/\{tag}/gc_all`)),
+                            };
+                            match proof::group_count(cv, rv, [dev_id], "cnt") {
+                                Err(_) => a1,
+                                Ok((cg, rg)) => push_opt_case(a1, emit_proof_case(cg, rg, cfg, `via_1n/fwd/\{tag}/gc_dev`)),
+                            }
+                        },
+                    },
+                },
+            }
+        });
+        // Reverse 1:N via (KPI -> DEV, effectively N:1 grain-preserving): verify FDs/UKs/nulls/gc
+        array::fold([False, True], fwd_cases, fn(acc, is_left) {
+            let tag = `L=\{bstr(is_left)}`;
+            match proof::scan(proof::new_ctx(m), 2) {
+                Err(_) => acc,
+                Ok((c0, r0)) => match proof::associate_via_dir(c0, r0, 0, 4, is_left, True) {
+                    Err(_) => acc,
+                    Ok((cv, rv)) => match (proof::find_slot(cv, rv, 9), proof::find_slot(cv, rv, 10)) {
+                        (Some(k_dev), Some(k_ts)) => {
+                            let a1 = push_opt_case(acc, emit_proof_case(cv, rv, cfg, `via_1n/rev/\{tag}/none`));
+                            match proof::group_count(cv, rv, [k_dev, k_ts], "cnt") {
+                                Err(_) => a1,
+                                Ok((cg, rg)) => push_opt_case(a1, emit_proof_case(cg, rg, cfg, `via_1n/rev/\{tag}/gc_k`)),
+                            }
+                        },
+                        _ => acc,
+                    },
+                },
+            }
+        })
+    };
+
+def build_measure_fanout_cases: Fn() -> Array(ProofCase) = fn() {
+    let m = build_model();
+    let cfg = sqlite_cfg();
+    array::concat([
+        build_measure_pos_and_neg(m, cfg),
+        build_count_if_cases(m, cfg),
+        build_count_distinct_cases(m, cfg),
+        build_one_to_many_via_cases(m, cfg),
+    ])
+};
+
 type ProofOracleService = struct { _tag: Int };
 
 impl service::TransformService for ProofOracleService {
@@ -687,6 +1209,7 @@ impl service::TransformService for ProofOracleService {
             "fd_join_ref" => build_fd_join_ref_cases(),
             "scalar_chain" => build_scalar_chain_cases(),
             "bounds_order" => build_bounds_order_cases(),
+            "measure_fanout" => build_measure_fanout_cases(),
             _ => fail!("unknown proof_oracle method", req.method),
         };
         Value::Object({
