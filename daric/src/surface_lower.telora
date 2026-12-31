@@ -1,9 +1,8 @@
 // Thin adapter bridging `onto/dari`'s `PublishedModel` / `Program` contract
-// to the ported `onto2` pure `Value`-AST binding engine (`crate::onto2_bind`).
+// to the ported `onto2` pure `Value`-AST binding engine (`crate::query_bind`).
 use std::array as array;
 use std::codec as codec;
 use std::dict as dict;
-use std::diagnostics as reports;
 use std::hash as hash;
 use std::json as json;
 use std::string as string;
@@ -12,17 +11,17 @@ use onto::bounds as obounds;
 use onto::callback as callback;
 use onto::capability as ocap;
 use onto::measure as omeasure;
+use onto::order as oorder;
 use onto::proof as proof;
 use onto::scalar as oscalar;
 use onto::sql as osql;
 use onto::table as table;
-use crate::diagnostics as diag;
-use crate::intent as intent;
-use crate::onto2_bind as o2bind;
-use crate::onto2_diag as o2diag;
-use crate::protocol_wire as wire;
-use crate::quantity as quantity;
-use crate::typed_query as typed;
+use onto::intent as intent;
+use crate::query_bind as o2bind;
+use crate::query_diag as o2diag;
+use onto::protocol_wire as wire;
+use onto::quantity as quantity;
+use onto::typed_query as typed;
 
 pub type External = struct { name: String, logical: String, nullable: Bool, value: Option(Value), unit: Option(String) };
 pub type Constant = struct { index: Int, logical: String, value: Value, factor: Option(Float) };
@@ -57,11 +56,19 @@ pub type Program = struct {
     visibility: Option(Array(Visibility)),
 };
 pub type Export = struct { name: String, column: Int, lift: Bool };
+pub type QueryDiagnostic = struct {
+    code: String,
+    message: String,
+    start_byte: Int,
+    end_byte: Int,
+    reason: Option(String),
+    suggestion: Option(String),
+};
 pub type Outcome = struct {
     exports: Array(Export),
     name: String,
     result: Option(QueryResult),
-    diagnostics: Array(reports::Diagnostic),
+    diagnostics: Array(QueryDiagnostic),
     blocked: Array(String),
 };
 pub type ProgramResult = struct {
@@ -77,7 +84,7 @@ pub type SourceHint = struct {
 };
 pub type ResultColumn = struct {
     name: String,
-    scalar: crate::typed_expression::CheckedExpression(Int),
+    scalar: onto::typed_expression::CheckedExpression(Int),
     cardinality: Option(Int),
 };
 pub type Bounds = struct {
@@ -184,7 +191,7 @@ pub def source_hint: Fn(table::StaticModel, String, Value) -> SourceHint = fn(m,
     }
 };
 
-// --- Pure AST normalizer: onto/dari `query_ast` -> onto2 `onto2_bind` ---
+// --- Pure AST normalizer: onto/dari `query_ast` -> onto2 `query_bind` ---
 def normalize_narrow_traits: Fn(Value) -> Array(Value) = fn(type_arg) {
     let base_path = ref_path_strs(type_arg);
     let base_items = if array::length(base_path) > 0 {
@@ -283,6 +290,22 @@ def field_type_to_result_type: Fn(Int) -> intent::ResultType = fn(ft) {
     else { intent::ResultType::String }
 };
 
+def field_storage_type: Fn(table::StaticModel, Int) -> intent::ResultType = fn(m, fid) {
+    let tenc = table::field_time_enc_at(m, fid);
+    if tenc == 0 {
+        intent::ResultType::EpochMillis
+    } else if tenc == 1 {
+        intent::ResultType::DateTimeUtc
+    } else {
+        let ty = table::field_type(m, fid);
+        if ty == table::TY_DOMAIN && table::field_cmp_at(m, fid) == oorder::CMP_INT {
+            intent::ResultType::Int
+        } else {
+            field_type_to_result_type(ty)
+        }
+    }
+};
+
 def measure_unit_to_quant: Fn(omeasure::MeasureUnit) -> Option(quantity::Quant) = fn(u) {
     match u {
         omeasure::MeasureUnit::Watts => Some(quantity::Quant::Watts),
@@ -301,25 +324,248 @@ def field_unit_to_quant: Fn(table::StaticModel, Int) -> Option(quantity::Quant) 
     }
 };
 
-def mk_err: Fn(String) -> reports::Diagnostic = fn(msg) {
-    { severity: reports::Severity::Error, message: msg, locs: [] }
+def mk_diag: Fn(String, String, Int, Int, Option(String), Option(String)) -> QueryDiagnostic =
+    fn(code, message, start_byte, end_byte, reason, suggestion) {
+        { code, message, start_byte, end_byte, reason, suggestion }
+    };
+
+def span_err_to_diag: Fn(o2diag::SpanError) -> QueryDiagnostic = fn(se) {
+    { code: se.code, message: se.message, start_byte: se.start, end_byte: se.end, reason: None, suggestion: None }
 };
 
-def span_err_to_diag: Fn(o2diag::SpanError) -> reports::Diagnostic = fn(se) {
-    let dummy = Value::Object({ at: Value::Int(se.start), end: Value::Int(se.end) });
-    mk_err(diag::at(dummy, se.code, se.message, "", ""))
+def slice_b: Fn(String, Int, Int) -> String = fn(s, a, b) {
+    if a >= b { "" } else { match string::slice_bytes(s, a, b) { Some(x) => x, None => "" } }
+};
+
+def find_substr_loop: Fn(String, String, Int, Int, Int) -> Int = fn(s, pat, i, n, pn) {
+    if i + pn > n { -1 }
+    else if slice_b(s, i, i + pn) == pat { i }
+    else { find_substr_loop(s, pat, i + 1, n, pn) }
+};
+
+def find_substr: Fn(String, String, Int) -> Int = fn(s, pat, from_idx) {
+    let n = string::byte_len(s);
+    let pn = string::byte_len(pat);
+    if pn == 0 { from_idx }
+    else { find_substr_loop(s, pat, from_idx, n, pn) }
 };
 
 def rewrite_pg_params_loop: Fn(String, Int, Int, Int, String) -> String = fn(sql, i, n, p_idx, acc) {
     if i >= n { acc }
     else {
-        let ch = match string::slice_bytes(sql, i, i + 1) { Some(s) => s, None => "" };
+        let ch = slice_b(sql, i, i + 1);
         if ch == "?" {
             rewrite_pg_params_loop(sql, i + 1, n, p_idx + 1, `\{acc}$\{p_idx}`)
         } else {
             rewrite_pg_params_loop(sql, i + 1, n, p_idx, `\{acc}\{ch}`)
         }
     }
+};
+
+def cidr_to_sql: Fn(String, String) -> Option(String) = fn(col, cidr) {
+    let parts = string::split(cidr, "/");
+    if array::length(parts) != 2 { None }
+    else {
+        let octs = string::split(parts[0], ".");
+        if array::length(octs) != 4 { None }
+        else {
+            match string::parse@[Int](parts[1]) {
+                Err(_) => None,
+                Ok(bits) => if bits == 0 {
+                    Some(`(\{col} IS NOT NULL)`)
+                } else if bits == 8 {
+                    Some(`(\{col} >= '\{octs[0]}.' AND \{col} < '\{octs[0]}/')`)
+                } else if bits == 16 {
+                    Some(`(\{col} >= '\{octs[0]}.\{octs[1]}.' AND \{col} < '\{octs[0]}.\{octs[1]}/')`)
+                } else if bits == 24 {
+                    Some(`(\{col} >= '\{octs[0]}.\{octs[1]}.\{octs[2]}.' AND \{col} < '\{octs[0]}.\{octs[1]}.\{octs[2]}/')`)
+                } else if bits == 32 {
+                    Some(`(\{col} = '\{parts[0]}')`)
+                } else {
+                    None
+                },
+            }
+        }
+    }
+};
+
+def rewrite_in_subnet_loop: Fn(String, Int, Int, String) -> String = fn(sql, pos, n, acc) {
+    let marker = "(onto_in_subnet(";
+    let idx = find_substr(sql, marker, pos);
+    if idx < 0 {
+        `\{acc}\{slice_b(sql, pos, n)}`
+    } else {
+        let arg_start = idx + string::byte_len(marker);
+        let comma_idx = find_substr(sql, ", '", arg_start);
+        if comma_idx < 0 {
+            `\{acc}\{slice_b(sql, pos, n)}`
+        } else {
+            let cidr_start = comma_idx + 3;
+            let end_marker = "') = 1)";
+            let end_idx = find_substr(sql, end_marker, cidr_start);
+            if end_idx < 0 {
+                `\{acc}\{slice_b(sql, pos, n)}`
+            } else {
+                let col = slice_b(sql, arg_start, comma_idx);
+                let cidr = slice_b(sql, cidr_start, end_idx);
+                let after = end_idx + string::byte_len(end_marker);
+                let repl = match cidr_to_sql(col, cidr) {
+                    Some(s) => s,
+                    None => slice_b(sql, idx, after),
+                };
+                rewrite_in_subnet_loop(sql, after, n, `\{acc}\{slice_b(sql, pos, idx)}\{repl}`)
+            }
+        }
+    }
+};
+
+def rewrite_in_subnet: Fn(String) -> String = fn(sql) {
+    rewrite_in_subnet_loop(sql, 0, string::byte_len(sql), "")
+};
+
+def intern_param: Fn(Array(Binding), String, Option(String), String) -> (Array(Binding), Int) =
+    fn(params, name, field, logical) {
+        match array::find(array::enumerate(params), fn(ep) {
+            let p = ep.1;
+            p.name == name && p.field == field && p.logical == logical
+        }) {
+            Some(ep) => (params, ep.0),
+            None => (array::push(params, { name, field, logical }), array::length(params)),
+        }
+    };
+
+def bind_epoch_ranges_loop: Fn(String, Int, Int, String, Array(Binding), String) -> (String, Array(Binding)) =
+    fn(sql, pos, n, win_name, params, acc) {
+        let m_start = ">= (CAST(? AS INTEGER) - ";
+        let idx = find_substr(sql, m_start, pos);
+        if idx < 0 {
+            (`\{acc}\{slice_b(sql, pos, n)}`, params)
+        } else {
+            let ms_start = idx + string::byte_len(m_start);
+            let close_idx = find_substr(sql, ")", ms_start);
+            let m_end = "< CAST(? AS INTEGER)";
+            let end_idx = if close_idx >= 0 { find_substr(sql, m_end, close_idx + 1) } else { -1 };
+            if close_idx < 0 || end_idx < 0 {
+                (`\{acc}\{slice_b(sql, pos, n)}`, params)
+            } else {
+                let (p1, s_i) = intern_param(params, win_name, Some("start"), "EpochMillis");
+                let (p2, e_i) = intern_param(p1, win_name, Some("end"), "EpochMillis");
+                let pre = slice_b(sql, pos, idx);
+                let mid = slice_b(sql, close_idx + 1, end_idx);
+                let next_pos = end_idx + string::byte_len(m_end);
+                bind_epoch_ranges_loop(sql, next_pos, n, win_name, p2, `\{acc}\{pre}>= :__dari_\{s_i}\{mid}< :__dari_\{e_i}`)
+            }
+        }
+    };
+
+def bind_utc_ranges_loop: Fn(String, Int, Int, String, Array(Binding), String) -> (String, Array(Binding)) =
+    fn(sql, pos, n, win_name, params, acc) {
+        let m_start = ">= ? AND ";
+        let idx = find_substr(sql, m_start, pos);
+        if idx < 0 {
+            (`\{acc}\{slice_b(sql, pos, n)}`, params)
+        } else {
+            let mid_start = idx + string::byte_len(m_start);
+            let m_end = "< ?";
+            let end_idx = find_substr(sql, m_end, mid_start);
+            if end_idx < 0 {
+                (`\{acc}\{slice_b(sql, pos, n)}`, params)
+            } else {
+                let (p1, s_i) = intern_param(params, win_name, Some("start"), "DateTimeUtc");
+                let (p2, e_i) = intern_param(p1, win_name, Some("end"), "DateTimeUtc");
+                let pre = slice_b(sql, pos, idx);
+                let mid = slice_b(sql, mid_start, end_idx);
+                let next_pos = end_idx + string::byte_len(m_end);
+                bind_utc_ranges_loop(sql, next_pos, n, win_name, p2, `\{acc}\{pre}>= :__dari_\{s_i} AND \{mid}< :__dari_\{e_i}`)
+            }
+        }
+    };
+
+def bind_clock_now_loop: Fn(String, Int, Int, String, Array(Binding), String) -> (String, Array(Binding)) =
+    fn(sql, pos, n, now_name, params, acc) {
+        let m_now = "CAST(? AS INTEGER)";
+        let idx = find_substr(sql, m_now, pos);
+        if idx < 0 {
+            (`\{acc}\{slice_b(sql, pos, n)}`, params)
+        } else {
+            let (p1, n_i) = intern_param(params, now_name, None.ty!(Option(String)), "EpochMillis");
+            let pre = slice_b(sql, pos, idx);
+            let next_pos = idx + string::byte_len(m_now);
+            bind_clock_now_loop(sql, next_pos, n, now_name, p1, `\{acc}\{pre}:__dari_\{n_i}`)
+        }
+    };
+
+def extract_referenced_env: Fn(Value, Array(External)) -> (Option(String), Option(String)) = fn(raw_ast, env_vars) {
+    let ast_str = json::stringify(raw_ast);
+    let win_ref = array::find(env_vars, fn(e) { e.logical == "TimeRange" && string::contains(ast_str, `"\{e.name}"`) });
+    let win_opt = match win_ref {
+        Some(e) => Some(e.name),
+        None => match array::find(env_vars, fn(e) { e.logical == "TimeRange" }) {
+            Some(e) => Some(e.name),
+            None => None.ty!(Option(String)),
+        },
+    };
+    let now_ref = array::find(env_vars, fn(e) { e.logical == "Instant" && string::contains(ast_str, `"\{e.name}"`) });
+    let now_opt = match now_ref {
+        Some(e) => Some(e.name),
+        None => match array::find(env_vars, fn(e) { e.logical == "Instant" }) {
+            Some(e) => Some(e.name),
+            None => None.ty!(Option(String)),
+        },
+    };
+    (win_opt, now_opt)
+};
+
+def is_ext_ident_byte: Fn(Int) -> Bool = fn(b) {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46
+};
+
+def scan_ext_ident_end: Fn(String, Int, Int) -> Int = fn(sql, i, n) {
+    if i < n && is_ext_ident_byte(string::byte_at(sql, i)) {
+        scan_ext_ident_end(sql, i + 1, n)
+    } else { i }
+};
+
+def bind_ext_params_loop: Fn(String, Int, Int, Array(External), Array(Binding), String) -> (String, Array(Binding)) =
+    fn(sql, pos, n, env_vars, params, acc) {
+        let idx = find_substr(sql, ":__dari_ext_", pos);
+        if idx < 0 {
+            (`\{acc}\{slice_b(sql, pos, n)}`, params)
+        } else {
+            let is_epoch = idx + 18 <= n && slice_b(sql, idx, idx + 18) == ":__dari_ext_epoch_";
+            let name_start = if is_epoch { idx + 18 } else { idx + 12 };
+            let name_end = scan_ext_ident_end(sql, name_start, n);
+            let ref_name = slice_b(sql, name_start, name_end);
+            let logical = match array::find(env_vars, fn(e) { e.name == ref_name }) {
+                Some(e) => e.logical,
+                None => if is_epoch { "Instant" } else { "String" },
+            };
+            let (p1, p_idx) = intern_param(params, ref_name, None.ty!(Option(String)), logical);
+            let token = if is_epoch { `:__dari_epoch_\{p_idx}` } else { `:__dari_\{p_idx}` };
+            let pre = slice_b(sql, pos, idx);
+            bind_ext_params_loop(sql, name_end, n, env_vars, p1, `\{acc}\{pre}\{token}`)
+        }
+    };
+
+def bind_query_params: Fn(String, Array(Binding), Option(String), Option(String), Array(External)) -> (String, Array(Binding)) =
+    fn(sql0, params0, win_opt, now_opt, env_vars) {
+        let (sql1, params1) = match win_opt {
+            Some(wn) => bind_epoch_ranges_loop(sql0, 0, string::byte_len(sql0), wn, params0, ""),
+            None => (sql0, params0),
+        };
+        let (sql2, params2) = match win_opt {
+            Some(wn) => bind_utc_ranges_loop(sql1, 0, string::byte_len(sql1), wn, params1, ""),
+            None => (sql1, params1),
+        };
+        let (sql3, params3) = match now_opt {
+            Some(nn) => bind_clock_now_loop(sql2, 0, string::byte_len(sql2), nn, params2, ""),
+            None => (sql2, params2),
+        };
+        bind_ext_params_loop(sql3, 0, string::byte_len(sql3), env_vars, params3, "")
+    };
+
+def adapt_sql_common: Fn(String) -> String = fn(sql) {
+    rewrite_in_subnet(string::replace(sql, "checked_real(", "("))
 };
 
 def extract_references: Fn(Value) -> Array(Reference) = fn(ast) {
@@ -363,10 +609,7 @@ def field_type_from_reduction: Fn(proof::ProofCtx, Int, Option(Int)) -> (intent:
                 Some(in_s) => {
                     let ifid = proof::slot_field_id(ctx, in_s);
                     if ifid >= 0 {
-                        let tenc = table::field_time_enc_at(ctx.model, ifid);
-                        let st = if tenc == 0 { intent::ResultType::EpochMillis }
-                            else if tenc == 1 { intent::ResultType::DateTimeUtc }
-                            else { field_type_to_result_type(table::field_type(ctx.model, ifid)) };
+                        let st = field_storage_type(ctx.model, ifid);
                         let q = field_unit_to_quant(ctx.model, ifid);
                         (st, q, True, None)
                     } else {
@@ -378,37 +621,97 @@ def field_type_from_reduction: Fn(proof::ProofCtx, Int, Option(Int)) -> (intent:
         }
     };
 
+def infer_plan_slot_type_depth: Fn(proof::ProofCtx, proof::RelState, Int, Int) -> Option((intent::ResultType, Option(quantity::Quant), Bool, Option(String))) =
+    fn(ctx, rel, sid, depth) {
+        if depth <= 0 { None } else {
+            let recurse = fn(parent_id: Int, target_sid: Int) {
+                match proof::rel_at(ctx, parent_id) {
+                    Ok(prel) => infer_plan_slot_type_depth(ctx, prel, target_sid, depth - 1),
+                    Err(_) => None,
+                }
+            };
+            match rel.plan {
+                proof::PlanNode::GroupCount((_, _, out_s, _)) =>
+                    if out_s == sid { Some((intent::ResultType::Int, None, False, None)) } else { None },
+                proof::PlanNode::GroupSum((_, _, in_s, out_s, _)) =>
+                    if out_s == sid { Some(field_type_from_reduction(ctx, ocap::CAP_SUM, Some(in_s))) } else { None },
+                proof::PlanNode::Reduce((_, cap, _, in_s_opt, out_s, _)) =>
+                    if out_s == sid { Some(field_type_from_reduction(ctx, cap, in_s_opt)) } else { None },
+                proof::PlanNode::ReduceColumn((_, cap, in_s, out_s, _)) =>
+                    if out_s == sid { Some(field_type_from_reduction(ctx, cap, Some(in_s))) } else { None },
+                proof::PlanNode::ReduceMany((parent_id, _, _, aggs)) =>
+                    match array::find(aggs, fn(a) { a.2 == sid }) {
+                        Some(a) => Some(field_type_from_reduction(ctx, a.0, a.1)),
+                        None => recurse(parent_id, sid),
+                    },
+                proof::PlanNode::ReduceManyCond((parent_id, _, _, aggs, conds)) =>
+                    match array::find(aggs, fn(a) { a.2 == sid }) {
+                        Some(a) => Some(field_type_from_reduction(ctx, a.0, a.1)),
+                        None => match array::find(conds, fn(c) { c.1 == sid }) {
+                            Some(_) => Some((intent::ResultType::Int, None, False, None)),
+                            None => recurse(parent_id, sid),
+                        },
+                    },
+                proof::PlanNode::PairReductions((parent_id, _, _, _, _, specs)) =>
+                    match array::find(specs, fn(sp) { sp.0 == sid }) {
+                        Some(sp) => if sp.3 { None } else { Some(field_type_from_reduction(ctx, sp.5, Some(sp.4))) },
+                        None => recurse(parent_id, sid),
+                    },
+                proof::PlanNode::OrderBy(t) => recurse(t.0, sid),
+                proof::PlanNode::Slice(t) => recurse(t.0, sid),
+                proof::PlanNode::Project(t) => recurse(t.0, sid),
+                proof::PlanNode::ProjectAliased(t) => recurse(t.0, sid),
+                proof::PlanNode::Distinct(t) => recurse(t.0, sid),
+                proof::PlanNode::TopPer(t) => recurse(t.0, sid),
+                proof::PlanNode::FilterNonNull(t) => recurse(t.0, sid),
+                proof::PlanNode::FilterNull(t) => recurse(t.0, sid),
+                proof::PlanNode::FilterConst(t) => recurse(t.0, sid),
+                proof::PlanNode::FilterIn(t) => recurse(t.0, sid),
+                proof::PlanNode::FilterSlotCmp(t) => recurse(t.0, sid),
+                proof::PlanNode::FilterPred(t) => recurse(t.0, sid),
+                proof::PlanNode::FilterExists(t) => recurse(t.0, sid),
+                proof::PlanNode::FilterEdgeExists(t) => recurse(t.0, sid),
+                proof::PlanNode::FilterRelExists(t) => recurse(t.0, sid),
+                proof::PlanNode::FilterMember(t) => recurse(t.0, sid),
+                proof::PlanNode::FilterScalar(t) => recurse(t.0, sid),
+                proof::PlanNode::FilterInRange(t) => recurse(t.0, sid),
+                proof::PlanNode::Narrow(t) => recurse(t.0, sid),
+                proof::PlanNode::Associate(t) => recurse(t.0, sid),
+                proof::PlanNode::ViaAssoc(t) => recurse(t.0, sid),
+                proof::PlanNode::AssociatePriority(t) => recurse(t.0, sid),
+                proof::PlanNode::ResolveRef(t) => recurse(t.0, sid),
+                proof::PlanNode::LookupIdentity(t) => match array::find(t.4, fn(p) { p.1 == sid }) {
+                    Some(p) => recurse(t.1, p.0),
+                    None => recurse(t.0, sid),
+                },
+                proof::PlanNode::FromQuery(t) => match array::find(t.1, fn(tr) { tr.1 == sid }) {
+                    Some(tr) => recurse(t.0, tr.0),
+                    None => None,
+                },
+                proof::PlanNode::ProjectScalars(t) => match array::find(rel.features.scalar_outputs, fn(so) { so.slot == sid }) {
+                    Some(so) => {
+                        let (s, lo) = match so.field.logical {
+                            oscalar::Logical::Int => (intent::ResultType::Int, None.ty!(Option(String))),
+                            oscalar::Logical::Real => (intent::ResultType::Float, None.ty!(Option(String))),
+                            oscalar::Logical::Bool => (intent::ResultType::Bool, None.ty!(Option(String))),
+                            oscalar::Logical::Instant => (if so.field.time_enc == 1 { intent::ResultType::DateTimeUtc } else { intent::ResultType::EpochMillis }, None.ty!(Option(String))),
+                            oscalar::Logical::Duration => (intent::ResultType::Int, Some("Duration")),
+                            oscalar::Logical::Text => (intent::ResultType::String, None.ty!(Option(String))),
+                            oscalar::Logical::Enum(_) => (intent::ResultType::String, None.ty!(Option(String))),
+                        };
+                        let q = match so.field.unit { Some(u) => measure_unit_to_quant(u), None => None };
+                        Some((s, q, proof::is_slot_nullable(rel, sid), lo))
+                    },
+                    None => recurse(t.0, sid),
+                },
+                _ => None,
+            }
+        }
+    };
+
 def infer_plan_slot_type: Fn(proof::ProofCtx, proof::RelState, Int) -> Option((intent::ResultType, Option(quantity::Quant), Bool, Option(String))) =
     fn(ctx, rel, sid) {
-        match rel.plan {
-            proof::PlanNode::GroupCount((_, _, out_s, _)) =>
-                if out_s == sid { Some((intent::ResultType::Int, None, False, None)) } else { None },
-            proof::PlanNode::GroupSum((_, _, in_s, out_s, _)) =>
-                if out_s == sid { Some(field_type_from_reduction(ctx, ocap::CAP_SUM, Some(in_s))) } else { None },
-            proof::PlanNode::Reduce((_, cap, _, in_s_opt, out_s, _)) =>
-                if out_s == sid { Some(field_type_from_reduction(ctx, cap, in_s_opt)) } else { None },
-            proof::PlanNode::ReduceColumn((_, cap, in_s, out_s, _)) =>
-                if out_s == sid { Some(field_type_from_reduction(ctx, cap, Some(in_s))) } else { None },
-            proof::PlanNode::ReduceMany((_, _, _, aggs)) =>
-                match array::find(aggs, fn(a) { a.2 == sid }) {
-                    Some(a) => Some(field_type_from_reduction(ctx, a.0, a.1)),
-                    None => None,
-                },
-            proof::PlanNode::ReduceManyCond((_, _, _, aggs, conds)) =>
-                match array::find(aggs, fn(a) { a.2 == sid }) {
-                    Some(a) => Some(field_type_from_reduction(ctx, a.0, a.1)),
-                    None => match array::find(conds, fn(c) { c.1 == sid }) {
-                        Some(_) => Some((intent::ResultType::Int, None, False, None)),
-                        None => None,
-                    },
-                },
-            proof::PlanNode::PairReductions((_, _, _, _, _, specs)) =>
-                match array::find(specs, fn(sp) { sp.0 == sid }) {
-                    Some(sp) => if sp.3 { None } else { Some(field_type_from_reduction(ctx, sp.5, Some(sp.4))) },
-                    None => None,
-                },
-            _ => None,
-        }
+        infer_plan_slot_type_depth(ctx, rel, sid, 32)
     };
 
 def build_col_summary: Fn(proof::ProofCtx, proof::RelState, (String, String, Int), Bool) -> (wire::ColumnSummary, wire::ResultColumnEvidence) = fn(ctx, rel, col, is_count_term) {
@@ -420,11 +723,7 @@ def build_col_summary: Fn(proof::ProofCtx, proof::RelState, (String, String, Int
         if sid < 0 || (is_count_term && fid < 0) {
             (intent::ResultType::Int, None.ty!(Option(quantity::Quant)), False, None.ty!(Option(String)))
         } else if fid >= 0 {
-            let tenc = table::field_time_enc_at(ctx.model, fid);
-            let ty = table::field_type(ctx.model, fid);
-            let s = if tenc == 0 { intent::ResultType::EpochMillis }
-                else if tenc == 1 { intent::ResultType::DateTimeUtc }
-                else { field_type_to_result_type(ty) };
+            let s = field_storage_type(ctx.model, fid);
             let q = field_unit_to_quant(ctx.model, fid);
             (s, q, nullable_base, None.ty!(Option(String)))
         } else {
@@ -464,8 +763,16 @@ def build_col_summary: Fn(proof::ProofCtx, proof::RelState, (String, String, Int
                 },
             }
         };
-    let st = col_info.0;
+    let raw_st = col_info.0;
     let quant = col_info.1;
+    let st = match quant {
+        Some(q) => if q != quantity::Quant::Count && raw_st == intent::ResultType::Int {
+            intent::ResultType::Float
+        } else {
+            raw_st
+        },
+        None => raw_st,
+    };
     let nullable = col_info.2;
     let logical_override = col_info.3;
     let measure: Option(quantity::MetricMeasure) = match quant {
@@ -579,7 +886,89 @@ def infer_key_columns: Fn(Array((String, String, Int)), proof::RelState, Option(
     }
 };
 
-def build_result: Fn(String, proof::ProofCtx, Int, Array((String, String, Int)), o2bind::DariSqlTemplate, callback::CallbackTable, Value, Array(External), String, Bool, Option(String), Bool) -> Result(QueryResult, o2diag::SpanError) =
+def quote_ident: Fn(String) -> String = fn(s) {
+    let escaped = string::replace(s, "\"", "\"\"");
+    `"\{escaped}"`
+};
+
+def strip_suffix: Fn(String, String) -> String = fn(s, suffix) {
+    if string::ends_with(s, suffix) {
+        slice_b(s, 0, string::byte_len(s) - string::byte_len(suffix))
+    } else {
+        s
+    }
+};
+
+def build_pivot_slot_lists: Fn(Int, Int, String, String, String) -> (String, String) =
+    fn(i, max_cols, res_cte, fields_acc, names_acc) {
+        if i >= max_cols {
+            (fields_acc, names_acc)
+        } else {
+            let slot = i + 1;
+            let f_part = `MAX(CASE WHEN slot = \{slot} THEN pivot_key END) AS k\{i}, MAX(CASE WHEN slot = \{slot} THEN pivot_value END) AS v\{i}`;
+            let n_part = `\{res_cte}.k\{i}, \{res_cte}.v\{i}`;
+            let f_next = if fields_acc == "" { f_part } else { `\{fields_acc}, \{f_part}` };
+            let n_next = if names_acc == "" { n_part } else { `\{names_acc}, \{n_part}` };
+            build_pivot_slot_lists(i + 1, max_cols, res_cte, f_next, n_next)
+        }
+    };
+
+def pack_pivot_sql: Fn(String, wire::Pivot, String, Bool) -> (String, Option(String)) =
+    fn(base_sql0, ps, dialect_name, is_viewport) {
+        let base_sql = if is_viewport {
+            strip_suffix(strip_suffix(base_sql0, " LIMIT :__dari_viewport_limit OFFSET :__dari_viewport_offset"), " LIMIT ? OFFSET ?")
+        } else {
+            base_sql0
+        };
+        let idx_q = quote_ident(ps.index);
+        let col_q = quote_ident(ps.columns);
+        let val_q = quote_ident(ps.values);
+        let max_cols = if ps.max_columns < 1 { 1 } else { ps.max_columns };
+        let row_guard = if is_viewport { "" } else {
+            match ps.max_rows { Some(n) => `axes.row_count <= \{n} AND `, None => "" }
+        };
+        let sq_row_guard = if is_viewport { "" } else {
+            match ps.max_rows { Some(n) => `row_count <= \{n} AND `, None => "" }
+        };
+        let ranked = ps.rank_columns != None;
+        let sel_ctes = if ranked {
+            `, selected_keys AS (SELECT pivot_key FROM coordinates GROUP BY pivot_key ORDER BY SUM(pivot_value) DESC, pivot_key ASC LIMIT \{max_cols}), selected_coordinates AS (SELECT coordinates.* FROM coordinates INNER JOIN selected_keys ON coordinates.pivot_key = selected_keys.pivot_key)`
+        } else { "" };
+        let input_cte = if ranked { "selected_coordinates" } else { "coordinates" };
+        let cand_col = if is_viewport && ranked {
+            ", (SELECT COUNT(DISTINCT pivot_key) FROM coordinates) AS candidate_count"
+        } else { "" };
+        let page_cte = if is_viewport {
+            ", paged_packed AS (SELECT * FROM packed ORDER BY pivot_index ASC LIMIT :__dari_viewport_limit OFFSET :__dari_viewport_offset)"
+        } else { "" };
+        let res_cte = if is_viewport { "paged_packed" } else { "packed" };
+        let sql = if dialect_name == "Uql" {
+            let (fields, names) = build_pivot_slot_lists(0, max_cols, res_cte, "", "");
+            let limit_clause = if is_viewport { "" } else {
+                match ps.max_rows { Some(n) => ` ORDER BY numbered.pivot_index ASC LIMIT \{n}`, None => "" }
+            };
+            let axes_ctes = if ranked {
+                `coord_cells AS (SELECT pivot_index, pivot_key, COUNT(*) AS cell_cnt FROM coordinates GROUP BY pivot_index, pivot_key), coord_checks AS (SELECT COALESCE(SUM(CASE WHEN pivot_index IS NULL OR pivot_key IS NULL THEN cell_cnt ELSE 0 END), 0) AS null_axes, COALESCE(SUM(CASE WHEN cell_cnt > 1 THEN 1 ELSE 0 END), 0) AS duplicate_coordinates FROM coord_cells), axes_raw AS (SELECT COUNT(DISTINCT pivot_index) AS row_count, COUNT(DISTINCT pivot_key) AS column_count FROM selected_coordinates), axes AS (SELECT axes_raw.row_count, axes_raw.column_count, coord_checks.null_axes, coord_checks.duplicate_coordinates FROM axes_raw CROSS JOIN coord_checks)`
+            } else {
+                `coord_cells AS (SELECT pivot_index, pivot_key, COUNT(*) AS cell_cnt FROM coordinates GROUP BY pivot_index, pivot_key), axes AS (SELECT COUNT(DISTINCT pivot_index) AS row_count, COUNT(DISTINCT pivot_key) AS column_count, COALESCE(SUM(CASE WHEN pivot_index IS NULL OR pivot_key IS NULL THEN cell_cnt ELSE 0 END), 0) AS null_axes, COALESCE(SUM(CASE WHEN cell_cnt > 1 THEN 1 ELSE 0 END), 0) AS duplicate_coordinates FROM coord_cells)`
+            };
+            `WITH coordinates AS (SELECT _p.\{idx_q} AS pivot_index, _p.\{col_q} AS pivot_key, _p.\{val_q} AS pivot_value FROM (\{base_sql}) AS _p)\{sel_ctes}, \{axes_ctes}, numbered AS (SELECT pivot_index, pivot_key, pivot_value, DENSE_RANK() OVER (ORDER BY pivot_key ASC) AS slot FROM \{input_cte}), packed AS (SELECT numbered.pivot_index, \{fields} FROM numbered CROSS JOIN axes WHERE \{row_guard}axes.column_count <= \{max_cols} AND axes.null_axes = 0 AND axes.duplicate_coordinates = 0 GROUP BY numbered.pivot_index\{limit_clause})\{page_cte} SELECT \{res_cte}.pivot_index, \{names}, axes.row_count AS row_count, axes.column_count AS column_count, axes.null_axes AS null_axes, axes.duplicate_coordinates AS duplicate_coordinates\{cand_col} FROM axes LEFT JOIN \{res_cte} ON 1 = 1 ORDER BY \{res_cte}.pivot_index ASC`
+        } else {
+            `WITH coordinates AS (SELECT _p.\{idx_q} AS pivot_index, _p.\{col_q} AS pivot_key, _p.\{val_q} AS pivot_value FROM (\{base_sql}) AS _p)\{sel_ctes}, axes AS (SELECT COUNT(DISTINCT pivot_index) AS row_count, COUNT(DISTINCT pivot_key) AS column_count, (SELECT COUNT(*) FROM coordinates WHERE pivot_index IS NULL OR pivot_key IS NULL) AS null_axes FROM \{input_cte}), duplicates AS (SELECT 1 FROM coordinates GROUP BY pivot_index, pivot_key HAVING COUNT(*) > 1 LIMIT 1), packed AS (SELECT pivot_index, json_group_array(json_array(pivot_key, pivot_value) ORDER BY pivot_key ASC) AS cells FROM \{input_cte} WHERE (SELECT \{sq_row_guard}column_count <= \{max_cols} AND null_axes = 0 FROM axes) AND NOT EXISTS (SELECT 1 FROM duplicates) GROUP BY pivot_index)\{page_cte} SELECT pivot_index, cells, row_count, column_count, null_axes\{cand_col}, EXISTS (SELECT 1 FROM duplicates) AS duplicate_coordinates FROM axes LEFT JOIN \{res_cte} ON 1 = 1 ORDER BY pivot_index ASC`
+        };
+        let total_sql = if is_viewport {
+            if ranked {
+                Some(`WITH coordinates AS (SELECT _p.\{idx_q} AS pivot_index, _p.\{col_q} AS pivot_key, _p.\{val_q} AS pivot_value FROM (\{base_sql}) AS _p)\{sel_ctes} SELECT COUNT(DISTINCT pivot_index) AS total FROM selected_coordinates`)
+            } else {
+                Some(`SELECT COUNT(DISTINCT _p.\{idx_q}) AS total FROM (\{base_sql}) AS _p`)
+            }
+        } else {
+            None.ty!(Option(String))
+        };
+        (sql, total_sql)
+    };
+
+def build_result: Fn(String, proof::ProofCtx, Int, Array((String, String, Int)), o2bind::DariSqlTemplate, callback::CallbackTable, Value, Array(External), String, Bool, Option(String), Bool) -> Result(QueryResult, QueryDiagnostic) =
     fn(contract_id, ctx, rel_id, out_cols, tmpl, cbs, raw_ast, env_vars, dialect_name, require_bound, kind_override, force_table_container) {
         let bound_res = if require_bound && tmpl.kind == 0 {
             proof::check_result_bound(ctx, rel_id)
@@ -587,26 +976,21 @@ def build_result: Fn(String, proof::ProofCtx, Int, Array((String, String, Int)),
             Ok(0)
         };
         match bound_res {
-            Err(e) => Err(o2diag::span_err("remote-row-bound", e, 0, 0)),
+            Err(e) => Err(mk_diag("remote-row-bound", e, 0, 0, None, Some("若需要限制交付行数，先按业务口径 order_by，再使用 top(n) 或 fit_to_view()"))),
             Ok(_) => match (proof::rel_at(ctx, rel_id), osql::apply_sql_template(tmpl.tmpl, cbs)) {
-                (Err(e), _) => Err(o2diag::span_err("query-emit", e, 0, 0)),
-                (_, Err(e)) => Err(o2diag::span_err("query-emit", e, 0, 0)),
+                (Err(e), _) => Err(mk_diag("query-emit", e, 0, 0, None, None)),
+                (_, Err(e)) => Err(mk_diag("query-emit", e, 0, 0, None, None)),
                 (Ok(rel), Ok(sql0)) => {
-                    let raw_sql = if dialect_name == "Postgres" {
-                        rewrite_pg_params_loop(sql0, 0, string::byte_len(sql0), 1, "")
-                    } else { sql0 };
-                    let total_sql_res = match tmpl.aux_tmpl {
+                    let total_sql_raw_res = match tmpl.aux_tmpl {
                         None => Ok(None.ty!(Option(String))),
                         Some(at) => match osql::apply_sql_template(at, cbs) {
-                            Ok(s) => Ok(Some(if dialect_name == "Postgres" {
-                                rewrite_pg_params_loop(s, 0, string::byte_len(s), 1, "")
-                            } else { s })),
-                            Err(e) => Err(o2diag::span_err("query-emit", e, 0, 0)),
+                            Ok(s) => Ok(Some(s)),
+                            Err(e) => Err(mk_diag("query-emit", e, 0, 0, None, None)),
                         },
                     };
-                    match total_sql_res {
+                    match total_sql_raw_res {
                         Err(e) => Err(e),
-                        Ok(total_sql) => {
+                        Ok(total_sql_raw) => {
                             let steps = arr_of(match field_opt(raw_ast, "steps") { Some(x) => x, None => Value::Array([]) });
                             let last_step_name = if array::length(steps) > 0 {
                                 let last = steps[array::length(steps) - 1];
@@ -640,11 +1024,51 @@ def build_result: Fn(String, proof::ProofCtx, Int, Array((String, String, Int)),
                                 Some(u) => Some(if is_viewport && u > 100 { 100 } else { u }),
                                 None => if is_viewport { Some(100) } else { None },
                             };
+                            let env_refs = extract_referenced_env(raw_ast, env_vars);
+                            let win_opt = env_refs.0;
+                            let now_opt = env_refs.1;
+                            let sql_vp0 = if is_viewport {
+                                string::replace(sql0, "LIMIT ? OFFSET ?", "LIMIT :__dari_viewport_limit OFFSET :__dari_viewport_offset")
+                            } else { sql0 };
+                            let sql_ad0 = adapt_sql_common(sql_vp0);
+                            let (raw_sql_bound, params1) = bind_query_params(sql_ad0, [].ty!(Array(Binding)), win_opt, now_opt, env_vars);
+                            let raw_sql = if dialect_name == "Postgres" {
+                                rewrite_pg_params_loop(raw_sql_bound, 0, string::byte_len(raw_sql_bound), 1, "")
+                            } else { raw_sql_bound };
+                            let (total_sql, params) = match total_sql_raw {
+                                None => (None.ty!(Option(String)), params1),
+                                Some(ts0) => {
+                                    let ts_vp = if is_viewport {
+                                        string::replace(ts0, "SELECT COUNT(*) AS n FROM (", "SELECT COUNT(*) AS total FROM (")
+                                    } else { ts0 };
+                                    let ts_ad = adapt_sql_common(ts_vp);
+                                    let (ts_bound, params2) = bind_query_params(ts_ad, params1, win_opt, now_opt, env_vars);
+                                    let ts_final = if dialect_name == "Postgres" {
+                                        rewrite_pg_params_loop(ts_bound, 0, string::byte_len(ts_bound), 1, "")
+                                    } else { ts_bound };
+                                    (Some(ts_final), params2)
+                                },
+                            };
                             let keys = infer_key_columns(eff_cols, rel, max_rows);
                             let container = if is_viewport { "viewport" } else { "table" };
-                            let pivot_spec: Option(wire::Pivot) = if tmpl.kind == 2 {
+                            let pivot_spec_raw: Option(wire::Pivot) = if tmpl.kind == 2 {
                                 extract_pivot_spec(steps)
                             } else { None };
+                            let pivot_spec: Option(wire::Pivot) = match pivot_spec_raw {
+                                None => None,
+                                Some(ps) => if !is_viewport && ps.max_rows == None {
+                                    Some(ps <~ { max_rows: Some(match max_rows { Some(n) => n, None => 400 }) })
+                                } else {
+                                    Some(ps)
+                                },
+                            };
+                            let (final_sql, final_total_sql, pivot_packed) = match pivot_spec {
+                                None => (raw_sql, total_sql, False),
+                                Some(ps) => {
+                                    let (psql, ptsql) = pack_pivot_sql(raw_sql, ps, dialect_name, is_viewport);
+                                    (psql, ptsql, True)
+                                },
+                            };
                             let p_bounds = match pivot_spec {
                                 None => (None.ty!(Option(Int)), None.ty!(Option(Int))),
                                 Some(ps) => {
@@ -683,9 +1107,10 @@ def build_result: Fn(String, proof::ProofCtx, Int, Array((String, String, Int)),
                                 max_rows,
                                 key_columns: keys,
                                 pivot: pivot_spec,
-                                sql: raw_sql,
+                                pivot_packed,
+                                sql: final_sql,
                                 bindings: [],
-                                total_sql,
+                                total_sql: final_total_sql,
                                 total_bindings,
                             };
                             let checked: wire::CheckedLeaf = {
@@ -714,8 +1139,9 @@ def build_result: Fn(String, proof::ProofCtx, Int, Array((String, String, Int)),
                                 boundary_probe: None,
                             };
                             let refs = extract_references(raw_ast);
-                            let params: Array(Binding) = [];
-                            let deps: Array(String) = array::map(env_vars, fn(e) { e.name });
+                            let deps: Array(String) = array::fold(params, [].ty!(Array(String)), fn(acc, p) {
+                                if array::any(acc, fn(x) { x == p.name }) { acc } else { array::push(acc, p.name) }
+                            });
                             Ok({
                                 warnings: [],
                                 proof: pf,
@@ -804,8 +1230,8 @@ pub def compile_program: Fn(table::StaticModel, callback::CallbackTable, String,
                     if !referenced_later && tmpl.kind == 0 {
                         match proof::check_result_bound(ctx1, rel_id) {
                             Err(e) => {
-                                let se = o2diag::span_err("remote-row-bound", e, 0, 0);
-                                let o: Outcome = { exports: [], name: decl.name, result: None, diagnostics: [span_err_to_diag(se)], blocked: [] };
+                                let qd = mk_diag("remote-row-bound", e, 0, 0, None, Some("若需要限制交付行数，先按业务口径 order_by，再使用 top(n) 或 fit_to_view()"));
+                                let o: Outcome = { exports: [], name: decl.name, result: None, diagnostics: [qd], blocked: [] };
                                 (ctx1, upstreams1, array::push(outs, o), extra_variants, False)
                             },
                             Ok(_) => {
@@ -819,8 +1245,8 @@ pub def compile_program: Fn(table::StaticModel, callback::CallbackTable, String,
                     }
                 } else {
                     match build_result(contract_id, ctx1, rel_id, out_cols, tmpl, cbs, decl.ast, prog.environment, dialect_name, True, None.ty!(Option(String)), False) {
-                        Err(se) => {
-                            let o: Outcome = { exports: [], name: decl.name, result: None, diagnostics: [span_err_to_diag(se)], blocked: [] };
+                        Err(qd) => {
+                            let o: Outcome = { exports: [], name: decl.name, result: None, diagnostics: [qd], blocked: [] };
                             (ctx1, upstreams1, array::push(outs, o), extra_variants, False)
                         },
                         Ok(res) => {
@@ -867,15 +1293,15 @@ pub def compile_program: Fn(table::StaticModel, callback::CallbackTable, String,
                 };
                 let key = `\{c.name}#\{c.kind}`;
                 match res {
-                    Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_err(e)], blocked: [] }],
+                    Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_diag("query-conversion", e, 0, 0, None, None)], blocked: [] }],
                     Ok((ctx1, rel1)) => match proof::rel_at(ctx1, rel1) {
-                        Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_err(e)], blocked: [] }],
+                        Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_diag("query-conversion", e, 0, 0, None, None)], blocked: [] }],
                         Ok(_r) => match osql::emit_sql_template(ctx1, rel1) {
-                            Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_err(e)], blocked: [] }],
+                            Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_diag("query-conversion", e, 0, 0, None, None)], blocked: [] }],
                             Ok(tmpl) => {
                                 let dt: o2bind::DariSqlTemplate = { name: key, tmpl, same_grain: False, population: 0, kind: 0, aux_tmpl: None };
                                 match build_result(contract_id, ctx1, rel1, up.2, dt, cbs, Value::Object({}), prog.environment, dialect_name, False, Some(c.kind), False) {
-                                    Err(se) => [{ exports: [], name: key, result: None, diagnostics: [span_err_to_diag(se)], blocked: [] }],
+                                    Err(qd) => [{ exports: [], name: key, result: None, diagnostics: [qd], blocked: [] }],
                                     Ok(r) => [{ exports: [], name: key, result: Some(r), diagnostics: [], blocked: [] }],
                                 }
                             },
@@ -900,7 +1326,7 @@ pub def materialized_row: Fn(Shape, String) -> Shape = fn(input, op) {
     else { fail!("into_one requires exactly one row") }
 };
 
-pub def shape: Fn(Outcome, Array(quantity::PublishedQuantityUnit)) -> Option(Shape) = fn(outcome, _units) {
+pub def shape: Fn(Outcome, Array(onto::quantity::PublishedQuantityUnit)) -> Option(Shape) = fn(outcome, _units) {
     match outcome.result {
         None => None,
         Some(r) => {
@@ -911,7 +1337,7 @@ pub def shape: Fn(Outcome, Array(quantity::PublishedQuantityUnit)) -> Option(Sha
             };
             let columns = array::map(array::enumerate(checked.summary.columns), fn(entry) {
                 let col = entry.1;
-                let scalar: crate::typed_expression::CheckedExpression(Int) = {
+                let scalar: onto::typed_expression::CheckedExpression(Int) = {
                     plan: entry.0,
                     logical: col.logical,
                     storage: col.storage,
@@ -931,4 +1357,25 @@ pub def shape: Fn(Outcome, Array(quantity::PublishedQuantityUnit)) -> Option(Sha
             Some({ source: outcome.name, kind, columns, boundary_tie: r.proof.boundary_probe != None, bounds })
         },
     }
+};
+
+pub def wire_batch: Fn(ProgramResult, String) -> Value = fn(batch, key) {
+    let encode = fn(o: Outcome) {
+        let result = match o.result {
+            None => codec::encode(None.ty!(Option(Value))),
+            Some(r) => encode_result(r, key),
+        };
+        Value::Object({
+            name: Value::String(o.name),
+            exports: codec::encode(o.exports),
+            diagnostics: codec::encode(o.diagnostics),
+            blocked: codec::encode(o.blocked),
+            result,
+        })
+    };
+    Value::Object({
+        accepted: codec::encode(batch.accepted),
+        queries: Value::Array(array::map(batch.queries, encode)),
+        variants: Value::Array(array::map(batch.variants, encode)),
+    })
 };
