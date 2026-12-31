@@ -1,8 +1,10 @@
 # 独立的 Onto / Dari 能力用例
 
-14 组，85 条查询。预期放行 56 条，拒绝 29 条。数字统计的是设计目标，尚未编译、生成 SQL 或执行测试。
+17 组，163 份 Dari 稿件，预期放行 101 份、拒绝 62 份。第 17 组另有 30 条静态规则向量，单独统计。数字是设计目标，未编译或执行。
 
-每组单独使用本目录的 `depot.onto`，逐份读取同目录的 `.dari`。不同目录的同名模型互相独立，禁止合并。每份稿件只声明一个查询 result，时间窗口按需单独声明。无需数据库、样本数据、外部业务模型或展示层。
+第 15、16 组扩展到 tree! 静态类型与结果元数据。两组共 31 对正反例，查询本身均应通过。proof 表示整稿结论，query_proof 表示查询结论。具体规则见各组说明。
+
+前 14 组单独使用本目录的 `depot.onto`，逐份读取同目录的 `.dari`。所有组均按独立模型验收。不同目录的同名模型互相独立，禁止合并。每份稿件只声明一个查询 result，时间窗口按需单独声明。无需数据库、样本数据、外部业务模型或展示层。
 
 ## 能力矩阵
 
@@ -24,6 +26,9 @@
 | [12-order](12-order/expected.json) | 5 | 1 | 完整行序 [＋unique](12-order/ok-unique.dari) [＋ties](12-order/ok-ties.dari)<br>过滤与切片次序 [＋before](12-order/ok-before.dari) [＋after](12-order/ok-after.dari)<br>连续上界 [＋twice](12-order/ok-twice.dari)<br>排序授权 [−private](12-order/reject-private.dari) |
 | [13-null](13-null/expected.json) | 4 | 1 | 外连接改变可空性 [＋outer](13-null/ok-outer.dari) [＋inner](13-null/ok-inner.dari) [−unknown](13-null/reject-unknown.dari)<br>缺失策略与否定顺序 [＋false](13-null/ok-false.dari) [＋negated](13-null/ok-negated.dari) |
 | [14-grain](14-grain/expected.json) | 2 | 3 | 复合粒度充分性 [＋both](14-grain/ok-both.dari) [−shelf](14-grain/reject-shelf.dari) [−instant](14-grain/reject-instant.dari)<br>非单射时间变换与归约 [−bucket](14-grain/reject-bucket.dari) [＋aggregated](14-grain/ok-aggregated.dari) |
+| [15-tree-types](15-tree-types/README.md) | 18 | 18 | 组件输入、字段、图表、时间、单位、枚举、分支作用域 |
+| [16-result-metadata](16-result-metadata/README.md) | 13 | 13 | 总数、已取条数、视口、边界并列、榜首解包和别名 |
+| [17-uql](17-uql/README.md) | 14 | 2 | OneQuery 方言、时间、相关子查询、分页与 Pivot，另附 IR 和长度向量 |
 
 ## 只校验证明与生成结果
 
@@ -31,7 +36,7 @@
 - accept 要求查询证明成立，能产生完整的 SQL 和对应 bindings。sql 字段给出语义断言，允许别名、引号、占位符样式和等价改写不同。核对列归属、谓词作用域、分支与连接次数、聚合粒度及排序截取顺序。隐藏辅助列不应改变公开输出。
 - 参数按 SQL 占位位置核对来源、类型、编码和次序。不得残留内部参数标记，不得插入无关参数。recent 表示同一 now 往前 2 小时，history 往前 7 天。区间均为左闭右开，不要求实际求出当前时刻。
 - reject 要求在指定义务上拒绝，不产生可交付 SQL 或绑定。at 是预期诊断覆盖的源码片段，reason 给出语义归因，不要求逐字匹配。若在更早阶段因无关语法、模型或未接入的算子失败，应记为阻塞，不能算负例命中。
-- 只审查静态证明和生成物。无需执行 SQL、比对结果行、检查展示、耗时或内存。清单是人工可读的验收契约，不含执行器或实测快照。
+- 只审查静态证明和生成物。无需执行 SQL、比对结果行、渲染展示或检查耗时与内存。清单是人工可读的验收契约，不含执行器或实测快照。
 
 ## 模型约定与边界
 

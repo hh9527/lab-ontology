@@ -1,15 +1,17 @@
-// Capability test runner for vendors/lab-ontology/test-cases/ (14 groups, 85 cases).
+// Capability test runner for vendors/lab-ontology/test-cases/ (17 groups, 163 cases).
 // Compiles each group's depot.onto via ontoc, checks all .dari cases via daric,
-// and compares proof accept/reject + diagnostic spans + SQL/bindings against expected.json.
+// compares proof accept/reject + query_proof + diagnostic spans + SQL/bindings against expected.json,
+// and audits 17-uql/length-cases.json when group 17-uql is included.
 //
 // Usage:
-//   node scripts/run_capability_cases.mjs [--groups 01,06,07] [--dialect Sqlite|Postgres|Uql]
+//   node scripts/run_capability_cases.mjs [--groups 01,06,15] [--dialect Sqlite|Postgres|Uql]
 //     [--rebuild] [--verbose] [--json]
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { measure as measureUql } from "../../../tests/uql-length.mjs";
 
 const LAB_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const UMBRELLA = path.resolve(LAB_ROOT, "../..");
@@ -23,6 +25,7 @@ function parseArgs(argv) {
   const opts = {
     groups: null,
     dialect: "Sqlite",
+    dialectExplicit: false,
     rebuild: false,
     verbose: false,
     json: false,
@@ -34,6 +37,7 @@ function parseArgs(argv) {
       opts.groups = val.split(",").map((s) => s.trim()).filter(Boolean);
     } else if (a === "--dialect") {
       opts.dialect = argv[++i] ?? "Sqlite";
+      opts.dialectExplicit = true;
     } else if (a === "--rebuild") {
       opts.rebuild = true;
     } else if (a === "--verbose") {
@@ -362,6 +366,7 @@ async function run() {
     false_reject: 0,
     false_accept: 0,
     blocked_onto: 0,
+    blocked_query: 0,
   };
 
   for (const g of groups) {
@@ -369,6 +374,7 @@ async function run() {
     const ontoSource = fs.readFileSync(path.join(gDir, "depot.onto"), "utf8");
     const namespace = extractNamespace(ontoSource);
     const expectedList = JSON.parse(fs.readFileSync(path.join(gDir, "expected.json"), "utf8"));
+    const groupDialect = opts.dialectExplicit ? opts.dialect : (expectedList[0]?.dialect ?? opts.dialect);
     const cases = expectedList.map((e) => ({
       file: e.file,
       source: fs.readFileSync(path.join(gDir, e.file), "utf8"),
@@ -380,16 +386,17 @@ async function run() {
       input: {
         namespace,
         onto_source: ontoSource,
-        dialect: opts.dialect,
+        dialect: groupDialect,
         cases,
       },
     });
     const payload = resp.ok ?? resp;
     const gReport = {
       group: g,
+      dialect: groupDialect,
       onto_ok: Boolean(payload?.ok),
       onto_error: payload?.onto_error ?? null,
-      counts: { total: expectedList.length, ok_accept: 0, ok_reject: 0, false_reject: 0, false_accept: 0, blocked_onto: 0 },
+      counts: { total: expectedList.length, ok_accept: 0, ok_reject: 0, false_reject: 0, false_accept: 0, blocked_onto: 0, blocked_query: 0 },
       cases: [],
     };
 
@@ -423,13 +430,17 @@ async function run() {
       const bindings = plan?.bindings ?? null;
       const parameters = resultEntry?.result?.parameters ?? [];
       const hasSql = typeof sql === "string" && sql.length > 0;
-      const actualAccept = Boolean(r.batch?.accepted) && errorIssues.length === 0 && hasSql;
+      const hasQueryDiag = queryEntries.some((q) => (q.diagnostics ?? []).some((d) => !d.severity || d.severity === "Error"));
+      const queryAccept = Boolean(r.batch?.accepted) && queryEntries.length > 0 && hasSql && !hasQueryDiag;
+      const actualAccept = queryAccept && errorIssues.length === 0;
       const diag = primaryDiagnostic(r, source);
 
       let status;
       let spanMatch = null;
       if (e.proof === "accept") {
         status = actualAccept ? "OK-ACCEPT" : "FAIL-FALSE-REJECT";
+      } else if (e.query_proof === "accept" && !queryAccept) {
+        status = "BLOCKED-QUERY";
       } else {
         if (actualAccept) {
           status = "FAIL-FALSE-ACCEPT";
@@ -447,6 +458,7 @@ async function run() {
       else if (status === "OK-REJECT") { gReport.counts.ok_reject++; totals.ok_reject++; }
       else if (status === "FAIL-FALSE-REJECT") { gReport.counts.false_reject++; totals.false_reject++; }
       else if (status === "FAIL-FALSE-ACCEPT") { gReport.counts.false_accept++; totals.false_accept++; }
+      else if (status === "BLOCKED-QUERY") { gReport.counts.blocked_query++; totals.blocked_query++; }
 
       gReport.cases.push({
         file: e.file,
@@ -466,26 +478,76 @@ async function run() {
     groupReports.push(gReport);
   }
 
+  let lengthAudit = null;
+  if (groups.includes("17-uql")) {
+    const lcPath = path.join(TEST_CASES_DIR, "17-uql", "length-cases.json");
+    if (fs.existsSync(lcPath)) {
+      const vecs = JSON.parse(fs.readFileSync(lcPath, "utf8"));
+      const byId = new Map(vecs.map((v) => [v.id, v]));
+      const UQL_LIMIT = 64_000;
+      const evalStmt = (v) => {
+        const sqlText = typeof v.sql === "string" ? v.sql : `${v.prefix ?? ""}${(v.repeat ?? "").repeat(v.times ?? 0)}${v.suffix ?? ""}`;
+        try {
+          const m = measureUql(sqlText, v.bindings ?? []);
+          const ok = m.template <= UQL_LIMIT && m.inline <= UQL_LIMIT;
+          return { ok, template: m.template, inline: m.inline, error: ok ? null : `exceeds ${UQL_LIMIT}` };
+        } catch (err) {
+          return { ok: false, template: null, inline: null, error: err.message };
+        }
+      };
+      const results = [];
+      let passed = 0;
+      for (const v of vecs) {
+        let actualOk = true;
+        let detail = null;
+        if (Array.isArray(v.statements)) {
+          const fails = [];
+          for (const st of v.statements) {
+            const ref = byId.get(st.ref);
+            const r = ref ? evalStmt(ref) : { ok: false, error: `missing ref ${st.ref}` };
+            if (!r.ok) { actualOk = false; fails.push(`${st.role}: ${r.error}`); }
+          }
+          detail = fails.length ? fails.join("; ") : null;
+        } else {
+          const r = evalStmt(v);
+          actualOk = r.ok;
+          detail = r.ok ? `template=${r.template}, inline=${r.inline}` : r.error;
+        }
+        const match = actualOk === Boolean(v.accept);
+        if (match) passed++;
+        results.push({ id: v.id, expected: Boolean(v.accept), actual: actualOk, match, detail });
+      }
+      lengthAudit = { total: vecs.length, passed, results };
+    }
+  }
+
   if (opts.json) {
-    console.log(JSON.stringify({ dialect: opts.dialect, totals, groups: groupReports }, null, 2));
+    console.log(JSON.stringify({ dialect: opts.dialectExplicit ? opts.dialect : "auto", totals, groups: groupReports, length_audit: lengthAudit }, null, 2));
     return;
   }
 
-  console.log(`Capability Suite (${opts.dialect}) — ${groups.length} group(s), ${totals.total} case(s)`);
-  console.log("Group            Total  OK-Acc  OK-Rej  F-Rej  F-Acc  Blocked");
-  console.log("---------------------------------------------------------------");
+  const dLabel = opts.dialectExplicit ? opts.dialect : "auto";
+  console.log(`Capability Suite (${dLabel}) — ${groups.length} group(s), ${totals.total} case(s)`);
+  console.log("Group              Total  OK-Acc  OK-Rej  F-Rej  F-Acc  BlkQ  BlkO");
+  console.log("--------------------------------------------------------------------");
   for (const gr of groupReports) {
     const c = gr.counts;
     const pad = (n, w) => String(n).padStart(w, " ");
     console.log(
-      `${gr.group.padEnd(16, " ")} ${pad(c.total, 5)}  ${pad(c.ok_accept, 6)}  ${pad(c.ok_reject, 6)}  ${pad(c.false_reject, 5)}  ${pad(c.false_accept, 5)}  ${pad(c.blocked_onto, 7)}`
+      `${gr.group.padEnd(18, " ")} ${pad(c.total, 5)}  ${pad(c.ok_accept, 6)}  ${pad(c.ok_reject, 6)}  ${pad(c.false_reject, 5)}  ${pad(c.false_accept, 5)}  ${pad(c.blocked_query, 4)}  ${pad(c.blocked_onto, 4)}`
     );
   }
-  console.log("---------------------------------------------------------------");
+  console.log("--------------------------------------------------------------------");
   const okAll = totals.ok_accept + totals.ok_reject;
   console.log(
-    `TOTAL            ${String(totals.total).padStart(5, " ")}  ${String(totals.ok_accept).padStart(6, " ")}  ${String(totals.ok_reject).padStart(6, " ")}  ${String(totals.false_reject).padStart(5, " ")}  ${String(totals.false_accept).padStart(5, " ")}  ${String(totals.blocked_onto).padStart(7, " ")}  (${okAll}/${totals.total} matched, reject span hits=${totals.ok_reject_span_match}/${totals.ok_reject})`
+    `TOTAL              ${String(totals.total).padStart(5, " ")}  ${String(totals.ok_accept).padStart(6, " ")}  ${String(totals.ok_reject).padStart(6, " ")}  ${String(totals.false_reject).padStart(5, " ")}  ${String(totals.false_accept).padStart(5, " ")}  ${String(totals.blocked_query).padStart(4, " ")}  ${String(totals.blocked_onto).padStart(4, " ")}  (${okAll}/${totals.total} matched, reject span hits=${totals.ok_reject_span_match}/${totals.ok_reject})`
   );
+  if (lengthAudit) {
+    console.log(`17-uql length-cases: ${lengthAudit.passed}/${lengthAudit.total} passed`);
+    for (const r of lengthAudit.results) {
+      if (!r.match) console.log(`  [FAIL] ${r.id}: expected=${r.expected} actual=${r.actual} (${r.detail})`);
+    }
+  }
 
   const blockedGroups = groupReports.filter((g) => !g.onto_ok);
   if (blockedGroups.length > 0) {
@@ -498,7 +560,7 @@ async function run() {
   const mismatches = [];
   for (const gr of groupReports) {
     for (const c of gr.cases) {
-      if (c.status === "FAIL-FALSE-REJECT" || c.status === "FAIL-FALSE-ACCEPT") {
+      if (c.status === "FAIL-FALSE-REJECT" || c.status === "FAIL-FALSE-ACCEPT" || c.status === "BLOCKED-QUERY") {
         mismatches.push({ group: gr.group, ...c });
       }
     }
@@ -510,6 +572,10 @@ async function run() {
         const d = m.diag;
         console.log(`  [F-REJ] ${m.group}/${m.file} (${m.obligation})`);
         console.log(`          diag: [${d?.code ?? ""}] ${d?.message ?? "no sql/rejected"} ${d?.snippet ? `at "${d.snippet}"` : ""}`);
+      } else if (m.status === "BLOCKED-QUERY") {
+        const d = m.diag;
+        console.log(`  [BLK-Q] ${m.group}/${m.file} (${m.obligation})`);
+        console.log(`          diag: [${d?.code ?? ""}] ${d?.message ?? "query failed"} ${d?.snippet ? `at "${d.snippet}"` : ""}`);
       } else {
         console.log(`  [F-ACC] ${m.group}/${m.file} (${m.obligation})`);
         console.log(`          expected reject at "${m.at ?? ""}": ${m.reason ?? ""}`);
@@ -538,7 +604,7 @@ async function run() {
     }
   }
 
-  if (totals.false_reject > 0 || totals.false_accept > 0 || totals.blocked_onto > 0) {
+  if (totals.false_reject > 0 || totals.false_accept > 0 || totals.blocked_onto > 0 || totals.blocked_query > 0) {
     process.exitCode = 1;
   }
 }
