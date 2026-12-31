@@ -833,8 +833,85 @@ def build_pivot_slot_lists: Fn(Int, Int, String, String, String) -> (String, Str
         }
     };
 
-def pack_pivot_sql: Fn(String, wire::Pivot, String, Bool) -> (String, Option(String)) =
-    fn(base_sql0, ps, dialect_name, is_viewport) {
+def build_pivot_rank_sql: Fn(String, String, String, Array(onto::pivot::RankRule), Option((String, String, String)), Bool, Int, Bool) -> Result((Array(String), String, Bool), String) =
+    fn(tag, key_col, peer_col, rules, replay_opt, is_uql, max_cols, apply_limit) {
+        if array::length(rules) == 0 {
+            Ok(([].ty!(Array(String)), "", False))
+        } else {
+            let score_opt = array::find(rules, fn(r) { r.by != 0 });
+            let axis_rule = array::find(rules, fn(r) { r.by == 0 });
+            let tie_dir = match axis_rule {
+                Some(r) => if r.desc { "DESC" } else { "ASC" },
+                None => "ASC",
+            };
+            let tie_nulls = if is_uql {
+                if tie_dir == "DESC" { " NULLS LAST" } else { " NULLS FIRST" }
+            } else { "" };
+            let lim_clause = if apply_limit { ` LIMIT \{max_cols}` } else { "" };
+            let out_cte = if tag == "col" { "selected_keys" } else { "ordered_index" };
+            match score_opt {
+                None => {
+                    let cte = `\{out_cte} AS (SELECT DISTINCT \{key_col} AS rk FROM coordinates ORDER BY rk \{tie_dir}\{tie_nulls}\{lim_clause})`;
+                    Ok(([cte], `rk \{tie_dir}\{tie_nulls}`, True))
+                },
+                Some(sr) => {
+                    let sdir = if sr.desc { "DESC" } else { "ASC" };
+                    let score_ord = if is_uql {
+                        `_score \{sdir} NULLS LAST, rk \{tie_dir}\{tie_nulls}`
+                    } else {
+                        `(_score IS NULL) ASC, _score \{sdir}, rk \{tie_dir}`
+                    };
+                    let key_ord = if is_uql {
+                        `_sr.score \{sdir} NULLS LAST, _kb.rk \{tie_dir}\{tie_nulls}`
+                    } else {
+                        `(_sr.score IS NULL) ASC, _sr.score \{sdir}, _kb.rk \{tie_dir}`
+                    };
+                    if sr.by == 1 {
+                        let cte = `\{out_cte} AS (SELECT \{key_col} AS rk, SUM(pivot_value) AS _score FROM coordinates GROUP BY \{key_col} ORDER BY \{score_ord}\{lim_clause})`;
+                        Ok(([cte], score_ord, True))
+                    } else if sr.by == 5 {
+                        match replay_opt {
+                            None => Err("pivot window measure ranking requires replay SQL"),
+                            Some((rsql, r_axis, r_score)) => {
+                                let ax_q = quote_ident(r_axis);
+                                let sc_q = quote_ident(r_score);
+                                let c1 = `\{tag}_replay_score AS (SELECT _rq.\{ax_q} AS rk, _rq.\{sc_q} AS score FROM (\{rsql}) AS _rq)`;
+                                let c2 = `\{tag}_keys_base AS (SELECT DISTINCT \{key_col} AS rk FROM coordinates)`;
+                                let c3 = `\{out_cte} AS (SELECT _kb.rk AS rk, _sr.score AS _score FROM \{tag}_keys_base _kb LEFT JOIN \{tag}_replay_score _sr ON _kb.rk = _sr.rk ORDER BY \{key_ord}\{lim_clause})`;
+                                Ok(([c1, c2, c3], score_ord, True))
+                            },
+                        }
+                    } else if sr.by == 2 || sr.by == 3 || sr.by == 4 {
+                        let f_expr = "MAX(CASE WHEN _f = 1 THEN _pv END)";
+                        let l_expr = "MAX(CASE WHEN _f = _n THEN _pv END)";
+                        let sc_expr = if sr.by == 2 { f_expr } else if sr.by == 3 { l_expr } else { `(\{f_expr}) - (\{l_expr})` };
+                        let join_kind = if sr.by == 4 { "INNER JOIN" } else { "LEFT JOIN" };
+                        let elig = if sr.by == 4 { " WHERE _sr.score > 0" } else { "" };
+                        let peer_nulls = if is_uql { " NULLS FIRST" } else { "" };
+                        let c1 = `\{tag}_ends AS (SELECT \{key_col} AS rk, pivot_value AS _pv, ROW_NUMBER() OVER (PARTITION BY \{key_col} ORDER BY \{peer_col} ASC\{peer_nulls}) AS _f, COUNT(*) OVER (PARTITION BY \{key_col}) AS _n FROM coordinates WHERE pivot_value IS NOT NULL)`;
+                        let c2 = `\{tag}_score_raw AS (SELECT rk, \{sc_expr} AS score FROM \{tag}_ends GROUP BY rk)`;
+                        let c3 = `\{tag}_keys_base AS (SELECT DISTINCT \{key_col} AS rk FROM coordinates)`;
+                        let c4 = `\{out_cte} AS (SELECT _kb.rk AS rk, _sr.score AS _score FROM \{tag}_keys_base _kb \{join_kind} \{tag}_score_raw _sr ON _kb.rk = _sr.rk\{elig} ORDER BY \{key_ord}\{lim_clause})`;
+                        Ok(([c1, c2, c3, c4], score_ord, True))
+                    } else {
+                        Err(`unknown pivot rank rule kind: \{sr.by}`)
+                    }
+                },
+            }
+        }
+    };
+
+def join_s_sep: Fn(Array(String), String) -> String = fn(parts, sep) {
+    let f = array::fold(array::enumerate(parts), fmt::empty(), fn(acc, item) {
+        let acc1 = if item.0 == 0 { acc } else { fmt::write_str(acc, sep) };
+        fmt::write_str(acc1, item.1)
+    });
+    fmt::render(f)
+};
+
+def pack_pivot_sql: Fn(String, wire::Pivot, String, Bool, Array(onto::pivot::RankRule), Array(onto::pivot::RankRule), Option((String, String, String)), Option((String, String, String))) -> Result((String, Option(String)), String) =
+    fn(base_sql0, ps, dialect_name, is_viewport, rank_cols, rank_idx, col_replay_sql, idx_replay_sql) {
+        let is_uql = dialect_name == "Uql";
         let base_sql = if is_viewport {
             strip_suffix(strip_suffix(base_sql0, " LIMIT :__dari_viewport_limit OFFSET :__dari_viewport_offset"), " LIMIT ? OFFSET ?")
         } else {
@@ -850,48 +927,72 @@ def pack_pivot_sql: Fn(String, wire::Pivot, String, Bool) -> (String, Option(Str
         let sq_row_guard = if is_viewport { "" } else {
             match ps.max_rows { Some(n) => `row_count <= \{n} AND `, None => "" }
         };
-        let ranked = ps.rank_columns != None;
-        let sel_ctes = if ranked {
-            let sel_ord = if dialect_name == "Uql" {
-                "ORDER BY SUM(pivot_value) DESC NULLS LAST, pivot_key ASC NULLS FIRST"
-            } else {
-                "ORDER BY SUM(pivot_value) DESC, pivot_key ASC"
-            };
-            `, selected_keys AS (SELECT pivot_key FROM coordinates GROUP BY pivot_key \{sel_ord} LIMIT \{max_cols}), selected_coordinates AS (SELECT coordinates.* FROM coordinates INNER JOIN selected_keys ON coordinates.pivot_key = selected_keys.pivot_key)`
-        } else { "" };
-        let input_cte = if ranked { "selected_coordinates" } else { "coordinates" };
-        let cand_col = if is_viewport && ranked {
-            ", (SELECT COUNT(DISTINCT pivot_key) FROM coordinates) AS candidate_count"
-        } else { "" };
-        let page_cte = if is_viewport {
-            let p_ord = if dialect_name == "Uql" { "ORDER BY pivot_index ASC NULLS FIRST" } else { "ORDER BY pivot_index ASC" };
-            `, paged_packed AS (SELECT * FROM packed \{p_ord} LIMIT :__dari_viewport_limit OFFSET :__dari_viewport_offset)`
-        } else { "" };
-        let res_cte = if is_viewport { "paged_packed" } else { "packed" };
-        let sql = if dialect_name == "Uql" {
-            let (fields, names) = build_pivot_slot_lists(0, max_cols, res_cte, "", "");
-            let limit_clause = if is_viewport { "" } else {
-                match ps.max_rows { Some(n) => ` ORDER BY numbered.pivot_index ASC NULLS FIRST LIMIT \{n}`, None => "" }
-            };
-            let axes_ctes = if ranked {
-                `coord_cells AS (SELECT pivot_index, pivot_key, COUNT(*) AS cell_cnt FROM coordinates GROUP BY pivot_index, pivot_key), coord_checks AS (SELECT COALESCE(SUM(CASE WHEN pivot_index IS NULL OR pivot_key IS NULL THEN cell_cnt ELSE 0 END), 0) AS null_axes, COALESCE(SUM(CASE WHEN cell_cnt > 1 THEN 1 ELSE 0 END), 0) AS duplicate_coordinates FROM coord_cells), axes_raw AS (SELECT COUNT(DISTINCT pivot_index) AS row_count, COUNT(DISTINCT pivot_key) AS column_count FROM selected_coordinates), axes AS (SELECT axes_raw.row_count, axes_raw.column_count, coord_checks.null_axes, coord_checks.duplicate_coordinates FROM axes_raw CROSS JOIN coord_checks)`
-            } else {
-                `coord_cells AS (SELECT pivot_index, pivot_key, COUNT(*) AS cell_cnt FROM coordinates GROUP BY pivot_index, pivot_key), axes AS (SELECT COUNT(DISTINCT pivot_index) AS row_count, COUNT(DISTINCT pivot_key) AS column_count, COALESCE(SUM(CASE WHEN pivot_index IS NULL OR pivot_key IS NULL THEN cell_cnt ELSE 0 END), 0) AS null_axes, COALESCE(SUM(CASE WHEN cell_cnt > 1 THEN 1 ELSE 0 END), 0) AS duplicate_coordinates FROM coord_cells)`
-            };
-            `WITH coordinates AS (SELECT _p.\{idx_q} AS pivot_index, _p.\{col_q} AS pivot_key, _p.\{val_q} AS pivot_value FROM (\{base_sql}) AS _p)\{sel_ctes}, \{axes_ctes}, numbered AS (SELECT pivot_index, pivot_key, pivot_value, DENSE_RANK() OVER (ORDER BY pivot_key ASC NULLS FIRST) AS slot FROM \{input_cte}), packed AS (SELECT numbered.pivot_index, \{fields} FROM numbered CROSS JOIN axes WHERE \{row_guard}axes.column_count <= \{max_cols} AND axes.null_axes = 0 AND axes.duplicate_coordinates = 0 GROUP BY numbered.pivot_index\{limit_clause})\{page_cte} SELECT \{res_cte}.pivot_index, \{names}, axes.row_count AS row_count, axes.column_count AS column_count, axes.null_axes AS null_axes, axes.duplicate_coordinates AS duplicate_coordinates\{cand_col} FROM axes LEFT JOIN \{res_cte} ON 1 = 1 ORDER BY \{res_cte}.pivot_index ASC NULLS FIRST`
-        } else {
-            `WITH coordinates AS (SELECT _p.\{idx_q} AS pivot_index, _p.\{col_q} AS pivot_key, _p.\{val_q} AS pivot_value FROM (\{base_sql}) AS _p)\{sel_ctes}, axes AS (SELECT COUNT(DISTINCT pivot_index) AS row_count, COUNT(DISTINCT pivot_key) AS column_count, (SELECT COUNT(*) FROM coordinates WHERE pivot_index IS NULL OR pivot_key IS NULL) AS null_axes FROM \{input_cte}), duplicates AS (SELECT 1 FROM coordinates GROUP BY pivot_index, pivot_key HAVING COUNT(*) > 1 LIMIT 1), packed AS (SELECT pivot_index, json_group_array(json_array(pivot_key, pivot_value) ORDER BY pivot_key ASC) AS cells FROM \{input_cte} WHERE (SELECT \{sq_row_guard}column_count <= \{max_cols} AND null_axes = 0 FROM axes) AND NOT EXISTS (SELECT 1 FROM duplicates) GROUP BY pivot_index)\{page_cte} SELECT pivot_index, cells, row_count, column_count, null_axes\{cand_col}, EXISTS (SELECT 1 FROM duplicates) AS duplicate_coordinates FROM axes LEFT JOIN \{res_cte} ON 1 = 1 ORDER BY pivot_index ASC`
-        };
-        let total_sql = if is_viewport {
-            if ranked {
-                Some(`WITH coordinates AS (SELECT _p.\{idx_q} AS pivot_index, _p.\{col_q} AS pivot_key, _p.\{val_q} AS pivot_value FROM (\{base_sql}) AS _p)\{sel_ctes} SELECT COUNT(DISTINCT pivot_index) AS total FROM selected_coordinates`)
-            } else {
-                Some(`SELECT COUNT(DISTINCT _p.\{idx_q}) AS total FROM (\{base_sql}) AS _p`)
-            }
-        } else {
-            None.ty!(Option(String))
-        };
-        (sql, total_sql)
+        match (
+            build_pivot_rank_sql("col", "pivot_key", "pivot_index", rank_cols, col_replay_sql, is_uql, max_cols, True),
+            build_pivot_rank_sql("idx", "pivot_index", "pivot_key", rank_idx, idx_replay_sql, is_uql, max_cols, False),
+        ) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok((col_ctes, _col_ord, ranked)), Ok((idx_ctes, _idx_ord, has_idx_rank))) => {
+                let sel_ctes = if ranked {
+                    `, \{join_s_sep(col_ctes, ", ")}, selected_coordinates AS (SELECT coordinates.* FROM coordinates INNER JOIN selected_keys ON coordinates.pivot_key = selected_keys.rk)`
+                } else { "" };
+                let idx_ctes_sql = if has_idx_rank {
+                    `, \{join_s_sep(idx_ctes, ", ")}`
+                } else { "" };
+                let input_cte = if ranked { "selected_coordinates" } else { "coordinates" };
+                let cand_col = if is_viewport && ranked {
+                    ", (SELECT COUNT(DISTINCT pivot_key) FROM coordinates) AS candidate_count"
+                } else { "" };
+                let p_ord = if is_uql { "ORDER BY pivot_index ASC NULLS FIRST" } else { "ORDER BY pivot_index ASC" };
+                let page_cte = if is_viewport {
+                    `, paged_packed AS (SELECT * FROM packed \{p_ord} LIMIT :__dari_viewport_limit OFFSET :__dari_viewport_offset)`
+                } else { "" };
+                let res_cte = if is_viewport { "paged_packed" } else { "packed" };
+                let sql = if is_uql {
+                    let (fields, names) = build_pivot_slot_lists(0, max_cols, res_cte, "", "");
+                    let limit_clause = if is_viewport { "" } else {
+                        match ps.max_rows { Some(n) => ` ORDER BY numbered.pivot_index ASC NULLS FIRST LIMIT \{n}`, None => "" }
+                    };
+                    let axes_ctes = if ranked {
+                        `coord_cells AS (SELECT pivot_index, pivot_key, COUNT(*) AS cell_cnt FROM coordinates GROUP BY pivot_index, pivot_key), coord_checks AS (SELECT COALESCE(SUM(CASE WHEN pivot_index IS NULL OR pivot_key IS NULL THEN cell_cnt ELSE 0 END), 0) AS null_axes, COALESCE(SUM(CASE WHEN cell_cnt > 1 THEN 1 ELSE 0 END), 0) AS duplicate_coordinates FROM coord_cells), axes_raw AS (SELECT COUNT(DISTINCT pivot_index) AS row_count, COUNT(DISTINCT pivot_key) AS column_count FROM selected_coordinates), axes AS (SELECT axes_raw.row_count, axes_raw.column_count, coord_checks.null_axes, coord_checks.duplicate_coordinates FROM axes_raw CROSS JOIN coord_checks)`
+                    } else {
+                        `coord_cells AS (SELECT pivot_index, pivot_key, COUNT(*) AS cell_cnt FROM coordinates GROUP BY pivot_index, pivot_key), axes AS (SELECT COUNT(DISTINCT pivot_index) AS row_count, COUNT(DISTINCT pivot_key) AS column_count, COALESCE(SUM(CASE WHEN pivot_index IS NULL OR pivot_key IS NULL THEN cell_cnt ELSE 0 END), 0) AS null_axes, COALESCE(SUM(CASE WHEN cell_cnt > 1 THEN 1 ELSE 0 END), 0) AS duplicate_coordinates FROM coord_cells)`
+                    };
+                    `WITH coordinates AS (SELECT _p.\{idx_q} AS pivot_index, _p.\{col_q} AS pivot_key, _p.\{val_q} AS pivot_value FROM (\{base_sql}) AS _p)\{sel_ctes}\{idx_ctes_sql}, \{axes_ctes}, numbered AS (SELECT pivot_index, pivot_key, pivot_value, DENSE_RANK() OVER (ORDER BY pivot_key ASC NULLS FIRST) AS slot FROM \{input_cte}), packed AS (SELECT numbered.pivot_index, \{fields} FROM numbered CROSS JOIN axes WHERE \{row_guard}axes.column_count <= \{max_cols} AND axes.null_axes = 0 AND axes.duplicate_coordinates = 0 GROUP BY numbered.pivot_index\{limit_clause})\{page_cte} SELECT \{res_cte}.pivot_index, \{names}, axes.row_count AS row_count, axes.column_count AS column_count, axes.null_axes AS null_axes, axes.duplicate_coordinates AS duplicate_coordinates\{cand_col} FROM axes LEFT JOIN \{res_cte} ON 1 = 1 ORDER BY \{res_cte}.pivot_index ASC NULLS FIRST`
+                } else {
+                    `WITH coordinates AS (SELECT _p.\{idx_q} AS pivot_index, _p.\{col_q} AS pivot_key, _p.\{val_q} AS pivot_value FROM (\{base_sql}) AS _p)\{sel_ctes}\{idx_ctes_sql}, axes AS (SELECT COUNT(DISTINCT pivot_index) AS row_count, COUNT(DISTINCT pivot_key) AS column_count, (SELECT COUNT(*) FROM coordinates WHERE pivot_index IS NULL OR pivot_key IS NULL) AS null_axes FROM \{input_cte}), duplicates AS (SELECT 1 FROM coordinates GROUP BY pivot_index, pivot_key HAVING COUNT(*) > 1 LIMIT 1), packed AS (SELECT pivot_index, json_group_array(json_array(pivot_key, pivot_value) ORDER BY pivot_key ASC) AS cells FROM \{input_cte} WHERE (SELECT \{sq_row_guard}column_count <= \{max_cols} AND null_axes = 0 FROM axes) AND NOT EXISTS (SELECT 1 FROM duplicates) GROUP BY pivot_index)\{page_cte} SELECT pivot_index, cells, row_count, column_count, null_axes\{cand_col}, EXISTS (SELECT 1 FROM duplicates) AS duplicate_coordinates FROM axes LEFT JOIN \{res_cte} ON 1 = 1 ORDER BY pivot_index ASC`
+                };
+                let total_sql = if is_viewport {
+                    if ranked {
+                        Some(`WITH coordinates AS (SELECT _p.\{idx_q} AS pivot_index, _p.\{col_q} AS pivot_key, _p.\{val_q} AS pivot_value FROM (\{base_sql}) AS _p)\{sel_ctes} SELECT COUNT(DISTINCT pivot_index) AS total FROM selected_coordinates`)
+                    } else {
+                        Some(`SELECT COUNT(DISTINCT _p.\{idx_q}) AS total FROM (\{base_sql}) AS _p`)
+                    }
+                } else {
+                    None.ty!(Option(String))
+                };
+                Ok((sql, total_sql))
+            },
+        }
+    };
+
+def prepare_pivot_replay: Fn(Option((osql::SqlTemplate, String, String, Int)), callback::CallbackTable, Option(String), Array(External), String, Array(Binding)) -> Result((Option((String, String, String)), Array(Binding)), QueryDiagnostic) =
+    fn(opt_r, cbs, now_opt, env_vars, dialect_name, p_acc) {
+        match opt_r {
+            None => Ok((None.ty!(Option((String, String, String))), p_acc)),
+            Some((rtmpl, ax_col, sc_col, _ax_cmp)) => match osql::apply_sql_template(rtmpl, cbs) {
+                Err(e) => Err(mk_diag("query-pivot", `pivot replay SQL failed: \{e}`, 0, 0, None, None)),
+                Ok(rs0) => {
+                    let rs_ad = adapt_sql_common(rs0);
+                    let (rs_b, p_next) = bind_query_params(rs_ad, rtmpl.time_params, p_acc, now_opt, env_vars);
+                    let rs_f = if dialect_name == "Postgres" {
+                        rewrite_pg_params_loop(rs_b, 0, string::byte_len(rs_b), 1, "")
+                    } else { rs_b };
+                    Ok((Some((rs_f, ax_col, sc_col)), p_next))
+                },
+            },
+        }
     };
 
 def build_result: Fn(String, proof::ProofCtx, Int, Array((String, String, Int)), o2bind::DariSqlTemplate, callback::CallbackTable, Value, Array(External), String, Bool, Option(String), Bool) -> Result(QueryResult, QueryDiagnostic) =
@@ -980,7 +1081,15 @@ def build_result: Fn(String, proof::ProofCtx, Int, Array((String, String, Int)),
                             let keys = infer_key_columns(eff_cols, rel, max_rows);
                             let container = if is_viewport { "viewport" } else { "table" };
                             let pivot_spec_raw: Option(wire::Pivot) = if tmpl.kind == 2 {
-                                extract_pivot_spec(steps)
+                                match extract_pivot_spec(steps) {
+                                    None => None,
+                                    Some(ps) => match tmpl.pivot_compiled {
+                                        Some(pc) => Some(ps <~ {
+                                            rank_columns: if array::length(pc.cert.rank_columns) > 0 { Some("rank") } else { None.ty!(Option(String)) },
+                                        }),
+                                        None => Some(ps),
+                                    },
+                                }
                             } else { None };
                             let pivot_spec: Option(wire::Pivot) = match pivot_spec_raw {
                                 None => None,
@@ -990,13 +1099,25 @@ def build_result: Fn(String, proof::ProofCtx, Int, Array((String, String, Int)),
                                     Some(ps)
                                 },
                             };
-                            let (final_sql, final_total_sql, pivot_packed) = match pivot_spec {
-                                None => (raw_sql, total_sql, False),
-                                Some(ps) => {
-                                    let (psql, ptsql) = pack_pivot_sql(raw_sql, ps, dialect_name, is_viewport);
-                                    (psql, ptsql, True)
+                            let pivot_emit_res: Result((String, Option(String), Bool, Array(Binding)), QueryDiagnostic) = match pivot_spec {
+                                None => Ok((raw_sql, total_sql, False, params)),
+                                Some(ps) => match tmpl.pivot_compiled {
+                                    None => Err(mk_diag("query-pivot", "pivot proof certificate missing at SQL emission", 0, 0, None, None)),
+                                    Some(pc) => match prepare_pivot_replay(pc.column_replay, cbs, now_opt, env_vars, dialect_name, params) {
+                                        Err(qd) => Err(qd),
+                                        Ok((col_rsql, p1)) => match prepare_pivot_replay(pc.index_replay, cbs, now_opt, env_vars, dialect_name, p1) {
+                                            Err(qd) => Err(qd),
+                                            Ok((idx_rsql, p2)) => match pack_pivot_sql(raw_sql, ps, dialect_name, is_viewport, pc.cert.rank_columns, pc.cert.rank_index, col_rsql, idx_rsql) {
+                                                Err(e) => Err(mk_diag("query-pivot", e, 0, 0, None, None)),
+                                                Ok((psql, ptsql)) => Ok((psql, ptsql, True, p2)),
+                                            },
+                                        },
+                                    },
                                 },
                             };
+                            match pivot_emit_res {
+                                Err(qd) => Err(qd),
+                                Ok((final_sql, final_total_sql, pivot_packed, params)) => {
                             let p_bounds = match pivot_spec {
                                 None => (None.ty!(Option(Int)), None.ty!(Option(Int))),
                                 Some(ps) => {
@@ -1113,12 +1234,14 @@ def build_result: Fn(String, proof::ProofCtx, Int, Array((String, String, Int)),
                                 constants: [],
                                 references: refs,
                             })
-                        },
-                    }
-                },
+                            }
+                        }
+                    },
+                }
             },
-        }
-    };
+        },
+    }
+};
 
 pub def encode_result: Fn(QueryResult, String) -> Value = fn(r, key) {
     let checked = wire::encode_checked_plan(r.proof);
@@ -1266,7 +1389,7 @@ pub def compile_program: Fn(table::StaticModel, callback::CallbackTable, String,
                         Ok(_r) => match osql::emit_sql_template_for_dialect(ctx1, rel1, sql_dialect) {
                             Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_diag("query-conversion", e, 0, 0, None, None)], blocked: [] }],
                             Ok(tmpl) => {
-                                let dt: o2bind::DariSqlTemplate = { name: key, tmpl, same_grain: False, population: 0, kind: 0, aux_tmpl: None, top_probe: None, order_specs: [], warnings: [] };
+                                let dt: o2bind::DariSqlTemplate = { name: key, tmpl, same_grain: False, population: 0, kind: 0, aux_tmpl: None, top_probe: None, order_specs: [], pivot_compiled: None, warnings: [] };
                                 match build_result(contract_id, ctx1, rel1, up.2, dt, cbs, Value::Object({}), prog.environment, dialect_name, False, Some(c.kind), False) {
                                     Err(qd) => [{ exports: [], name: key, result: None, diagnostics: [qd], blocked: [] }],
                                     Ok(r) => [{ exports: [], name: key, result: Some(r), diagnostics: [], blocked: [] }],

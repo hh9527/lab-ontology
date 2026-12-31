@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { pathToFileURL } from "node:url";
 import { measure as measureUql } from "../../../tests/uql-length.mjs";
 
 const LAB_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
@@ -331,6 +332,136 @@ function primaryDiagnostic(res, source) {
   };
 }
 
+export function evaluateCaseOutcome(e, r, source = "", opts = {}) {
+  if (opts.duplicate) {
+    return {
+      file: e.file,
+      status: "FAIL-INTERNAL-ERROR",
+      expected: e.proof,
+      obligation: e.obligation,
+      at: e.at ?? null,
+      reason: e.reason ?? null,
+      span_match: null,
+      sql: null,
+      total_sql: null,
+      bindings: null,
+      parameters: [],
+      diag: { code: "duplicate-result", message: `duplicate result entry for ${e.file}`, start_byte: null, end_byte: null, snippet: "", all: [] },
+    };
+  }
+  if (r === undefined || r === null || typeof r !== "object") {
+    return {
+      file: e.file,
+      status: "FAIL-MISSING-RESULT",
+      expected: e.proof,
+      obligation: e.obligation,
+      at: e.at ?? null,
+      reason: e.reason ?? null,
+      span_match: null,
+      sql: null,
+      total_sql: null,
+      bindings: null,
+      parameters: [],
+      diag: { code: "missing-result", message: `missing result entry for ${e.file}`, start_byte: null, end_byte: null, snippet: "", all: [] },
+    };
+  }
+  const errorIssues = (r.issues ?? []).filter((i) => !i.severity || i.severity === "Error");
+  const queryEntries = r.batch?.queries ?? [];
+  const resultEntry = queryEntries.find((q) => q.name === "result") ?? queryEntries[0] ?? null;
+  const plan = resultEntry?.result?.plan ?? null;
+  const sql = plan?.sql ?? null;
+  const totalSql = plan?.total_sql ?? null;
+  const bindings = plan?.bindings ?? null;
+  const parameters = resultEntry?.result?.parameters ?? [];
+  const hasSql = typeof sql === "string" && sql.length > 0;
+  const hasQueryDiag = queryEntries.some((q) => (q.diagnostics ?? []).some((d) => !d.severity || d.severity === "Error"));
+  const hasRuntimeDiag = (r.diagnostics ?? []).some((d) => !d.severity || d.severity === "Error");
+  const queryAccept = Boolean(r.batch?.accepted) && queryEntries.length > 0 && hasSql && !hasQueryDiag;
+  const actualAccept = queryAccept && errorIssues.length === 0;
+  const diag = primaryDiagnostic(r, source);
+
+  const checkAcceptExtras = () => {
+    if (e.expect_sql !== undefined) {
+      const checks = Array.isArray(e.expect_sql) ? e.expect_sql : [e.expect_sql];
+      for (const chk of checks) {
+        const ok = chk instanceof RegExp ? chk.test(sql ?? "") : String(sql ?? "").includes(String(chk));
+        if (!ok) {
+          return {
+            status: "FAIL-SQL-MISMATCH",
+            diag: { code: "sql-mismatch", message: `SQL did not match expectation: ${String(chk)}`, start_byte: null, end_byte: null, snippet: "", all: [] },
+          };
+        }
+      }
+    }
+    if (e.expect_bindings !== undefined) {
+      const actualJson = JSON.stringify(bindings ?? []);
+      const expectedJson = JSON.stringify(e.expect_bindings);
+      if (actualJson !== expectedJson) {
+        return {
+          status: "FAIL-BINDING-MISMATCH",
+          diag: { code: "binding-mismatch", message: `bindings mismatch: expected ${expectedJson}, got ${actualJson}`, start_byte: null, end_byte: null, snippet: "", all: [] },
+        };
+      }
+    }
+    return null;
+  };
+
+  let status;
+  let spanMatch = null;
+  let finalDiag = diag;
+  if (e.proof === "accept") {
+    if (!actualAccept) {
+      status = "FAIL-FALSE-REJECT";
+    } else {
+      const extraFail = checkAcceptExtras();
+      if (extraFail) {
+        status = extraFail.status;
+        finalDiag = extraFail.diag;
+      } else {
+        status = "OK-ACCEPT";
+      }
+    }
+  } else if (e.query_proof === "accept" && !queryAccept) {
+    status = "BLOCKED-QUERY";
+  } else if (actualAccept) {
+    status = "FAIL-FALSE-ACCEPT";
+  } else if (!diag || (errorIssues.length === 0 && !hasQueryDiag && !hasRuntimeDiag)) {
+    status = "FAIL-MISSING-DIAG";
+    finalDiag = { code: "missing-diag", message: `negative case ${e.file} rejected with no error diagnostic`, start_byte: null, end_byte: null, snippet: "", all: [] };
+  } else {
+    const expectedCodes = e.expect_code
+      ? (Array.isArray(e.expect_code) ? e.expect_code : [e.expect_code])
+      : null;
+    const codeOk = !expectedCodes || diag.all.some((d) => expectedCodes.includes(d.code));
+    const stageOk = !e.reject_stage || diag.all.some((d) => (d.code ?? "").includes(e.reject_stage));
+    if (e.at && diag) {
+      spanMatch = diag.all.some((d) => d.snippet && (d.snippet.includes(e.at) || e.at.includes(d.snippet)));
+    }
+    if (!codeOk || !stageOk) {
+      status = "FAIL-WRONG-REASON";
+    } else if (e.strict_span && e.at && spanMatch === false) {
+      status = "FAIL-SPAN-MISMATCH";
+    } else {
+      status = "OK-REJECT";
+    }
+  }
+
+  return {
+    file: e.file,
+    status,
+    expected: e.proof,
+    obligation: e.obligation,
+    at: e.at ?? null,
+    reason: e.reason ?? null,
+    span_match: spanMatch,
+    sql,
+    total_sql: totalSql,
+    bindings,
+    parameters,
+    diag: finalDiag,
+  };
+}
+
 function main() {
   return run();
 }
@@ -367,6 +498,13 @@ async function run() {
     false_accept: 0,
     blocked_onto: 0,
     blocked_query: 0,
+    missing_result: 0,
+    missing_diag: 0,
+    wrong_reason: 0,
+    span_mismatch: 0,
+    sql_mismatch: 0,
+    binding_mismatch: 0,
+    internal_error: 0,
   };
 
   for (const g of groups) {
@@ -417,63 +555,36 @@ async function run() {
       continue;
     }
 
-    const resByFile = new Map((payload.results ?? []).map((r) => [r.file, r]));
+    const resByFile = new Map();
+    const dupFiles = new Set();
+    for (const r of payload.results ?? []) {
+      if (resByFile.has(r.file)) dupFiles.add(r.file);
+      else resByFile.set(r.file, r);
+    }
     for (const e of expectedList) {
-      const r = resByFile.get(e.file) ?? {};
-      const source = sourceByFile.get(e.file) ?? "";
-      const errorIssues = (r.issues ?? []).filter((i) => !i.severity || i.severity === "Error");
-      const queryEntries = r.batch?.queries ?? [];
-      const resultEntry = queryEntries.find((q) => q.name === "result") ?? queryEntries[0] ?? null;
-      const plan = resultEntry?.result?.plan ?? null;
-      const sql = plan?.sql ?? null;
-      const totalSql = plan?.total_sql ?? null;
-      const bindings = plan?.bindings ?? null;
-      const parameters = resultEntry?.result?.parameters ?? [];
-      const hasSql = typeof sql === "string" && sql.length > 0;
-      const hasQueryDiag = queryEntries.some((q) => (q.diagnostics ?? []).some((d) => !d.severity || d.severity === "Error"));
-      const queryAccept = Boolean(r.batch?.accepted) && queryEntries.length > 0 && hasSql && !hasQueryDiag;
-      const actualAccept = queryAccept && errorIssues.length === 0;
-      const diag = primaryDiagnostic(r, source);
-
-      let status;
-      let spanMatch = null;
-      if (e.proof === "accept") {
-        status = actualAccept ? "OK-ACCEPT" : "FAIL-FALSE-REJECT";
-      } else if (e.query_proof === "accept" && !queryAccept) {
-        status = "BLOCKED-QUERY";
-      } else {
-        if (actualAccept) {
-          status = "FAIL-FALSE-ACCEPT";
-        } else {
-          status = "OK-REJECT";
-          if (e.at && diag) {
-            spanMatch = diag.all.some((d) => d.snippet && (d.snippet.includes(e.at) || e.at.includes(d.snippet)));
-            if (spanMatch) totals.ok_reject_span_match++;
-          }
-        }
-      }
-
+      const outcome = evaluateCaseOutcome(
+        e,
+        resByFile.has(e.file) ? resByFile.get(e.file) : undefined,
+        sourceByFile.get(e.file) ?? "",
+        { duplicate: dupFiles.has(e.file) },
+      );
+      const { status, span_match: spanMatch } = outcome;
       totals.total++;
       if (status === "OK-ACCEPT") { gReport.counts.ok_accept++; totals.ok_accept++; }
-      else if (status === "OK-REJECT") { gReport.counts.ok_reject++; totals.ok_reject++; }
-      else if (status === "FAIL-FALSE-REJECT") { gReport.counts.false_reject++; totals.false_reject++; }
+      else if (status === "OK-REJECT") {
+        gReport.counts.ok_reject++; totals.ok_reject++;
+        if (spanMatch) totals.ok_reject_span_match++;
+      } else if (status === "FAIL-FALSE-REJECT") { gReport.counts.false_reject++; totals.false_reject++; }
       else if (status === "FAIL-FALSE-ACCEPT") { gReport.counts.false_accept++; totals.false_accept++; }
       else if (status === "BLOCKED-QUERY") { gReport.counts.blocked_query++; totals.blocked_query++; }
-
-      gReport.cases.push({
-        file: e.file,
-        status,
-        expected: e.proof,
-        obligation: e.obligation,
-        at: e.at ?? null,
-        reason: e.reason ?? null,
-        span_match: spanMatch,
-        sql,
-        total_sql: totalSql,
-        bindings,
-        parameters,
-        diag,
-      });
+      else if (status === "FAIL-MISSING-RESULT") { gReport.counts.missing_result = (gReport.counts.missing_result ?? 0) + 1; totals.missing_result++; }
+      else if (status === "FAIL-MISSING-DIAG") { gReport.counts.missing_diag = (gReport.counts.missing_diag ?? 0) + 1; totals.missing_diag++; }
+      else if (status === "FAIL-WRONG-REASON") { gReport.counts.wrong_reason = (gReport.counts.wrong_reason ?? 0) + 1; totals.wrong_reason++; }
+      else if (status === "FAIL-SPAN-MISMATCH") { gReport.counts.span_mismatch = (gReport.counts.span_mismatch ?? 0) + 1; totals.span_mismatch++; }
+      else if (status === "FAIL-SQL-MISMATCH") { gReport.counts.sql_mismatch = (gReport.counts.sql_mismatch ?? 0) + 1; totals.sql_mismatch++; }
+      else if (status === "FAIL-BINDING-MISMATCH") { gReport.counts.binding_mismatch = (gReport.counts.binding_mismatch ?? 0) + 1; totals.binding_mismatch++; }
+      else if (status === "FAIL-INTERNAL-ERROR") { gReport.counts.internal_error = (gReport.counts.internal_error ?? 0) + 1; totals.internal_error++; }
+      gReport.cases.push(outcome);
     }
     groupReports.push(gReport);
   }
@@ -560,10 +671,22 @@ async function run() {
   const mismatches = [];
   for (const gr of groupReports) {
     for (const c of gr.cases) {
-      if (c.status === "FAIL-FALSE-REJECT" || c.status === "FAIL-FALSE-ACCEPT" || c.status === "BLOCKED-QUERY") {
+      if (c.status !== "OK-ACCEPT" && c.status !== "OK-REJECT" && c.status !== "BLOCKED-ONTO") {
         mismatches.push({ group: gr.group, ...c });
       }
     }
+  }
+  const extraFailCounts = [
+    ["missing_result", totals.missing_result],
+    ["missing_diag", totals.missing_diag],
+    ["wrong_reason", totals.wrong_reason],
+    ["span_mismatch", totals.span_mismatch],
+    ["sql_mismatch", totals.sql_mismatch],
+    ["binding_mismatch", totals.binding_mismatch],
+    ["internal_error", totals.internal_error],
+  ].filter(([, n]) => n > 0);
+  if (extraFailCounts.length > 0) {
+    console.log(`Verifier integrity failures: ${extraFailCounts.map(([k, n]) => `${k}=${n}`).join(", ")}`);
   }
   if (mismatches.length > 0) {
     console.log(`\n=== Mismatches (${mismatches.length}) ===`);
@@ -572,10 +695,10 @@ async function run() {
         const d = m.diag;
         console.log(`  [F-REJ] ${m.group}/${m.file} (${m.obligation})`);
         console.log(`          diag: [${d?.code ?? ""}] ${d?.message ?? "no sql/rejected"} ${d?.snippet ? `at "${d.snippet}"` : ""}`);
-      } else if (m.status === "BLOCKED-QUERY") {
+      } else if (m.status !== "FAIL-FALSE-ACCEPT") {
         const d = m.diag;
-        console.log(`  [BLK-Q] ${m.group}/${m.file} (${m.obligation})`);
-        console.log(`          diag: [${d?.code ?? ""}] ${d?.message ?? "query failed"} ${d?.snippet ? `at "${d.snippet}"` : ""}`);
+        console.log(`  [${m.status}] ${m.group}/${m.file} (${m.obligation})`);
+        console.log(`          diag: [${d?.code ?? ""}] ${d?.message ?? "failed"} ${d?.snippet ? `at "${d.snippet}"` : ""}`);
       } else {
         console.log(`  [F-ACC] ${m.group}/${m.file} (${m.obligation})`);
         console.log(`          expected reject at "${m.at ?? ""}": ${m.reason ?? ""}`);
@@ -604,12 +727,15 @@ async function run() {
     }
   }
 
-  if (totals.false_reject > 0 || totals.false_accept > 0 || totals.blocked_onto > 0 || totals.blocked_query > 0) {
+  const hasExtraFail = totals.missing_result > 0 || totals.missing_diag > 0 || totals.wrong_reason > 0 || totals.span_mismatch > 0 || totals.sql_mismatch > 0 || totals.binding_mismatch > 0 || totals.internal_error > 0;
+  if (totals.false_reject > 0 || totals.false_accept > 0 || totals.blocked_onto > 0 || totals.blocked_query > 0 || hasExtraFail) {
     process.exitCode = 1;
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
