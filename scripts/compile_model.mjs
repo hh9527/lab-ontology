@@ -1279,6 +1279,7 @@ const modelJson = JSON.stringify({
   unionset_arm_sql: m.unionset_arm_sql ?? [],
   ds_view_sql: m.ds_view_sql ?? [],
   domain_deps: m.domain_deps ?? [],
+  field_nominal_type: m.field_nominal_type ?? [],
 });
 const predIdsJson = JSON.stringify(preds.map((p) => p[1]));
 const predSqlsJson = JSON.stringify(preds.map((p) => p[2]));
