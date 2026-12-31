@@ -214,8 +214,8 @@ function parseIcOnto(src) {
       const name = match[1];
       const { inner, nextIdx } = readBraceBlock(lines, i, raw);
       const terms = [];
-      for (const tm of inner.matchAll(/term\s+(\w+)(?:\s+zh="([^"]*)")?\s*;/g)) {
-        terms.push({ id: tm[1], label: tm[2] || tm[1] });
+      for (const tm of inner.matchAll(/term\s+(\w+)(?:\s+of\s+(\w+)::(\w+))?(?:\s+zh="([^"]*)")?\s*;/g)) {
+        terms.push({ id: tm[1], label: tm[4] || tm[1] });
       }
       domains.set(name, { name, terms, codec: null });
       i = nextIdx;
@@ -1240,6 +1240,7 @@ const modelJson = JSON.stringify({
   rel_via_hops: m.rel_via_hops ?? [],
   unionset_arm_sql: m.unionset_arm_sql ?? [],
   ds_view_sql: m.ds_view_sql ?? [],
+  domain_deps: m.domain_deps ?? [],
 });
 const predIdsJson = JSON.stringify(preds.map((p) => p[1]));
 const predSqlsJson = JSON.stringify(preds.map((p) => p[2]));
