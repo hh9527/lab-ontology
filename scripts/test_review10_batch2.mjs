@@ -129,11 +129,24 @@ function getResultQuery(r, name = "result") {
   const badCases = [
     {
       file: "tb_3arg.dari",
-      expectSub: "2-argument",
+      expectSub: "TimeZone",
       source: `
         data result = query! {
           from(depot::LOG as l)
           |> group_by({ b: time_bucket(l.ts, BucketUnit::Day, "Asia/Shanghai") })
+          |> project({ b: $.b, n: count() })
+          |> order_by(asc($.b))
+          |> top(10)
+        };
+      `,
+    },
+    {
+      file: "tb_4arg.dari",
+      expectSub: "2 or 3 arguments",
+      source: `
+        data result = query! {
+          from(depot::LOG as l)
+          |> group_by({ b: time_bucket(l.ts, BucketUnit::Day, TimeZone("UTC"), "extra") })
           |> project({ b: $.b, n: count() })
           |> order_by(asc($.b))
           |> top(10)
@@ -210,6 +223,104 @@ function getResultQuery(r, name = "result") {
     );
   }
   console.log("[review10-b2] #5 (strict call signature arity checks) PASSED");
+
+  // Positive 3-arg time_bucket tests (SQLite & UQL) + UQL Year rejection
+  const tbSqlite = compileCases(onto, "Sqlite", [
+    {
+      file: "tb_ctx_tz.dari",
+      source: `
+        data ctx = context! { tz: Context::ClientTz };
+        data result = query! {
+          from(depot::LOG as l)
+          |> group_by({ b: time_bucket(l.ts, BucketUnit::Day, ctx.tz) })
+          |> project({ b: $.b, n: count() })
+          |> order_by(asc($.b))
+          |> top(10)
+        };
+      `,
+    },
+    {
+      file: "tb_tz_lit.dari",
+      source: `
+        data result = query! {
+          from(depot::LOG as l)
+          |> group_by({ b: time_bucket(l.ts, BucketUnit::Month, TimeZone("Asia/Shanghai")) })
+          |> project({ b: $.b, n: count() })
+          |> order_by(asc($.b))
+          |> top(10)
+        };
+      `,
+    },
+    {
+      file: "tb_hod.dari",
+      source: `
+        data result = query! {
+          from(depot::LOG as l)
+          |> group_by({ h: time_bucket(l.ts, BucketUnit::HourOfDay, TimeZone("Asia/Shanghai")) })
+          |> project({ h: $.h, n: count() })
+          |> order_by(asc($.h))
+          |> top(24)
+        };
+      `,
+    },
+  ]);
+  const qCtxTz = getResultQuery(tbSqlite.get("tb_ctx_tz.dari"));
+  assert.ok(qCtxTz?.result?.plan?.sql?.includes("dari_calendar_bucket("), `tb_ctx_tz sql: ${qCtxTz?.result?.plan?.sql}`);
+  assert.ok(qCtxTz?.result?.plan?.sql?.includes("'Day'"), `tb_ctx_tz Day: ${qCtxTz?.result?.plan?.sql}`);
+  assert.ok(
+    (qCtxTz?.result?.parameters ?? []).some((p) => p.name === "ctx.tz" && p.logical === "TimeZone"),
+    `tb_ctx_tz must bind ctx.tz as TimeZone: ${JSON.stringify(qCtxTz?.result?.parameters)}`,
+  );
+  const qTzLit = getResultQuery(tbSqlite.get("tb_tz_lit.dari"));
+  assert.ok(
+    qTzLit?.result?.plan?.sql?.includes("dari_calendar_bucket(") &&
+      qTzLit?.result?.plan?.sql?.includes("'Month'") &&
+      qTzLit?.result?.plan?.sql?.includes("'Asia/Shanghai'"),
+    `tb_tz_lit sql: ${qTzLit?.result?.plan?.sql}`,
+  );
+  const qHod = getResultQuery(tbSqlite.get("tb_hod.dari"));
+  assert.ok(
+    qHod?.result?.plan?.sql?.includes("'HourOfDay'") && qHod?.result?.plan?.sql?.includes("'Asia/Shanghai'"),
+    `tb_hod sql: ${qHod?.result?.plan?.sql}`,
+  );
+
+  const tbUql = compileCases(onto, "Uql", [
+    {
+      file: "tb_uql_day.dari",
+      source: `
+        data ctx = context! { tz: Context::ClientTz };
+        data result = query! {
+          from(depot::LOG as l)
+          |> group_by({ b: time_bucket(l.ts, BucketUnit::Day, ctx.tz) })
+          |> project({ b: $.b, n: count() })
+          |> order_by(asc($.b))
+          |> top(10)
+        };
+      `,
+    },
+    {
+      file: "tb_uql_year.dari",
+      source: `
+        data ctx = context! { tz: Context::ClientTz };
+        data result = query! {
+          from(depot::LOG as l)
+          |> group_by({ b: time_bucket(l.ts, BucketUnit::Year, ctx.tz) })
+          |> project({ b: $.b, n: count() })
+          |> order_by(asc($.b))
+          |> top(10)
+        };
+      `,
+    },
+  ]);
+  const qUqlDay = getResultQuery(tbUql.get("tb_uql_day.dari"));
+  assert.ok(qUqlDay?.result?.plan?.sql?.includes("date_trunc('day',"), `tb_uql_day sql: ${qUqlDay?.result?.plan?.sql}`);
+  assert.ok(
+    (qUqlDay?.result?.parameters ?? []).some((p) => p.name === "ctx.tz" && p.logical === "TimeZone"),
+    `tb_uql_day must bind ctx.tz as TimeZone: ${JSON.stringify(qUqlDay?.result?.parameters)}`,
+  );
+  const rUqlYear = tbUql.get("tb_uql_year.dari");
+  assert.equal(Boolean(rUqlYear?.batch?.accepted), false, `tb_uql_year must be rejected on UQL: ${JSON.stringify(rUqlYear)}`);
+  console.log("[review10-b2] #5b (3-arg time_bucket SQLite & UQL) PASSED");
 }
 
 // =============================================================================

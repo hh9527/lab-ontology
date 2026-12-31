@@ -260,6 +260,40 @@ def emit_ext_param_sql: Fn(table::StaticModel, Int, String, SqlEmitCfg, ParamSta
         (ps1, sql_ast::render_expr(cfg.dialect, e))
     };
 
+def emit_zone_param_expr: Fn(String, SqlEmitCfg, ParamState) -> (ParamState, sql_ast::Expr) =
+    fn(ref_name, cfg, ps) {
+        if !cfg.dari_mode {
+            (ps, sql_ast::Expr::Param(sql_ast::ParamRef::Named(`:__dari_ext_\{ref_name}`)))
+        } else {
+            let (b1, idx) = intern_sql_binding(ps.bindings, ref_name, None.ty!(Option(String)), "TimeZone");
+            ({ bindings: b1, pg_idx: ps.pg_idx }, sql_ast::Expr::Param(sql_ast::ParamRef::Named(`:__dari_\{idx}`)))
+        }
+    };
+
+def collect_scalar_zone_params: Fn(scalar::ScalarExpr, SqlEmitCfg, ParamState) -> Result((ParamState, Array((String, sql_ast::Expr))), String) =
+    fn(expr, cfg, ps) {
+        let units = scalar::expr_zoned_bucket_units(expr);
+        let uql_bad = match cfg.dialect {
+            sql_ast::Dialect::Uql => array::any(units, fn(u) { !scalar::uql_supports_zoned_bucket(u) }),
+            sql_ast::Dialect::Sqlite => False,
+        };
+        if uql_bad {
+            Err("time_bucket: UQL only supports Hour, Day, and Month with a timezone")
+        } else {
+            let refs = scalar::expr_zone_ext_refs(expr);
+            let res = array::fold(refs, (ps, [].ty!(Array((String, sql_ast::Expr)))), fn(acc, rname) {
+                let (cur_ps, zmap) = acc;
+                if array::any(zmap, fn(p) { p.0 == rname }) {
+                    acc
+                } else {
+                    let (next_ps, pe) = emit_zone_param_expr(rname, cfg, cur_ps);
+                    (next_ps, array::push(zmap, (rname, pe)))
+                }
+            });
+            Ok(res)
+        }
+    };
+
 def emit_clock_now_sql: Fn(SqlEmitCfg, ParamState) -> Result((ParamState, String), String) = fn(cfg, ps) {
     match emit_clock_now_expr(cfg, ps) {
         Err(e) => Err(e),
@@ -990,6 +1024,7 @@ def scalar_expr_slots: Fn(scalar::ScalarExpr) -> Array(Int) = fn(expr) {
         scalar::ScalarExpr::Div(p) => array::concat([scalar_expr_slots(p.0), scalar_expr_slots(p.1)]),
         scalar::ScalarExpr::FixedBucket(t) => array::concat([scalar_expr_slots(t.0), scalar_expr_slots(t.2)]),
         scalar::ScalarExpr::UtcBucket(p) => scalar_expr_slots(p.1),
+        scalar::ScalarExpr::ZonedBucket(t) => scalar_expr_slots(t.1),
         scalar::ScalarExpr::Cmp(t) => array::concat([scalar_expr_slots(t.1), scalar_expr_slots(t.2)]),
         scalar::ScalarExpr::IsSome(e) => scalar_expr_slots(e),
         scalar::ScalarExpr::IsNone(e) => scalar_expr_slots(e),
@@ -1013,6 +1048,7 @@ def expr_has_deny_none: Fn(scalar::ScalarExpr) -> Bool = fn(expr) {
         scalar::ScalarExpr::Div(p) => expr_has_deny_none(p.0) || expr_has_deny_none(p.1),
         scalar::ScalarExpr::FixedBucket(t) => expr_has_deny_none(t.0) || expr_has_deny_none(t.2),
         scalar::ScalarExpr::UtcBucket(p) => expr_has_deny_none(p.1),
+        scalar::ScalarExpr::ZonedBucket(t) => expr_has_deny_none(t.1),
         scalar::ScalarExpr::Cmp(t) => expr_has_deny_none(t.1) || expr_has_deny_none(t.2),
         scalar::ScalarExpr::IsSome(e) => expr_has_deny_none(e),
         scalar::ScalarExpr::IsNone(e) => expr_has_deny_none(e),
@@ -2223,18 +2259,21 @@ def apply_filter_scalar_query: Fn(proof::ProofCtx, proof::RelState, Int, SqlQuer
                 };
                 match clock_res {
                     Err(e) => Err(e),
-                    Ok((next_ps, clock_expr)) => match scalar::emit_scalar_ast_cfg(expr, slot_expr_fn, slot_units, slot_time_enc, slot_bools, !q0.cfg.dari_mode, clock_expr) {
+                    Ok((ps1, clock_expr)) => match collect_scalar_zone_params(expr, q0.cfg, ps1) {
                         Err(e) => Err(e),
-                        Ok(pred_e) => {
-                            let req_wheres = array::fold(reqs, q0.wheres, fn(wacc, req) {
-                                array::fold(collect_req_nonnull_slots(req), wacc, fn(inner_w, rsid) {
-                                    match (slot_expr_fn)(rsid) {
-                                        Ok(re) => array::push(inner_w, sql_ast::un(sql_ast::LogicalOp::IsNotNull, re)),
-                                        Err(_) => inner_w,
-                                    }
-                                })
-                            });
-                            Ok(with_param_state(q0, next_ps) <~ { wheres: array::push(req_wheres, pred_e) })
+                        Ok((next_ps, zone_params)) => match scalar::emit_scalar_ast_cfg_with_zones(expr, slot_expr_fn, slot_units, slot_time_enc, slot_bools, !q0.cfg.dari_mode, clock_expr, zone_params) {
+                            Err(e) => Err(e),
+                            Ok(pred_e) => {
+                                let req_wheres = array::fold(reqs, q0.wheres, fn(wacc, req) {
+                                    array::fold(collect_req_nonnull_slots(req), wacc, fn(inner_w, rsid) {
+                                        match (slot_expr_fn)(rsid) {
+                                            Ok(re) => array::push(inner_w, sql_ast::un(sql_ast::LogicalOp::IsNotNull, re)),
+                                            Err(_) => inner_w,
+                                        }
+                                    })
+                                });
+                                Ok(with_param_state(q0, next_ps) <~ { wheres: array::push(req_wheres, pred_e) })
+                            },
                         },
                     },
                 }
@@ -3699,29 +3738,32 @@ def apply_project_scalars_query: Fn(proof::ProofCtx, proof::RelState, (Int, Arra
                                     };
                                     match clock_res {
                                         Err(e) => Err(e),
-                                        Ok((next_ps, clock_expr)) => match scalar::emit_scalar_ast_cfg(expr, slot_expr_fn, slot_units, slot_time_enc, slot_bools, !q0.cfg.dari_mode, clock_expr) {
+                                        Ok((ps1, clock_expr)) => match collect_scalar_zone_params(expr, q0.cfg, ps1) {
                                             Err(e) => Err(e),
-                                            Ok(expr_e) => {
-                                                let req_wheres0 = array::fold(reqs, cur_wheres, fn(wacc, req) {
-                                                    array::fold(collect_req_nonnull_slots(req), wacc, fn(inner_w, rsid) {
-                                                        match (slot_expr_fn)(rsid) {
-                                                            Ok(re) => array::push(inner_w, sql_ast::un(sql_ast::LogicalOp::IsNotNull, re)),
-                                                            Err(_) => inner_w,
-                                                        }
-                                                    })
-                                                });
-                                                let req_wheres = if expr_has_deny_none(expr) {
-                                                    array::push(req_wheres0, sql_ast::un(sql_ast::LogicalOp::IsNotNull, expr_e))
-                                                } else {
-                                                    req_wheres0
-                                                };
-                                                Ok((
-                                                    upsert_synth_alias(cur_synths, out_slot, sql_ast::bare_col(alias)),
-                                                    upsert_out_alias(cur_outs, out_slot, alias),
-                                                    req_wheres,
-                                                    array::push(cur_exprs, (out_slot, alias, expr_e)),
-                                                    next_ps,
-                                                ))
+                                            Ok((next_ps, zone_params)) => match scalar::emit_scalar_ast_cfg_with_zones(expr, slot_expr_fn, slot_units, slot_time_enc, slot_bools, !q0.cfg.dari_mode, clock_expr, zone_params) {
+                                                Err(e) => Err(e),
+                                                Ok(expr_e) => {
+                                                    let req_wheres0 = array::fold(reqs, cur_wheres, fn(wacc, req) {
+                                                        array::fold(collect_req_nonnull_slots(req), wacc, fn(inner_w, rsid) {
+                                                            match (slot_expr_fn)(rsid) {
+                                                                Ok(re) => array::push(inner_w, sql_ast::un(sql_ast::LogicalOp::IsNotNull, re)),
+                                                                Err(_) => inner_w,
+                                                            }
+                                                        })
+                                                    });
+                                                    let req_wheres = if expr_has_deny_none(expr) {
+                                                        array::push(req_wheres0, sql_ast::un(sql_ast::LogicalOp::IsNotNull, expr_e))
+                                                    } else {
+                                                        req_wheres0
+                                                    };
+                                                    Ok((
+                                                        upsert_synth_alias(cur_synths, out_slot, sql_ast::bare_col(alias)),
+                                                        upsert_out_alias(cur_outs, out_slot, alias),
+                                                        req_wheres,
+                                                        array::push(cur_exprs, (out_slot, alias, expr_e)),
+                                                        next_ps,
+                                                    ))
+                                                },
                                             },
                                         },
                                     }
@@ -5297,13 +5339,22 @@ def collect_plan_params_cfg: Fn(proof::ProofCtx, Int, SqlEmitCfg, ParamState) ->
                 },
                 proof::PlanNode::FilterScalar(info) => match collect_plan_params_cfg(ctx, info.0, cfg, ps) {
                     Err(e) => Err(e),
-                    Ok(ps1) => if scalar::expr_uses_clock(info.1) {
-                        match emit_clock_now_sql(cfg, ps1) {
+                    Ok(ps1) => {
+                        let ps2_res = if scalar::expr_uses_clock(info.1) {
+                            match emit_clock_now_sql(cfg, ps1) {
+                                Err(e) => Err(e),
+                                Ok((ps2, _)) => Ok(ps2),
+                            }
+                        } else {
+                            Ok(ps1)
+                        };
+                        match ps2_res {
                             Err(e) => Err(e),
-                            Ok((ps2, _)) => Ok(ps2),
+                            Ok(ps2) => match collect_scalar_zone_params(info.1, cfg, ps2) {
+                                Err(e) => Err(e),
+                                Ok((ps3, _)) => Ok(ps3),
+                            },
                         }
-                    } else {
-                        Ok(ps1)
                     },
                 },
                 proof::PlanNode::ProjectScalars(info) => match collect_plan_params_cfg(ctx, info.0, cfg, ps) {
@@ -5311,13 +5362,22 @@ def collect_plan_params_cfg: Fn(proof::ProofCtx, Int, SqlEmitCfg, ParamState) ->
                     Ok(ps1) => array::fold(info.1, Ok(ps1), fn(acc, it) {
                         match acc {
                             Err(e) => Err(e),
-                            Ok(cur) => if scalar::expr_uses_clock(it.2) {
-                                match emit_clock_now_sql(cfg, cur) {
+                            Ok(cur) => {
+                                let cur1_res = if scalar::expr_uses_clock(it.2) {
+                                    match emit_clock_now_sql(cfg, cur) {
+                                        Err(e) => Err(e),
+                                        Ok((next_ps, _)) => Ok(next_ps),
+                                    }
+                                } else {
+                                    Ok(cur)
+                                };
+                                match cur1_res {
                                     Err(e) => Err(e),
-                                    Ok((next_ps, _)) => Ok(next_ps),
+                                    Ok(cur1) => match collect_scalar_zone_params(it.2, cfg, cur1) {
+                                        Err(e) => Err(e),
+                                        Ok((next_ps, _)) => Ok(next_ps),
+                                    },
                                 }
-                            } else {
-                                Ok(cur)
                             },
                         }
                     }),

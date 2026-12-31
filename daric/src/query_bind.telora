@@ -94,6 +94,7 @@ type BindState = struct {
     narrowed_traits: Array(Int),
     windows: Array((String, Int)),
     non_query_data: Array(String),
+    env_typed: Array((String, String, Bool)),
     upstream: Array(UpstreamEntry),
     terminal: Option((Int, sql::SqlTemplate, Option(sql::SqlTemplate), Array(sql::SqlBinding))),
     last_order_specs: Array((Int, Bool)),
@@ -588,6 +589,8 @@ def lower_scalar_value: Fn(BindState, Value) -> Result(scalar::ScalarExpr, diag:
                             },
                             _ => Err(err_at(v, "query-scalar", "utc_bucket: expected 2 arguments")),
                         }
+                    } else if nm == "time_bucket" {
+                        lower_time_bucket_expr(st, v, args)
                     } else if nm == "case_when" {
                         match (array::get(args, 0), array::get(args, 1), array::get(args, 2)) {
                             (Some(cv), Some(tv), Some(ev)) =>
@@ -758,8 +761,113 @@ def apply_narrow_value: Fn(BindState, Value) -> Result(BindState, diag::SpanErro
         }
     };
 
-def init_compose_state: Fn(proof::ProofCtx, Array((String, Int)), Array(String), Array(UpstreamEntry), UpstreamEntry, String, Value) -> Result(BindState, diag::SpanError) =
-    fn(ctx, windows, nq_data, upstream, up, alias_nm, err_v) {
+def parse_bucket_unit: Fn(Value) -> Result(Int, diag::SpanError) = fn(unit_v) {
+    match value_path_segs(unit_v) {
+        Err(e) => Err(err_at(unit_v, "query-syntax", e)),
+        Ok(usegs) => {
+            let n = array::length(usegs);
+            if n < 2 {
+                Err(err_at(unit_v, "query-scalar", "time_bucket: expected BucketUnit or CalendarUnit variant"))
+            } else {
+                let ns = match array::get(usegs, n - 2) { Some(s) => s, None => "" };
+                let mem = match array::get(usegs, n - 1) { Some(s) => s, None => "" };
+                if ns == "BucketUnit" {
+                    if mem == "Hour" { Ok(scalar::BUCKET_HOUR) }
+                    else if mem == "Day" { Ok(scalar::BUCKET_DAY) }
+                    else if mem == "Week" { Ok(scalar::BUCKET_WEEK) }
+                    else if mem == "Month" { Ok(scalar::BUCKET_MONTH) }
+                    else if mem == "Quarter" { Ok(scalar::BUCKET_QUARTER) }
+                    else if mem == "Year" { Ok(scalar::BUCKET_YEAR) }
+                    else if mem == "Raw" { Ok(scalar::BUCKET_RAW) }
+                    else if mem == "HourOfDay" { Ok(scalar::BUCKET_HOUR_OF_DAY) }
+                    else if mem == "DayOfWeek" { Ok(scalar::BUCKET_DAY_OF_WEEK) }
+                    else if mem == "MonthOfYear" { Ok(scalar::BUCKET_MONTH_OF_YEAR) }
+                    else { Err(err_at(unit_v, "query-scalar", `time_bucket: unsupported BucketUnit '\{mem}'`)) }
+                } else if ns == "CalendarUnit" {
+                    if mem == "Day" { Ok(scalar::BUCKET_DAY) }
+                    else if mem == "Week" { Ok(scalar::BUCKET_WEEK) }
+                    else if mem == "Month" { Ok(scalar::BUCKET_MONTH) }
+                    else if mem == "Quarter" { Ok(scalar::BUCKET_QUARTER) }
+                    else if mem == "Year" { Ok(scalar::BUCKET_YEAR) }
+                    else { Err(err_at(unit_v, "query-scalar", `time_bucket: unsupported CalendarUnit '\{mem}'`)) }
+                } else {
+                    Err(err_at(unit_v, "query-scalar", "time_bucket: expected BucketUnit or CalendarUnit variant"))
+                }
+            }
+        },
+    }
+};
+
+def join_segs_dot: Fn(Array(String)) -> String = fn(segs) {
+    array::fold(array::enumerate(segs), "", fn(acc, ep) {
+        if ep.0 == 0 { ep.1 } else { `\{acc}.\{ep.1}` }
+    })
+};
+
+def resolve_timezone_arg: Fn(BindState, Value) -> Result((Bool, String), diag::SpanError) = fn(st, tz_v) {
+    match qast_get_str(tz_v, "k") {
+        Ok("ref") => match value_path_segs(tz_v) {
+            Err(e) => Err(err_at(tz_v, "query-syntax", e)),
+            Ok(segs) => {
+                let ref_name = join_segs_dot(segs);
+                match array::find(st.env_typed, fn(e) { e.0 == ref_name }) {
+                    Some(e) => {
+                        if e.1 != "TimeZone" {
+                            Err(err_at(tz_v, "query-scalar", `time_bucket: timezone argument '\{ref_name}' must have type TimeZone, got '\{e.1}'`))
+                        } else if e.2 {
+                            Err(err_at(tz_v, "query-scalar", `time_bucket: timezone argument '\{ref_name}' must be non-nullable TimeZone`))
+                        } else {
+                            Ok((True, ref_name))
+                        }
+                    },
+                    None => Err(err_at(tz_v, "query-scalar", `time_bucket: unknown timezone binding '\{ref_name}'; expected non-nullable TimeZone`)),
+                }
+            },
+        },
+        Ok("call") => match call_name_and_args(tz_v) {
+            Ok(("TimeZone", targs)) => if array::length(targs) != 1 {
+                Err(err_at(tz_v, "query-scalar", "TimeZone: expected 1 string literal argument"))
+            } else {
+                match (qast_get_str(targs[0], "k"), qast_get_field(targs[0], "value")) {
+                    (Ok("literal"), Ok(Value::String(zstr))) => Ok((False, zstr)),
+                    _ => Err(err_at(targs[0], "query-scalar", "TimeZone: expected a static string literal")),
+                }
+            },
+            _ => Err(err_at(tz_v, "query-scalar", "time_bucket: timezone argument must be a non-nullable TimeZone (e.g. ctx.tz or TimeZone(\"Asia/Shanghai\"))")),
+        },
+        _ => Err(err_at(tz_v, "query-scalar", "time_bucket: timezone argument must be a non-nullable TimeZone (e.g. ctx.tz or TimeZone(\"Asia/Shanghai\")); bare strings are not allowed")),
+    }
+};
+
+def lower_time_bucket_expr: Fn(BindState, Value, Array(Value)) -> Result(scalar::ScalarExpr, diag::SpanError) =
+    fn(st, val_v, cargs) {
+        let nargs = array::length(cargs);
+        if nargs < 2 || nargs > 3 {
+            Err(err_at(if nargs > 3 { cargs[3] } else { val_v }, "query-scalar", "time_bucket: expected 2 or 3 arguments (ts, unit[, TimeZone])"))
+        } else {
+            match (lower_scalar_value(st, cargs[0]), parse_bucket_unit(cargs[1])) {
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+                (Ok(ts_expr), Ok(bkind)) => {
+                    if nargs == 2 {
+                        if bkind == scalar::BUCKET_HOUR || bkind == scalar::BUCKET_DAY {
+                            Ok(scalar::ScalarExpr::UtcBucket((bkind, ts_expr)))
+                        } else {
+                            Ok(scalar::ScalarExpr::ZonedBucket((bkind, ts_expr, False, "UTC")))
+                        }
+                    } else {
+                        match resolve_timezone_arg(st, cargs[2]) {
+                            Err(e) => Err(e),
+                            Ok((is_ext, zone_str)) => Ok(scalar::ScalarExpr::ZonedBucket((bkind, ts_expr, is_ext, zone_str))),
+                        }
+                    }
+                },
+            }
+        }
+    };
+
+def init_compose_state: Fn(proof::ProofCtx, Array((String, Int)), Array(String), Array((String, String, Bool)), Array(UpstreamEntry), UpstreamEntry, String, Value) -> Result(BindState, diag::SpanError) =
+    fn(ctx, windows, nq_data, env_typed, upstream, up, alias_nm, err_v) {
         let up_rel_id = up.1;
         let up_cols = up.2;
         let col_names = array::map(up_cols, fn(t) { (t.2, t.1) });
@@ -798,6 +906,7 @@ def init_compose_state: Fn(proof::ProofCtx, Array((String, Int)), Array(String),
                         narrowed_traits: [].ty!(Array(Int)),
                         windows: windows,
                         non_query_data: nq_data,
+                        env_typed: env_typed,
                         upstream: upstream,
                         terminal: None.ty!(Option((Int, sql::SqlTemplate, Option(sql::SqlTemplate), Array(sql::SqlBinding)))),
                         last_order_specs: [].ty!(Array((Int, Bool))),
@@ -809,8 +918,8 @@ def init_compose_state: Fn(proof::ProofCtx, Array((String, Int)), Array(String),
         }
     };
 
-def apply_start_value: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((String, Int)), Array(String), Value) -> Result(BindState, diag::SpanError) =
-    fn(ctx, upstream, windows, nq_data, start_v) {
+def apply_start_value: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((String, Int)), Array(String), Array((String, String, Bool)), Value) -> Result(BindState, diag::SpanError) =
+    fn(ctx, upstream, windows, nq_data, env_typed, start_v) {
         match qast_get_str(start_v, "k") {
             Err(e) => Err(err_at(start_v, "query-syntax", e)),
             Ok("call") => match call_name_and_args(start_v) {
@@ -836,7 +945,7 @@ def apply_start_value: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((String, 
                                     Ok(ds_nm) => {
                                         let alias_nm = if raw_alias == "" { ds_nm } else { raw_alias };
                                         match array::find(upstream, fn(u) { u.0 == ds_nm }) {
-                                            Some(up) => init_compose_state(ctx, windows, nq_data, upstream, up, alias_nm, tgt_v),
+                                            Some(up) => init_compose_state(ctx, windows, nq_data, env_typed, upstream, up, alias_nm, tgt_v),
                                             None => match table::find_ds_by_name(ctx.model, ds_nm) {
                                                 None => Err(err_at(tgt_v, "unknown-dataset", `unknown dataset '\{ds_nm}'`)),
                                                 Some(ds_id) => match proof::scan(ctx, ds_id) {
@@ -855,6 +964,7 @@ def apply_start_value: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((String, 
                                                         narrowed_traits: [].ty!(Array(Int)),
                                                         windows: windows,
                                                         non_query_data: nq_data,
+                                                        env_typed: env_typed,
                                                         upstream: upstream,
                                                         terminal: None.ty!(Option((Int, sql::SqlTemplate, Option(sql::SqlTemplate), Array(sql::SqlBinding)))),
                         last_order_specs: [].ty!(Array((Int, Bool))),
@@ -877,7 +987,7 @@ def apply_start_value: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((String, 
                 Ok(segs) => match last_str(segs) {
                     Err(e) => Err(err_at(start_v, "query-syntax", e)),
                     Ok(nm) => match array::find(upstream, fn(u) { u.0 == nm }) {
-                        Some(up) => init_compose_state(ctx, windows, nq_data, upstream, up, nm, start_v),
+                        Some(up) => init_compose_state(ctx, windows, nq_data, env_typed, upstream, up, nm, start_v),
                         None => Err(err_at(start_v, "unknown-dataset", `query must start with from(...) or a known upstream query, got '\{nm}'`)),
                     },
                 },
@@ -1887,6 +1997,7 @@ def apply_filter_exists_call: Fn(BindState, Value, Array(UpstreamEntry), Array(V
                                                                 narrowed_traits: [].ty!(Array(Int)),
                                                                 windows: st.windows,
                                                                 non_query_data: st.non_query_data,
+                                                                env_typed: st.env_typed,
                                                                 upstream: upstream,
                                                                 terminal: None.ty!(Option((Int, sql::SqlTemplate, Option(sql::SqlTemplate), Array(sql::SqlBinding)))),
                         last_order_specs: [].ty!(Array((Int, Bool))),
@@ -1975,6 +2086,7 @@ def apply_filter_exists_value_call: Fn(BindState, Value, Array(UpstreamEntry), A
                                         narrowed_traits: [].ty!(Array(Int)),
                                         windows: st.windows,
                                         non_query_data: st.non_query_data,
+                                        env_typed: st.env_typed,
                                         upstream: upstream,
                                         terminal: None.ty!(Option((Int, sql::SqlTemplate, Option(sql::SqlTemplate), Array(sql::SqlBinding)))),
                         last_order_specs: [].ty!(Array((Int, Bool))),
@@ -2342,45 +2454,19 @@ def resolve_group_key_item: Fn(BindState, String, Value) -> Result((BindState, I
                         },
                     }
                 },
-                Ok(("time_bucket", cargs)) => if array::length(cargs) > 2 {
-                    Err(err_at(cargs[2], "query-scalar", "time_bucket: only 2-argument UTC signature time_bucket(ts, BucketUnit::Hour|Day) is supported; timezone argument is not supported"))
-                } else if array::length(cargs) != 2 {
-                    Err(err_at(val_v, "query-scalar", "time_bucket: expected 2 arguments (ts, BucketUnit::Hour|Day)"))
-                } else {
-                    let ts_v = cargs[0];
-                    let unit_v = cargs[1];
-                    match (resolve_field_value(st, ts_v, "time_bucket"), value_path_segs(unit_v)) {
-                        (Ok(ts_sid), Ok(usegs)) => {
-                            let is_bucket_ns = array::length(usegs) >= 2 && (match array::get(usegs, array::length(usegs) - 2) { Some(ns) => ns == "BucketUnit", None => False });
-                            if !is_bucket_ns {
-                                Err(err_at(unit_v, "query-scalar", "time_bucket: expected BucketUnit::Hour or BucketUnit::Day"))
-                            } else {
-                                let bkind = match last_str(usegs) {
-                                    Ok("Hour") => scalar::BUCKET_HOUR,
-                                    Ok("Day") => scalar::BUCKET_DAY,
-                                    _ => -1,
-                                };
-                                if bkind < 0 {
-                                    Err(err_at(unit_v, "query-scalar", "time_bucket: unsupported BucketUnit (expected Hour or Day)"))
-                                } else {
-                                    match proof::rel_at(st.ctx, st.rel_id) {
-                                        Err(e) => Err(err_at(val_v, "query-scalar", e)),
-                                        Ok(rel) => {
-                                            let keep = array::concat([rel.features.visible_slots, [proof::slot_count(st.ctx)]]);
-                                            let expr = scalar::ScalarExpr::UtcBucket((bkind, scalar::ScalarExpr::SlotRef(ts_sid)));
-                                            let out_sid = proof::slot_count(st.ctx);
-                                            match proof::project_scalars(st.ctx, st.rel_id, [(out_nm, expr)], keep) {
-                                                Ok((nctx, nrel)) => Ok((st <~ { ctx: nctx, rel_id: nrel }, out_sid)),
-                                                Err(e) => Err(err_at(val_v, "query-scalar", e)),
-                                            }
-                                        },
-                                    }
-                                }
+                Ok(("time_bucket", cargs)) => match lower_time_bucket_expr(st, val_v, cargs) {
+                    Err(e) => Err(e),
+                    Ok(expr) => match proof::rel_at(st.ctx, st.rel_id) {
+                        Err(e) => Err(err_at(val_v, "query-scalar", e)),
+                        Ok(rel) => {
+                            let keep = array::concat([rel.features.visible_slots, [proof::slot_count(st.ctx)]]);
+                            let out_sid = proof::slot_count(st.ctx);
+                            match proof::project_scalars(st.ctx, st.rel_id, [(out_nm, expr)], keep) {
+                                Ok((nctx, nrel)) => Ok((st <~ { ctx: nctx, rel_id: nrel }, out_sid)),
+                                Err(e) => Err(err_at(val_v, "query-scalar", e)),
                             }
                         },
-                        (Err(e), _) => Err(e),
-                        (_, Err(e)) => Err(err_at(unit_v, "query-syntax", e)),
-                    }
+                    },
                 },
                 Ok(("fixed_bucket", cargs)) => if array::length(cargs) < 3 || array::length(cargs) > 4 {
                     Err(err_at(if array::length(cargs) > 4 { cargs[4] } else { val_v }, "query-scalar", "fixed_bucket: expected 3 or 4 arguments (ts, origin, duration[, count])"))
@@ -3356,10 +3442,10 @@ def apply_wide_per_value: Fn(BindState, Value, Array(Value)) -> Result(BindState
         }
     };
 
-pub def compile_query_ast_with_mode: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((String, Int)), Array(String), String, Value, sql::SqlEmitCfg, Int) -> Result((proof::ProofCtx, Int, Array((String, String, Int)), DariSqlTemplate), diag::SpanError) =
-    fn(ctx, upstream, windows, nq_data, qname, qast_v, sql_cfg, emit_mode) {
+pub def compile_query_ast_with_mode: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((String, Int)), Array(String), Array((String, String, Bool)), String, Value, sql::SqlEmitCfg, Int) -> Result((proof::ProofCtx, Int, Array((String, String, Int)), DariSqlTemplate), diag::SpanError) =
+    fn(ctx, upstream, windows, nq_data, env_typed, qname, qast_v, sql_cfg, emit_mode) {
         match (qast_get_field(qast_v, "start"), qast_get_items(qast_v, "steps")) {
-            (Ok(start_v), Ok(steps)) => match apply_start_value(ctx, upstream, windows, nq_data, start_v) {
+            (Ok(start_v), Ok(steps)) => match apply_start_value(ctx, upstream, windows, nq_data, env_typed, start_v) {
                 Err(e) => Err(e),
                 Ok(init_st) => {
                     let final_res = array::fold(steps, Ok(init_st), fn(acc, step_v) {
@@ -3773,7 +3859,7 @@ pub def compile_query_ast_with_mode: Fn(proof::ProofCtx, Array(UpstreamEntry), A
 
 pub def compile_query_ast_with_cfg: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((String, Int)), Array(String), String, Value, sql::SqlEmitCfg, Bool) -> Result((proof::ProofCtx, Int, Array((String, String, Int)), DariSqlTemplate), diag::SpanError) =
     fn(ctx, upstream, windows, nq_data, qname, qast_v, sql_cfg, emit_sql) {
-        compile_query_ast_with_mode(ctx, upstream, windows, nq_data, qname, qast_v, sql_cfg, if emit_sql { 2 } else { 0 })
+        compile_query_ast_with_mode(ctx, upstream, windows, nq_data, [].ty!(Array((String, String, Bool))), qname, qast_v, sql_cfg, if emit_sql { 2 } else { 0 })
     };
 
 pub def compile_query_ast_for_dialect_mode: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((String, Int)), Array(String), String, Value, sql::Dialect, Bool) -> Result((proof::ProofCtx, Int, Array((String, String, Int)), DariSqlTemplate), diag::SpanError) =

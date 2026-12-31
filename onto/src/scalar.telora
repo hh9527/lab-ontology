@@ -51,9 +51,25 @@ def NULL_DEFAULT: Int = 0;
 def NULL_DENY: Int = 1;
 def NULL_ALLOW: Int = 2;
 
-// UTC bucket kinds.
+// Calendar/UTC bucket kinds.
 def BUCKET_HOUR: Int = 0;
 def BUCKET_DAY: Int = 1;
+def BUCKET_WEEK: Int = 2;
+def BUCKET_MONTH: Int = 3;
+def BUCKET_QUARTER: Int = 4;
+def BUCKET_YEAR: Int = 5;
+def BUCKET_RAW: Int = 6;
+def BUCKET_HOUR_OF_DAY: Int = 7;
+def BUCKET_DAY_OF_WEEK: Int = 8;
+def BUCKET_MONTH_OF_YEAR: Int = 9;
+
+def is_calendar_part_bucket: Fn(Int) -> Bool = fn(kind) {
+    kind == BUCKET_HOUR_OF_DAY || kind == BUCKET_DAY_OF_WEEK || kind == BUCKET_MONTH_OF_YEAR
+};
+
+def uql_supports_zoned_bucket: Fn(Int) -> Bool = fn(kind) {
+    kind == BUCKET_HOUR || kind == BUCKET_DAY || kind == BUCKET_MONTH
+};
 
 // Non-reduction capability bits (filter, group, sort).
 def NON_RED_MASK: Int = capability::CAP_FILTER + capability::CAP_GROUP + capability::CAP_SORT;
@@ -99,6 +115,7 @@ type ScalarExpr = enum {
     Div((ScalarExpr, ScalarExpr)),
     FixedBucket((ScalarExpr, Int, ScalarExpr, Option(Int))),
     UtcBucket((Int, ScalarExpr)),
+    ZonedBucket((Int, ScalarExpr, Bool, String)),
     Cmp((pred::Comparison, ScalarExpr, ScalarExpr)),
     IsSome(ScalarExpr),
     IsNone(ScalarExpr),
@@ -707,6 +724,42 @@ def prove_utc_bucket: Fn(Int, ScalarOutput) -> Result(ScalarOutput, String) =
         }
     };
 
+def prove_zoned_bucket: Fn(Int, ScalarOutput) -> Result(ScalarOutput, String) =
+    fn(kind, val) {
+        if kind < BUCKET_HOUR || kind > BUCKET_MONTH_OF_YEAR {
+            Err("unknown zoned bucket kind")
+        } else if val.field.logical != Logical::Instant {
+            Err("time_bucket requires an Instant operand")
+        } else if val.field.time_enc != TIME_UTC_RFC3339_MS && val.field.time_enc != TIME_EPOCH_MS {
+            Err("time_bucket requires a known instant time encoding")
+        } else {
+            let total = !val.field.nullable;
+            let is_part = is_calendar_part_bucket(kind);
+            Ok({
+                slot: -1,
+                field: {
+                    logical: if is_part { Logical::Int } else { Logical::Instant },
+                    time_enc: if is_part { TIME_NONE } else { TIME_UTC_RFC3339_MS },
+                    unit: None.ty!(Option(measure::MeasureUnit)),
+                    nullable: !total,
+                    known_null: False,
+                    cap_mask: non_reduction_caps(val.field.cap_mask),
+                    stat: capability::STAT_NONE,
+                    cmp: if is_part { order::CMP_INT } else { order::CMP_TEXT },
+                },
+                present: strict_presence([val.present], !total),
+                predicate: None.ty!(Option(pred::Predicate)),
+                deps: val.deps,
+                clocks: val.clocks,
+                deterministic: val.deterministic,
+                injective: False,
+                measure_origin: None.ty!(Option(Int)),
+                null_policy: NULL_DEFAULT,
+                requirements: val.requirements,
+            })
+        }
+    };
+
 def prove_compare: Fn(
     pred::Comparison,
     ScalarOutput,
@@ -1224,6 +1277,10 @@ def eval_scalar: Fn(
             Err(e) => Err(e),
             Ok(val) => prove_utc_bucket(kind, val),
         },
+        ScalarExpr::ZonedBucket((kind, val_expr, _, _)) => match eval_scalar(val_expr, lookup) {
+            Err(e) => Err(e),
+            Ok(val) => prove_zoned_bucket(kind, val),
+        },
         ScalarExpr::Cmp((op, le, re)) => match (eval_scalar(le, lookup), eval_scalar(re, lookup)) {
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(e),
@@ -1473,6 +1530,7 @@ def expr_uses_clock: Fn(ScalarExpr) -> Bool = fn(expr) {
         ScalarExpr::Div((l, r)) => expr_uses_clock(l) || expr_uses_clock(r),
         ScalarExpr::FixedBucket((val, _, origin, _)) => expr_uses_clock(val) || expr_uses_clock(origin),
         ScalarExpr::UtcBucket((_, val)) => expr_uses_clock(val),
+        ScalarExpr::ZonedBucket((_, val, _, _)) => expr_uses_clock(val),
         ScalarExpr::Cmp((_, l, r)) => expr_uses_clock(l) || expr_uses_clock(r),
         ScalarExpr::IsSome(inner) => expr_uses_clock(inner),
         ScalarExpr::IsNone(inner) => expr_uses_clock(inner),
@@ -1497,7 +1555,70 @@ def cmp_op_logical: Fn(pred::Comparison) -> sql_ast::LogicalOp = fn(op) {
     }
 };
 
-def emit_scalar_ast_cfg: Fn(
+def expr_zone_ext_refs: Fn(ScalarExpr) -> Array(String) = fn(expr) {
+    match expr {
+        ScalarExpr::ClockNow(_) => [].ty!(Array(String)),
+        ScalarExpr::SlotRef(_) => [].ty!(Array(String)),
+        ScalarExpr::LitInt(_) => [].ty!(Array(String)),
+        ScalarExpr::LitReal(_) => [].ty!(Array(String)),
+        ScalarExpr::LitStr(_) => [].ty!(Array(String)),
+        ScalarExpr::LitBool(_) => [].ty!(Array(String)),
+        ScalarExpr::StrMatch(_) => [].ty!(Array(String)),
+        ScalarExpr::Convert((inner, _)) => expr_zone_ext_refs(inner),
+        ScalarExpr::Add((l, r)) => array::concat([expr_zone_ext_refs(l), expr_zone_ext_refs(r)]),
+        ScalarExpr::Sub((l, r)) => array::concat([expr_zone_ext_refs(l), expr_zone_ext_refs(r)]),
+        ScalarExpr::Mul((l, r)) => array::concat([expr_zone_ext_refs(l), expr_zone_ext_refs(r)]),
+        ScalarExpr::Div((l, r)) => array::concat([expr_zone_ext_refs(l), expr_zone_ext_refs(r)]),
+        ScalarExpr::FixedBucket((val, _, origin, _)) => array::concat([expr_zone_ext_refs(val), expr_zone_ext_refs(origin)]),
+        ScalarExpr::UtcBucket((_, val)) => expr_zone_ext_refs(val),
+        ScalarExpr::ZonedBucket((_, val, is_ext, zone_str)) => {
+            let sub = expr_zone_ext_refs(val);
+            if is_ext { array::push(sub, zone_str) } else { sub }
+        },
+        ScalarExpr::Cmp((_, l, r)) => array::concat([expr_zone_ext_refs(l), expr_zone_ext_refs(r)]),
+        ScalarExpr::IsSome(inner) => expr_zone_ext_refs(inner),
+        ScalarExpr::IsNone(inner) => expr_zone_ext_refs(inner),
+        ScalarExpr::Not(inner) => expr_zone_ext_refs(inner),
+        ScalarExpr::And((l, r)) => array::concat([expr_zone_ext_refs(l), expr_zone_ext_refs(r)]),
+        ScalarExpr::Or((l, r)) => array::concat([expr_zone_ext_refs(l), expr_zone_ext_refs(r)]),
+        ScalarExpr::Coalesce((l, r)) => array::concat([expr_zone_ext_refs(l), expr_zone_ext_refs(r)]),
+        ScalarExpr::CaseWhen((c, t, e)) => array::concat([expr_zone_ext_refs(c), expr_zone_ext_refs(t), expr_zone_ext_refs(e)]),
+        ScalarExpr::DenyNone(inner) => expr_zone_ext_refs(inner),
+        ScalarExpr::AllowNone(inner) => expr_zone_ext_refs(inner),
+    }
+};
+
+def expr_zoned_bucket_units: Fn(ScalarExpr) -> Array(Int) = fn(expr) {
+    match expr {
+        ScalarExpr::ClockNow(_) => [].ty!(Array(Int)),
+        ScalarExpr::SlotRef(_) => [].ty!(Array(Int)),
+        ScalarExpr::LitInt(_) => [].ty!(Array(Int)),
+        ScalarExpr::LitReal(_) => [].ty!(Array(Int)),
+        ScalarExpr::LitStr(_) => [].ty!(Array(Int)),
+        ScalarExpr::LitBool(_) => [].ty!(Array(Int)),
+        ScalarExpr::StrMatch(_) => [].ty!(Array(Int)),
+        ScalarExpr::Convert((inner, _)) => expr_zoned_bucket_units(inner),
+        ScalarExpr::Add((l, r)) => array::concat([expr_zoned_bucket_units(l), expr_zoned_bucket_units(r)]),
+        ScalarExpr::Sub((l, r)) => array::concat([expr_zoned_bucket_units(l), expr_zoned_bucket_units(r)]),
+        ScalarExpr::Mul((l, r)) => array::concat([expr_zoned_bucket_units(l), expr_zoned_bucket_units(r)]),
+        ScalarExpr::Div((l, r)) => array::concat([expr_zoned_bucket_units(l), expr_zoned_bucket_units(r)]),
+        ScalarExpr::FixedBucket((val, _, origin, _)) => array::concat([expr_zoned_bucket_units(val), expr_zoned_bucket_units(origin)]),
+        ScalarExpr::UtcBucket((_, val)) => expr_zoned_bucket_units(val),
+        ScalarExpr::ZonedBucket((kind, val, _, _)) => array::push(expr_zoned_bucket_units(val), kind),
+        ScalarExpr::Cmp((_, l, r)) => array::concat([expr_zoned_bucket_units(l), expr_zoned_bucket_units(r)]),
+        ScalarExpr::IsSome(inner) => expr_zoned_bucket_units(inner),
+        ScalarExpr::IsNone(inner) => expr_zoned_bucket_units(inner),
+        ScalarExpr::Not(inner) => expr_zoned_bucket_units(inner),
+        ScalarExpr::And((l, r)) => array::concat([expr_zoned_bucket_units(l), expr_zoned_bucket_units(r)]),
+        ScalarExpr::Or((l, r)) => array::concat([expr_zoned_bucket_units(l), expr_zoned_bucket_units(r)]),
+        ScalarExpr::Coalesce((l, r)) => array::concat([expr_zoned_bucket_units(l), expr_zoned_bucket_units(r)]),
+        ScalarExpr::CaseWhen((c, t, e)) => array::concat([expr_zoned_bucket_units(c), expr_zoned_bucket_units(t), expr_zoned_bucket_units(e)]),
+        ScalarExpr::DenyNone(inner) => expr_zoned_bucket_units(inner),
+        ScalarExpr::AllowNone(inner) => expr_zoned_bucket_units(inner),
+    }
+};
+
+def emit_scalar_ast_cfg_with_zones: Fn(
     ScalarExpr,
     Fn(Int) -> Result(sql_ast::Expr, String),
     Array(measure::MeasureUnit),
@@ -1505,7 +1626,8 @@ def emit_scalar_ast_cfg: Fn(
     Array(Int),
     Bool,
     sql_ast::Expr,
-) -> Result(sql_ast::Expr, String) = fn(expr, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+    Array((String, sql_ast::Expr)),
+) -> Result(sql_ast::Expr, String) = fn(expr, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params) {
     match expr {
         ScalarExpr::SlotRef(sid) => (slot_expr)(sid),
         ScalarExpr::ClockNow(_) => Ok(clock_expr),
@@ -1513,7 +1635,7 @@ def emit_scalar_ast_cfg: Fn(
         ScalarExpr::LitReal(s) => Ok(sql_ast::lit_real(s)),
         ScalarExpr::LitStr(s) => Ok(sql_ast::lit_str(s)),
         ScalarExpr::LitBool(b) => Ok(sql_ast::lit_bool(b)),
-        ScalarExpr::Convert((inner, target)) => match emit_scalar_ast_cfg(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+        ScalarExpr::Convert((inner, target)) => match emit_scalar_ast_cfg_with_zones(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params) {
             Err(e) => Err(e),
             Ok(inner_e) => match infer_expr_unit(inner, slot_units) {
                 None => Err("cannot emit unit conversion without source unit"),
@@ -1531,32 +1653,32 @@ def emit_scalar_ast_cfg: Fn(
             },
         },
         ScalarExpr::Add((l, r)) => match (
-            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
-            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg_with_zones(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
+            emit_scalar_ast_cfg_with_zones(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
         ) {
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(e),
             (Ok(le), Ok(re)) => Ok(sql_ast::bin(sql_ast::LogicalOp::Add, le, re)),
         },
         ScalarExpr::Sub((l, r)) => match (
-            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
-            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg_with_zones(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
+            emit_scalar_ast_cfg_with_zones(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
         ) {
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(e),
             (Ok(le), Ok(re)) => Ok(sql_ast::bin(sql_ast::LogicalOp::Sub, le, re)),
         },
         ScalarExpr::Mul((l, r)) => match (
-            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
-            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg_with_zones(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
+            emit_scalar_ast_cfg_with_zones(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
         ) {
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(e),
             (Ok(le), Ok(re)) => Ok(sql_ast::bin(sql_ast::LogicalOp::Mul, le, re)),
         },
         ScalarExpr::Div((l, r)) => match (
-            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
-            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg_with_zones(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
+            emit_scalar_ast_cfg_with_zones(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
         ) {
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(e),
@@ -1574,8 +1696,8 @@ def emit_scalar_ast_cfg: Fn(
                     Err("fixed_bucket count out of range")
                 } else {
                     match (
-                        emit_scalar_ast_cfg(val, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
-                        emit_scalar_ast_cfg(origin, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+                        emit_scalar_ast_cfg_with_zones(val, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
+                        emit_scalar_ast_cfg_with_zones(origin, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
                     ) {
                         (Err(e), _) => Err(e),
                         (_, Err(e)) => Err(e),
@@ -1588,7 +1710,7 @@ def emit_scalar_ast_cfg: Fn(
                 }
             }
         },
-        ScalarExpr::UtcBucket((kind, val)) => match emit_scalar_ast_cfg(val, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+        ScalarExpr::UtcBucket((kind, val)) => match emit_scalar_ast_cfg_with_zones(val, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params) {
             Err(e) => Err(e),
             Ok(ve) => {
                 let enc = match val {
@@ -1609,54 +1731,86 @@ def emit_scalar_ast_cfg: Fn(
                 }
             },
         },
+        ScalarExpr::ZonedBucket((kind, val, is_ext, zone_str)) => match emit_scalar_ast_cfg_with_zones(val, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params) {
+            Err(e) => Err(e),
+            Ok(ve) => {
+                let enc = match val {
+                    ScalarExpr::SlotRef(sid) => {
+                        let se = lookup_time_enc(slot_time_enc, sid);
+                        if se == TIME_NONE { TIME_UTC_RFC3339_MS } else { se }
+                    },
+                    ScalarExpr::ClockNow(_) => TIME_EPOCH_MS,
+                    ScalarExpr::FixedBucket(_) => TIME_EPOCH_MS,
+                    _ => TIME_UTC_RFC3339_MS,
+                };
+                if kind < BUCKET_HOUR || kind > BUCKET_MONTH_OF_YEAR {
+                    Err("unknown zoned bucket kind")
+                } else if enc != TIME_EPOCH_MS && enc != TIME_UTC_RFC3339_MS {
+                    Err("time_bucket requires a known instant time encoding")
+                } else {
+                    let ze_res = if is_ext {
+                        match array::find(zone_params, fn(zp) { zp.0 == zone_str }) {
+                            Some(zp) => Ok(zp.1),
+                            None => Err(`missing timezone binding '\{zone_str}'`),
+                        }
+                    } else {
+                        Ok(sql_ast::lit_str(zone_str))
+                    };
+                    match ze_res {
+                        Err(e) => Err(e),
+                        Ok(ze) => Ok(sql_ast::bin(sql_ast::LogicalOp::ZonedBucket((kind, enc)), ve, ze)),
+                    }
+                }
+            },
+        },
         ScalarExpr::Cmp((op, l, r)) => match (
-            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
-            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg_with_zones(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
+            emit_scalar_ast_cfg_with_zones(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
         ) {
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(e),
             (Ok(le), Ok(re)) => Ok(sql_ast::bin(cmp_op_logical(op), le, re)),
         },
-        ScalarExpr::IsSome(inner) => match emit_scalar_ast_cfg(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+        ScalarExpr::IsSome(inner) => match emit_scalar_ast_cfg_with_zones(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params) {
             Err(e) => Err(e),
             Ok(ie) => Ok(sql_ast::un(sql_ast::LogicalOp::IsNotNull, ie)),
         },
-        ScalarExpr::IsNone(inner) => match emit_scalar_ast_cfg(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+        ScalarExpr::IsNone(inner) => match emit_scalar_ast_cfg_with_zones(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params) {
             Err(e) => Err(e),
             Ok(ie) => Ok(sql_ast::un(sql_ast::LogicalOp::IsNull, ie)),
         },
-        ScalarExpr::Not(inner) => match emit_scalar_ast_cfg(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+        ScalarExpr::Not(inner) => match emit_scalar_ast_cfg_with_zones(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params) {
             Err(e) => Err(e),
             Ok(ie) => Ok(sql_ast::un(sql_ast::LogicalOp::Not, ie)),
         },
         ScalarExpr::And((l, r)) => match (
-            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
-            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg_with_zones(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
+            emit_scalar_ast_cfg_with_zones(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
         ) {
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(e),
             (Ok(le), Ok(re)) => Ok(sql_ast::bin(sql_ast::LogicalOp::And, le, re)),
         },
         ScalarExpr::Or((l, r)) => match (
-            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
-            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg_with_zones(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
+            emit_scalar_ast_cfg_with_zones(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
         ) {
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(e),
             (Ok(le), Ok(re)) => Ok(sql_ast::bin(sql_ast::LogicalOp::Or, le, re)),
         },
         ScalarExpr::Coalesce((l, r)) => match (
-            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
-            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg_with_zones(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
+            emit_scalar_ast_cfg_with_zones(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
         ) {
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(e),
             (Ok(le), Ok(re)) => Ok(sql_ast::logical(sql_ast::LogicalOp::Coalesce, [le, re])),
         },
         ScalarExpr::CaseWhen((c, t, e)) => match (
-            emit_scalar_ast_cfg(c, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
-            emit_scalar_ast_cfg(t, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
-            emit_scalar_ast_cfg(e, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg_with_zones(c, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
+            emit_scalar_ast_cfg_with_zones(t, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
+            emit_scalar_ast_cfg_with_zones(e, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
         ) {
             (Err(err), _, _) => Err(err),
             (_, Err(err), _) => Err(err),
@@ -1674,8 +1828,8 @@ def emit_scalar_ast_cfg: Fn(
                 Ok(sql_ast::un(sql_ast::LogicalOp::StrMatch((norm_kind, needle)), col_e))
             },
         },
-        ScalarExpr::DenyNone(inner) => emit_scalar_ast_cfg(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
-        ScalarExpr::AllowNone(inner) => match emit_scalar_ast_cfg(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+        ScalarExpr::DenyNone(inner) => emit_scalar_ast_cfg_with_zones(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params),
+        ScalarExpr::AllowNone(inner) => match emit_scalar_ast_cfg_with_zones(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, zone_params) {
             Err(e) => Err(e),
             Ok(ie) => if is_bool_expr_with_slots(inner, slot_bools) {
                 Ok(sql_ast::un(sql_ast::LogicalOp::IsNotZero, ie))
@@ -1684,6 +1838,18 @@ def emit_scalar_ast_cfg: Fn(
             },
         },
     }
+};
+
+def emit_scalar_ast_cfg: Fn(
+    ScalarExpr,
+    Fn(Int) -> Result(sql_ast::Expr, String),
+    Array(measure::MeasureUnit),
+    Array((Int, Int)),
+    Array(Int),
+    Bool,
+    sql_ast::Expr,
+) -> Result(sql_ast::Expr, String) = fn(expr, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+    emit_scalar_ast_cfg_with_zones(expr, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr, [].ty!(Array((String, sql_ast::Expr))))
 };
 
 def emit_scalar_sql_ctx_cfg: Fn(
@@ -1818,6 +1984,35 @@ def emit_scalar_sql_ctx_cfg: Fn(
                 emit_utc_bucket_sql_for_dialect(kind, vs, enc, is_uql)
             },
         },
+        ScalarExpr::ZonedBucket((kind, val, is_ext, zone_str)) => match emit_scalar_sql_ctx_cfg(val, slot_sql, slot_units, slot_time_enc, slot_bools, is_uql, wrap_checked_real, clock_sql) {
+            Err(e) => Err(e),
+            Ok(vs) => {
+                let enc = match val {
+                    ScalarExpr::SlotRef(sid) => {
+                        let se = lookup_time_enc(slot_time_enc, sid);
+                        if se == TIME_NONE { TIME_UTC_RFC3339_MS } else { se }
+                    },
+                    ScalarExpr::ClockNow(_) => TIME_EPOCH_MS,
+                    ScalarExpr::FixedBucket(_) => TIME_EPOCH_MS,
+                    _ => TIME_UTC_RFC3339_MS,
+                };
+                if kind < BUCKET_HOUR || kind > BUCKET_MONTH_OF_YEAR {
+                    Err("unknown zoned bucket kind")
+                } else if is_uql && !uql_supports_zoned_bucket(kind) {
+                    Err("time_bucket: UQL only supports Hour, Day, and Month with a timezone")
+                } else if enc != TIME_EPOCH_MS && enc != TIME_UTC_RFC3339_MS {
+                    Err("time_bucket requires a known instant time encoding")
+                } else {
+                    let zs = if is_ext { `:__dari_ext_\{zone_str}` } else { fmt_cat(["'", string::replace(zone_str, "'", "''"), "'"]) };
+                    if is_uql {
+                        let tv = if enc == TIME_UTC_RFC3339_MS { fmt_cat(["CAST(", vs, " AS TIMESTAMP)"]) } else { vs };
+                        Ok(fmt_cat(["date_trunc('", sql_ast::zoned_bucket_uql_name(kind), "', ", tv, ", ", zs, ")"]))
+                    } else {
+                        Ok(fmt_cat(["dari_calendar_bucket(", vs, ", '", sql_ast::zoned_bucket_sqlite_name(kind), "', ", zs, ")"]))
+                    }
+                }
+            },
+        },
         ScalarExpr::Cmp((op, l, r)) => match (emit_scalar_sql_ctx_cfg(l, slot_sql, slot_units, slot_time_enc, slot_bools, is_uql, wrap_checked_real, clock_sql), emit_scalar_sql_ctx_cfg(r, slot_sql, slot_units, slot_time_enc, slot_bools, is_uql, wrap_checked_real, clock_sql)) {
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(e),
@@ -1950,6 +2145,16 @@ pub use self::{
     NULL_ALLOW,
     BUCKET_HOUR,
     BUCKET_DAY,
+    BUCKET_WEEK,
+    BUCKET_MONTH,
+    BUCKET_QUARTER,
+    BUCKET_YEAR,
+    BUCKET_RAW,
+    BUCKET_HOUR_OF_DAY,
+    BUCKET_DAY_OF_WEEK,
+    BUCKET_MONTH_OF_YEAR,
+    is_calendar_part_bucket,
+    uql_supports_zoned_bucket,
     Scale,
     ScalarField,
     KnownVal,
@@ -1969,6 +2174,7 @@ pub use self::{
     prove_div,
     prove_fixed_bucket,
     prove_utc_bucket,
+    prove_zoned_bucket,
     prove_compare,
     prove_is_some,
     prove_is_none,
@@ -1984,6 +2190,9 @@ pub use self::{
     emit_utc_bucket_sql_for_dialect,
     emit_utc_bucket_sql,
     expr_uses_clock,
+    expr_zone_ext_refs,
+    expr_zoned_bucket_units,
+    emit_scalar_ast_cfg_with_zones,
     emit_scalar_ast_cfg,
     emit_scalar_sql_ctx_cfg,
     emit_scalar_sql_ctx_for_dialect,
