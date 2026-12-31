@@ -1,0 +1,905 @@
+// Small-scope exhaustive SQL optimizer equivalence oracle service.
+// Compares REAL onto::sql_ast and onto::sql optimization passes against
+// unoptimized reference SQL across 7 exhaustive families:
+//   1. prune       - sql_ast::prune_node_cols (Select + 2/3-arm UNION vs UNION ALL + alignment)
+//   2. fold        - sql_ast::fold_subqueries / optimize_with_cfg (1-level, 2-level, single-arm Union)
+//   3. rewrite     - sql_ast::rewrite_node_alias (shadowing, collision, capture avoidance, CTE isolation)
+//   4. dedup       - sql_ast::dedup_or_exprs (3VL NULL/!=, duplicates, nesting, param preservation)
+//   5. plan_linear - end-to-end onto::sql linear ProofCtx pipelines (ref vs opt)
+//   6. plan_dag    - end-to-end onto::sql diamond DAG CTE hoisting + legacy positional param guard
+//   7. viewport    - end-to-end emit_viewport_templates_unoptimized_cfg vs emit_viewport_templates_cfg
+
+use std::array as array;
+use std::codec as codec;
+use std::transform_service as service;
+use std::value::{ Value };
+use onto::capability as cap;
+use onto::order as order;
+use onto::proof as proof;
+use onto::sql as sql;
+use onto::sql_ast as ast;
+use onto::table as table;
+
+type Request = struct {
+    method: String,
+    input: Value,
+};
+
+type OracleCase = struct {
+    id: String,
+    ordered: Bool,
+    params: Array(Int),
+    str_params: Array(String),
+    sql_ref: String,
+    sql_opt: String,
+    fired: Bool,
+};
+
+def mk_case: Fn(String, Bool, Array(Int), String, String) -> OracleCase =
+    fn(id, ordered, params, sql_ref, sql_opt) {
+        { id, ordered, params, str_params: [].ty!(Array(String)), sql_ref, sql_opt, fired: sql_ref != sql_opt }
+    };
+
+def mk_case_s: Fn(String, Bool, Array(String), String, String) -> OracleCase =
+    fn(id, ordered, str_params, sql_ref, sql_opt) {
+        { id, ordered, params: [].ty!(Array(Int)), str_params, sql_ref, sql_opt, fired: sql_ref != sql_opt }
+    };
+
+def wrap_outer: Fn(ast::QueryNode, Array(ast::SelectItem), String) -> String =
+    fn(sub, items, alias) {
+        let q = ast::QueryNode::Select(ast::empty_select() <~ {
+            select_items: items,
+            from: ast::FromSource::Subquery((sub, alias)),
+        });
+        ast::render(q)
+    };
+
+def bstr: Fn(Bool) -> String = fn(b) { if b { "T" } else { "F" } };
+def empty_arr_str: Fn() -> Array(String) = fn() { [].ty!(Array(String)) };
+def empty_arr_int: Fn() -> Array(Int) = fn() { [].ty!(Array(Int)) };
+def empty_cases: Fn() -> Array(OracleCase) = fn() { [].ty!(Array(OracleCase)) };
+
+// ===========================================================================
+// 1. prune: sql_ast::prune_node_cols (Select + 2/3-arm UNION vs UNION ALL)
+// ===========================================================================
+
+def run_prune_sel_needs: Fn(Array(OracleCase), ast::QueryNode, Array(Int), Bool, Int, Int, Bool) -> Array(OracleCase) =
+    fn(acc, sub, ps, dist, mode, om, has_param) {
+        let ds = bstr(dist);
+        let hps = bstr(has_param);
+        array::fold([0, 1, 2, 3], acc, fn(acc4, nd) {
+            let (need_cols, outer_items) = match nd {
+                0 => (["city"], [ast::item(ast::col("_u", "city"))]),
+                1 => (["seq"], [ast::item(ast::col("_u", "seq"))]),
+                2 => (["city", "seq"], [ast::item(ast::col("_u", "city")), ast::item(ast::col("_u", "seq"))]),
+                _ => (empty_arr_str(), [ast::aliased_item(ast::Expr::Agg((ast::AggOp::CountStar, None.ty!(Option(ast::Expr)), False)), "cnt")]),
+            };
+            let sql_ref = wrap_outer(sub, outer_items, "_u");
+            let sql_opt = wrap_outer(ast::prune_node_cols(sub, need_cols), outer_items, "_u");
+            let id = `prune/sel/d=\{ds}/m=\{mode}/o=\{om}/p=\{hps}/n=\{nd}`;
+            array::push(acc4, mk_case(id, False, ps, sql_ref, sql_opt))
+        })
+    };
+
+def append_prune_sel_combo: Fn(Array(OracleCase), Bool, Int, Int, Bool) -> Array(OracleCase) =
+    fn(acc, dist, mode, om, has_param) {
+        let invalid = (mode == 3 && (om == 2 || has_param))
+            || (mode == 2 && (om == 1 || has_param))
+            || (mode == 1 && om == 1);
+        if invalid {
+            acc
+        } else {
+            let sel_items = match mode {
+                0 => [
+                    ast::aliased_item(ast::col("t0", "city"), "city"),
+                    ast::aliased_item(
+                        if has_param { ast::bin(ast::LogicalOp::Add, ast::col("t0", "seq"), ast::Expr::Param(ast::ParamRef::Positional)) } else { ast::col("t0", "seq") },
+                        "seq",
+                    ),
+                ],
+                1 => [
+                    ast::aliased_item(ast::col("t0", "city"), "city"),
+                    ast::aliased_item(
+                        if has_param {
+                            ast::bin(ast::LogicalOp::Add, ast::Expr::Agg((ast::AggOp::Sum, Some(ast::col("t0", "seq")), False)), ast::Expr::Param(ast::ParamRef::Positional))
+                        } else {
+                            ast::Expr::Agg((ast::AggOp::Sum, Some(ast::col("t0", "seq")), False))
+                        },
+                        "seq",
+                    ),
+                ],
+                2 => [
+                    ast::aliased_item(ast::Expr::Agg((ast::AggOp::CountStar, None.ty!(Option(ast::Expr)), False)), "city"),
+                    ast::aliased_item(ast::lit_int(1), "seq"),
+                ],
+                _ => [ast::item(ast::star("t0"))],
+            };
+            let grps = if mode == 1 { [ast::col("t0", "city")] } else { [].ty!(Array(ast::Expr)) };
+            let ords = match om {
+                1 => [ast::order_item(ast::col("t0", "seq"), True)],
+                2 => [ast::order_item(ast::bare_col("seq"), True)],
+                _ => [].ty!(Array(ast::OrderItem)),
+            };
+            let sub = ast::QueryNode::Select(ast::empty_select() <~ {
+                distinct: dist,
+                select_items: sel_items,
+                from: ast::FromSource::Table(("t_a", "t0")),
+                group_bys: grps,
+                order_bys: ords,
+            });
+            let ps = if has_param { [1] } else { empty_arr_int() };
+            run_prune_sel_needs(acc, sub, ps, dist, mode, om, has_param)
+        }
+    };
+
+def build_prune_cases: Fn() -> Array(OracleCase) = fn() {
+    // Sub-grid 1A: Single Select
+    let modes = [0, 1, 2, 3]; // 0=Plain, 1=GroupByCity, 2=UngroupedAgg, 3=Star
+    let ord_modes = [0, 1, 2]; // 0=None, 1=Qual(t0.seq), 2=Unqual("seq")
+    let needs = [0, 1, 2, 3]; // 0=["city"], 1=["seq"], 2=["city","seq"], 3=[] (COUNT(*))
+    let c1a = array::fold([False, True], empty_cases(), fn(acc0, dist) {
+        array::fold(modes, acc0, fn(acc1, mode) {
+            array::fold(ord_modes, acc1, fn(acc2, om) {
+                array::fold([False, True], acc2, fn(acc3, has_param) {
+                    append_prune_sel_combo(acc3, dist, mode, om, has_param)
+                })
+            })
+        })
+    });
+
+    // Sub-grid 1B: 2-arm and 3-arm UNION vs UNION ALL + alignment
+    let mk_arm = fn(tbl: String, alias: String, mod_id: Int) {
+        let (dist, grps, c_name, s_name) = match mod_id {
+            1 => (True, [].ty!(Array(ast::Expr)), "city", "seq"),
+            2 => (False, [ast::col(alias, "city")], "city", "seq"),
+            3 => (False, [].ty!(Array(ast::Expr)), "c2", "s2"),
+            _ => (False, [].ty!(Array(ast::Expr)), "city", "seq"),
+        };
+        let seq_e = if mod_id == 2 {
+            ast::Expr::Agg((ast::AggOp::Sum, Some(ast::col(alias, "seq")), False))
+        } else {
+            ast::col(alias, "seq")
+        };
+        ast::QueryNode::Select(ast::empty_select() <~ {
+            distinct: dist,
+            select_items: [
+                ast::aliased_item(ast::col(alias, "city"), c_name),
+                ast::aliased_item(seq_e, s_name),
+            ],
+            from: ast::FromSource::Table((tbl, alias)),
+            group_bys: grps,
+        })
+    };
+    let patterns = [0, 1, 2, 3, 4]; // ALL_2, DIST_2, ALL_DIST_3, DIST_ALL_3, ALL_3
+    let a0_mods = [0, 1, 2]; // Plain, Distinct, GroupByCity
+    let a1_mods = [0, 1, 3]; // Plain, Distinct, DiffAlias
+    array::fold(patterns, c1a, fn(acc0, pat) {
+        array::fold(a0_mods, acc0, fn(acc1, m0) {
+            array::fold(a1_mods, acc1, fn(acc2, m1) {
+                let arm0 = mk_arm("t_a", "a", m0);
+                let arm1 = mk_arm("t_b", "b", m1);
+                let arm2 = mk_arm("t_a", "c", 0);
+                let arms: Array(ast::UnionArm) = match pat {
+                    0 => [{ distinct: False, body: arm0 }, { distinct: False, body: arm1 }],
+                    1 => [{ distinct: False, body: arm0 }, { distinct: True, body: arm1 }],
+                    2 => [{ distinct: False, body: arm0 }, { distinct: False, body: arm1 }, { distinct: True, body: arm2 }],
+                    3 => [{ distinct: False, body: arm0 }, { distinct: True, body: arm1 }, { distinct: False, body: arm2 }],
+                    _ => [{ distinct: False, body: arm0 }, { distinct: False, body: arm1 }, { distinct: False, body: arm2 }],
+                };
+                let unode = ast::QueryNode::Union(arms);
+                array::fold(needs, acc2, fn(acc3, nd) {
+                    let (need_cols, outer_items) = match nd {
+                        0 => (["city"], [ast::item(ast::col("_u", "city"))]),
+                        1 => (["seq"], [ast::item(ast::col("_u", "seq"))]),
+                        2 => (["city", "seq"], [ast::item(ast::col("_u", "city")), ast::item(ast::col("_u", "seq"))]),
+                        _ => (empty_arr_str(), [ast::aliased_item(ast::Expr::Agg((ast::AggOp::CountStar, None.ty!(Option(ast::Expr)), False)), "cnt")]),
+                    };
+                    let sql_ref = wrap_outer(unode, outer_items, "_u");
+                    let sql_opt = wrap_outer(ast::prune_node_cols(unode, need_cols), outer_items, "_u");
+                    let id = `prune/union/pat=\{pat}/a0=\{m0}/a1=\{m1}/n=\{nd}`;
+                    array::push(acc3, mk_case(id, False, empty_arr_int(), sql_ref, sql_opt))
+                })
+            })
+        })
+    })
+};
+
+// ===========================================================================
+// 2. fold: sql_ast::optimize_with_cfg (1-level, 2-level, single-arm Union)
+// ===========================================================================
+
+def mk_fold_1l_inner: Fn(Bool, Int, Int, Bool) -> (ast::QueryNode, Array(Int)) =
+    fn(dist, agg, ol, has_param) {
+        let city_e = if agg == 2 {
+            ast::lit_str("tag")
+        } else if agg != 1 && has_param {
+            ast::bin(ast::LogicalOp::Add, ast::col("t0", "seq"), ast::Expr::Param(ast::ParamRef::Positional))
+        } else {
+            ast::col("t0", "city")
+        };
+        let seq_e = if agg == 1 {
+            let sum_e = ast::Expr::Agg((ast::AggOp::Sum, Some(ast::col("t0", "val")), False));
+            if has_param { ast::bin(ast::LogicalOp::Add, sum_e, ast::Expr::Param(ast::ParamRef::Positional)) } else { sum_e }
+        } else if agg == 2 {
+            ast::Expr::Agg((ast::AggOp::CountStar, None.ty!(Option(ast::Expr)), False))
+        } else if has_param {
+            ast::bin(ast::LogicalOp::Add, ast::col("t0", "val"), ast::Expr::Param(ast::ParamRef::Positional))
+        } else {
+            ast::col("t0", "seq")
+        };
+        let grps = if agg == 1 { [ast::col("t0", "city")] } else { [].ty!(Array(ast::Expr)) };
+        let ords = if ol == 1 {
+            if agg == 1 {
+                [ast::order_item(ast::col("t0", "city"), True)]
+            } else {
+                [
+                    ast::order_item(ast::col("t0", "seq"), True),
+                    ast::order_item(ast::col("t0", "city"), True),
+                    ast::order_item(ast::col("t0", "grp"), True),
+                    ast::order_item(ast::col("t0", "val"), True),
+                ]
+            }
+        } else if ol == 2 {
+            if agg == 1 {
+                [ast::order_item(ast::bare_col("seq"), True), ast::order_item(ast::bare_col("city"), True)]
+            } else {
+                [
+                    ast::order_item(ast::bare_col("seq"), True),
+                    ast::order_item(ast::bare_col("city"), True),
+                    ast::order_item(ast::col("t0", "grp"), True),
+                    ast::order_item(ast::col("t0", "val"), True),
+                ]
+            }
+        } else {
+            [].ty!(Array(ast::OrderItem))
+        };
+        let lim = if ol == 0 { ast::LimitSpec::None } else { ast::LimitSpec::LimitOnly(2) };
+        let inner = ast::QueryNode::Select(ast::empty_select() <~ {
+            distinct: dist,
+            select_items: [ast::aliased_item(city_e, "city"), ast::aliased_item(seq_e, "seq")],
+            from: ast::FromSource::Table(("t_a", "t0")),
+            group_bys: grps,
+            order_bys: ords,
+            limit: lim,
+        });
+        let ps = if has_param {
+            if agg == 1 { [20] } else { [10, 20] }
+        } else {
+            empty_arr_int()
+        };
+        (inner, ps)
+    };
+
+def mk_fold_1l_proj: Fn(Int) -> Array(ast::SelectItem) = fn(pj) {
+    match pj {
+        0 => [ast::item(ast::col("_w", "city"))],
+        1 => [ast::aliased_item(ast::col("_w", "seq"), "city")],
+        2 => [ast::item(ast::col("_w", "seq")), ast::item(ast::col("_w", "city"))],
+        3 => [ast::aliased_item(ast::col("_w", "seq"), "s1"), ast::aliased_item(ast::col("_w", "seq"), "s2")],
+        _ => [ast::aliased_item(ast::col("_w", "city"), "c"), ast::aliased_item(ast::col("_w", "seq"), "s")],
+    }
+};
+
+def run_fold_1l_projs: Fn(Array(OracleCase), ast::QueryNode, Array(Int), Bool, Int, Int, Bool) -> Array(OracleCase) =
+    fn(acc, inner, ps, dist, agg, ol, has_param) {
+        let ds = bstr(dist);
+        let hps = bstr(has_param);
+        array::fold([0, 1, 2, 3, 4], acc, fn(acc4, pj) {
+            let outer = ast::QueryNode::Select(ast::empty_select() <~ {
+                select_items: mk_fold_1l_proj(pj),
+                from: ast::FromSource::Subquery((inner, "_w")),
+            });
+            let sql_ref = ast::render(outer);
+            let sql_opt = ast::render(ast::optimize_with_cfg(outer, True));
+            let id = `fold/1l/d=\{ds}/a=\{agg}/ol=\{ol}/p=\{hps}/pj=\{pj}`;
+            array::push(acc4, mk_case(id, False, ps, sql_ref, sql_opt))
+        })
+    };
+
+def append_fold_1l_combo: Fn(Array(OracleCase), Bool, Int, Int, Bool) -> Array(OracleCase) =
+    fn(acc, dist, agg, ol, has_param) {
+        if agg == 2 {
+            if ol != 0 {
+                acc
+            } else if has_param {
+                acc
+            } else {
+                let pair = mk_fold_1l_inner(dist, agg, ol, has_param);
+                run_fold_1l_projs(acc, pair.0, pair.1, dist, agg, ol, has_param)
+            }
+        } else {
+            let pair = mk_fold_1l_inner(dist, agg, ol, has_param);
+            run_fold_1l_projs(acc, pair.0, pair.1, dist, agg, ol, has_param)
+        }
+    };
+
+def build_fold_cases: Fn() -> Array(OracleCase) = fn() {
+    // Sub-grid 2A: 1-level wrapper
+    let aggs = [0, 1, 2]; // 0=None, 1=GroupByCitySum, 2=UngroupedAgg(COUNT(*) AS seq, 'tag' AS city)
+    let ord_lims = [0, 1, 2]; // 0=None, 1=QualOrderLimit, 2=UnqualAliasOrderLimit
+    let c2a = array::fold([False, True], empty_cases(), fn(acc0, dist) {
+        array::fold(aggs, acc0, fn(acc1, agg) {
+            array::fold(ord_lims, acc1, fn(acc2, ol) {
+                array::fold([False, True], acc2, fn(acc3, has_param) {
+                    append_fold_1l_combo(acc3, dist, agg, ol, has_param)
+                })
+            })
+        })
+    });
+
+    // Sub-grid 2B: 2-level nested wrapper + single-arm Union unwrap
+    array::fold([0, 1, 2], c2a, fn(acc0, kind) {
+        let base_body = match kind {
+            1 => ast::QueryNode::Select(ast::empty_select() <~ {
+                distinct: True,
+                select_items: [ast::aliased_item(ast::col("b", "city"), "city"), ast::aliased_item(ast::col("b", "seq"), "seq")],
+                from: ast::FromSource::Table(("t_a", "b")),
+            }),
+            2 => ast::QueryNode::Select(ast::empty_select() <~ {
+                select_items: [
+                    ast::aliased_item(ast::col("b", "city"), "city"),
+                    ast::aliased_item(ast::Expr::Agg((ast::AggOp::Sum, Some(ast::col("b", "seq")), False)), "seq"),
+                ],
+                from: ast::FromSource::Table(("t_a", "b")),
+                group_bys: [ast::col("b", "city")],
+            }),
+            _ => ast::QueryNode::Select(ast::empty_select() <~ {
+                select_items: [ast::aliased_item(ast::col("b", "city"), "city"), ast::aliased_item(ast::col("b", "seq"), "seq")],
+                from: ast::FromSource::Table(("t_a", "b")),
+            }),
+        };
+        let u_from = ast::FromSource::Union(([{ distinct: False, body: base_body }], "_u"));
+        array::fold([1, 2], acc0, fn(acc1, depth) {
+            array::fold([0, 1], acc1, fn(acc2, pj) {
+                let mid = ast::QueryNode::Select(ast::empty_select() <~ {
+                    select_items: [ast::aliased_item(ast::col("_u", "city"), "city"), ast::aliased_item(ast::col("_u", "seq"), "seq")],
+                    from: u_from,
+                });
+                let oitems = if pj == 0 {
+                    [ast::item(ast::col("_w", "city"))]
+                } else {
+                    [ast::aliased_item(ast::col("_w", "city"), "c"), ast::aliased_item(ast::col("_w", "seq"), "s")]
+                };
+                let outer = if depth == 1 {
+                    ast::QueryNode::Select(ast::empty_select() <~ {
+                        select_items: if pj == 0 { [ast::item(ast::col("_u", "city"))] } else { [ast::aliased_item(ast::col("_u", "city"), "c"), ast::aliased_item(ast::col("_u", "seq"), "s")] },
+                        from: u_from,
+                    })
+                } else {
+                    ast::QueryNode::Select(ast::empty_select() <~ {
+                        select_items: oitems,
+                        from: ast::FromSource::Subquery((mid, "_w")),
+                    })
+                };
+                let sql_ref = ast::render(outer);
+                let sql_opt = ast::render(ast::optimize_with_cfg(outer, True));
+                let id = `fold/2l_u1/k=\{kind}/dep=\{depth}/pj=\{pj}`;
+                array::push(acc2, mk_case(id, False, empty_arr_int(), sql_ref, sql_opt))
+            })
+        })
+    })
+};
+
+// ===========================================================================
+// 3. rewrite: sql_ast::rewrite_node_alias (shadow, collision, capture, CTE)
+// ===========================================================================
+
+def append_rewrite_combo: Fn(Array(OracleCase), String, String, String, Bool, Bool) -> Array(OracleCase) =
+    fn(acc, na, fa, ja, nested, has_cte) {
+        let cte_list: Array(ast::Cte) = if has_cte {
+            [{
+                name: "c_sub",
+                materialized: False,
+                body: ast::QueryNode::Select(ast::empty_select() <~ {
+                    select_items: [ast::item(ast::col("cb", "city"))],
+                    from: ast::FromSource::Table(("t_b", "cb")),
+                }),
+            }]
+        } else {
+            [].ty!(Array(ast::Cte))
+        };
+        let joins: Array(ast::JoinClause) = if ja == "" {
+            [].ty!(Array(ast::JoinClause))
+        } else {
+            [{
+                kind: ast::JoinKind::Inner,
+                source: ast::FromSource::Table(("t_b", ja)),
+                on: Some(ast::bin(ast::LogicalOp::Eq, ast::col(fa, "seq"), ast::col(ja, "seq"))),
+            }]
+        };
+        let w_base = [ast::bin(ast::LogicalOp::Eq, ast::col(fa, "city"), ast::col("t0", "city"))];
+        let w_join = if ja == "" {
+            w_base
+        } else {
+            array::push(w_base, ast::bin(ast::LogicalOp::Eq, ast::col(ja, "grp"), ast::col("t0", "grp")))
+        };
+        let w_nested = if nested {
+            let inner2 = ast::QueryNode::Select(ast::empty_select() <~ {
+                select_items: [ast::item(ast::lit_int(1))],
+                from: ast::FromSource::Table(("t_b", "t1")),
+                wheres: [
+                    ast::bin(ast::LogicalOp::Eq, ast::col("t1", "city"), ast::col("t0", "city")),
+                ],
+            });
+            array::push(w_join, ast::Expr::Exists((False, inner2)))
+        } else {
+            w_join
+        };
+        let w_cte = if has_cte {
+            let in_cte = ast::QueryNode::Select(ast::empty_select() <~ {
+                select_items: [ast::item(ast::col("c_sub", "city"))],
+                from: ast::FromSource::CteRef(("c_sub", "c_sub")),
+                wheres: [ast::bin(ast::LogicalOp::Eq, ast::col("c_sub", "city"), ast::col("t0", "city"))],
+            });
+            array::push(w_nested, ast::Expr::Exists((False, in_cte)))
+        } else {
+            w_nested
+        };
+        let sub_tpl = ast::QueryNode::Select(ast::empty_select() <~ {
+            ctes: cte_list,
+            select_items: [ast::item(ast::lit_int(1))],
+            from: ast::FromSource::Table(("t_b", fa)),
+            joins,
+            wheres: w_cte,
+        });
+        let sub_rew = ast::rewrite_node_alias(sub_tpl, "t0", na);
+        let q_ref = ast::QueryNode::Select(ast::empty_select() <~ {
+            select_items: [ast::item(ast::col("t0", "city")), ast::item(ast::col("t0", "seq"))],
+            from: ast::FromSource::Table(("t_a", "t0")),
+            wheres: [ast::Expr::Exists((False, sub_tpl))],
+        });
+        let q_opt = ast::QueryNode::Select(ast::empty_select() <~ {
+            select_items: [ast::item(ast::col(na, "city")), ast::item(ast::col(na, "seq"))],
+            from: ast::FromSource::Table(("t_a", na)),
+            wheres: [ast::Expr::Exists((False, sub_rew))],
+        });
+        let id = `rewrite/na=\{na}/fa=\{fa}/ja=\{ja}/nest=\{bstr(nested)}/cte=\{bstr(has_cte)}`;
+        array::push(acc, mk_case(id, False, empty_arr_int(), ast::render(q_ref), ast::render(q_opt)))
+    };
+
+def build_rewrite_cases: Fn() -> Array(OracleCase) = fn() {
+    let new_aliases = ["t0", "t1", "t2", "__a_t1"];
+    let from_aliases = ["t0", "t1", "t2"];
+    let join_aliases = ["", "t0", "t1"];
+    array::fold(new_aliases, empty_cases(), fn(acc0, na) {
+        array::fold(from_aliases, acc0, fn(acc1, fa) {
+            array::fold(join_aliases, acc1, fn(acc2, ja) {
+                if ja != "" && ja == fa {
+                    acc2
+                } else {
+                    array::fold([False, True], acc2, fn(acc3, nested) {
+                        array::fold([False, True], acc3, fn(acc4, has_cte) {
+                            append_rewrite_combo(acc4, na, fa, ja, nested, has_cte)
+                        })
+                    })
+                }
+            })
+        })
+    })
+};
+
+// ===========================================================================
+// 4. dedup: sql_ast::dedup_or_exprs (3VL NULL, !=, duplicates, params)
+// ===========================================================================
+
+def build_dedup_cases: Fn() -> Array(OracleCase) = fn() {
+    let p0 = ast::bin(ast::LogicalOp::Eq, ast::col("t0", "city"), ast::lit_str("bj"));
+    let p1 = ast::bin(ast::LogicalOp::Ne, ast::col("t0", "city"), ast::lit_str("bj"));
+    let p2 = ast::un(ast::LogicalOp::IsNull, ast::col("t0", "city"));
+    let p3 = ast::bin(ast::LogicalOp::Lt, ast::col("t0", "seq"), ast::lit_int(2));
+    let p4 = ast::bin(ast::LogicalOp::Eq, ast::col("t0", "val"), ast::Expr::Param(ast::ParamRef::Positional));
+    let pool = [p0, p1, p2, p3, p4];
+    let mk_q = fn(parts: Array(ast::Expr)) {
+        ast::render(ast::QueryNode::Select(ast::empty_select() <~ {
+            select_items: [ast::item(ast::col("t0", "city")), ast::item(ast::col("t0", "seq"))],
+            from: ast::FromSource::Table(("t_a", "t0")),
+            wheres: [ast::or_exprs(parts)],
+        }))
+    };
+    let ps_for = fn(is: Array(Int)) {
+        let cnt = array::fold(is, 0, fn(acc, idx) { if idx == 4 { acc + 1 } else { acc } });
+        array::init(cnt, fn(k) { if k % 2 == 0 { 10 } else { 20 } })
+    };
+    // All pairs (i, j) with dupes and nesting
+    let c_pairs = array::fold(array::init(5, fn(i) { i }), empty_cases(), fn(acc0, i) {
+        array::fold(array::init(5, fn(j) { j }), acc0, fn(acc1, j) {
+            let raw = [pool[i], pool[j]];
+            let opt = ast::dedup_or_exprs(raw);
+            let id = `dedup/pair/i=\{i}/j=\{j}`;
+            let a1 = array::push(acc1, mk_case(id, False, ps_for([i, j]), mk_q(raw), mk_q(opt)));
+            // Also nested Or(pool[i], pool[j]) repeated
+            let nested = [ast::bin(ast::LogicalOp::Or, pool[i], pool[j]), pool[i]];
+            let opt_n = ast::dedup_or_exprs(nested);
+            array::push(a1, mk_case(`dedup/nest/i=\{i}/j=\{j}`, False, ps_for([i, j, i]), mk_q(nested), mk_q(opt_n)))
+        })
+    });
+    // Triples with Not(p_i) and duplicates
+    array::fold(array::init(4, fn(i) { i }), c_pairs, fn(acc0, i) {
+        array::fold(array::init(4, fn(j) { j }), acc0, fn(acc1, j) {
+            let raw = [ast::un(ast::LogicalOp::Not, pool[i]), pool[j], ast::un(ast::LogicalOp::Not, pool[i])];
+            let opt = ast::dedup_or_exprs(raw);
+            array::push(acc1, mk_case(`dedup/not/i=\{i}/j=\{j}`, False, empty_arr_int(), mk_q(raw), mk_q(opt)))
+        })
+    })
+};
+
+// ===========================================================================
+// Shared StaticModel for end-to-end onto::sql oracles (5, 6, 7)
+//   DS 0: BASE_A(city=0, seq=1, grp=2, val=3) -> "t_a"
+//   DS 1: BASE_B(city=4, seq=5, grp=6, val=7) -> "t_b"
+//   DS 2: UNION_ALL_AB(city=8, seq=9, grp=10, val=11) [MERGE_UNION_ALL]
+//   DS 3: UNION_DIST_AB(city=12, seq=13, grp=14, val=15) [MERGE_DISTINCT]
+//   DS 4: SUB_VIEW(city=16, seq=17, grp=18, val=19) [DS_SUBSET of BASE_A, val IS NOT NULL]
+// ===========================================================================
+
+def mk_union_arm_ast: Fn(String, String) -> ast::QueryNode = fn(tbl, a) {
+    ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::col(a, "city"), "city"),
+            ast::aliased_item(ast::col(a, "seq"), "seq"),
+            ast::aliased_item(ast::col(a, "grp"), "grp"),
+            ast::aliased_item(ast::col(a, "val"), "val"),
+        ],
+        from: ast::FromSource::Table((tbl, a)),
+    })
+};
+
+def build_oracle_model: Fn() -> table::StaticModel = fn() {
+    let sub_view_ast = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::col("_s", "city"), "city"),
+            ast::aliased_item(ast::col("_s", "seq"), "seq"),
+            ast::aliased_item(ast::col("_s", "grp"), "grp"),
+            ast::aliased_item(ast::col("_s", "val"), "val"),
+        ],
+        from: ast::FromSource::Table(("t_a", "_s")),
+        wheres: [ast::un(ast::LogicalOp::IsNotNull, ast::col("_s", "val"))],
+    });
+    table::empty_model() <~ {
+        strings: [
+            "BASE_A", "t_a",
+            "BASE_B", "t_b",
+            "UNION_ALL_AB", "u_all",
+            "UNION_DIST_AB", "u_dist",
+            "SUB_VIEW", "v_sub",
+            "city", "seq", "grp", "val",
+        ],
+        datasets: [
+            0, 1, table::DS_BASE, -1, 0, 0, 0, 4,
+            2, 3, table::DS_BASE, -1, 0, 0, 4, 4,
+            4, 5, table::DS_UNIONSET, -1, 0, 0, 8, 4,
+            6, 7, table::DS_UNIONSET, -1, 0, 0, 12, 4,
+            8, 9, table::DS_SUBSET, 0, 0, 0, 16, 4,
+        ],
+        dataset_keys: [].ty!(Array(Int)),
+        fields: [
+            // DS 0: BASE_A (0..3)
+            0, 10, 10, table::TY_TEXT, 1, 0,
+            0, 11, 11, table::TY_INT, 1, 0,
+            0, 12, 12, table::TY_TEXT, 1, 0,
+            0, 13, 13, table::TY_INT, 1, 1,
+            // DS 1: BASE_B (4..7)
+            1, 10, 10, table::TY_TEXT, 1, 0,
+            1, 11, 11, table::TY_INT, 1, 0,
+            1, 12, 12, table::TY_TEXT, 1, 0,
+            1, 13, 13, table::TY_INT, 1, 1,
+            // DS 2: UNION_ALL_AB (8..11)
+            2, 10, 10, table::TY_TEXT, 1, 0,
+            2, 11, 11, table::TY_INT, 1, 0,
+            2, 12, 12, table::TY_TEXT, 1, 0,
+            2, 13, 13, table::TY_INT, 1, 1,
+            // DS 3: UNION_DIST_AB (12..15)
+            3, 10, 10, table::TY_TEXT, 1, 0,
+            3, 11, 11, table::TY_INT, 1, 0,
+            3, 12, 12, table::TY_TEXT, 1, 0,
+            3, 13, 13, table::TY_INT, 1, 1,
+            // DS 4: SUB_VIEW (16..19)
+            4, 10, 10, table::TY_TEXT, 1, 0,
+            4, 11, 11, table::TY_INT, 1, 0,
+            4, 12, 12, table::TY_TEXT, 1, 0,
+            4, 13, 13, table::TY_INT, 1, 1,
+        ],
+        field_caps: array::init(20, fn(_) { cap::CAP_ADDITIVE_DEFAULT }),
+        field_cmp: array::init(20, fn(i) {
+            let m = i % 4;
+            if m == 0 || m == 2 { order::CMP_TEXT } else { order::CMP_INT }
+        }),
+        field_sem_id: array::init(20, fn(i) { i % 4 }),
+        unionset_arms: [
+            2, 0, -1, table::MERGE_UNION_ALL,
+            2, 1, -1, table::MERGE_UNION_ALL,
+            3, 0, -1, table::MERGE_DISTINCT,
+            3, 1, -1, table::MERGE_DISTINCT,
+        ],
+        unionset_arm_asts: [
+            (0, mk_union_arm_ast("t_a", "_a")),
+            (1, mk_union_arm_ast("t_b", "_b")),
+            (2, mk_union_arm_ast("t_a", "_a")),
+            (3, mk_union_arm_ast("t_b", "_b")),
+        ],
+        ds_view_asts: [
+            (4, sub_view_ast),
+        ],
+    }
+};
+
+def emit_pair_case: Fn(proof::ProofCtx, Int, sql::SqlEmitCfg, String, Bool, Array(String)) -> Option(OracleCase) =
+    fn(ctx, rel_id, cfg, id, ordered, str_params) {
+        let r_ref = sql::emit_sql_template_unoptimized_cfg(ctx, rel_id, cfg, sql::empty_param_state());
+        let r_opt = sql::emit_sql_template_cfg(ctx, rel_id, cfg, sql::empty_param_state());
+        match (r_ref, r_opt) {
+            (Ok(bref), Ok(bopt)) => Some(mk_case_s(id, ordered, str_params, bref.tmpl.sql, bopt.tmpl.sql)),
+            _ => None.ty!(Option(OracleCase)),
+        }
+    };
+
+def ds_city_fid: Fn(Int) -> Int = fn(ds_id) { ds_id * 4 };
+def ds_seq_fid: Fn(Int) -> Int = fn(ds_id) { ds_id * 4 + 1 };
+def ds_grp_fid: Fn(Int) -> Int = fn(ds_id) { ds_id * 4 + 2 };
+def ds_val_fid: Fn(Int) -> Int = fn(ds_id) { ds_id * 4 + 3 };
+
+def slot_of_opt: Fn(proof::ProofCtx, Int, Int) -> Option(Int) = fn(ctx, rid, fid) {
+    proof::find_slot(ctx, rid, fid)
+};
+
+// ===========================================================================
+// 5. plan_linear: end-to-end onto::sql linear ProofCtx pipelines
+// ===========================================================================
+
+def build_plan_linear_cases: Fn() -> Array(OracleCase) = fn() {
+    let m = build_oracle_model();
+    let cfg = sql::dari_emit_cfg(sql::Dialect::Sqlite, None.ty!(Option(String)), False, "", [].ty!(Array(sql::SqlExternal)));
+    let srcs = [0, 2, 3, 4]; // BASE_A, UNION_ALL_AB, UNION_DIST_AB, SUB_VIEW
+    let s1s = [0, 1, 2, 3, 4, 5, 6];
+    let s2s = [0, 1, 2, 3, 4, 5, 6];
+    let s3s = [0, 1, 2];
+    array::fold(srcs, empty_cases(), fn(acc0, ds_id) {
+        match proof::scan(proof::new_ctx(m), ds_id) {
+            Err(_) => acc0,
+            Ok((c0, r0)) => match (
+                slot_of_opt(c0, r0, ds_city_fid(ds_id)),
+                slot_of_opt(c0, r0, ds_seq_fid(ds_id)),
+                slot_of_opt(c0, r0, ds_grp_fid(ds_id)),
+                slot_of_opt(c0, r0, ds_val_fid(ds_id)),
+            ) {
+                (Some(city), Some(seq), Some(grp), Some(val)) =>
+                    array::fold(s1s, acc0, fn(acc1, s1) {
+                        let st1 = match s1 {
+                            0 => Ok((c0, r0)),
+                            1 => proof::filter_nonnull(c0, r0, city),
+                            2 => proof::filter_null(c0, r0, val),
+                            3 => proof::filter_const(c0, r0, city, "=", "bj", -1),
+                            4 => proof::filter_pred(c0, r0, proof::SqlPred::And((
+                                proof::SqlPred::Or((proof::SqlPred::IsNull(city), proof::SqlPred::ConstCmp((city, "=", "bj", -1)))),
+                                proof::SqlPred::Not(proof::SqlPred::IsNull(seq)),
+                            ))),
+                            5 => proof::filter_pred(c0, r0, proof::SqlPred::NullSafeEq((city, grp))),
+                            _ => proof::distinct(c0, r0),
+                        };
+                        match st1 {
+                            Err(_) => acc1,
+                            Ok((c1, r1)) => array::fold(s2s, acc1, fn(acc2, s2) {
+                                let (st2, ord2) = match s2 {
+                                    0 => (Ok((c1, r1)), False),
+                                    1 => (proof::project(c1, r1, [city]), False),
+                                    2 => (proof::project_aliased(c1, r1, [(city, "c")]), False),
+                                    3 => (proof::group_count(c1, r1, [city], "cnt"), False),
+                                    4 => (proof::reduce(c1, r1, cap::CAP_SUM, [city], Some(val), "s_val"), False),
+                                    5 => (proof::reduce(c1, r1, cap::CAP_COUNT, empty_arr_int(), None.ty!(Option(Int)), "n"), False),
+                                    _ => match proof::order_by(c1, r1, [(city, True), (seq, True), (grp, True), (val, True)]) {
+                                        Err(e) => (Err(e), True),
+                                        Ok((co, ro)) => (proof::slice(co, ro, 2, 0), True),
+                                    },
+                                };
+                                match st2 {
+                                    Err(_) => acc2,
+                                    Ok((c2, r2)) => array::fold(s3s, acc2, fn(acc3, s3) {
+                                        let st3 = match s3 {
+                                            0 => Ok((c2, r2)),
+                                            1 => match proof::rel_at(c2, r2) {
+                                                Err(e) => Err(e),
+                                                Ok(rs) => if array::length(rs.features.visible_slots) > 0 {
+                                                    proof::project(c2, r2, [rs.features.visible_slots[0]])
+                                                } else {
+                                                    Err("no visible")
+                                                },
+                                            },
+                                            _ => proof::distinct(c2, r2),
+                                        };
+                                        match st3 {
+                                            Err(_) => acc3,
+                                            Ok((c3, r3)) => {
+                                                let id = `plan_lin/ds=\{ds_id}/s1=\{s1}/s2=\{s2}/s3=\{s3}`;
+                                                match emit_pair_case(c3, r3, cfg, id, ord2, empty_arr_str()) {
+                                                    Some(oc) => array::push(acc3, oc),
+                                                    None => acc3,
+                                                }
+                                            },
+                                        }
+                                    }),
+                                }
+                            }),
+                        }
+                    }),
+                _ => acc0,
+            },
+        }
+    })
+};
+
+// ===========================================================================
+// 6. plan_dag: end-to-end onto::sql diamond DAGs & CTE hoisting
+// ===========================================================================
+
+def build_plan_dag_cases: Fn() -> Array(OracleCase) = fn() {
+    let m = build_oracle_model();
+    let cfg_dari = sql::dari_emit_cfg(sql::Dialect::Sqlite, None.ty!(Option(String)), False, "", [].ty!(Array(sql::SqlExternal)));
+    let cfg_leg = sql::legacy_emit_cfg(sql::Dialect::Sqlite);
+    let shared_specs = [0, 1, 2, 3, 4];
+    let r_specs = [0, 1, 2]; // GroupCount([city]), FilterConst(seq=1), Distinct
+    let tails = [0, 1, 2, 3, 4, 5];
+    let c_dari = array::fold(shared_specs, empty_cases(), fn(acc0, sh) {
+        let ds_id = match sh { 2 => 2, 3 => 3, 4 => 4, _ => 0 };
+        match proof::scan(proof::new_ctx(m), ds_id) {
+            Err(_) => acc0,
+            Ok((c0, r0)) => match (slot_of_opt(c0, r0, ds_city_fid(ds_id)), slot_of_opt(c0, r0, ds_seq_fid(ds_id))) {
+                (Some(city), Some(seq)) => {
+                    let s_res = match sh {
+                        0 => proof::filter_nonnull(c0, r0, city),
+                        1 => proof::filter_const(c0, r0, city, "=", "bj", -1),
+                        _ => Ok((c0, r0)),
+                    };
+                    match s_res {
+                        Err(_) => acc0,
+                        Ok((cs, rs)) => array::fold(r_specs, acc0, fn(acc1, rk) {
+                            let r_res = match rk {
+                                0 => proof::group_count(cs, rs, [city], "cnt"),
+                                1 => proof::filter_const(cs, rs, seq, "=", "1", -1),
+                                _ => proof::distinct(cs, rs),
+                            };
+                            match r_res {
+                                Err(_) => acc1,
+                                Ok((cr, rr)) => array::fold([True, False], acc1, fn(acc2, pos) {
+                                    match proof::filter_exists(cr, rs, city, rr, city, pos) {
+                                        Err(_) => acc2,
+                                        Ok((cj, rj)) => array::fold(tails, acc2, fn(acc3, tl) {
+                                            let t_res = match tl {
+                                                0 => Ok((cj, rj)),
+                                                1 => proof::project(cj, rj, [city]),
+                                                2 => proof::project_aliased(cj, rj, [(city, "c")]),
+                                                3 => proof::distinct(cj, rj),
+                                                4 => proof::group_count(cj, rj, [city], "gcnt"),
+                                                _ => proof::reduce(cj, rj, cap::CAP_COUNT, empty_arr_int(), None.ty!(Option(Int)), "n"),
+                                            };
+                                            match t_res {
+                                                Err(_) => acc3,
+                                                Ok((ct, rt)) => {
+                                                    let id = `plan_dag/sh=\{sh}/r=\{rk}/pos=\{bstr(pos)}/t=\{tl}`;
+                                                    match emit_pair_case(ct, rt, cfg_dari, id, False, empty_arr_str()) {
+                                                        Some(oc) => array::push(acc3, oc),
+                                                        None => acc3,
+                                                    }
+                                                },
+                                            }
+                                        }),
+                                    }
+                                }),
+                            }
+                        }),
+                    }
+                },
+                _ => acc0,
+            },
+        }
+    });
+    // Legacy-mode positional `?` guard: shared descendant with FilterConst("?") must NOT hoist.
+    array::fold([True, False], c_dari, fn(acc, pos) {
+        match proof::scan(proof::new_ctx(m), 2) {
+            Err(_) => acc,
+            Ok((c0, r0)) => match slot_of_opt(c0, r0, ds_city_fid(2)) {
+                None => acc,
+                Some(city) => match proof::filter_const(c0, r0, city, "=", "?", -1) {
+                    Err(_) => acc,
+                    Ok((cs, rs)) => match proof::group_count(cs, rs, [city], "cnt") {
+                        Err(_) => acc,
+                        Ok((cr, rr)) => match proof::filter_exists(cr, rs, city, rr, city, pos) {
+                            Err(_) => acc,
+                            Ok((cj, rj)) => match emit_pair_case(cj, rj, cfg_leg, `plan_dag/legacy_pos/pos=\{bstr(pos)}`, False, ["bj", "bj"]) {
+                                Some(oc) => array::push(acc, oc),
+                                None => acc,
+                            },
+                        },
+                    },
+                },
+            },
+        }
+    })
+};
+
+// ===========================================================================
+// 7. viewport: emit_viewport_templates_unoptimized_cfg vs optimized
+// ===========================================================================
+
+def build_viewport_cases: Fn() -> Array(OracleCase) = fn() {
+    let m = build_oracle_model();
+    let cfg = sql::dari_emit_cfg(sql::Dialect::Sqlite, None.ty!(Option(String)), False, "", [].ty!(Array(sql::SqlExternal)));
+    let srcs = [0, 2, 3, 4];
+    let stages = [0, 1, 2, 3, 4];
+    array::fold(srcs, empty_cases(), fn(acc0, ds_id) {
+        match proof::scan(proof::new_ctx(m), ds_id) {
+            Err(_) => acc0,
+            Ok((c0, r0)) => match (
+                slot_of_opt(c0, r0, ds_city_fid(ds_id)),
+                slot_of_opt(c0, r0, ds_seq_fid(ds_id)),
+                slot_of_opt(c0, r0, ds_grp_fid(ds_id)),
+                slot_of_opt(c0, r0, ds_val_fid(ds_id)),
+            ) {
+                (Some(city), Some(seq), Some(grp), Some(val)) =>
+                    array::fold(stages, acc0, fn(acc1, st) {
+                        let (base_res, tie_slots, is_red) = match st {
+                            0 => (Ok((c0, r0)), [city, seq, grp, val], False),
+                            1 => (proof::filter_nonnull(c0, r0, city), [city, seq, grp, val], False),
+                            2 => (proof::distinct(c0, r0), [city, seq, grp, val], False),
+                            3 => match proof::group_count(c0, r0, [city], "cnt") {
+                                Err(e) => (Err(e), empty_arr_int(), True),
+                                Ok((cg, rg)) => (Ok((cg, rg)), [city], True),
+                            },
+                            _ => (proof::project(c0, r0, [city, seq]), [city, seq], False),
+                        };
+                        match base_res {
+                            Err(_) => acc1,
+                            Ok((cb, rb)) => {
+                                let ord_spec = array::map(tie_slots, fn(s) { (s, True) });
+                                match proof::order_by(cb, rb, ord_spec) {
+                                    Err(_) => acc1,
+                                    Ok((co, ro)) => {
+                                        let vp: proof::ViewportSpec = { rel_id: ro, is_reduced: is_red, tie_slots };
+                                        match (
+                                            sql::emit_viewport_templates_unoptimized_cfg(co, vp, cfg, sql::empty_param_state()),
+                                            sql::emit_viewport_templates_cfg(co, vp, cfg, sql::empty_param_state()),
+                                        ) {
+                                            (Ok((rp, rt)), Ok((op, ot))) => {
+                                                let a1 = array::push(acc1, mk_case(`viewport/page/ds=\{ds_id}/st=\{st}`, True, empty_arr_int(), rp.tmpl.sql, op.tmpl.sql));
+                                                array::push(a1, mk_case(`viewport/total/ds=\{ds_id}/st=\{st}`, False, empty_arr_int(), rt.tmpl.sql, ot.tmpl.sql))
+                                            },
+                                            _ => acc1,
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    }),
+                _ => acc0,
+            },
+        }
+    })
+};
+
+type OracleService = struct { _tag: Int };
+
+impl service::TransformService for OracleService {
+    def init = fn(_ctx) { { _tag: 0 }.ty!(Self) };
+    def transform = fn(_self, input) {
+        let req = codec::decode@[Request](input).unwrap!();
+        let cases = match req.method {
+            "prune" => build_prune_cases(),
+            "fold" => build_fold_cases(),
+            "rewrite" => build_rewrite_cases(),
+            "dedup" => build_dedup_cases(),
+            "plan_linear" => build_plan_linear_cases(),
+            "plan_dag" => build_plan_dag_cases(),
+            "viewport" => build_viewport_cases(),
+            _ => fail!("unknown sql_opt_oracle method", req.method),
+        };
+        Value::Object({
+            family: Value::String(req.method),
+            cases: codec::encode(cases),
+        })
+    };
+};
+
+@service::ServiceCollection
+pub type MainService = struct {
+    @service::ServiceCollection::slot("oracle/sql")
+    svc: OracleService,
+};
