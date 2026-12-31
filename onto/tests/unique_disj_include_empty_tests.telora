@@ -1,0 +1,368 @@
+// Unit & soundness tests for:
+//   1. `unique` (to_one) disjunctive relations: flags, edge::prove_edge, via composition, NOT EXISTS SQL (SQLite & UQL)
+//   2. 1D `include_empty()` on closed injective enums: count/count_if/count_distinct, nullable UNION ALL, order_by, negatives
+//   3. FD-determined carry-along columns in prove_group_keys (group_by([id, non_groupable_name]))
+
+use std::array as array;
+use std::string as string;
+use std::test::{ Test, should_ok };
+use onto::capability as capability;
+use onto::edge as edge;
+use onto::fd as fd;
+use onto::measure as measure;
+use onto::order as order;
+use onto::proof as proof;
+use onto::proof_reduction as proof_reduction;
+use onto::sql as sql;
+use onto::sql_ast as sql_ast;
+use onto::table as table;
+
+def assert_true: Fn(Bool, String) -> Unit = fn(cond, msg) {
+    if cond { () } else { fail!(msg) }
+};
+
+def assert_false: Fn(Bool, String) -> Unit = fn(cond, msg) {
+    if cond { fail!(msg) } else { () }
+};
+
+def assert_eq_int: Fn(Int, Int, String) -> Unit = fn(got, want, msg) {
+    if got == want { () } else { fail!(`\{msg}: got=\{got}, want=\{want}`) }
+};
+
+def assert_parens_balanced: Fn(String, String) -> Unit = fn(s, label) {
+    let opens = array::length(string::split(s, "(")) - 1;
+    let closes = array::length(string::split(s, ")")) - 1;
+    assert_true(opens == closes, `unbalanced parens in \{label} (open=\{opens}, close=\{closes}): \{s}`)
+};
+
+def unwrap_ok: for(A) Fn(Result(A, String), String) -> A = fn(res, label) {
+    match res {
+        Ok(v) => v,
+        Err(e) => fail!(`\{label}: \{e}`),
+    }
+};
+
+def unwrap_err: for(A) Fn(Result(A, String), String) -> String = fn(res, label) {
+    match res {
+        Ok(_) => fail!(`expected Err for \{label}`),
+        Err(e) => e,
+    }
+};
+
+// Model layout:
+//   ds 0: DEV   (id=0, site_a=1, site_b=2, name=3 [filter+sort only, NOT groupable])
+//   ds 1: SRV   (id=4, site_a=5, site_b=6)
+//   ds 2: SITE  (site_id=7, site_name=8)
+//   ds 3: ALARM (csn=9, sev_closed=10, sev_null=11, sev_open=12, sev_oth=13, sev_noninj=14, cleared=15)
+//   enum_map 0: SevClosed (closed_card=4, otherwise=-1, wire=Int, injective: 1..4) + order Crit<Maj<Min<Warn
+//   enum_map 1: SevOpen   (closed_card=0, otherwise=-1, wire=Int)
+//   enum_map 2: SevOth    (closed_card=3, otherwise="Other", wire=Int)
+//   enum_map 3: SevNonInj (closed_card=2, otherwise=-1, wire=Int, A=1|2, B=3)
+//   rel_disj 0: DEV_SITE_UNIQ (flags=3: opt|to_one)   DEV.(site_a|site_b) -> SITE.site_id
+//   rel_disj 1: DEV_SITE_RAW  (flags=1: opt only)     DEV.(site_a|site_b) -> SITE.site_id
+//   rel_disj 2: SRV_SITE_UNIQ (flags=3: opt|to_one)   SRV.(site_a|site_b) -> SITE.site_id
+//   rel_via  0: VIA_DEV_SITE_UNIQ (DEV_SITE_UNIQ | SRV_SITE_UNIQ) on ALL_DEVS(ds 4) -> SITE(ds 2)
+def build_test_model: Fn() -> table::StaticModel = fn() {
+    let base = table::empty_model();
+    let cap_all = capability::CAP_ALL_DEFAULT;
+    let cap_no_grp = capability::CAP_FILTER | capability::CAP_SORT;
+    base <~ {
+        strings: [
+            // 0..9: datasets & tables
+            "DEV", "t_dev", "SRV", "t_srv", "SITE", "t_site", "ALARM", "t_alarm", "ALL_DEVS", "ALL_DEVS",
+            // 10..20: fields
+            "id", "site_a", "site_b", "name", "site_id", "site_name", "csn", "sev_closed", "sev_null", "sev_open", "sev_oth",
+            // 21..25: more fields + relations
+            "sev_noninj", "cleared", "DEV_SITE_UNIQ", "DEV_SITE_RAW", "SRV_SITE_UNIQ",
+            // 26..30: via + enums
+            "VIA_DEV_SITE_UNIQ", "SevClosed", "SevOpen", "SevOth", "SevNonInj",
+            // 31..40: enum labels & wires
+            "Critical", "1", "Major", "2", "Minor", "3", "Warning", "4", "Other", "9",
+            // 41..44: noninj labels + single-hop via names
+            "Up", "Down", "VIA_ONLY_UNIQ", "VIA_ONLY_RAW",
+        ],
+        // ds: [name, sql_tbl, kind, parent, key_start, key_len, field_start, field_len]
+        datasets: [
+            0, 1, table::DS_BASE, -1, 0, 1, 0, 4,   // 0: DEV
+            2, 3, table::DS_BASE, -1, 1, 1, 4, 3,   // 1: SRV
+            4, 5, table::DS_BASE, -1, 2, 1, 7, 2,   // 2: SITE
+            6, 7, table::DS_BASE, -1, 3, 1, 9, 7,   // 3: ALARM
+            8, 9, table::DS_UNIONSET, -1, 4, 1, 0, 0, // 4: ALL_DEVS
+        ],
+        dataset_keys: [0, 4, 7, 9, 0],
+        // fields: [owner_ds, name, col, ty, nullable, additive]
+        fields: [
+            0, 10, 10, table::TY_TEXT, 0, 0,  // 0: DEV.id
+            0, 11, 11, table::TY_TEXT, 1, 0,  // 1: DEV.site_a
+            0, 12, 12, table::TY_TEXT, 1, 0,  // 2: DEV.site_b
+            0, 13, 13, table::TY_TEXT, 0, 0,  // 3: DEV.name (non-groupable)
+            1, 10, 10, table::TY_TEXT, 0, 0,  // 4: SRV.id
+            1, 11, 11, table::TY_TEXT, 1, 0,  // 5: SRV.site_a
+            1, 12, 12, table::TY_TEXT, 1, 0,  // 6: SRV.site_b
+            2, 14, 14, table::TY_TEXT, 0, 0,  // 7: SITE.site_id
+            2, 15, 15, table::TY_TEXT, 0, 0,  // 8: SITE.site_name
+            3, 16, 16, table::TY_TEXT, 0, 0,  // 9: ALARM.csn
+            3, 17, 17, table::TY_INT,  0, 0,  // 10: ALARM.sev_closed (non-null)
+            3, 18, 18, table::TY_INT,  1, 0,  // 11: ALARM.sev_null (nullable)
+            3, 19, 19, table::TY_INT,  0, 0,  // 12: ALARM.sev_open
+            3, 20, 20, table::TY_INT,  0, 0,  // 13: ALARM.sev_oth
+            3, 21, 21, table::TY_INT,  0, 0,  // 14: ALARM.sev_noninj
+            3, 22, 22, table::TY_INT,  0, 0,  // 15: ALARM.cleared
+        ],
+        unionset_arms: [
+            4, 0, -1,
+            4, 1, -1,
+        ],
+        ds_obs_unique: [1, 1, 1, 1, 1],
+        field_caps: [
+            cap_all, cap_all, cap_all, cap_no_grp,
+            cap_all, cap_all, cap_all,
+            cap_all, cap_all,
+            cap_all, cap_all, cap_all, cap_all, cap_all, cap_all, cap_all | capability::CAP_MAX,
+        ],
+        field_stats: array::init(16, fn(_) { capability::STAT_NONE }),
+        field_unit: [
+            measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE,
+            measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE,
+            measure::UNIT_NONE, measure::UNIT_NONE,
+            measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_PERCENT,
+        ],
+        field_enum_map: [
+            -1, -1, -1, -1,
+            -1, -1, -1,
+            -1, -1,
+            -1, 0, 0, 1, 2, 3, -1,
+        ],
+        field_injective: [
+            1, 1, 1, 1,
+            1, 1, 1,
+            1, 1,
+            1, 1, 1, 1, 1, 0, 1,
+        ],
+        field_cmp: [
+            order::CMP_TEXT, order::CMP_TEXT, order::CMP_TEXT, order::CMP_TEXT,
+            order::CMP_TEXT, order::CMP_TEXT, order::CMP_TEXT,
+            order::CMP_TEXT, order::CMP_TEXT,
+            order::CMP_TEXT, order::CMP_INT, order::CMP_INT, order::CMP_INT, order::CMP_INT, order::CMP_INT, order::CMP_INT,
+        ],
+        enum_maps: [
+            27, 0, 4, 0,   // 0: SevClosed (entries 0..3)
+            28, 4, 2, 1,   // 1: SevOpen   (entries 4..5)
+            29, 6, 2, 2,   // 2: SevOth    (entries 6..7)
+            30, 8, 3, 3,   // 3: SevNonInj (entries 8..10)
+        ],
+        enum_entries: [
+            31, 32, 33, 34, 35, 36, 37, 38, // SevClosed: Critical=1, Major=2, Minor=3, Warning=4
+            31, 32, 33, 34,                 // SevOpen
+            31, 32, 33, 34,                 // SevOth
+            41, 32, 41, 34, 42, 36,         // SevNonInj: Up=1|2, Down=3
+        ],
+        enum_map_closed: [4, 0, 3, 2],
+        enum_map_otherwise: [-1, -1, 39, -1],
+        enum_map_wire_type: [table::TY_INT, table::TY_INT, table::TY_INT, table::TY_INT],
+        enum_orders: [0, 0, 4, order::UNKNOWN_LAST, order::NULLS_LAST],
+        enum_order_levels: [0, 1, 1, 1, 2, 1, 3, 1],
+        enum_order_terms: [0, 1, 2, 3],
+        // rel_disj_specs: [name, from_ds, to_ds, br_start, br_len, flags (bit0=opt, bit1=to_one)]
+        rel_disj_specs: [
+            23, 0, 2, 0, 2, 3,   // 0: DEV_SITE_UNIQ (opt|to_one)
+            24, 0, 2, 2, 2, 1,   // 1: DEV_SITE_RAW  (opt only)
+            25, 1, 2, 4, 2, 3,   // 2: SRV_SITE_UNIQ (opt|to_one)
+        ],
+        rel_disj_branches: [
+            1, 7, 2, 7,
+            1, 7, 2, 7,
+            6, 7, 5, 7,
+        ],
+        // rel_via_specs: [name, from_ds, to_ds, br_start, br_len]
+        rel_via_specs: [
+            26, 4, 2, 0, 2,   // 0: VIA_DEV_SITE_UNIQ (ALL_DEVS -> SITE)
+            43, 0, 2, 2, 1,   // 1: VIA_ONLY_UNIQ     (DEV -> SITE via DEV_SITE_UNIQ)
+            44, 0, 2, 3, 1,   // 2: VIA_ONLY_RAW      (DEV -> SITE via DEV_SITE_RAW)
+        ],
+        rel_via_branches: [
+            0, 1,
+            1, 1,
+            2, 1,
+            3, 1,
+        ],
+        rel_via_hops: [
+            2, 0, 0, -1, -1,
+            2, 2, 0, -1, -1,
+            2, 0, 0, -1, -1,
+            2, 1, 0, -1, -1,
+        ],
+        // DEV.id (0) -> DEV.name (3)
+        fds: [0, 0, 1, 1, 1],
+        fd_fields: [0, 3],
+    }
+};
+
+pub def test_unique_disjunctive_flags_proof_and_sql: Test = should_ok(fn() {
+    let m = build_test_model();
+    assert_true(table::rel_disj_optional(m, 0), "flags=3 is optional");
+    assert_true(table::rel_disj_to_one(m, 0), "flags=3 is to_one");
+    assert_true(table::rel_disj_optional(m, 1), "flags=1 is optional");
+    assert_false(table::rel_disj_to_one(m, 1), "flags=1 is NOT to_one");
+
+    let e_uniq_fwd = unwrap_ok(edge::prove_edge(m, 0, 2, 0, False), "uniq disj fwd");
+    assert_true(e_uniq_fwd.preserves_grain, "to_one disj forward must preserve grain");
+    let e_uniq_rev = unwrap_ok(edge::prove_edge(m, 2, 2, 0, True), "uniq disj rev");
+    assert_false(e_uniq_rev.preserves_grain, "to_one disj reverse must NOT preserve grain");
+
+    let e_raw_fwd = unwrap_ok(edge::prove_edge(m, 0, 2, 1, False), "raw disj fwd");
+    assert_false(e_raw_fwd.preserves_grain, "non-unique disj forward must NOT preserve grain");
+    let e_raw_rev = unwrap_ok(edge::prove_edge(m, 2, 2, 1, True), "raw disj rev");
+    assert_false(e_raw_rev.preserves_grain, "non-unique disj reverse must NOT preserve grain");
+
+    // Via over disjoint to_one disjunctive branches preserves grain.
+    let v_fwd = unwrap_ok(edge::prove_edge(m, 4, 3, 0, False), "via to_one disj fwd");
+    assert_true(v_fwd.preserves_grain, "via over disjoint to_one disjunctive branches preserves grain");
+
+    // SQL emission for to_one disjunctive edge includes NOT EXISTS priority guard.
+    let c0 = proof::new_ctx(m);
+    let (c1, r0) = unwrap_ok(proof::scan(c0, 0), "scan DEV");
+    let (c2, r1) = unwrap_ok(proof::associate_via_dir(c1, r0, 0, 1, True, False), "assoc VIA_ONLY_UNIQ");
+    let s_sqlite = unwrap_ok(sql::emit_sql_template_for_dialect(c2, r1, sql::Dialect::Sqlite), "emit sqlite").sql;
+    let s_uql = unwrap_ok(sql::emit_sql_template_for_dialect(c2, r1, sql::Dialect::Uql), "emit uql").sql;
+    assert_true(string::contains(s_sqlite, "NOT EXISTS"), `sqlite missing NOT EXISTS: \{s_sqlite}`);
+    assert_true(string::contains(s_uql, "NOT EXISTS"), `uql missing NOT EXISTS: \{s_uql}`);
+    assert_parens_balanced(s_sqlite, "to_one disj sqlite");
+    assert_parens_balanced(s_uql, "to_one disj uql");
+
+    // Non-unique disjunctive edge keeps plain OR without NOT EXISTS.
+    let (c3, r2) = unwrap_ok(proof::associate_via_dir(c1, r0, 0, 2, True, False), "assoc VIA_ONLY_RAW");
+    let s_raw = unwrap_ok(sql::emit_sql_template_for_dialect(c3, r2, sql::Dialect::Sqlite), "emit raw sqlite").sql;
+    assert_false(string::contains(s_raw, "NOT EXISTS"), `raw disj should not emit NOT EXISTS: \{s_raw}`);
+
+    // Multi-branch via over to_one disjunctive edges with reversed branch orders (site_a,site_b vs site_b,site_a)
+    // must deduplicate into one mutually-exclusive priority chain (no unguarded OR site_b = site_id).
+    let (ca0, ra0) = unwrap_ok(proof::scan(c0, 4), "scan ALL_DEVS");
+    let (ca1, ra1) = unwrap_ok(proof::associate_via_dir(ca0, ra0, 0, 0, True, False), "assoc VIA_DEV_SITE_UNIQ");
+    let sm_sq = unwrap_ok(sql::emit_sql_template_for_dialect(ca1, ra1, sql::Dialect::Sqlite), "emit multi-via sqlite").sql;
+    let sm_uql = unwrap_ok(sql::emit_sql_template_for_dialect(ca1, ra1, sql::Dialect::Uql), "emit multi-via uql").sql;
+    assert_true(string::contains(sm_sq, "NOT EXISTS"), `multi-via sqlite missing NOT EXISTS: \{sm_sq}`);
+    assert_false(string::contains(sm_sq, "OR t0.\"site_b\" = t1.\"site_id\""), `multi-via leaked unguarded reversed site_b branch: \{sm_sq}`);
+    assert_parens_balanced(sm_sq, "multi-via sqlite");
+    assert_parens_balanced(sm_uql, "multi-via uql");
+});
+
+pub def test_include_empty_1d_positive_and_nullable: Test = should_ok(fn() {
+    let m = build_test_model();
+    let c0 = proof::new_ctx(m);
+    let (c1, r0) = unwrap_ok(proof::scan(c0, 3), "scan ALARM");
+    let sev_sid = match proof::find_slot(c1, r0, 10) { Some(s) => s, None => fail!("missing sev_closed") };
+    let clr_sid = match proof::find_slot(c1, r0, 15) { Some(s) => s, None => fail!("missing cleared") };
+    let csn_sid = match proof::find_slot(c1, r0, 9) { Some(s) => s, None => fail!("missing csn") };
+
+    // Non-nullable closed enum with count() + count_distinct() + order_by(desc(n), asc(severity))
+    let (c2, tr2) = match proof::reduce_many_checked_result(
+        c1, r0, [sev_sid], [(sev_sid, "severity")],
+        [(capability::CAP_COUNT, None.ty!(Option(Int)), "n"), (proof::AGG_COUNT_DISTINCT, Some(csn_sid), "n_csn")],
+    ) {
+        Ok(v) => v,
+        Err(pe) => fail!(pe.message),
+    };
+    let (c3, r_ie) = unwrap_ok(proof::include_empty(c2, tr2.rel_id), "include_empty non-null");
+    let rel_ie = unwrap_ok(proof::rel_at(c3, r_ie), "rel_ie");
+    assert_eq_int(rel_ie.features.bounds.lower, 4, "non-null lower bound");
+    assert_true(rel_ie.features.bounds.upper == Some(4), "non-null upper bound");
+    let n_sid = tr2.output_slots[0].1;
+    assert_false(proof::is_slot_nullable(rel_ie, n_sid), "COALESCE count is non-null");
+
+    let (c4, r_ord) = unwrap_ok(proof::order_by(c3, r_ie, [(n_sid, False), (sev_sid, True)]), "order_by after ie");
+    let sql_sq = unwrap_ok(sql::emit_sql_template_for_dialect(c4, r_ord, sql::Dialect::Sqlite), "ie sqlite").sql;
+    let sql_uql = unwrap_ok(sql::emit_sql_template_for_dialect(c4, r_ord, sql::Dialect::Uql), "ie uql").sql;
+    assert_true(string::contains(sql_sq, "LEFT JOIN"), `ie sqlite missing LEFT JOIN: \{sql_sq}`);
+    assert_true(string::contains(sql_sq, "COALESCE"), `ie sqlite missing COALESCE: \{sql_sq}`);
+    assert_true(string::contains(sql_sq, "UNION ALL"), `ie sqlite missing domain UNION ALL: \{sql_sq}`);
+    assert_true(string::contains(sql_sq, "ORDER BY"), `ie sqlite missing ORDER BY: \{sql_sq}`);
+    assert_parens_balanced(sql_sq, "ie sqlite");
+    assert_parens_balanced(sql_uql, "ie uql");
+
+    // Nullable closed enum preserves NULL group via CTE + UNION ALL ... IS NULL
+    let sevn_sid = match proof::find_slot(c1, r0, 11) { Some(s) => s, None => fail!("missing sev_null") };
+    let cond_p = proof::SqlPred::ConstCmp((clr_sid, "=", "1", -1));
+    let (cn1, trn) = match proof::reduce_many_cond_checked_result(
+        c1, r0, [sevn_sid], [(sevn_sid, "severity")], [], [(cond_p, "n_unclr")],
+    ) {
+        Ok(v) => v,
+        Err(pe) => fail!(pe.message),
+    };
+    let (cn2, r_ien) = unwrap_ok(proof::include_empty(cn1, trn.rel_id), "include_empty nullable");
+    let rel_ien = unwrap_ok(proof::rel_at(cn2, r_ien), "rel_ien");
+    assert_eq_int(rel_ien.features.bounds.lower, 4, "nullable lower bound");
+    assert_true(rel_ien.features.bounds.upper == Some(5), "nullable upper bound");
+    let sql_n = unwrap_ok(sql::emit_sql_template_for_dialect(cn2, r_ien, sql::Dialect::Sqlite), "ie null sqlite").sql;
+    assert_true(string::contains(sql_n, "IS NULL"), `nullable ie missing IS NULL arm: \{sql_n}`);
+    assert_parens_balanced(sql_n, "ie nullable sqlite");
+});
+
+pub def test_include_empty_1d_negatives: Test = should_ok(fn() {
+    let m = build_test_model();
+    let c0 = proof::new_ctx(m);
+    let (c1, r0) = unwrap_ok(proof::scan(c0, 3), "scan ALARM");
+    let sev_sid = match proof::find_slot(c1, r0, 10) { Some(s) => s, None => fail!("missing sev_closed") };
+    let open_sid = match proof::find_slot(c1, r0, 12) { Some(s) => s, None => fail!("missing sev_open") };
+    let oth_sid = match proof::find_slot(c1, r0, 13) { Some(s) => s, None => fail!("missing sev_oth") };
+    let noninj_sid = match proof::find_slot(c1, r0, 14) { Some(s) => s, None => fail!("missing sev_noninj") };
+    let clr_sid = match proof::find_slot(c1, r0, 15) { Some(s) => s, None => fail!("missing cleared") };
+
+    // Non-grouped input rejected
+    let _ = unwrap_err(proof::include_empty(c1, r0), "non-grouped");
+
+    // max() rejected
+    let (cm, trm) = match proof::reduce_many_checked_result(c1, r0, [sev_sid], [(sev_sid, "severity")], [(capability::CAP_MAX, Some(clr_sid), "mx")]) {
+        Ok(v) => v,
+        Err(pe) => fail!(pe.message),
+    };
+    let _ = unwrap_err(proof::include_empty(cm, trm.rel_id), "max measure");
+
+    // Open enum rejected
+    let (co, tro) = match proof::reduce_many_checked_result(c1, r0, [open_sid], [(open_sid, "s")], [(capability::CAP_COUNT, None.ty!(Option(Int)), "n")]) {
+        Ok(v) => v,
+        Err(pe) => fail!(pe.message),
+    };
+    let _ = unwrap_err(proof::include_empty(co, tro.rel_id), "open enum");
+
+    // Enum with otherwise rejected
+    let (cw, trw) = match proof::reduce_many_checked_result(c1, r0, [oth_sid], [(oth_sid, "s")], [(capability::CAP_COUNT, None.ty!(Option(Int)), "n")]) {
+        Ok(v) => v,
+        Err(pe) => fail!(pe.message),
+    };
+    let _ = unwrap_err(proof::include_empty(cw, trw.rel_id), "otherwise enum");
+
+    // Non-injective enum rejected
+    let (ci, tri) = match proof::reduce_many_checked_result(c1, r0, [noninj_sid], [(noninj_sid, "s")], [(capability::CAP_COUNT, None.ty!(Option(Int)), "n")]) {
+        Ok(v) => v,
+        Err(pe) => fail!(pe.message),
+    };
+    let _ = unwrap_err(proof::include_empty(ci, tri.rel_id), "non-injective enum");
+
+    // Extra projected non-key column rejected
+    let (ce, tre) = match proof::reduce_many_checked_result(c1, r0, [sev_sid, clr_sid], [(sev_sid, "s"), (clr_sid, "c")], [(capability::CAP_COUNT, None.ty!(Option(Int)), "n")]) {
+        Ok(v) => v,
+        Err(pe) => fail!(pe.message),
+    };
+    let _ = unwrap_err(proof::include_empty(ce, tre.rel_id), "two group keys");
+});
+
+pub def test_prove_group_keys_fd_carry_along: Test = should_ok(fn() {
+    let m = build_test_model();
+    let c0 = proof::new_ctx(m);
+    let (c1, r0) = unwrap_ok(proof::scan(c0, 0), "scan DEV");
+    let id_sid = match proof::find_slot(c1, r0, 0) { Some(s) => s, None => fail!("missing DEV.id") };
+    let nm_sid = match proof::find_slot(c1, r0, 3) { Some(s) => s, None => fail!("missing DEV.name") };
+    let rel = unwrap_ok(proof::rel_at(c1, r0), "DEV rel");
+
+    // Bare non-groupable name still rejected
+    match proof_reduction::prove_group_keys(rel.features, [nm_sid]) {
+        Ok(_) => fail!("bare non-groupable DEV.name must be rejected"),
+        Err(_) => (),
+    };
+    // FD-determined carry-along (id -> name) allowed
+    match proof_reduction::prove_group_keys(rel.features, [id_sid, nm_sid]) {
+        Ok(gs) => assert_eq_int(array::length(gs), 2, "kept both id and FD-determined name"),
+        Err(pe) => fail!(`expected Ok for FD-determined carry-along: \{pe.message}`),
+    };
+});

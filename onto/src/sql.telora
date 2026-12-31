@@ -1184,6 +1184,7 @@ def plan_children: Fn(proof::ProofCtx, Int) -> Array(Int) = fn(ctx, rel_id) {
                 array::concat([[info.0], sqs])
             },
             proof::PlanNode::ReduceColumn(info) => [info.0],
+            proof::PlanNode::IncludeEmpty(info) => [info.0],
         }
     }
 };
@@ -1424,6 +1425,10 @@ def analyze_plan: Fn(proof::ProofCtx, Int, SqlEmitCfg) -> PlanAnalysis = fn(ctx,
                         })
                     },
                     proof::PlanNode::ReduceColumn(info) => add_edge(s0, info.0, Some([info.2]), False, False),
+                    proof::PlanNode::IncludeEmpty(info) => {
+                        let c_sids = array::map(info.4, fn(c) { c.0 });
+                        add_edge(s0, info.0, Some(array::concat([[info.1], c_sids])), False, False)
+                    },
                 }
             }
         });
@@ -1754,20 +1759,130 @@ def emit_prim_edge_pred: Fn(table::StaticModel, SqlQuery, Int, Int, Bool, Int, I
             }
         } else if rkind == 2 {
             let branches = table::rel_disj_branch_pairs(model, rid);
-            let conds = array::map(branches, fn(bp) {
-                let lfid = if is_rev { bp.1 } else { bp.0 };
-                let rfid = if is_rev { bp.0 } else { bp.1 };
-                sql_ast::bin(
-                    sql_ast::LogicalOp::Eq,
-                    qual_col_expr_mapped(src_alias, table::field_col(model, lfid), src_col_map),
-                    qual_col_expr_mapped(tgt_alias, table::field_col(model, rfid), [].ty!(Array((String, String)))),
-                )
-            });
-            Ok((q, sql_ast::or_exprs(conds)))
+            let is_to_one = table::rel_disj_to_one(model, rid) && array::length(branches) > 1;
+            if is_to_one {
+                let to_ds = table::rel_disj_to_ds(model, rid);
+                let tgt_tbl = table::ds_sql_table(model, to_ds);
+                let from_alias = if is_rev { tgt_alias } else { src_alias };
+                let from_map = if is_rev { [].ty!(Array((String, String))) } else { src_col_map };
+                let to_alias = if is_rev { src_alias } else { tgt_alias };
+                let to_map = if is_rev { src_col_map } else { [].ty!(Array((String, String))) };
+                Ok((q, emit_disj_to_one_pred(model, rid, tgt_tbl, branches, from_alias, from_map, to_alias, to_map)))
+            } else {
+                let conds = array::map(branches, fn(bp) {
+                    let lfid = if is_rev { bp.1 } else { bp.0 };
+                    let rfid = if is_rev { bp.0 } else { bp.1 };
+                    sql_ast::bin(
+                        sql_ast::LogicalOp::Eq,
+                        qual_col_expr_mapped(src_alias, table::field_col(model, lfid), src_col_map),
+                        qual_col_expr_mapped(tgt_alias, table::field_col(model, rfid), [].ty!(Array((String, String)))),
+                    )
+                });
+                Ok((q, sql_ast::or_exprs(conds)))
+            }
         } else {
             Err(`unsupported primitive edge kind \{rkind} in SQL emitter`)
         }
     };
+
+def emit_disj_to_one_col_pairs_pred: Fn(
+    Int, String, Array((String, String)), String, Array((String, String)), String, Array((String, String))
+) -> sql_ast::Expr = fn(tag_id, tgt_tbl, col_pairs, from_alias, from_map, to_alias, to_map) {
+    let conds = array::map(array::enumerate(col_pairs), fn(ep) {
+        let i = ep.0;
+        let cp = ep.1;
+        let eq_i = sql_ast::bin(
+            sql_ast::LogicalOp::Eq,
+            qual_col_expr_mapped(from_alias, cp.0, from_map),
+            qual_col_expr_mapped(to_alias, cp.1, to_map),
+        );
+        if i == 0 {
+            eq_i
+        } else {
+            let prior = array::slice(col_pairs, 0, i);
+            let guards = array::map(array::enumerate(prior), fn(pp) {
+                let j = pp.0;
+                let pj = pp.1;
+                let sub_alias = `_dj\{tag_id}_\{j}`;
+                let from_ref = qual_col_expr_mapped(from_alias, pj.0, from_map);
+                sql_ast::Expr::Exists((
+                    True,
+                    sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                        select_items: [sql_ast::item(sql_ast::lit_int(1))],
+                        from: sql_ast::FromSource::Table((tgt_tbl, sub_alias)),
+                        wheres: [sql_ast::bin(
+                            sql_ast::LogicalOp::Eq,
+                            sql_ast::col(sub_alias, pj.1),
+                            from_ref,
+                        )],
+                    }),
+                ))
+            });
+            sql_ast::and_exprs(array::concat([[eq_i], guards]))
+        }
+    });
+    sql_ast::or_exprs(conds)
+};
+
+def emit_disj_to_one_pred: Fn(
+    table::StaticModel, Int, String, Array((Int, Int)), String, Array((String, String)), String, Array((String, String))
+) -> sql_ast::Expr = fn(model, rid, tgt_tbl, branches, from_alias, from_map, to_alias, to_map) {
+    let col_pairs = array::map(branches, fn(bp) {
+        (table::field_col(model, bp.0), table::field_col(model, bp.1))
+    });
+    emit_disj_to_one_col_pairs_pred(rid, tgt_tbl, col_pairs, from_alias, from_map, to_alias, to_map)
+};
+
+def try_collect_unified_to_one_via_pairs: Fn(
+    table::StaticModel, Array(Array((Int, Int, Bool, Int, Int))), Array(Int), Bool
+) -> Option((String, Array((String, String)))) = fn(model, all_brs, br_idxs, is_rev) {
+    if array::length(br_idxs) <= 1 || is_rev {
+        None.ty!(Option((String, Array((String, String)))))
+    } else {
+        let init = (True, -1, [].ty!(Array((String, String))));
+        let res = array::fold(br_idxs, init, fn(acc, bi) {
+            if !acc.0 {
+                acc
+            } else {
+                match array::get(all_brs, bi) {
+                    None => (False, -1, [].ty!(Array((String, String)))),
+                    Some(raw_hops) => {
+                        if array::length(raw_hops) != 1 {
+                            (False, -1, [].ty!(Array((String, String))))
+                        } else {
+                            let h = raw_hops[0];
+                            if h.3 >= 0 || h.4 >= 0 || h.0 != 2 || h.2 || !table::rel_disj_to_one(model, h.1) {
+                                (False, -1, [].ty!(Array((String, String))))
+                            } else {
+                                let tds = table::rel_disj_to_ds(model, h.1);
+                                if acc.1 >= 0 && acc.1 != tds {
+                                    (False, -1, [].ty!(Array((String, String))))
+                                } else {
+                                    let bps = table::rel_disj_branch_pairs(model, h.1);
+                                    let merged = array::fold(bps, acc.2, fn(out, bp) {
+                                        let fc = table::field_col(model, bp.0);
+                                        let tc = table::field_col(model, bp.1);
+                                        if array::any(out, fn(ex) { ex.0 == fc && ex.1 == tc }) {
+                                            out
+                                        } else {
+                                            array::push(out, (fc, tc))
+                                        }
+                                    });
+                                    (True, tds, merged)
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        });
+        if res.0 && res.1 >= 0 && array::length(res.2) > 0 {
+            Some((table::ds_sql_table(model, res.1), res.2))
+        } else {
+            None.ty!(Option((String, Array((String, String)))))
+        }
+    }
+};
 
 def emit_via_hops_chain: Fn(
     proof::ProofCtx, SqlQuery, Array((Int, Int, Bool, Int, Int)), Int, Int, String, String, Int, Int, Array((String, String))
@@ -1854,34 +1969,45 @@ def emit_edge_match_pred: Fn(
             } else {
                 array::init(array::length(all_brs), fn(i) { i })
             };
-            let folded = array::fold(br_idxs, Ok((q, [].ty!(Array(sql_ast::Expr)))), fn(acc, bi) {
-                match acc {
-                    Err(e) => Err(e),
-                    Ok((cq, parts)) => match array::get(all_brs, bi) {
-                        None => Ok((cq, parts)),
-                        Some(raw_hops) => {
-                            let n_hops = array::length(raw_hops);
-                            let hops = if is_rev {
-                                array::init(n_hops, fn(i) {
-                                    let h = raw_hops[n_hops - 1 - i];
-                                    (h.0, h.1, !h.2, h.3, h.4)
-                                })
-                            } else {
-                                raw_hops
-                            };
-                            match emit_via_hops_chain(ctx, cq, hops, 0, n_hops, src_alias, tgt_alias, src_ds, tgt_ds, src_col_map) {
-                                Err(e) => Err(e),
-                                Ok((nq, p)) => Ok((nq, array::push(parts, p))),
-                            }
+            match try_collect_unified_to_one_via_pairs(ctx.model, all_brs, br_idxs, is_rev) {
+                Some((tgt_tbl, col_pairs)) => {
+                    let from_alias = if is_rev { tgt_alias } else { src_alias };
+                    let from_map = if is_rev { [].ty!(Array((String, String))) } else { src_col_map };
+                    let to_alias = if is_rev { src_alias } else { tgt_alias };
+                    let to_map = if is_rev { src_col_map } else { [].ty!(Array((String, String))) };
+                    Ok((q, emit_disj_to_one_col_pairs_pred(rid, tgt_tbl, col_pairs, from_alias, from_map, to_alias, to_map)))
+                },
+                None => {
+                    let folded = array::fold(br_idxs, Ok((q, [].ty!(Array(sql_ast::Expr)))), fn(acc, bi) {
+                        match acc {
+                            Err(e) => Err(e),
+                            Ok((cq, parts)) => match array::get(all_brs, bi) {
+                                None => Ok((cq, parts)),
+                                Some(raw_hops) => {
+                                    let n_hops = array::length(raw_hops);
+                                    let hops = if is_rev {
+                                        array::init(n_hops, fn(i) {
+                                            let h = raw_hops[n_hops - 1 - i];
+                                            (h.0, h.1, !h.2, h.3, h.4)
+                                        })
+                                    } else {
+                                        raw_hops
+                                    };
+                                    match emit_via_hops_chain(ctx, cq, hops, 0, n_hops, src_alias, tgt_alias, src_ds, tgt_ds, src_col_map) {
+                                        Err(e) => Err(e),
+                                        Ok((nq, p)) => Ok((nq, array::push(parts, p))),
+                                    }
+                                },
+                            },
+                        }
+                    });
+                    match folded {
+                        Err(e) => Err(e),
+                        Ok((fq, parts)) => {
+                            let dedup = sql_ast::dedup_or_exprs(parts);
+                            Ok((fq, sql_ast::or_exprs(dedup)))
                         },
-                    },
-                }
-            });
-            match folded {
-                Err(e) => Err(e),
-                Ok((fq, parts)) => {
-                    let dedup = sql_ast::dedup_or_exprs(parts);
-                    Ok((fq, sql_ast::or_exprs(dedup)))
+                    }
                 },
             }
         } else {
@@ -3659,6 +3785,128 @@ def apply_reduce_many_cond_query: Fn(proof::ProofCtx, proof::RelState, (Int, Arr
         }
     };
 
+def build_include_empty_domain_node: Fn(
+    table::StaticModel, Int, String
+) -> sql_ast::QueryNode = fn(model, em_id, key_alias) {
+    let codes = table::enum_map_codes(model, em_id);
+    let wty = table::enum_map_wire_type_at(model, em_id);
+    let arms = array::map(codes, fn(c) {
+        let lit_e = codec_wire_expr(c.wires[0], wty);
+        {
+            distinct: False,
+            body: sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                select_items: [sql_ast::aliased_item(lit_e, key_alias)],
+                from: sql_ast::FromSource::Empty,
+            }),
+        }
+    });
+    sql_ast::QueryNode::Union(arms)
+};
+
+def apply_include_empty_query: Fn(
+    proof::ProofCtx, proof::RelState, (Int, Int, Int, String, Array((Int, String))), Int, Option(Array(Int)), SqlEmitCfg, ParamState, BuildEnv
+) -> Result(SqlQuery, String) =
+    fn(ctx, _rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env) {
+        let parent_rel = info.0;
+        let key_slot = info.1;
+        let em_id = info.2;
+        let key_alias = info.3;
+        let count_cols = info.4;
+        match (proof::rel_at(ctx, parent_rel), build_query_env(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps, env)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(prel), Ok(q_in)) => {
+                let outer_ctes = q_in.ctes;
+                let q_inner = q_in <~ { ctes: [].ty!(Array(sql_ast::Cte)) };
+                match query_to_ast(ctx, prel, q_inner, env <~ { active_rel_id: parent_rel }) {
+                    Err(e) => Err(e),
+                    Ok(g_node) => {
+                        let key_nullable = proof::is_slot_nullable(prel, key_slot);
+                        let dom_node = build_include_empty_domain_node(ctx.model, em_id, key_alias);
+                        let dom_src = sql_ast::FromSource::Subquery((dom_node, "_ie_d"));
+                        let arm0_sels = array::concat([
+                            [sql_ast::aliased_item(sql_ast::col("_ie_d", key_alias), key_alias)],
+                            array::map(count_cols, fn(c) {
+                                sql_ast::aliased_item(
+                                    sql_ast::logical(sql_ast::LogicalOp::Coalesce, [sql_ast::col("_ie_g", c.1), sql_ast::lit_int(0)]),
+                                    c.1,
+                                )
+                            }),
+                        ]);
+                        let (next_ctes, inner_node) = if key_nullable {
+                            let g_cte: sql_ast::Cte = { name: "_ie_g", materialized: False, body: g_node };
+                            let arm0 = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                select_items: arm0_sels,
+                                from: dom_src,
+                                joins: [{
+                                    kind: sql_ast::JoinKind::Left,
+                                    source: sql_ast::FromSource::CteRef(("_ie_g", "_ie_g")),
+                                    on: Some(sql_ast::bin(
+                                        sql_ast::LogicalOp::Eq,
+                                        sql_ast::col("_ie_d", key_alias),
+                                        sql_ast::col("_ie_g", key_alias),
+                                    )),
+                                }],
+                            });
+                            let arm1_sels = array::concat([
+                                [sql_ast::aliased_item(sql_ast::col("_ie_m", key_alias), key_alias)],
+                                array::map(count_cols, fn(c) {
+                                    sql_ast::aliased_item(sql_ast::col("_ie_m", c.1), c.1)
+                                }),
+                            ]);
+                            let arm1 = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                select_items: arm1_sels,
+                                from: sql_ast::FromSource::CteRef(("_ie_g", "_ie_m")),
+                                wheres: [sql_ast::un(sql_ast::LogicalOp::IsNull, sql_ast::col("_ie_m", key_alias))],
+                            });
+                            (array::push(outer_ctes, g_cte), sql_ast::QueryNode::Union([{ distinct: False, body: arm0 }, { distinct: False, body: arm1 }]))
+                        } else {
+                            let arm0 = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                select_items: arm0_sels,
+                                from: dom_src,
+                                joins: [{
+                                    kind: sql_ast::JoinKind::Left,
+                                    source: sql_ast::FromSource::Subquery((g_node, "_ie_g")),
+                                    on: Some(sql_ast::bin(
+                                        sql_ast::LogicalOp::Eq,
+                                        sql_ast::col("_ie_d", key_alias),
+                                        sql_ast::col("_ie_g", key_alias),
+                                    )),
+                                }],
+                            });
+                            (outer_ctes, arm0)
+                        };
+                        let out_sels = array::concat([
+                            [sql_ast::aliased_item(sql_ast::col("_ie_out", key_alias), key_alias)],
+                            array::map(count_cols, fn(c) {
+                                sql_ast::aliased_item(sql_ast::col("_ie_out", c.1), c.1)
+                            }),
+                        ]);
+                        let synths = array::concat([
+                            [(key_slot, sql_ast::col("_ie_out", key_alias))],
+                            array::map(count_cols, fn(c) { (c.0, sql_ast::col("_ie_out", c.1)) }),
+                        ]);
+                        let outs = array::concat([
+                            [(key_slot, key_alias)],
+                            array::map(count_cols, fn(c) { (c.0, c.1) }),
+                        ]);
+                        Ok(empty_query_cfg(q_in.cfg, param_state_of(q_in)) <~ {
+                            ctes: next_ctes,
+                            from: sql_ast::FromSource::Subquery((inner_node, "_ie_out")),
+                            select_items: out_sels,
+                            pred_reqs: q_in.pred_reqs,
+                            codec_reqs: q_in.codec_reqs,
+                            time_params: q_in.time_params,
+                            synth_aliases: synths,
+                            out_aliases: outs,
+                            collapsed_alias_max: array::length(prel.features.alias_ds) - 1,
+                        })
+                    },
+                }
+            },
+        }
+    };
+
 def apply_reduce_column_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Int, Int, String), Int, Option(Array(Int)), SqlEmitCfg, ParamState, BuildEnv) -> Result(SqlQuery, String) =
     fn(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env) {
         let parent_rel = info.0;
@@ -3990,6 +4238,7 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                             proof::PlanNode::ReduceMany(info) => apply_reduce_many_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
                             proof::PlanNode::ReduceManyCond(info) => apply_reduce_many_cond_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
                             proof::PlanNode::ReduceColumn(info) => apply_reduce_column_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
+                            proof::PlanNode::IncludeEmpty(info) => apply_include_empty_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
                             proof::PlanNode::OrderBy(info) => match build_query_env(ctx, info.0, narrowed_arm_ds, eff_arms, cfg, ps, env) {
                                 Err(e) => Err(e),
                                 Ok(q_in) => apply_order_by_query(ctx, rel, info.0, q_in, info.1),
@@ -5237,6 +5486,7 @@ def collect_plan_params_cfg: Fn(proof::ProofCtx, Int, SqlEmitCfg, ParamState) ->
                 proof::PlanNode::Reduce(info) => collect_plan_params_cfg(ctx, info.0, cfg, ps),
                 proof::PlanNode::ReduceMany(info) => collect_plan_params_cfg(ctx, info.0, cfg, ps),
                 proof::PlanNode::ReduceColumn(info) => collect_plan_params_cfg(ctx, info.0, cfg, ps),
+                proof::PlanNode::IncludeEmpty(info) => collect_plan_params_cfg(ctx, info.0, cfg, ps),
                 proof::PlanNode::OrderBy(info) => collect_plan_params_cfg(ctx, info.0, cfg, ps),
                 proof::PlanNode::Slice(info) => collect_plan_params_cfg(ctx, info.0, cfg, ps),
                 proof::PlanNode::FilterMember(info) => {
