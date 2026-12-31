@@ -1280,6 +1280,8 @@ const modelJson = JSON.stringify({
   ds_view_sql: m.ds_view_sql ?? [],
   domain_deps: m.domain_deps ?? [],
   field_nominal_type: m.field_nominal_type ?? [],
+  enum_map_otherwise: m.enum_map_otherwise ?? [],
+  enum_map_wire_type: m.enum_map_wire_type ?? [],
 });
 const predIdsJson = JSON.stringify(preds.map((p) => p[1]));
 const predSqlsJson = JSON.stringify(preds.map((p) => p[2]));

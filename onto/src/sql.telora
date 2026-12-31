@@ -309,6 +309,116 @@ def push_codec_req: Fn(SqlQuery, Int, String) -> (SqlQuery, String) = fn(q, cb_i
     (q <~ { codec_reqs: array::push(q.codec_reqs, (cb_id, logical)) }, placeholder)
 };
 
+def is_prequoted_sql_str: Fn(String) -> Bool = fn(s) {
+    string::length(s) >= 2 && string::starts_with(s, "'") && string::ends_with(s, "'")
+};
+
+def format_codec_wire: Fn(String, Int) -> String = fn(wire, wire_ty) {
+    if is_prequoted_sql_str(wire) {
+        wire
+    } else if wire_ty == table::TY_INT || wire_ty == table::TY_FLOAT {
+        match string::parse@[Int](wire) {
+            Ok(_) => wire,
+            Err(_) => match string::parse@[Float](wire) {
+                Ok(_) => wire,
+                Err(_) => sql_escape_str(wire),
+            },
+        }
+    } else {
+        sql_escape_str(wire)
+    }
+};
+
+def emit_codec_cmp: Fn(table::StaticModel, String, String, String, Int) -> Option(String) =
+    fn(model, col, op, logical, codec_cb) {
+        match table::find_enum_map_by_codec_cb(model, codec_cb) {
+            None => None,
+            Some(em_id) => {
+                let wty = table::enum_map_wire_type_at(model, em_id);
+                let wires = table::enum_map_wires_for_label(model, em_id, logical);
+                let n = array::length(wires);
+                if n > 1 {
+                    let lits = join_strs(array::map(wires, fn(w) { format_codec_wire(w, wty) }), ", ");
+                    if op == "=" {
+                        Some(`\{col} IN (\{lits})`)
+                    } else if op == "!=" || op == "<>" {
+                        Some(`\{col} NOT IN (\{lits})`)
+                    } else {
+                        None
+                    }
+                } else if n == 1 {
+                    Some(`\{col} \{op} \{format_codec_wire(wires[0], wty)}`)
+                } else {
+                    let oth = table::enum_map_otherwise_name(model, em_id);
+                    if oth != "" && oth == logical {
+                        let all_w = table::enum_map_all_wires(model, em_id);
+                        if array::length(all_w) == 0 {
+                            if op == "=" { Some(`\{col} IS NOT NULL`) }
+                            else if op == "!=" || op == "<>" { Some("1 = 0") }
+                            else { None }
+                        } else {
+                            let all_lits = join_strs(array::map(all_w, fn(w) { format_codec_wire(w, wty) }), ", ");
+                            if op == "=" {
+                                Some(`(\{col} IS NOT NULL AND \{col} NOT IN (\{all_lits}))`)
+                            } else if op == "!=" || op == "<>" {
+                                Some(`\{col} IN (\{all_lits})`)
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+            },
+        }
+    };
+
+def emit_codec_in_list: Fn(table::StaticModel, String, Array(String), Int) -> Option(String) =
+    fn(model, col, vals, codec_cb) {
+        match table::find_enum_map_by_codec_cb(model, codec_cb) {
+            None => None,
+            Some(em_id) => {
+                let wty = table::enum_map_wire_type_at(model, em_id);
+                let oth = table::enum_map_otherwise_name(model, em_id);
+                let folded = array::fold(vals, ([].ty!(Array(String)), False, True), fn(acc, v) {
+                    let ws = table::enum_map_wires_for_label(model, em_id, v);
+                    if array::length(ws) > 0 {
+                        let next_w = array::fold(ws, acc.0, fn(wa, w) {
+                            let lit = format_codec_wire(w, wty);
+                            if array::any(wa, fn(x) { x == lit }) { wa } else { array::push(wa, lit) }
+                        });
+                        (next_w, acc.1, acc.2)
+                    } else if oth != "" && oth == v {
+                        (acc.0, True, acc.2)
+                    } else {
+                        (acc.0, acc.1, False)
+                    }
+                });
+                if !folded.2 {
+                    None
+                } else {
+                    let all_w = table::enum_map_all_wires(model, em_id);
+                    let oth_clause = if array::length(all_w) == 0 {
+                        `(\{col} IS NOT NULL)`
+                    } else {
+                        let all_lits = join_strs(array::map(all_w, fn(w) { format_codec_wire(w, wty) }), ", ");
+                        `(\{col} IS NOT NULL AND \{col} NOT IN (\{all_lits}))`
+                    };
+                    if folded.1 && array::length(folded.0) > 0 {
+                        Some(`((\{col} IN (\{join_strs(folded.0, ", ")})) OR \{oth_clause})`)
+                    } else if folded.1 {
+                        Some(oth_clause)
+                    } else if array::length(folded.0) > 0 {
+                        Some(`(\{col} IN (\{join_strs(folded.0, ", ")}))`)
+                    } else {
+                        None
+                    }
+                }
+            },
+        }
+    };
+
 def slot_ref: Fn(proof::ProofCtx, Int) -> Result(String, String) = fn(ctx, sid) {
     let fid = proof::slot_field_id(ctx, sid);
     let alias_idx = proof::slot_alias(ctx, sid);
@@ -595,8 +705,13 @@ def render_sql_pred: Fn(proof::ProofCtx, SqlQuery, proof::SqlPred) -> Result((Sq
             proof::SqlPred::ConstCmp(t) => match slot_ref_synth(ctx, q.synth_aliases, t.0) {
                 Err(e) => Err(e),
                 Ok(col) => if t.3 >= 0 {
-                    let req = push_codec_req(q, t.3, t.2);
-                    Ok((req.0, `(\{col} \{t.1} \{req.1})`))
+                    match emit_codec_cmp(ctx.model, col, t.1, t.2, t.3) {
+                        Some(clause) => Ok((q, `(\{clause})`)),
+                        None => {
+                            let req = push_codec_req(q, t.3, t.2);
+                            Ok((req.0, `(\{col} \{t.1} \{req.1})`))
+                        },
+                    }
                 } else {
                     let fid = proof::slot_field_id(ctx, t.0);
                     let is_num = fid < 0 || table::field_type(ctx.model, fid) == table::TY_INT || table::field_type(ctx.model, fid) == table::TY_FLOAT;
@@ -613,8 +728,13 @@ def render_sql_pred: Fn(proof::ProofCtx, SqlQuery, proof::SqlPred) -> Result((Sq
             proof::SqlPred::NullSafeConst(t) => match slot_ref_synth(ctx, q.synth_aliases, t.0) {
                 Err(e) => Err(e),
                 Ok(col) => if t.2 >= 0 {
-                    let req = push_codec_req(q, t.2, t.1);
-                    Ok((req.0, `(\{col} IS \{req.1})`))
+                    match emit_codec_cmp(ctx.model, col, "IS", t.1, t.2) {
+                        Some(clause) => Ok((q, `(\{clause})`)),
+                        None => {
+                            let req = push_codec_req(q, t.2, t.1);
+                            Ok((req.0, `(\{col} IS \{req.1})`))
+                        },
+                    }
                 } else {
                     let fid = proof::slot_field_id(ctx, t.0);
                     let lit = match format_ext_param_lit(ctx.model, fid, t.1) {
@@ -636,16 +756,22 @@ def render_sql_pred: Fn(proof::ProofCtx, SqlQuery, proof::SqlPred) -> Result((Sq
                 Err(e) => Err(e),
                 Ok(col) => if array::length(t.1) == 0 {
                     Ok((q, "(1 = 0)"))
+                } else if t.2 >= 0 {
+                    match emit_codec_in_list(ctx.model, col, t.1, t.2) {
+                        Some(clause) => Ok((q, clause)),
+                        None => {
+                            let packed = array::fold(t.1, (q, [].ty!(Array(String))), fn(st, v) {
+                                let req = push_codec_req(st.0, t.2, v);
+                                (req.0, array::push(st.1, req.1))
+                            });
+                            Ok((packed.0, `(\{col} IN (\{join_strs(packed.1, ", ")}))`))
+                        },
+                    }
                 } else {
-                    let packed = array::fold(t.1, (q, [].ty!(Array(String))), fn(st, v) {
-                        if t.2 >= 0 {
-                            let req = push_codec_req(st.0, t.2, v);
-                            (req.0, array::push(st.1, req.1))
-                        } else {
-                            (st.0, array::push(st.1, sql_escape_str(v)))
-                        }
+                    let packed = array::fold(t.1, [].ty!(Array(String)), fn(st, v) {
+                        array::push(st, sql_escape_str(v))
                     });
-                    Ok((packed.0, `(\{col} IN (\{join_strs(packed.1, ", ")}))`))
+                    Ok((q, `(\{col} IN (\{join_strs(packed, ", ")}))`))
                 },
             },
             proof::SqlPred::StrMatch(t) => match slot_ref_synth(ctx, q.synth_aliases, t.0) {
@@ -1700,8 +1826,13 @@ def apply_filter_const_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, St
                 Ok(q) => match slot_ref_synth(ctx, q.synth_aliases, sid) {
                     Err(e) => Err(e),
                     Ok(col) => if codec_cb >= 0 {
-                        let req = push_codec_req(q, codec_cb, raw_val);
-                        Ok(req.0 <~ { wheres: array::push(req.0.wheres, `\{col} \{op} \{req.1}`) })
+                        match emit_codec_cmp(ctx.model, col, op, raw_val, codec_cb) {
+                            Some(clause) => Ok(q <~ { wheres: array::push(q.wheres, clause) }),
+                            None => {
+                                let req = push_codec_req(q, codec_cb, raw_val);
+                                Ok(req.0 <~ { wheres: array::push(req.0.wheres, `\{col} \{op} \{req.1}`) })
+                            },
+                        }
                     } else {
                         let fid = proof::slot_field_id(ctx, sid);
                         let is_num_ty = fid < 0
@@ -1736,18 +1867,24 @@ def apply_filter_in_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Array
                     Err(e) => Err(e),
                     Ok(col) => if array::length(vals) == 0 {
                         Ok(q <~ { wheres: array::push(q.wheres, "1 = 0") })
+                    } else if codec_cb >= 0 {
+                        match emit_codec_in_list(ctx.model, col, vals, codec_cb) {
+                            Some(clause) => Ok(q <~ { wheres: array::push(q.wheres, clause) }),
+                            None => {
+                                let packed = array::fold(vals, (q, [].ty!(Array(String))), fn(st, v) {
+                                    let req = push_codec_req(st.0, codec_cb, v);
+                                    (req.0, array::push(st.1, req.1))
+                                });
+                                let clause = `\{col} IN (\{join_strs(packed.1, ", ")})`;
+                                Ok(packed.0 <~ { wheres: array::push(packed.0.wheres, clause) })
+                            },
+                        }
                     } else {
-                        let acc0 = (q, [].ty!(Array(String)));
-                        let packed = array::fold(vals, acc0, fn(st, v) {
-                            if codec_cb >= 0 {
-                                let req = push_codec_req(st.0, codec_cb, v);
-                                (req.0, array::push(st.1, req.1))
-                            } else {
-                                (st.0, array::push(st.1, sql_escape_str(v)))
-                            }
+                        let packed = array::fold(vals, [].ty!(Array(String)), fn(st, v) {
+                            array::push(st, sql_escape_str(v))
                         });
-                        let clause = `\{col} IN (\{join_strs(packed.1, ", ")})`;
-                        Ok(packed.0 <~ { wheres: array::push(packed.0.wheres, clause) })
+                        let clause = `\{col} IN (\{join_strs(packed, ", ")})`;
+                        Ok(q <~ { wheres: array::push(q.wheres, clause) })
                     },
                 },
             },
