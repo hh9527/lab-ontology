@@ -747,6 +747,11 @@ function runIndependentGoldenChecks(casesByFamily) {
 const EXPECTED_COVERAGE = {
   fd_join_ref: {
     minTotal: 104,
+    requiredIds: [
+      "assoc/r=0/L=F/none",
+      "resolve/disj=T/L=T/f_alpha",
+      "null_pad_fd/coal_ps/L=T",
+    ],
     prefixes: {
       "assoc/r=0/": 16,
       "assoc/r=1/": 10,
@@ -761,6 +766,11 @@ const EXPECTED_COVERAGE = {
   },
   scalar_chain: {
     minTotal: 25,
+    requiredIds: [
+      "scalar/single/least_pb",
+      "scalar/chain2/none",
+      "scalar/chain_cw/ord",
+    ],
     prefixes: {
       "scalar/single/": 12,
       "scalar/chain2/": 4,
@@ -770,6 +780,11 @@ const EXPECTED_COVERAGE = {
   },
   bounds_order: {
     minTotal: 44,
+    requiredIds: [
+      "bounds/ds=1/none",
+      "bounds/ds=2/gc_grp",
+      "bounds/ds=4/top_per",
+    ],
     prefixes: {
       "bounds/ds=1/": 16,
       "bounds/ds=2/": 15,
@@ -778,6 +793,15 @@ const EXPECTED_COVERAGE = {
   },
   measure_fanout: {
     minTotal: 149,
+    requiredIds: [
+      "measure/base/sum_watts_by_ts",
+      "measure/recover/L=F/sum_ts",
+      "measure/recover/L=T/sum_ts",
+      "p0_via_fanned/plain/sum_ts",
+      "p0_via_fanned/neg/fanned_sum_ts",
+      "p0_via_fanned/recover_distinct/sum_ts",
+      "p0_via_fanned/recover_fixed_site/sum_ts",
+    ],
     prefixes: {
       "measure/base/": 8,
       "measure/neg/": 17,
@@ -825,6 +849,11 @@ function checkCoverageDegradation(casesByFamily) {
         errs.push(`coverage degradation: family=${fam} prefix=${pfx} expected>=${minCount} got=${got} (dropped ${minCount - got})`);
       }
     }
+    for (const reqId of spec.requiredIds ?? []) {
+      if (!seenIds.has(reqId)) {
+        errs.push(`missing required anchor id: family=${fam} id=${reqId}`);
+      }
+    }
   }
   return errs;
 }
@@ -832,9 +861,19 @@ function checkCoverageDegradation(casesByFamily) {
 function buildBaselineCoverageCases() {
   const out = {};
   for (const [fam, spec] of Object.entries(EXPECTED_COVERAGE)) {
+    const reqByPfx = {};
+    for (const id of spec.requiredIds ?? []) {
+      const pfx = Object.keys(spec.prefixes).find((p) => id.startsWith(p));
+      if (pfx) {
+        reqByPfx[pfx] = reqByPfx[pfx] ?? [];
+        reqByPfx[pfx].push(id);
+      }
+    }
     const cases = [];
     for (const [pfx, n] of Object.entries(spec.prefixes)) {
-      for (let i = 0; i < n; i++) cases.push({ id: `${pfx}case_${i}` });
+      const reqs = reqByPfx[pfx] ?? [];
+      for (const id of reqs) cases.push({ id });
+      for (let i = reqs.length; i < n; i++) cases.push({ id: `${pfx}case_${i}` });
     }
     out[fam] = cases;
   }
@@ -932,6 +971,19 @@ function runVerifierSelfTest() {
       ),
     };
     return checkCoverageDegradation(dropped);
+  });
+  // 6 (8th injection): swap a required anchor ID for a same-prefix synthetic ID (counts stay identical!)
+  expectFail("equal_count_id_swap", () => {
+    const baseline = buildBaselineCoverageCases();
+    const swapped = {
+      ...baseline,
+      measure_fanout: baseline.measure_fanout.map((c) =>
+        c.id === "p0_via_fanned/recover_distinct/sum_ts"
+          ? { id: "p0_via_fanned/recover_distinct/unrelated_filler" }
+          : c
+      ),
+    };
+    return checkCoverageDegradation(swapped);
   });
 
   console.log("\nProof Oracle Verifier Fault-Injection Self-Test");
