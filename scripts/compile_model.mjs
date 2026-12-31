@@ -57,7 +57,44 @@ const SOURCE_NAME = path.basename(ONTO_FILE);
 
 // --- 1. Lower .onto via ontoc CLI (or reuse previously lowered StaticModel with --reuse-lower) ---
 const ontoSrc = fs.readFileSync(ONTO_FILE, "utf8");
-const nsMatch = ontoSrc.match(/^\s*ontology\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/m);
+function stripOntoComments(src) {
+  let out = "";
+  let i = 0;
+  let inStr = false;
+  let esc = false;
+  let depth = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (depth > 0) {
+      if (ch === "/" && next === "*") { depth++; i += 2; }
+      else if (ch === "*" && next === "/") { depth--; i += 2; }
+      else { if (ch === "\n") out += "\n"; i++; }
+    } else if (inStr) {
+      out += ch;
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      i++;
+    } else if (ch === '"') {
+      inStr = true;
+      out += ch;
+      i++;
+    } else if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < src.length && src[i] !== "\n") i++;
+    } else if (ch === "/" && next === "*") {
+      depth = 1;
+      i += 2;
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return out;
+}
+const strippedOntoSrc = stripOntoComments(ontoSrc);
+const nsMatch = strippedOntoSrc.match(/^\s*ontology\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/m);
 const NS = OPTS.namespace ?? (nsMatch ? nsMatch[1] : "");
 const NS_PREFIX = NS ? `${NS}::` : "";
 const reuseLower = OPTS.reuseLower;
@@ -146,7 +183,7 @@ function stripComment(line) {
       continue;
     }
     if (ch === '"') { inStr = true; continue; }
-    if (ch === "#") return line.slice(0, i);
+    if (ch === "/" && line[i + 1] === "/") return line.slice(0, i);
   }
   return line;
 }
@@ -442,7 +479,7 @@ function parseIcOnto(src) {
   return { domains, datasets, subsets, traits, impls, unionsets, relations };
 }
 
-const ic = parseIcOnto(ontoSrc);
+const ic = parseIcOnto(strippedOntoSrc);
 console.log(
   `[compile_model] Parsed ${SOURCE_NAME}: domains=${ic.domains.size}, datasets=${ic.datasets.size}, subsets=${ic.subsets.length}, traits=${ic.traits.size}, impls=${ic.impls.length}, unionsets=${ic.unionsets.length}, relations=${ic.relations.length}`
 );

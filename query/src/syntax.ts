@@ -14,9 +14,21 @@ export function tokenize(source:string):Token[]{
 export function scanTokens(source:string,start:number,block:boolean):Token[]{
  let depth=0;
  const ts:Token[]=[];
- const re=/\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|\d+(?:\.\d+)?|[A-Za-z_][A-Za-z_0-9]*|::|\|>|->|==|!=|<=|>=|&&|\|\||[{}()[\],;:.$?=<>!&+*/%-]/gy;
+ const re=/\s+|\/\/[^\n]*|"(?:\\.|[^"\\])*"|\d+(?:\.\d+)?|[A-Za-z_][A-Za-z_0-9]*|::|\|>|->|==|!=|<=|>=|&&|\|\||[{}()[\],;:.$?=<>!&+*/%-]/gy;
  let offset=start;
  while(offset<source.length){
+  if(source[offset]==='/'&&source[offset+1]==='*'){
+   const startAt=offset;
+   let depth=1;
+   offset+=2;
+   while(offset<source.length&&depth>0){
+    if(source[offset]==='/'&&source[offset+1]==='*'){depth++;offset+=2;}
+    else if(source[offset]==='*'&&source[offset+1]==='/'){depth--;offset+=2;}
+    else{offset++;}
+   }
+   if(depth>0)throw new Fault('Unterminated block comment',startAt,{code:'unterminated-comment',stage:'syntax',suggestion:'请补全缺失的块注释结束符 */。'});
+   continue;
+  }
   re.lastIndex=offset;
   const m=re.exec(source);
   if(!m){
@@ -24,9 +36,8 @@ export function scanTokens(source:string,start:number,block:boolean):Token[]{
    throw new Fault('Unexpected character',offset,{stage:'syntax'});
   }
   const text=m[0];
-  if(text==='/'&&source[offset+1]==='*')throw new Fault('Unterminated block comment',offset,{code:'unterminated-comment',stage:'syntax',suggestion:'请补全缺失的块注释结束符 */。'});
   offset=re.lastIndex;
-  if(/^\s|^\/\/|^\/\*/.test(text))continue;
+  if(/^\s|^\/\//.test(text))continue;
   const kind=text[0]==='"'?'string':/^\d/.test(text)?'number':/^[A-Za-z_]/.test(text)?'id':'symbol';
   ts.push({text,at:m.index,kind});
   if(block){
