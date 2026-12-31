@@ -3,6 +3,7 @@
 //   2. SELECT DISTINCT (city, id) then project(city) MUST return 2 rows (never collapse to SELECT DISTINCT city).
 //   3. Ungrouped aggregate COUNT(*) on empty table MUST return 1 row.
 //   4. Pivot window_measure replay (P0 #3) MUST preserve AVG aggregate (picks B over A).
+//   5. Disjunctive o->site (project_id | parent_subnet_id) FD derivation + group_by(o) on SQLite.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -188,6 +189,85 @@ function runRows(db, qObj, label) {
   const win = runRows(db, getResultQuery(res.get("win_measure.dari")), "win_measure");
   assert.equal(JSON.parse(win.rows[0].cells)[0][0], "B", `window_measure AVG replay must pick B (60 > 50), got ${win.rows[0].cells}\nSQL: ${win.sql}`);
   console.log("[opt-soundness] #4 Pivot window_measure replay PASSED");
+}
+
+// =============================================================================
+// 5. Disjunctive o->site FD derivation + group_by(o) soundness on SQLite
+// =============================================================================
+{
+  const onto = `
+    ontology opt;
+    dataset SITE from "site" {
+      id: Text from "SITE_ID";
+      policy id(filter, group, sort);
+      site_name: Text? from "NAME";
+      policy site_name(filter, sort);
+      grain(id);
+    }
+    dataset DEV from "dev" {
+      id: Text from "id";
+      policy id(filter, group, sort);
+      project_id: Text? from "projectId";
+      policy project_id(filter, sort);
+      parent_subnet_id: Text? from "parentSubnetId";
+      policy parent_subnet_id(filter, sort);
+      grain(id);
+    }
+    dataset KPI from "kpi" {
+      res_id: Text from "resId";
+      policy res_id(filter, group, sort);
+      ts: Integer from "ts";
+      policy ts(filter, group, sort);
+      grain(res_id, ts);
+    }
+    relation DEV_KPI: DEV.id -> KPI.res_id roles(kpis, device);
+    relation DEV_SITE: DEV.project_id -> SITE.id | DEV.parent_subnet_id -> SITE.id optional roles(site, devices);
+  `;
+  const res = compileCases(onto, "Sqlite", [
+    {
+      file: "disj_site_fd.dari",
+      source: `
+        data result = query! {
+          from(opt::DEV as o)
+          |> connect(allow_none(o->site) as s)
+          |> connect(deny_none(o->kpis) as k)
+          |> group_by(o)
+          |> project({ id: o.id, site_name: s.site_name, n: count() })
+          |> order_by(asc($.id))
+          |> fit_to_view()
+        };
+      `,
+    },
+  ]);
+  const r = res.get("disj_site_fd.dari");
+  assert.equal(Boolean(r?.batch?.accepted), true, `disj_site_fd must be accepted: ${JSON.stringify(r)}`);
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE site (SITE_ID TEXT PRIMARY KEY, NAME TEXT);
+    CREATE TABLE dev (id TEXT PRIMARY KEY, projectId TEXT, parentSubnetId TEXT);
+    CREATE TABLE kpi (resId TEXT, ts INTEGER);
+  `);
+  db.prepare("INSERT INTO site VALUES (?, ?)").run("S1", "Site A");
+  db.prepare("INSERT INTO site VALUES (?, ?)").run("S2", "Site B");
+  db.prepare("INSERT INTO dev VALUES (?, ?, ?)").run("d1", "S1", null);
+  db.prepare("INSERT INTO dev VALUES (?, ?, ?)").run("d2", null, "S2");
+  db.prepare("INSERT INTO dev VALUES (?, ?, ?)").run("d3", "S1", "S2");
+  db.prepare("INSERT INTO kpi VALUES (?, ?)").run("d1", 1);
+  db.prepare("INSERT INTO kpi VALUES (?, ?)").run("d1", 2);
+  db.prepare("INSERT INTO kpi VALUES (?, ?)").run("d2", 1);
+  db.prepare("INSERT INTO kpi VALUES (?, ?)").run("d3", 1);
+
+  const out = runRows(db, getResultQuery(r), "disj_site_fd");
+  assert.deepEqual(
+    out.rows.map((row) => ({ id: row.id, site_name: row.site_name, n: Number(row.n) })),
+    [
+      { id: "d1", site_name: "Site A", n: 2 },
+      { id: "d2", site_name: "Site B", n: 1 },
+      { id: "d3", site_name: null, n: 1 },
+    ],
+    `disj_site_fd unexpected rows: ${JSON.stringify(out.rows)}\nSQL: ${out.sql}`,
+  );
+  console.log("[opt-soundness] #5 Disjunctive o->site FD + group_by(o) PASSED");
 }
 
 console.log("[opt-soundness] ALL CHECKS PASSED");
