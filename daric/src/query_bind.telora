@@ -1511,7 +1511,17 @@ def lower_filter_to_sql_pred: Fn(BindState, Value) -> Result(proof::SqlPred, dia
                     },
                     Ok(("in_range", _)) => Err(err_at(v, "query-filter", "in_range(...) cannot be combined inside &&/||/!; use a separate filter(in_range(...)) stage")),
                     Ok(("deny_none", args)) => match array::get(args, 0) {
-                        Some(inner) => lower_filter_to_sql_pred(st, inner),
+                        Some(inner) => match lower_filter_to_sql_pred(st, inner) {
+                            Err(e) => Err(e),
+                            Ok(sp) => match proof::rel_at(st.ctx, st.rel_id) {
+                                Ok(rel) => if proof::sql_pred_can_be_unknown(st.ctx, rel.features, sp) {
+                                    Ok(proof::SqlPred::UnwrapFalse(sp))
+                                } else {
+                                    Ok(sp)
+                                },
+                                Err(_) => Ok(sp),
+                            },
+                        },
                         None => Err(err_at(v, "query-filter", "deny_none: expected 1 argument")),
                     },
                     Ok(("contains", args)) => match (array::get(args, 0), array::get(args, 1)) {
@@ -1954,10 +1964,10 @@ def apply_filter_exists_value_call: Fn(BindState, Value, Array(UpstreamEntry), A
         }
     };
 
-def checked_filter_pred: Fn(BindState, Value, proof::SqlPred) -> Result(BindState, diag::SpanError) =
-    fn(st, pred, sp) {
-        if proof::sql_pred_has_join_padded_unknown(st.ctx, st.rel_id, sp) {
-            Err(err_at(pred, "missing-policy-required", "predicate over outer-join-nullable field requires explicit missing policy (unwrap_or(..., False), is_some, or is_none)"))
+def checked_filter_pred: Fn(BindState, Value, proof::SqlPred, Bool) -> Result(BindState, diag::SpanError) =
+    fn(st, pred, sp, explicit_deny_none) {
+        if !explicit_deny_none && proof::sql_pred_needs_missing_policy(st.ctx, st.rel_id, sp) {
+            Err(err_at(pred, "missing-policy-required", "reverse/negated predicate (!=, <, <=, !) over outer-join-nullable field requires explicit missing policy (unwrap_or(..., False) or deny_none(...))"))
         } else {
             match proof::filter_pred(st.ctx, st.rel_id, sp) {
                 Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1 }),
@@ -1966,8 +1976,8 @@ def checked_filter_pred: Fn(BindState, Value, proof::SqlPred) -> Result(BindStat
         }
     };
 
-def apply_filter_value: Fn(BindState, Value, Array(UpstreamEntry), Array(Value)) -> Result(BindState, diag::SpanError) =
-    fn(st, step_v, upstream, args) {
+def apply_filter_value_mode: Fn(BindState, Value, Array(UpstreamEntry), Array(Value), Bool) -> Result(BindState, diag::SpanError) =
+    fn(st, step_v, upstream, args, explicit_deny_none) {
         match array::get(args, 0) {
             None => Err(err_at(step_v, "query-filter", "filter: expected predicate argument")),
             Some(raw_pred) => match unwrap_false_fallback_flagged(raw_pred) {
@@ -2013,7 +2023,7 @@ def apply_filter_value: Fn(BindState, Value, Array(UpstreamEntry), Array(Value))
                         Ok(("is_member", cargs)) => apply_filter_member_call(st, pred, cargs, True),
                         Ok(("exists", cargs)) => apply_filter_exists_call(st, pred, upstream, cargs, True),
                         Ok(("exists_value", cargs)) => apply_filter_exists_value_call(st, pred, upstream, cargs, True),
-                        Ok(("deny_none", cargs)) => apply_filter_value(st, pred, upstream, cargs),
+                        Ok(("deny_none", cargs)) => apply_filter_value_mode(st, pred, upstream, cargs, True),
                         _ => match lower_filter_to_sql_pred(st, pred) {
                             Err(e) => Err(e),
                             Ok(sp) => match proof::filter_pred(st.ctx, st.rel_id, sp) {
@@ -2023,21 +2033,17 @@ def apply_filter_value: Fn(BindState, Value, Array(UpstreamEntry), Array(Value))
                         },
                     },
                     Ok("binary") => match (qast_get_str(pred, "op"), qast_get_field(pred, "left"), qast_get_field(pred, "right")) {
-                        (Ok("&&"), Ok(lv), Ok(rv)) => match apply_filter_value(st, lv, upstream, [lv]) {
+                        (Ok("&&"), Ok(lv), Ok(rv)) => match apply_filter_value_mode(st, lv, upstream, [lv], explicit_deny_none) {
                             Err(e) => Err(e),
-                            Ok(st1) => apply_filter_value(st1, rv, upstream, [rv]),
+                            Ok(st1) => apply_filter_value_mode(st1, rv, upstream, [rv], explicit_deny_none),
                         },
                         (Ok("in"), Ok(lv), Ok(rv)) => match (resolve_field_value(st, lv, "filter in"), lift_str(rv, "query-filter", qast_get_items(rv, "items"))) {
-                            (Ok(sid), Ok(items)) => if proof::slot_is_join_padded_nullable(st.ctx, st.rel_id, sid) {
-                                Err(err_at(lv, "missing-policy-required", "predicate over outer-join-nullable field requires explicit missing policy (unwrap_or(..., False), is_some, or is_none)"))
-                            } else {
-                                match resolve_val_list_for_slot(st, sid, items) {
-                                    Ok(vp) => match proof::filter_in(st.ctx, st.rel_id, sid, vp.0, vp.1) {
-                                        Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1 }),
-                                        Err(e) => Err(err_at(pred, "query-filter", e)),
-                                    },
-                                    Err(e) => Err(e),
-                                }
+                            (Ok(sid), Ok(items)) => match resolve_val_list_for_slot(st, sid, items) {
+                                Ok(vp) => match proof::filter_in(st.ctx, st.rel_id, sid, vp.0, vp.1) {
+                                    Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1 }),
+                                    Err(e) => Err(err_at(pred, "query-filter", e)),
+                                },
+                                Err(e) => Err(e),
                             },
                             (Err(e), _) => Err(e),
                             (_, Err(e)) => Err(e),
@@ -2061,22 +2067,18 @@ def apply_filter_value: Fn(BindState, Value, Array(UpstreamEntry), Array(Value))
                                 }
                             } else if is_field_like(rv) {
                                 match lower_filter_to_sql_pred(st, pred) {
-                                    Ok(sp) => checked_filter_pred(st, pred, sp),
+                                    Ok(sp) => checked_filter_pred(st, pred, sp, explicit_deny_none),
                                     Err(e) => Err(e),
                                 }
                             } else {
                                 match resolve_field_value(st, lv, "filter cmp") {
                                     Err(e) => Err(e),
-                                    Ok(sid) => if proof::slot_is_join_padded_nullable(st.ctx, st.rel_id, sid) {
-                                        Err(err_at(lv, "missing-policy-required", "predicate over outer-join-nullable field requires explicit missing policy (unwrap_or(..., False), is_some, or is_none)"))
-                                    } else {
-                                        match resolve_val_for_slot(st, sid, rv) {
-                                            Ok(vp) => match proof::filter_const(st.ctx, st.rel_id, sid, "=", vp.0, vp.1) {
-                                                Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1 }),
-                                                Err(e) => Err(err_at(pred, "query-filter", e)),
-                                            },
-                                            Err(e) => Err(e),
-                                        }
+                                    Ok(sid) => match resolve_val_for_slot(st, sid, rv) {
+                                        Ok(vp) => match proof::filter_const(st.ctx, st.rel_id, sid, "=", vp.0, vp.1) {
+                                            Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1 }),
+                                            Err(e) => Err(err_at(pred, "query-filter", e)),
+                                        },
+                                        Err(e) => Err(e),
                                     },
                                 }
                             }
@@ -2100,14 +2102,14 @@ def apply_filter_value: Fn(BindState, Value, Array(UpstreamEntry), Array(Value))
                                 }
                             } else if is_field_like(rv) {
                                 match lower_filter_to_sql_pred(st, pred) {
-                                    Ok(sp) => checked_filter_pred(st, pred, sp),
+                                    Ok(sp) => checked_filter_pred(st, pred, sp, explicit_deny_none),
                                     Err(e) => Err(e),
                                 }
                             } else {
                                 match resolve_field_value(st, lv, "filter cmp") {
                                     Err(e) => Err(e),
-                                    Ok(sid) => if proof::slot_is_join_padded_nullable(st.ctx, st.rel_id, sid) {
-                                        Err(err_at(lv, "missing-policy-required", "predicate over outer-join-nullable field requires explicit missing policy (unwrap_or(..., False), is_some, or is_none)"))
+                                    Ok(sid) => if !explicit_deny_none && proof::slot_is_join_padded_nullable(st.ctx, st.rel_id, sid) {
+                                        Err(err_at(lv, "missing-policy-required", "reverse/negated predicate (!=, <, <=, !) over outer-join-nullable field requires explicit missing policy (unwrap_or(..., False) or deny_none(...))"))
                                     } else {
                                         match resolve_val_for_slot(st, sid, rv) {
                                             Ok(vp) => match proof::filter_const(st.ctx, st.rel_id, sid, "!=", vp.0, vp.1) {
@@ -2132,8 +2134,8 @@ def apply_filter_value: Fn(BindState, Value, Array(UpstreamEntry), Array(Value))
                             } else if (op == "<" || op == "<=" || op == ">" || op == ">=") && !is_field_like(rv) {
                                 match resolve_field_value(st, lv, "filter cmp") {
                                     Err(e) => Err(e),
-                                    Ok(sid) => if proof::slot_is_join_padded_nullable(st.ctx, st.rel_id, sid) {
-                                        Err(err_at(lv, "missing-policy-required", "predicate over outer-join-nullable field requires explicit missing policy (unwrap_or(..., False), is_some, or is_none)"))
+                                    Ok(sid) => if !explicit_deny_none && (op == "<" || op == "<=") && proof::slot_is_join_padded_nullable(st.ctx, st.rel_id, sid) {
+                                        Err(err_at(lv, "missing-policy-required", "reverse/negated predicate (!=, <, <=, !) over outer-join-nullable field requires explicit missing policy (unwrap_or(..., False) or deny_none(...))"))
                                     } else {
                                         match resolve_val_for_slot(st, sid, rv) {
                                             Ok(vp) => match proof::filter_const(st.ctx, st.rel_id, sid, op, vp.0, vp.1) {
@@ -2146,7 +2148,7 @@ def apply_filter_value: Fn(BindState, Value, Array(UpstreamEntry), Array(Value))
                                 }
                             } else {
                                 match lower_filter_to_sql_pred(st, pred) {
-                                    Ok(sp) => checked_filter_pred(st, pred, sp),
+                                    Ok(sp) => checked_filter_pred(st, pred, sp, explicit_deny_none),
                                     Err(e) => Err(e),
                                 }
                             }
@@ -2160,7 +2162,7 @@ def apply_filter_value: Fn(BindState, Value, Array(UpstreamEntry), Array(Value))
                                 Ok(("exists", cargs)) => apply_filter_exists_call(st, pred, upstream, cargs, False),
                                 Ok(("exists_value", cargs)) => apply_filter_exists_value_call(st, pred, upstream, cargs, False),
                                 _ => match lower_filter_to_sql_pred(st, pred) {
-                                    Ok(sp) => checked_filter_pred(st, pred, sp),
+                                    Ok(sp) => checked_filter_pred(st, pred, sp, explicit_deny_none),
                                     Err(e) => match lower_scalar_value(st, inner) {
                                         Ok(se) => match proof::filter_scalar(st.ctx, st.rel_id, scalar::ScalarExpr::Not(se)) {
                                             Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1 }),
@@ -2171,7 +2173,7 @@ def apply_filter_value: Fn(BindState, Value, Array(UpstreamEntry), Array(Value))
                                 },
                             },
                             _ => match lower_filter_to_sql_pred(st, pred) {
-                                Ok(sp) => checked_filter_pred(st, pred, sp),
+                                Ok(sp) => checked_filter_pred(st, pred, sp, explicit_deny_none),
                                 Err(e) => match lower_scalar_value(st, inner) {
                                     Ok(se) => match proof::filter_scalar(st.ctx, st.rel_id, scalar::ScalarExpr::Not(se)) {
                                         Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1 }),
@@ -2190,13 +2192,18 @@ def apply_filter_value: Fn(BindState, Value, Array(UpstreamEntry), Array(Value))
                         },
                     },
                     _ => match lower_filter_to_sql_pred(st, pred) {
-                        Ok(sp) => checked_filter_pred(st, pred, sp),
+                        Ok(sp) => checked_filter_pred(st, pred, sp, explicit_deny_none),
                         Err(e) => Err(e),
                     },
                 }
                 },
             },
         }
+    };
+
+def apply_filter_value: Fn(BindState, Value, Array(UpstreamEntry), Array(Value)) -> Result(BindState, diag::SpanError) =
+    fn(st, step_v, upstream, args) {
+        apply_filter_value_mode(st, step_v, upstream, args, False)
     };
 
 def auto_wrap_if_reduced: Fn(BindState, Value) -> Result(BindState, diag::SpanError) =
