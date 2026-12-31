@@ -744,6 +744,103 @@ function runIndependentGoldenChecks(casesByFamily) {
   return errs;
 }
 
+const EXPECTED_COVERAGE = {
+  fd_join_ref: {
+    minTotal: 104,
+    prefixes: {
+      "assoc/r=0/": 16,
+      "assoc/r=1/": 10,
+      "resolve/disj=F/": 16,
+      "resolve/disj=T/": 16,
+      "priority/L=F/": 8,
+      "priority/L=T/": 8,
+      "via/v=0/": 16,
+      "via/v=1/": 12,
+      "null_pad_fd/coal_ps/": 2,
+    },
+  },
+  scalar_chain: {
+    minTotal: 25,
+    prefixes: {
+      "scalar/single/": 12,
+      "scalar/chain2/": 4,
+      "scalar/chain3/": 5,
+      "scalar/chain_cw/": 4,
+    },
+  },
+  bounds_order: {
+    minTotal: 44,
+    prefixes: {
+      "bounds/ds=1/": 16,
+      "bounds/ds=2/": 15,
+      "bounds/ds=4/": 13,
+    },
+  },
+  measure_fanout: {
+    minTotal: 149,
+    prefixes: {
+      "measure/base/": 8,
+      "measure/neg/": 17,
+      "measure/n1_dev/": 6,
+      "measure/via_n1/": 4,
+      "measure/recover/": 2,
+      "measure/padded_left/": 2,
+      "count_if/s=0/": 21,
+      "count_if/s=1/": 21,
+      "count_if/s=2/": 21,
+      "count_if/s=3/": 21,
+      "cd/s=0/": 2,
+      "cd/s=1/": 2,
+      "cd/s=2/": 2,
+      "cd/s=3/": 2,
+      "cd/s=4/": 3,
+      "cd/s=5/": 3,
+      "via_1n/fwd/": 4,
+      "via_1n/rev/": 4,
+      "p0_via_fanned/plain/": 1,
+      "p0_via_fanned/neg/": 1,
+      "p0_via_fanned/recover_distinct/": 1,
+      "p0_via_fanned/recover_fixed_site/": 1,
+    },
+  },
+};
+
+function checkCoverageDegradation(casesByFamily) {
+  const errs = [];
+  for (const [fam, spec] of Object.entries(EXPECTED_COVERAGE)) {
+    const cases = casesByFamily[fam] ?? [];
+    if (cases.length < spec.minTotal) {
+      errs.push(`coverage degradation: family=${fam} expected>=${spec.minTotal} got=${cases.length} (dropped ${spec.minTotal - cases.length})`);
+    }
+    const seenIds = new Set();
+    for (const c of cases) {
+      if (seenIds.has(c.id)) {
+        errs.push(`duplicate case id in family=${fam}: ${c.id}`);
+      }
+      seenIds.add(c.id);
+    }
+    for (const [pfx, minCount] of Object.entries(spec.prefixes)) {
+      const got = cases.filter((c) => c.id.startsWith(pfx)).length;
+      if (got < minCount) {
+        errs.push(`coverage degradation: family=${fam} prefix=${pfx} expected>=${minCount} got=${got} (dropped ${minCount - got})`);
+      }
+    }
+  }
+  return errs;
+}
+
+function buildBaselineCoverageCases() {
+  const out = {};
+  for (const [fam, spec] of Object.entries(EXPECTED_COVERAGE)) {
+    const cases = [];
+    for (const [pfx, n] of Object.entries(spec.prefixes)) {
+      for (let i = 0; i < n; i++) cases.push({ id: `${pfx}case_${i}` });
+    }
+    out[fam] = cases;
+  }
+  return out;
+}
+
 function runVerifierSelfTest() {
   const mkCounters = () => ({ fdChecks: 0, fdRepeatedLhs: 0, fdAllNullCollision: 0, fdNonTrivialRhs: 0, ukChecks: 0, nullChecks: 0, boundChecks: 0, orderChecks: 0, orderDirChecks: 0, extChecks: 0, measureChecks: 0, rejectChecks: 0, countIfChecks: 0 });
   const db = new DatabaseSync(":memory:");
@@ -821,6 +918,21 @@ function runVerifierSelfTest() {
     sql_raw: "SELECT g AS c0, SUM(v) AS c1 FROM t GROUP BY g UNION ALL SELECT 'A' AS c0, 100 AS c1",
     sql_obs: "SELECT g AS c0, SUM(v) AS c1 FROM t GROUP BY g UNION ALL SELECT 'A' AS c0, 100 AS c1",
   }, "selftest", db, mkCounters()));
+  // 5 (7th injection): pre-join failure drops a batch of 10 downstream cases before registration
+  expectFail("pre_join_batch_disappeared", () => {
+    const baseline = buildBaselineCoverageCases();
+    const baseErrs = checkCoverageDegradation(baseline);
+    if (baseErrs.length > 0) {
+      return []; // baseline itself broken -> fail self-test loudly
+    }
+    const dropped = {
+      ...baseline,
+      measure_fanout: baseline.measure_fanout.filter(
+        (c) => !c.id.startsWith("measure/n1_dev/") && !c.id.startsWith("measure/via_n1/")
+      ),
+    };
+    return checkCoverageDegradation(dropped);
+  });
 
   console.log("\nProof Oracle Verifier Fault-Injection Self-Test");
   let failed = 0;
@@ -905,6 +1017,12 @@ for (const fam of FAMILIES) {
   totalFailed += failed;
 }
 
+const coverageErrs = checkCoverageDegradation(casesByFamily);
+for (const ce of coverageErrs) {
+  totalFailed++;
+  allFailures.push({ fam: "coverage", id: "<manifest>", db: "<coverage>", sqlRaw: "", sqlObs: "", err: ce });
+}
+
 const goldenErrs = runIndependentGoldenChecks(casesByFamily);
 for (const ge of goldenErrs) {
   totalFailed++;
@@ -926,13 +1044,14 @@ console.log(
 console.log(
   `Checks exercised: fd=${counters.fdChecks} (rep=${counters.fdRepeatedLhs} nullCol=${counters.fdAllNullCollision} nonTriv=${counters.fdNonTrivialRhs} dropLhs=${totalDroppedFdLhs}) ` +
   `uk=${counters.ukChecks} null=${counters.nullChecks} bound=${counters.boundChecks} order=${counters.orderChecks} orderDir=${counters.orderDirChecks} ` +
-  `extremum=${counters.extChecks} measure=${counters.measureChecks} reject=${counters.rejectChecks} count_if=${counters.countIfChecks} golden=${goldenErrs.length === 0 ? "PASS" : "FAIL"}`
+  `extremum=${counters.extChecks} measure=${counters.measureChecks} reject=${counters.rejectChecks} count_if=${counters.countIfChecks} coverage=${coverageErrs.length === 0 ? "PASS" : "FAIL"} golden=${goldenErrs.length === 0 ? "PASS" : "FAIL"}`
 );
 
 const nonVacuous =
   summary.every((s) => s.cases > 0) &&
   counters.fdChecks > 0 &&
   counters.fdRepeatedLhs > 0 &&
+  counters.fdAllNullCollision > 0 &&
   counters.fdNonTrivialRhs > 0 &&
   counters.ukChecks > 0 &&
   counters.nullChecks > 0 &&
