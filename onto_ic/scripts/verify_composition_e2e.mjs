@@ -143,7 +143,7 @@ try {
     data rows = query! {
       from(ic::NETWORK_DEVICE as d)
         |> connect(allow_none(d->site) as s)
-        |> filter(exists(d->alarms_by_device_id as a, is_some(a.csn)))
+        |> filter(exists(d->alarms_by_device_id as a, is_some(a.alarm_sequence_number)))
         |> project({ device: d.name, site: s.name })
         |> order_by(asc($.device))
         |> top(5)

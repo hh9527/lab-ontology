@@ -297,6 +297,7 @@ type LowerEnv = struct {
     cols: Array(ColMeta),
     projected: Bool,
     ordering: Array(ResultOrder),
+    order_terms: Array((Int, Bool)),
     references: Array(Reference),
     parameters: Array(Binding),
     constants: Array(Constant),
@@ -382,7 +383,7 @@ def mk_err: Fn(String) -> reports::Diagnostic = fn(msg) {
 def encode_literal_for_slot: Fn(LowerEnv, Int, Value) -> Result((String, Int, LowerEnv), String) = fn(env, sid, rhs) {
     let k = tag_of(rhs);
     let fid = proof::slot_field_id(env.ctx, sid);
-    if k == "call" && string::contains(call_name(rhs), "::") && array::length(call_args(rhs)) == 1 {
+    if k == "call" && (string::contains(call_name(rhs), "::") || quantity::parse_quant(call_name(rhs)) != None) && array::length(call_args(rhs)) == 1 {
         encode_literal_for_slot(env, sid, call_args(rhs)[0])
     } else if k == "literal" {
         let lt = str_of(field_of(rhs, "literal"));
@@ -733,6 +734,36 @@ def apply_filter_step: Fn(LowerEnv, Value) -> Result(LowerEnv, String) = fn(env,
                             }
                         },
                     }
+                } else if array::length(eargs) == 2 && tag_of(target) != "nav" {
+                    // 2-arg exists(l.k, r.k) / !exists(l.k, r.k)
+                    match slot_for_expr(env, eargs[0]) {
+                        Err(e) => Err(e),
+                        Ok(lsid) => {
+                            let rpath = ref_path_strs(eargs[1]);
+                            if array::length(rpath) != 2 {
+                                Err("exists(left.key, right.key) expects a qualified right column")
+                            } else {
+                                let qname = rpath[0];
+                                let colname = rpath[1];
+                                match array::find(env.saved, fn(sv) { sv.name == qname }) {
+                                    None => Err(diag::at(eargs[1], "unknown-query", `unknown query in exists: \{qname}`, "exists 引用的查询未定义。", "检查查询名称。")),
+                                    Some(sv) => {
+                                        let rsid_opt = match array::find(sv.cols, fn(cm) { cm.name == colname && cm.slot_id >= 0 }) {
+                                            Some(cm) => Some(cm.slot_id),
+                                            None => proof::find_slot_by_name(env.ctx, sv.rel_id, colname),
+                                        };
+                                        match rsid_opt {
+                                            None => Err(diag::at(eargs[1], "unknown-column", `unknown field \{qname}.\{colname}`, "右侧查询不包含该字段。", "检查投影字段名。")),
+                                            Some(rsid) => match proof::filter_rel_exists(env.ctx, env.rel_id, sv.rel_id, -1, [(lsid, rsid)], !negated) {
+                                                Err(e) => Err(e),
+                                                Ok((ctx3, rel3)) => Ok(env <~ { ctx: ctx3, rel_id: rel3 }),
+                                            },
+                                        }
+                                    },
+                                }
+                            }
+                        },
+                    }
                 } else if tag_of(target) == "ref" {
                     let tpath = ref_path_strs(target);
                     let tname = if array::length(tpath) > 0 { tpath[0] } else { "" };
@@ -850,7 +881,7 @@ def is_agg_call: Fn(Value) -> Bool = fn(v) {
     if tag_of(v) != "call" { False }
     else {
         let nm = call_name(v);
-        nm == "count" || nm == "count_distinct" || nm == "sum" || nm == "avg" || nm == "min" || nm == "max"
+        nm == "count" || nm == "count_distinct" || nm == "count_if" || nm == "sum" || nm == "avg" || nm == "min" || nm == "max"
     }
 };
 
@@ -895,48 +926,60 @@ def apply_project_step: Fn(LowerEnv, Value, Bool, Array(Int)) -> Result(LowerEnv
         if is_grouped || has_agg {
             let group_projs: Array((Int, String)) = [];
             let aggs: Array((Int, Option(Int), String)) = [];
+            let cond_aggs: Array((proof::SqlPred, String)) = [];
             let out_cols: Array(ColMeta) = [];
-            let collected = array::fold(fields, Ok((group_projs, aggs, out_cols)), fn(acc, f) {
+            let collected = array::fold(fields, Ok((env, group_projs, aggs, cond_aggs, out_cols)), fn(acc, f) {
                 match acc {
                     Err(e) => Err(e),
-                    Ok((gps, ags, cols)) => {
+                    Ok((cenv, gps, ags, cags, cols)) => {
                         let fname = str_of(field_of(f, "name"));
                         let fval = field_of(f, "value");
                         if is_agg_call(fval) {
                             let anm = call_name(fval);
-                            let bit = agg_bit_of(anm);
                             let aargs = call_args(fval);
-                            let target_res = if array::length(aargs) == 0 {
-                                Ok(None.ty!(Option(Int)))
-                            } else {
-                                match slot_for_expr(env, aargs[0]) {
-                                    Ok(s) => Ok(Some(s)),
-                                    Err(e) => Err(e),
+                            if anm == "count_if" {
+                                if array::length(aargs) != 1 {
+                                    Err("count_if expects 1 predicate argument")
+                                } else {
+                                    match compile_pred(cenv, aargs[0]) {
+                                        Err(e) => Err(e),
+                                        Ok((cp, cenv1)) => Ok((cenv1, gps, ags, array::push(cags, (cp, fname)), array::push(cols, { name: fname, logical: "Int", storage: intent::ResultType::Int, nullable: False, measure: None, slot_id: -1 }))),
+                                    }
                                 }
-                            };
-                            match target_res {
-                                Err(e) => Err(e),
-                                Ok(t_opt) => {
-                                    let (logical, st, nullable, measure) = if anm == "count" || anm == "count_distinct" {
-                                        ("Int", intent::ResultType::Int, False, None.ty!(Option(quantity::MetricMeasure)))
-                                    } else {
-                                        match t_opt {
-                                            Some(sid) => {
-                                                let cm = col_meta_for_slot(env, sid, fname);
-                                                (cm.logical, if anm == "avg" { intent::ResultType::Float } else { cm.storage }, True, cm.measure)
-                                            },
-                                            None => ("Float", intent::ResultType::Float, True, None.ty!(Option(quantity::MetricMeasure))),
-                                        }
-                                    };
-                                    Ok((gps, array::push(ags, (bit, t_opt, fname)), array::push(cols, { name: fname, logical, storage: st, nullable, measure, slot_id: -1 })))
-                                },
+                            } else {
+                                let bit = agg_bit_of(anm);
+                                let target_res = if array::length(aargs) == 0 {
+                                    Ok(None.ty!(Option(Int)))
+                                } else {
+                                    match slot_for_expr(cenv, aargs[0]) {
+                                        Ok(s) => Ok(Some(s)),
+                                        Err(e) => Err(e),
+                                    }
+                                };
+                                match target_res {
+                                    Err(e) => Err(e),
+                                    Ok(t_opt) => {
+                                        let (logical, st, nullable, measure) = if anm == "count" || anm == "count_distinct" {
+                                            ("Int", intent::ResultType::Int, False, None.ty!(Option(quantity::MetricMeasure)))
+                                        } else {
+                                            match t_opt {
+                                                Some(sid) => {
+                                                    let cm = col_meta_for_slot(cenv, sid, fname);
+                                                    (cm.logical, if anm == "avg" { intent::ResultType::Float } else { cm.storage }, True, cm.measure)
+                                                },
+                                                None => ("Float", intent::ResultType::Float, True, None.ty!(Option(quantity::MetricMeasure))),
+                                            }
+                                        };
+                                        Ok((cenv, gps, array::push(ags, (bit, t_opt, fname)), cags, array::push(cols, { name: fname, logical, storage: st, nullable, measure, slot_id: -1 })))
+                                    },
+                                }
                             }
                         } else {
-                            match slot_for_expr(env, fval) {
+                            match slot_for_expr(cenv, fval) {
                                 Err(e) => Err(e),
                                 Ok(sid) => {
-                                    let cm = col_meta_for_slot(env, sid, fname);
-                                    Ok((array::push(gps, (sid, fname)), ags, array::push(cols, cm)))
+                                    let cm = col_meta_for_slot(cenv, sid, fname);
+                                    Ok((cenv, array::push(gps, (sid, fname)), ags, cags, array::push(cols, cm)))
                                 },
                             }
                         }
@@ -945,28 +988,39 @@ def apply_project_step: Fn(LowerEnv, Value, Bool, Array(Int)) -> Result(LowerEnv
             });
             match collected {
                 Err(e) => Err(e),
-                Ok((gps, ags, cols)) => match proof::reduce_many(env.ctx, env.rel_id, group_sids, gps, ags) {
-                    Err(e) => Err(e),
-                    Ok((ctx1, rel1)) => {
-                        let vis = match proof::rel_at(ctx1, rel1) {
-                            Ok(r) => r.features.visible_slots,
-                            Err(_) => [],
-                        };
-                        let agg_start = array::length(vis) - array::length(ags);
-                        let filled_st = array::fold(cols, ([].ty!(Array(ColMeta)), 0), fn(acc, cm) {
-                            let (out, ai) = acc;
-                            if cm.slot_id >= 0 {
-                                (array::push(out, cm), ai)
-                            } else {
-                                let sid = match array::get(vis, agg_start + ai) {
-                                    Some(s) => s,
-                                    None => -1,
-                                };
-                                (array::push(out, cm <~ { slot_id: sid }), ai + 1)
-                            }
-                        });
-                        Ok(env <~ { ctx: ctx1, rel_id: rel1, cols: filled_st.0, group_aliases: [], projected: True })
-                    },
+                Ok((cenv, gps, ags, cags, cols)) => {
+                    let red_res = if array::length(cags) > 0 {
+                        match proof::reduce_many_cond_checked(cenv.ctx, cenv.rel_id, group_sids, gps, ags, cags) {
+                            Ok(v) => Ok(v),
+                            Err(pe) => Err(pe.message),
+                        }
+                    } else {
+                        proof::reduce_many(cenv.ctx, cenv.rel_id, group_sids, gps, ags)
+                    };
+                    match red_res {
+                        Err(e) => Err(e),
+                        Ok((ctx1, rel1)) => {
+                            let vis = match proof::rel_at(ctx1, rel1) {
+                                Ok(r) => r.features.visible_slots,
+                                Err(_) => [],
+                            };
+                            let total_aggs = array::length(ags) + array::length(cags);
+                            let agg_start = array::length(vis) - total_aggs;
+                            let filled_st = array::fold(cols, ([].ty!(Array(ColMeta)), 0), fn(acc, cm) {
+                                let (out, ai) = acc;
+                                if cm.slot_id >= 0 {
+                                    (array::push(out, cm), ai)
+                                } else {
+                                    let sid = match array::get(vis, agg_start + ai) {
+                                        Some(s) => s,
+                                        None => -1,
+                                    };
+                                    (array::push(out, cm <~ { slot_id: sid }), ai + 1)
+                                }
+                            });
+                            Ok(cenv <~ { ctx: ctx1, rel_id: rel1, cols: filled_st.0, group_aliases: [], projected: True })
+                        },
+                    }
                 },
             }
         } else {
@@ -1081,12 +1135,12 @@ def apply_pivot_step: Fn(LowerEnv, Value) -> Result(LowerEnv, String) = fn(env, 
                                     max_columns: max_c,
                                     rank_columns: None,
                                 };
-                                let col_b = if array::length(cert.columns_codes) > 0 {
-                                    Some(array::length(cert.columns_codes))
-                                } else {
-                                    None
-                                };
-                                Ok(env <~ { pivot: Some(pv), column_bound: col_b })
+                                let col_b = proof::pivot_axis_bound(env.ctx, env.rel_id, csid);
+                                let idx_b = proof::pivot_axis_bound(env.ctx, env.rel_id, isid);
+                                match proof::mark_pivot_ordered(env.ctx, env.rel_id, isid, csid) {
+                                    Err(e) => Err(e),
+                                    Ok((ctx1, rel1)) => Ok(env <~ { ctx: ctx1, rel_id: rel1, pivot: Some(pv), index_bound: idx_b, column_bound: col_b }),
+                                }
                             },
                         }
                     },
@@ -1127,7 +1181,7 @@ def apply_order_step: Fn(LowerEnv, Value) -> Result(LowerEnv, String) = fn(env, 
         Err(e) => Err(e),
         Ok((terms, ords)) => match proof::order_by(env.ctx, env.rel_id, terms) {
             Err(e) => Err(e),
-            Ok((ctx1, rel1)) => Ok(env <~ { ctx: ctx1, rel_id: rel1, ordering: ords }),
+            Ok((ctx1, rel1)) => Ok(env <~ { ctx: ctx1, rel_id: rel1, ordering: ords, order_terms: terms }),
         },
     }
 };
@@ -1243,13 +1297,40 @@ def run_steps: Fn(LowerEnv, Array(Value), Int, Bool, Array(Int)) -> Result(Lower
             }
         } else if nm == "top" {
             let args = call_args(step);
-            if array::length(args) != 1 || tag_of(args[0]) != "literal" {
+            if array::length(args) < 1 || tag_of(args[0]) != "literal" {
                 Err("top expects a positive integer literal")
             } else {
                 let lim = int_of(field_of(args[0], "value"));
-                match proof::slice(env.ctx, env.rel_id, lim, 0) {
+                let pre_res = if array::length(args) > 1 {
+                    let tie_args = array::slice(args, 1, array::length(args));
+                    let ties_res = array::fold(tie_args, Ok([].ty!(Array((Int, Bool)))), fn(acc, a) {
+                        match acc {
+                            Err(e) => Err(e),
+                            Ok(xs) => match parse_order_term(env, a) {
+                                Ok(t) => Ok(array::push(xs, t)),
+                                Err(e) => Err(e),
+                            },
+                        }
+                    });
+                    match ties_res {
+                        Err(e) => Err(e),
+                        Ok(ties) => {
+                            let combined = array::concat([env.order_terms, ties]);
+                            match proof::order_by(env.ctx, env.rel_id, combined) {
+                                Err(e) => Err(e),
+                                Ok((ctx_o, rel_o)) => Ok((ctx_o, rel_o, combined)),
+                            }
+                        },
+                    }
+                } else {
+                    Ok((env.ctx, env.rel_id, env.order_terms))
+                };
+                match pre_res {
                     Err(e) => Err(e),
-                    Ok((ctx1, rel1)) => run_steps(env <~ { ctx: ctx1, rel_id: rel1, sliced_limit: Some(lim) }, steps, idx + 1, is_grouped, group_sids),
+                    Ok((ctx_p, rel_p, combined_terms)) => match proof::slice(ctx_p, rel_p, lim, 0) {
+                        Err(e) => Err(e),
+                        Ok((ctx1, rel1)) => run_steps(env <~ { ctx: ctx1, rel_id: rel1, order_terms: combined_terms, sliced_limit: Some(lim) }, steps, idx + 1, is_grouped, group_sids),
+                    },
                 }
             }
         } else if nm == "distinct" {
@@ -1493,19 +1574,37 @@ pub def encode_result: Fn(QueryResult, String) -> Value = fn(r, key) {
     }, dict::from_pairs([(key, result_type)])))
 };
 
-def finish_query: Fn(String, Declaration, Array(Value), String, Bool, LowerEnv) -> (Outcome, Option(SavedRel)) = fn(contract_id, decl, steps, dialect_name, is_output, env1) {
+def find_covering_unionset: Fn(table::StaticModel, Array(Int), Int, Int) -> Option(Int) = fn(model, req_ids, i, n) {
+    if i >= n {
+        None
+    } else if table::ds_kind(model, i) == table::DS_UNIONSET {
+        let arms = table::unionset_arm_list(model, i);
+        let covers_all = array::all(req_ids, fn(rid) {
+            array::any(arms, fn(a) { a.0 == rid })
+        });
+        if covers_all {
+            Some(i)
+        } else {
+            find_covering_unionset(model, req_ids, i + 1, n)
+        }
+    } else {
+        find_covering_unionset(model, req_ids, i + 1, n)
+    }
+};
+
+def finish_query: Fn(String, Declaration, Array(Value), String, Bool, LowerEnv) -> (proof::ProofCtx, Outcome, Option(SavedRel)) = fn(contract_id, decl, steps, dialect_name, is_output, env1) {
     let sv: SavedRel = { name: decl.name, ctx: env1.ctx, rel_id: env1.rel_id, cols: env1.cols, aliases: env1.aliases, has_viewport: env1.has_viewport, kind: env1.term_kind };
     if !is_output {
-        ({ exports: [], name: decl.name, result: None, diagnostics: [], blocked: [] }, Some(sv))
+        (env1.ctx, { exports: [], name: decl.name, result: None, diagnostics: [], blocked: [] }, Some(sv))
     } else {
         match build_result(contract_id, env1, steps, dialect_name, True) {
-            Err(e) => ({ exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, Some(sv)),
-            Ok(res) => ({ exports: [], name: decl.name, result: Some(res), diagnostics: [], blocked: [] }, Some(sv)),
+            Err(e) => (env1.ctx, { exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, Some(sv)),
+            Ok(res) => (env1.ctx, { exports: [], name: decl.name, result: Some(res), diagnostics: [], blocked: [] }, Some(sv)),
         }
     }
 };
 
-def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program, Declaration, Array(SavedRel), Bool) -> (Outcome, Option(SavedRel)) = fn(model, cbs, contract_id, prog, decl, saved, is_output) {
+def compile_one: Fn(proof::ProofCtx, table::StaticModel, callback::CallbackTable, String, Program, Declaration, Array(SavedRel), Bool) -> (proof::ProofCtx, Outcome, Option(SavedRel)) = fn(shared_ctx, model, cbs, contract_id, prog, decl, saved, is_output) {
     let ast = decl.ast;
     let start = field_of(ast, "start");
     let steps = arr_of(field_of(ast, "steps"));
@@ -1522,7 +1621,7 @@ def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program
     let is_ref = start_tag == "ref";
     if !is_from && !is_union && !is_ref {
         let d = mk_err(diag::at(start, "invalid-source", "query must start with from(...)", "查询起点须为 from(DATASET as alias)。", "使用 from(<DATASET> as d)。"));
-        ({ exports: [], name: decl.name, result: None, diagnostics: [d], blocked: [] }, None)
+        (shared_ctx, { exports: [], name: decl.name, result: None, diagnostics: [d], blocked: [] }, None)
     } else {
         let arg0 = if is_union { start_args[1] } else if is_from { start_args[0] } else { start };
         let (ds_expr, alias_nm) = if tag_of(arg0) == "bind" {
@@ -1530,6 +1629,81 @@ def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program
         } else {
             (arg0, "")
         };
+        if is_union && tag_of(ds_expr) == "array" {
+            let raw_items = arr_of(field_of(ds_expr, "items"));
+            let ids_res = array::fold(raw_items, Ok([].ty!(Array(Int))), fn(acc, item) {
+                match acc {
+                    Err(e) => Err(e),
+                    Ok(xs) => {
+                        let ip = ref_path_strs(item);
+                        let isym = if array::length(ip) > 0 { ip[0] } else { "" };
+                        match find_ds_id(model, isym) {
+                            Some(id) => Ok(array::push(xs, id)),
+                            None => Err(diag::at(item, "unknown-dataset", `unknown dataset: \{isym}`, "数据集未在模型中声明。", "使用 dari_kg_info 核对数据集符号。")),
+                        }
+                    },
+                }
+            });
+            match ids_res {
+                Err(e) => (shared_ctx, { exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
+                Ok(req_ids) => match find_covering_unionset(model, req_ids, 0, table::ds_count(model)) {
+                    None => (shared_ctx, { exports: [], name: decl.name, result: None, diagnostics: [mk_err(diag::at(ds_expr, "unknown-union", "no unionset covers the requested datasets", "模型中不存在覆盖这些成员的 unionset。", "检查 from_union! 成员列表。"))], blocked: [] }, None),
+                    Some(uid) => match proof::scan(shared_ctx, uid) {
+                        Err(e) => (shared_ctx, { exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
+                        Ok((ctx1, rel0)) => {
+                            let arms = table::unionset_arm_list(model, uid);
+                            let filt_res = array::fold(arms, Ok((ctx1, rel0)), fn(acc, arm) {
+                                match acc {
+                                    Err(e) => Err(e),
+                                    Ok((c, r)) => if array::any(req_ids, fn(rid) { rid == arm.0 }) {
+                                        Ok((c, r))
+                                    } else {
+                                        proof::filter_member(c, r, arm.0, False)
+                                    },
+                                }
+                            });
+                            match filt_res {
+                                Err(e) => (ctx1, { exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
+                                Ok((ctx2, rel2)) => {
+                                    let env0: LowerEnv = {
+                                        ctx: ctx2,
+                                        rel_id: rel2,
+                                        aliases: if alias_nm != "" { [{ name: alias_nm, ds_id: uid }] } else { [] },
+                                        group_aliases: [],
+                                        cols: [],
+                                        projected: False,
+                                        ordering: [],
+                                        order_terms: [],
+                                        references: [],
+                                        parameters: [],
+                                        constants: [],
+                                        env_vars: prog.environment,
+                                        saved,
+                                        notices: [],
+                                        max_rows: prog.max_rows,
+                                        sliced_limit: None,
+                                        has_viewport: False,
+                                        term_kind: None,
+                                        pivot: None,
+                                        index_bound: None,
+                                        column_bound: None,
+                                        callbacks: cbs,
+                                        slot_consts: [],
+                                    };
+                                    match apply_narrow_type_expr(env0, start_args[0]) {
+                                        Err(e) => (ctx2, { exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
+                                        Ok(env_s) => match run_steps(env_s, steps, 0, False, []) {
+                                            Err(e) => (env_s.ctx, { exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
+                                            Ok(env1) => finish_query(contract_id, decl, steps, dialect_name, is_output, env1),
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    },
+                },
+            }
+        } else {
         let path = ref_path_strs(ds_expr);
         let sym = if array::length(path) > 0 { path[0] } else { "" };
         match find_ds_id(model, sym) {
@@ -1538,17 +1712,18 @@ def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program
                 match array::find(saved, fn(s) { s.name == sym }) {
                     None => {
                         let d = mk_err(diag::at(ds_expr, "unknown-dataset", `unknown dataset: \{sym}`, "数据集未在模型中声明。", "使用 dari_kg_info 核对数据集符号。"));
-                        ({ exports: [], name: decl.name, result: None, diagnostics: [d], blocked: [] }, None)
+                        (shared_ctx, { exports: [], name: decl.name, result: None, diagnostics: [d], blocked: [] }, None)
                     },
                     Some(up) => {
                         let env0: LowerEnv = {
-                            ctx: up.ctx,
+                            ctx: shared_ctx,
                             rel_id: up.rel_id,
                             aliases: if alias_nm != "" { [{ name: alias_nm, ds_id: -1 }] } else { up.aliases },
                             group_aliases: [],
                             cols: up.cols,
                             projected: True,
                             ordering: [],
+                            order_terms: [],
                             references: [],
                             parameters: [],
                             constants: [],
@@ -1566,16 +1741,15 @@ def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program
                             slot_consts: [],
                         };
                         match run_steps(env0, steps, 0, False, []) {
-                            Err(e) => ({ exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
+                            Err(e) => (shared_ctx, { exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
                             Ok(env1) => finish_query(contract_id, decl, steps, dialect_name, is_output, env1),
                         }
                     },
                 }
             },
             Some(ds_id) => {
-                let ctx0 = proof::new_ctx(model);
-                match proof::scan(ctx0, ds_id) {
-                    Err(e) => ({ exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
+                match proof::scan(shared_ctx, ds_id) {
+                    Err(e) => (shared_ctx, { exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
                     Ok((ctx1, rel0)) => {
                         let env0: LowerEnv = {
                             ctx: ctx1,
@@ -1585,6 +1759,7 @@ def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program
                             cols: [],
                             projected: False,
                             ordering: [],
+                            order_terms: [],
                             references: [{ at: int_of(field_of(ds_expr, "at")), alias: alias_nm, dataset: sym, member: None }],
                             parameters: [],
                             constants: [],
@@ -1607,9 +1782,9 @@ def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program
                             Ok(env0)
                         };
                         match env_start_res {
-                            Err(e) => ({ exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
+                            Err(e) => (ctx1, { exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
                             Ok(env_s) => match run_steps(env_s, steps, 0, False, []) {
-                                Err(e) => ({ exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
+                                Err(e) => (env_s.ctx, { exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
                                 Ok(env1) => finish_query(contract_id, decl, steps, dialect_name, is_output, env1),
                             },
                         }
@@ -1617,27 +1792,29 @@ def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program
                 }
             },
         }
+        }
     }
 };
 
 pub def compile_program: Fn(table::StaticModel, callback::CallbackTable, String, Program) -> ProgramResult = fn(model, cbs, contract_id, prog) {
-    let initial: (Array(Outcome), Array(SavedRel), Bool) = ([], [], True);
+    let initial: (proof::ProofCtx, Array(Outcome), Array(SavedRel), Bool) = (proof::new_ctx(model), [], [], True);
     let has_outputs = array::length(prog.outputs) > 0;
     let final_st = array::fold(prog.queries, initial, fn(acc, decl) {
-        let (outs, saved, ok) = acc;
+        let (ctx, outs, saved, ok) = acc;
         let is_output = if has_outputs {
             array::any(prog.outputs, fn(o) { o == decl.name })
         } else {
             True
         };
-        let (o, sv_opt) = compile_one(model, cbs, contract_id, prog, decl, saved, is_output);
+        let (ctx1, o, sv_opt) = compile_one(ctx, model, cbs, contract_id, prog, decl, saved, is_output);
         let saved1 = match sv_opt { Some(sv) => array::push(saved, sv), None => saved };
         let ok1 = ok && o.diagnostics == [];
-        (array::push(outs, o), saved1, ok1)
+        (ctx1, array::push(outs, o), saved1, ok1)
     });
-    let outs = final_st.0;
-    let saved = final_st.1;
-    let ok = final_st.2;
+    let shared_ctx = final_st.0;
+    let outs = final_st.1;
+    let saved = final_st.2;
+    let ok = final_st.3;
     let variants = array::flat_map(prog.conversions, fn(c) {
         match array::find(saved, fn(sv) { sv.name == c.name }) {
             None => [],
@@ -1665,8 +1842,8 @@ pub def compile_program: Fn(table::StaticModel, callback::CallbackTable, String,
                     Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_err(e)], blocked: [] }],
                     Ok((ctx1, rel1)) => {
                         let env_v: LowerEnv = {
-                            ctx: ctx1, rel_id: rel1, aliases: sv.aliases, group_aliases: [], cols: sv.cols, projected: True,
-                            ordering: [], references: [], parameters: [], constants: [], env_vars: prog.environment,
+                            ctx: shared_ctx, rel_id: rel1, aliases: sv.aliases, group_aliases: [], cols: sv.cols, projected: True,
+                            ordering: [], order_terms: [], references: [], parameters: [], constants: [], env_vars: prog.environment,
                             saved, notices: [], max_rows: prog.max_rows, sliced_limit: None,
                             has_viewport: False, term_kind: Some(c.kind), pivot: None, index_bound: None, column_bound: None, callbacks: cbs, slot_consts: [],
                         };

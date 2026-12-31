@@ -555,6 +555,17 @@ const registeredCodecKeys = new Set();
 const publishedTypes = [];
 const publishedTypeKeys = new Set();
 
+function shortVariantName(domainName, termId) {
+  if (
+    termId.startsWith(domainName) &&
+    termId.length > domainName.length &&
+    /^[A-Z]/.test(termId.slice(domainName.length))
+  ) {
+    return termId.slice(domainName.length);
+  }
+  return termId;
+}
+
 function ensureCodec(logical, storage) {
   const key = `${logical}@${storage}`;
   if (primaryTypeSet.has(logical) || instantTypeSet.has(logical) || sharedQuantNames.has(logical) || logical === "LocalDate" || logical === "TimeZone") {
@@ -582,10 +593,11 @@ function ensureCodec(logical, storage) {
         continue;
       }
       usedWires.add(wireKey);
-      cases.push({ name: term.id, wire });
-      variantLabels.push([term.id, [term.label]]);
-      tags.push([term.id, idx]);
-      order.push(term.id);
+      const shortId = shortVariantName(dom.name, term.id);
+      cases.push({ name: shortId, wire });
+      variantLabels.push([shortId, [term.label]]);
+      tags.push([shortId, idx]);
+      order.push(shortId);
       idx++;
     }
     if (cases.length === 0) {
@@ -1049,8 +1061,9 @@ for (const dom of ic.domains.values()) {
       ? dom.codec.map.get(term.id)
       : [storage === "Int" ? idx : term.id];
     const wire = wires[0];
+    const shortId = shortVariantName(dom.name, term.id);
     members.push({
-      id: term.id,
+      id: shortId,
       label: term.label,
       doc: term.label !== term.id ? term.label : "",
       ...(storage === "Int" ? { itag: Number(wire), wire: String(wire) } : { wire: String(wire) }),
@@ -1147,7 +1160,7 @@ for (const dom of ic.domains.values()) {
       ? dom.codec.map.get(term.id)
       : [storage === "Int" ? idx : term.id];
     const wire = wires[0];
-    variants.push([term.id, String(wire)]);
+    variants.push([shortVariantName(dom.name, term.id), String(wire)]);
     idx++;
   }
   addScalarType(dom.name, storage, false, true, false, variants);
@@ -1289,15 +1302,15 @@ def lookup_pred_sql: Fn(Int, Int, Int) -> Option(String) = fn(idx, n, cb_id) {
     }
 };
 
-def lookup_codec_entry: Fn(Int, Int, String) -> Result(String, String) = fn(idx, end_idx, logical) {
+def lookup_codec_entry: Fn(Int, Int, String, String) -> Result(String, String) = fn(idx, end_idx, dom_name, logical) {
     if idx >= end_idx {
         Err("unknown enum value")
     } else {
         let k = table::str_at(MODEL_STATIC, table::int_at(MODEL_STATIC.enum_entries, idx * 2, -1));
-        if k == logical {
+        if k == logical || k == \`\\{dom_name}\\{logical}\` {
             Ok(table::str_at(MODEL_STATIC, table::int_at(MODEL_STATIC.enum_entries, idx * 2 + 1, -1)))
         } else {
-            lookup_codec_entry(idx + 1, end_idx, logical)
+            lookup_codec_entry(idx + 1, end_idx, dom_name, logical)
         }
     }
 };
@@ -1308,9 +1321,10 @@ def lookup_codec_map: Fn(Int, Int, Int, String) -> Result(String, String) = fn(m
     } else {
         let base = mi * table::ENUM_MAP_STRIDE;
         if table::int_at(MODEL_STATIC.enum_maps, base + 3, -1) == cb_id {
+            let dom_name = table::str_at(MODEL_STATIC, table::int_at(MODEL_STATIC.enum_maps, base, -1));
             let e_start = table::int_at(MODEL_STATIC.enum_maps, base + 1, 0);
             let e_len = table::int_at(MODEL_STATIC.enum_maps, base + 2, 0);
-            lookup_codec_entry(e_start, e_start + e_len, logical)
+            lookup_codec_entry(e_start, e_start + e_len, dom_name, logical)
         } else {
             lookup_codec_map(mi + 1, em_count, cb_id, logical)
         }
