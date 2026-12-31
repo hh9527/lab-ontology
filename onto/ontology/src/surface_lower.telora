@@ -293,6 +293,7 @@ type LowerEnv = struct {
     ctx: proof::ProofCtx,
     rel_id: Int,
     aliases: Array(AliasBind),
+    group_aliases: Array((String, Int)),
     cols: Array(ColMeta),
     projected: Bool,
     ordering: Array(ResultOrder),
@@ -307,6 +308,8 @@ type LowerEnv = struct {
     has_viewport: Bool,
     term_kind: Option(String),
     pivot: Option(wire::Pivot),
+    index_bound: Option(Int),
+    column_bound: Option(Int),
     callbacks: callback::CallbackTable,
     slot_consts: Array((Int, String)),
 };
@@ -320,16 +323,21 @@ def find_alias_ds: Fn(LowerEnv, String) -> Option(Int) = fn(env, name) {
 
 def slot_for_expr: Fn(LowerEnv, Value) -> Result(Int, String) = fn(env, expr) {
     let k = tag_of(expr);
-    if k == "projection" {
+    if k == "call" && (call_name(expr) == "allow_none" || call_name(expr) == "deny_none") && array::length(call_args(expr)) == 1 {
+        slot_for_expr(env, call_args(expr)[0])
+    } else if k == "projection" {
         let path = ref_path_strs(expr);
         if array::length(path) < 1 { Err("empty projection path") }
         else {
             let name = path[0];
-            match array::find(env.cols, fn(cm) { cm.name == name && cm.slot_id >= 0 }) {
-                Some(cm) => Ok(cm.slot_id),
-                None => match proof::find_slot_by_name(env.ctx, env.rel_id, name) {
-                    Some(sid) => Ok(sid),
-                    None => Err(`unknown projected column: $.\{name}`),
+            match array::find(env.group_aliases, fn(p) { p.0 == name }) {
+                Some(p) => Ok(p.1),
+                None => match array::find(env.cols, fn(cm) { cm.name == name && cm.slot_id >= 0 }) {
+                    Some(cm) => Ok(cm.slot_id),
+                    None => match proof::find_slot_by_name(env.ctx, env.rel_id, name) {
+                        Some(sid) => Ok(sid),
+                        None => Err(`unknown projected column: $.\{name}`),
+                    },
                 },
             }
         }
@@ -374,7 +382,9 @@ def mk_err: Fn(String) -> reports::Diagnostic = fn(msg) {
 def encode_literal_for_slot: Fn(LowerEnv, Int, Value) -> Result((String, Int, LowerEnv), String) = fn(env, sid, rhs) {
     let k = tag_of(rhs);
     let fid = proof::slot_field_id(env.ctx, sid);
-    if k == "literal" {
+    if k == "call" && string::contains(call_name(rhs), "::") && array::length(call_args(rhs)) == 1 {
+        encode_literal_for_slot(env, sid, call_args(rhs)[0])
+    } else if k == "literal" {
         let lt = str_of(field_of(rhs, "literal"));
         let lv = field_of(rhs, "value");
         if lt == "String" {
@@ -430,11 +440,20 @@ def encode_literal_for_slot: Fn(LowerEnv, Int, Value) -> Result((String, Int, Lo
                 Some(ext) => {
                     let placeholder = `__ONTO_PARAM_\{array::length(env.parameters)}__`;
                     let env1 = env <~ {
-                        parameters: array::push(env.parameters, { name: path[0], field: Some(path[1]), logical: ext.logical }),
+                        parameters: array::push(env.parameters, { name: full, field: None, logical: ext.logical }),
                     };
                     Ok((placeholder, -1, env1))
                 },
-                None => Err(`unknown reference: \{full}`),
+                None => match array::find(env.env_vars, fn(e) { e.name == path[0] }) {
+                    Some(ext) => {
+                        let placeholder = `__ONTO_PARAM_\{array::length(env.parameters)}__`;
+                        let env1 = env <~ {
+                            parameters: array::push(env.parameters, { name: path[0], field: Some(path[1]), logical: ext.logical }),
+                        };
+                        Ok((placeholder, -1, env1))
+                    },
+                    None => Err(`unknown reference: \{full}`),
+                },
             }
         } else {
             Err("unsupported RHS reference")
@@ -463,6 +482,57 @@ def compile_pred: Fn(LowerEnv, Value) -> Result((proof::SqlPred, LowerEnv), Stri
                 Ok(sid) => Ok((proof::SqlPred::IsNull(sid), env)),
                 Err(e) => Err(e),
             }
+        } else if nm == "in_range" && array::length(args) == 2 {
+            match slot_for_expr(env, args[0]) {
+                Err(e) => Err(e),
+                Ok(sid) => {
+                    if tag_of(args[1]) != "ref" {
+                        Err("in_range requires a bound TimeRange")
+                    } else {
+                        let rname = string::join(ref_path_strs(args[1]), ".");
+                        match array::find(env.env_vars, fn(e) { e.name == rname }) {
+                            None => Err(`in_range requires a bound TimeRange: \{rname}`),
+                            Some(ext) => if ext.logical != "TimeRange" || ext.nullable {
+                                Err("in_range requires a nonnullable TimeRange")
+                            } else {
+                                let fid = proof::slot_field_id(env.ctx, sid);
+                                let tenc = if fid >= 0 { table::field_time_enc_at(env.ctx.model, fid) } else { -1 };
+                                let logical = if tenc == 0 { "EpochMillis" } else { "DateTimeUtc" };
+                                let idx0 = array::length(env.parameters);
+                                let p0 = `__ONTO_PARAM_\{idx0}__`;
+                                let p1 = `__ONTO_PARAM_\{idx0 + 1}__`;
+                                let params1 = array::push(
+                                    array::push(env.parameters, { name: rname, field: Some("start"), logical }),
+                                    { name: rname, field: Some("end"), logical },
+                                );
+                                let env1 = env <~ { parameters: params1 };
+                                Ok((proof::SqlPred::And((
+                                    proof::SqlPred::ConstCmp((sid, ">=", p0, -1)),
+                                    proof::SqlPred::ConstCmp((sid, "<", p1, -1)),
+                                )), env1))
+                            },
+                        }
+                    }
+                },
+            }
+        } else if nm == "in_subnet" && array::length(args) == 2 {
+            match slot_for_expr(env, args[0]) {
+                Err(e) => Err(e),
+                Ok(sid) => {
+                    let cidr_res = if tag_of(args[1]) == "literal" {
+                        Ok((str_of(field_of(args[1], "value")), env))
+                    } else {
+                        match encode_literal_for_slot(env, sid, args[1]) {
+                            Ok((tok, _cb, env1)) => Ok((tok, env1)),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    match cidr_res {
+                        Err(e) => Err(e),
+                        Ok((cidr, env1)) => Ok((proof::SqlPred::InSubnet((sid, cidr)), env1)),
+                    }
+                },
+            }
         } else if (nm == "contains" || nm == "not_contains" || nm == "starts_with" || nm == "ends_with" || nm == "contains_exact" || nm == "starts_with_exact" || nm == "ends_with_exact") && array::length(args) == 2 {
             match slot_for_expr(env, args[0]) {
                 Err(e) => Err(e),
@@ -471,10 +541,22 @@ def compile_pred: Fn(LowerEnv, Value) -> Result((proof::SqlPred, LowerEnv), Stri
                     let mode = if nm == "starts_with" || nm == "starts_with_exact" { 1 }
                         else if nm == "ends_with" || nm == "ends_with_exact" { 2 }
                         else { 0 };
-                    let needle = if tag_of(args[1]) == "literal" { str_of(field_of(args[1], "value")) } else { "" };
-                    let m_pred = proof::SqlPred::StrMatch((sid, mode, needle));
-                    let p = if nm == "not_contains" { proof::SqlPred::Not(m_pred) } else { m_pred };
-                    Ok((p, env))
+                    let needle_res = if tag_of(args[1]) == "literal" {
+                        Ok((str_of(field_of(args[1], "value")), env))
+                    } else {
+                        match encode_literal_for_slot(env, sid, args[1]) {
+                            Ok((tok, _cb, env1)) => Ok((tok, env1)),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    match needle_res {
+                        Err(e) => Err(e),
+                        Ok((needle, env1)) => {
+                            let m_pred = proof::SqlPred::StrMatch((sid, mode, needle));
+                            let p = if nm == "not_contains" { proof::SqlPred::Not(m_pred) } else { m_pred };
+                            Ok((p, env1))
+                        },
+                    }
                 },
             }
         } else {
@@ -557,7 +639,11 @@ def do_associate_role: Fn(LowerEnv, String, String, String, Bool) -> Result(Lowe
                 proof::associate_via_dir(env.ctx, env.rel_id, 0, spec_id, allow_null, is_rev)
             };
             match assoc_res {
-                Err(e) => Err(e),
+                Err(e) => if string::contains(e, "many") || string::contains(e, "fanout") || string::contains(e, "multi") || string::contains(e, "cardinality") {
+                    Err(diag::format("multipath-connect-usage", e, "该关系可能返回多行，不能直接 connect。", "改用 filter(exists(...)) 判断存在性，或先聚合收口。"))
+                } else {
+                    Err(e)
+                },
                 Ok((ctx1, rel1)) => {
                     let target_ds = if rkind == 0 {
                         if is_rev { table::rel_from_ds(env.ctx.model, spec_id) } else { table::rel_to_ds(env.ctx.model, spec_id) }
@@ -647,6 +733,38 @@ def apply_filter_step: Fn(LowerEnv, Value) -> Result(LowerEnv, String) = fn(env,
                             }
                         },
                     }
+                } else if tag_of(target) == "ref" {
+                    let tpath = ref_path_strs(target);
+                    let tname = if array::length(tpath) > 0 { tpath[0] } else { "" };
+                    match array::find(env.saved, fn(sv) { sv.name == tname }) {
+                        None => Err(diag::at(target, "unknown-query", `unknown query in exists: \{tname}`, "exists 引用的查询未定义。", "检查查询名称。")),
+                        Some(sv) => {
+                            let l_key_opt = match proof::rel_at(env.ctx, env.rel_id) {
+                                Ok(r) => match array::get(r.features.root_key_slots, 0) {
+                                    Some(ks) => Some(ks),
+                                    None => match array::get(r.features.visible_slots, 0) {
+                                        Some(vs) => Some(vs),
+                                        None => None,
+                                    },
+                                },
+                                Err(_) => None,
+                            };
+                            let r_key_opt = match proof::rel_at(sv.ctx, sv.rel_id) {
+                                Ok(r) => match array::get(r.features.visible_slots, 0) {
+                                    Some(vs) => Some(vs),
+                                    None => None,
+                                },
+                                Err(_) => None,
+                            };
+                            match (l_key_opt, r_key_opt) {
+                                (Some(lk), Some(rk)) => match proof::filter_rel_exists(env.ctx, env.rel_id, sv.rel_id, -1, [(lk, rk)], !negated) {
+                                    Err(e) => Err(e),
+                                    Ok((ctx3, rel3)) => Ok(env <~ { ctx: ctx3, rel_id: rel3 }),
+                                },
+                                _ => Err("exists target query has no joinable identity key"),
+                            }
+                        },
+                    }
                 } else {
                     Err("unsupported exists target")
                 }
@@ -673,29 +791,33 @@ def apply_filter_step: Fn(LowerEnv, Value) -> Result(LowerEnv, String) = fn(env,
     }
 };
 
+def apply_narrow_type_expr: Fn(LowerEnv, Value) -> Result(LowerEnv, String) = fn(env, type_arg) {
+    let traits = match field_opt(type_arg, "traits") {
+        Some(Value::Array(xs)) => xs,
+        _ => if tag_of(type_arg) == "ref" { [type_arg] } else { [] },
+    };
+    array::fold(traits, Ok(env), fn(acc, tr_val) {
+        match acc {
+            Err(e) => Err(e),
+            Ok(cur) => {
+                let path = ref_path_strs(tr_val);
+                let tname = if array::length(path) > 0 { path[0] } else { "" };
+                match find_trait_id(cur.ctx.model, tname) {
+                    None => Err(diag::at(tr_val, "unknown-trait", `unknown trait: \{tname}`, "Trait 未在模型中声明。", "检查 trait 名称。")),
+                    Some(tid) => match proof::narrow(cur.ctx, cur.rel_id, tid) {
+                        Err(e) => Err(e),
+                        Ok((ctx1, rel1)) => Ok(cur <~ { ctx: ctx1, rel_id: rel1 }),
+                    },
+                }
+            },
+        }
+    })
+};
+
 def apply_narrow_step: Fn(LowerEnv, Value) -> Result(LowerEnv, String) = fn(env, step) {
     let args = call_args(step);
     if array::length(args) != 1 { Err("narrow expects 1 type expression") }
-    else {
-        let type_arg = args[0];
-        let traits = match field_opt(type_arg, "traits") { Some(Value::Array(xs)) => xs, _ => [] };
-        array::fold(traits, Ok(env), fn(acc, tr_val) {
-            match acc {
-                Err(e) => Err(e),
-                Ok(cur) => {
-                    let path = ref_path_strs(tr_val);
-                    let tname = if array::length(path) > 0 { path[0] } else { "" };
-                    match find_trait_id(cur.ctx.model, tname) {
-                        None => Err(diag::at(tr_val, "unknown-trait", `unknown trait: \{tname}`, "Trait 未在模型中声明。", "检查 trait 名称。")),
-                        Some(tid) => match proof::narrow(cur.ctx, cur.rel_id, tid) {
-                            Err(e) => Err(e),
-                            Ok((ctx1, rel1)) => Ok(cur <~ { ctx: ctx1, rel_id: rel1 }),
-                        },
-                    }
-                },
-            }
-        })
-    }
+    else { apply_narrow_type_expr(env, args[0]) }
 };
 
 def apply_connect_step: Fn(LowerEnv, Value) -> Result(LowerEnv, String) = fn(env, step) {
@@ -843,7 +965,7 @@ def apply_project_step: Fn(LowerEnv, Value, Bool, Array(Int)) -> Result(LowerEnv
                                 (array::push(out, cm <~ { slot_id: sid }), ai + 1)
                             }
                         });
-                        Ok(env <~ { ctx: ctx1, rel_id: rel1, cols: filled_st.0, projected: True })
+                        Ok(env <~ { ctx: ctx1, rel_id: rel1, cols: filled_st.0, group_aliases: [], projected: True })
                     },
                 },
             }
@@ -868,30 +990,31 @@ def apply_project_step: Fn(LowerEnv, Value, Bool, Array(Int)) -> Result(LowerEnv
                 Err(e) => Err(e),
                 Ok((ps, cols)) => match proof::project_aliased(env.ctx, env.rel_id, ps) {
                     Err(e) => Err(e),
-                    Ok((ctx1, rel1)) => Ok(env <~ { ctx: ctx1, rel_id: rel1, cols, projected: True }),
+                    Ok((ctx1, rel1)) => Ok(env <~ { ctx: ctx1, rel_id: rel1, cols, group_aliases: [], projected: True }),
                 },
             }
         }
     }
 };
 
-def extract_group_sids: Fn(LowerEnv, Value) -> Result(Array(Int), String) = fn(env, step) {
+def extract_group_sids: Fn(LowerEnv, Value) -> Result((Array(Int), Array((String, Int))), String) = fn(env, step) {
     let args = call_args(step);
     if array::length(args) != 1 { Err("group_by expects 1 argument") }
     else {
         let g = args[0];
         if tag_of(g) == "object" {
             let fields = arr_of(field_of(g, "fields"));
-            array::fold(fields, Ok([].ty!(Array(Int))), fn(acc, f) {
+            array::fold(fields, Ok(([].ty!(Array(Int)), [].ty!(Array((String, Int))))), fn(acc, f) {
                 match acc {
                     Err(e) => Err(e),
-                    Ok(sids) => {
+                    Ok((sids, galiases)) => {
+                        let fname = str_of(field_of(f, "name"));
                         let fv = field_of(f, "value");
                         let inner = if tag_of(fv) == "call" && (call_name(fv) == "allow_none" || call_name(fv) == "deny_none") {
                             call_args(fv)[0]
                         } else { fv };
                         match slot_for_expr(env, inner) {
-                            Ok(sid) => Ok(array::push(sids, sid)),
+                            Ok(sid) => Ok((array::push(sids, sid), array::push(galiases, (fname, sid)))),
                             Err(e) => Err(e),
                         }
                     },
@@ -902,26 +1025,77 @@ def extract_group_sids: Fn(LowerEnv, Value) -> Result(Array(Int), String) = fn(e
             match find_alias_ds(env, alias) {
                 Some(ds_id) => {
                     let keys = table::ds_key_fields(env.ctx.model, ds_id);
-                    array::fold(keys, Ok([].ty!(Array(Int))), fn(acc, fid) {
+                    array::fold(keys, Ok(([].ty!(Array(Int)), [].ty!(Array((String, Int))))), fn(acc, fid) {
                         match acc {
                             Err(e) => Err(e),
-                            Ok(sids) => match proof::find_slot(env.ctx, env.rel_id, fid) {
-                                Some(sid) => Ok(array::push(sids, sid)),
+                            Ok((sids, galiases)) => match proof::find_slot(env.ctx, env.rel_id, fid) {
+                                Some(sid) => Ok((array::push(sids, sid), array::push(galiases, (table::field_name(env.ctx.model, fid), sid)))),
                                 None => Err("group_by entity key not visible"),
                             },
                         }
                     })
                 },
                 None => match slot_for_expr(env, g) {
-                    Ok(sid) => Ok([sid]),
+                    Ok(sid) => Ok(([sid], [])),
                     Err(e) => Err(e),
                 },
             }
         } else {
             match slot_for_expr(env, g) {
-                Ok(sid) => Ok([sid]),
+                Ok(sid) => Ok(([sid], [])),
                 Err(e) => Err(e),
             }
+        }
+    }
+};
+
+def apply_pivot_step: Fn(LowerEnv, Value) -> Result(LowerEnv, String) = fn(env, step) {
+    let args = call_args(step);
+    if array::length(args) != 1 || tag_of(args[0]) != "object" {
+        Err("pivot expects an object literal")
+    } else {
+        let fields = arr_of(field_of(args[0], "fields"));
+        let find_f = fn(nm: String) {
+            array::find(fields, fn(f) { str_of(field_of(f, "name")) == nm })
+        };
+        match (find_f("index"), find_f("columns"), find_f("values"), find_f("max_columns")) {
+            (Some(fi), Some(fc), Some(fv), Some(fm)) => {
+                let idx_v = field_of(fi, "value");
+                let col_v = field_of(fc, "value");
+                let val_v = field_of(fv, "value");
+                let max_c = int_of(field_of(field_of(fm, "value"), "value"));
+                let col_name_of = fn(v: Value) {
+                    let p = ref_path_strs(v);
+                    if array::length(p) > 0 { p[array::length(p) - 1] } else { "" }
+                };
+                match (slot_for_expr(env, idx_v), slot_for_expr(env, col_v), slot_for_expr(env, val_v)) {
+                    (Ok(isid), Ok(csid), Ok(vsid)) => {
+                        match proof::prove_pivot(env.ctx, env.rel_id, isid, csid, vsid, max_c, False, False, [], []) {
+                            Err(e) => Err(e),
+                            Ok(cert) => {
+                                let pv: wire::Pivot = {
+                                    index: col_name_of(idx_v),
+                                    columns: col_name_of(col_v),
+                                    values: col_name_of(val_v),
+                                    max_rows: None,
+                                    max_columns: max_c,
+                                    rank_columns: None,
+                                };
+                                let col_b = if array::length(cert.columns_codes) > 0 {
+                                    Some(array::length(cert.columns_codes))
+                                } else {
+                                    None
+                                };
+                                Ok(env <~ { pivot: Some(pv), column_bound: col_b })
+                            },
+                        }
+                    },
+                    (Err(e), _, _) => Err(e),
+                    (_, Err(e), _) => Err(e),
+                    (_, _, Err(e)) => Err(e),
+                }
+            },
+            _ => Err("pivot requires index, columns, values, and max_columns"),
         }
     }
 };
@@ -958,6 +1132,69 @@ def apply_order_step: Fn(LowerEnv, Value) -> Result(LowerEnv, String) = fn(env, 
     }
 };
 
+def parse_order_term: Fn(LowerEnv, Value) -> Result((Int, Bool), String) = fn(env, a) {
+    if tag_of(a) == "call" && (call_name(a) == "asc" || call_name(a) == "desc") && array::length(call_args(a)) == 1 {
+        let is_asc = call_name(a) == "asc";
+        match slot_for_expr(env, call_args(a)[0]) {
+            Ok(sid) => Ok((sid, is_asc)),
+            Err(e) => Err(e),
+        }
+    } else {
+        Err("expected asc(...) or desc(...)")
+    }
+};
+
+def apply_top_per_step: Fn(LowerEnv, Value) -> Result(LowerEnv, String) = fn(env, step) {
+    let args = call_args(step);
+    if array::length(args) < 3 {
+        Err("top_per expects (partition, primary_order, limit, ...tie_breakers)")
+    } else {
+        let part_expr = args[0];
+        let part_res = if tag_of(part_expr) == "object" {
+            let fields = arr_of(field_of(part_expr, "fields"));
+            array::fold(fields, Ok([].ty!(Array(Int))), fn(acc, f) {
+                match acc {
+                    Err(e) => Err(e),
+                    Ok(sids) => match slot_for_expr(env, field_of(f, "value")) {
+                        Ok(sid) => Ok(array::push(sids, sid)),
+                        Err(e) => Err(e),
+                    },
+                }
+            })
+        } else {
+            match slot_for_expr(env, part_expr) {
+                Ok(sid) => Ok([sid]),
+                Err(e) => Err(e),
+            }
+        };
+        let lim_val = args[2];
+        if tag_of(lim_val) != "literal" {
+            Err("top_per limit must be a positive integer literal")
+        } else {
+            let limit = int_of(field_of(lim_val, "value"));
+            let tie_args = if array::length(args) > 3 { array::slice(args, 3, array::length(args)) } else { [] };
+            let ord_args = array::concat([[args[1]], tie_args]);
+            let ord_res = array::fold(ord_args, Ok([].ty!(Array((Int, Bool)))), fn(acc, a) {
+                match acc {
+                    Err(e) => Err(e),
+                    Ok(xs) => match parse_order_term(env, a) {
+                        Ok(t) => Ok(array::push(xs, t)),
+                        Err(e) => Err(e),
+                    },
+                }
+            });
+            match (part_res, ord_res) {
+                (Ok(psids), Ok(ospecs)) => match proof::top_per(env.ctx, env.rel_id, psids, ospecs, limit) {
+                    Err(e) => Err(e),
+                    Ok((ctx1, rel1)) => Ok(env <~ { ctx: ctx1, rel_id: rel1 }),
+                },
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+            }
+        }
+    }
+};
+
 def run_steps: Fn(LowerEnv, Array(Value), Int, Bool, Array(Int)) -> Result(LowerEnv, String) = fn(env, steps, idx, is_grouped, group_sids) {
     if idx >= array::length(steps) {
         Ok(env)
@@ -982,7 +1219,17 @@ def run_steps: Fn(LowerEnv, Array(Value), Int, Bool, Array(Int)) -> Result(Lower
         } else if nm == "group_by" {
             match extract_group_sids(env, step) {
                 Err(e) => Err(e),
-                Ok(gs) => run_steps(env, steps, idx + 1, True, gs),
+                Ok((gs, galiases)) => run_steps(env <~ { group_aliases: galiases }, steps, idx + 1, True, gs),
+            }
+        } else if nm == "pivot" {
+            match apply_pivot_step(env, step) {
+                Err(e) => Err(e),
+                Ok(env1) => run_steps(env1, steps, idx + 1, is_grouped, group_sids),
+            }
+        } else if nm == "top_per" {
+            match apply_top_per_step(env, step) {
+                Err(e) => Err(e),
+                Ok(env1) => run_steps(env1, steps, idx + 1, is_grouped, group_sids),
             }
         } else if nm == "project" {
             match apply_project_step(env, step, is_grouped, group_sids) {
@@ -1052,7 +1299,7 @@ def run_steps: Fn(LowerEnv, Array(Value), Int, Bool, Array(Int)) -> Result(Lower
             }
         } else if nm == "fit_to_view" {
             match proof::fit_to_view(env.ctx, env.rel_id) {
-                Err(e) => Err(e),
+                Err(e) => Err(diag::at(step, "viewport-ordering", e, "fit_to_view() 需要先声明确定性排序。", "在 fit_to_view() 前添加 order_by(...)。")),
                 Ok(_vp) => run_steps(env <~ { has_viewport: True }, steps, idx + 1, is_grouped, group_sids),
             }
         } else {
@@ -1066,8 +1313,10 @@ def substitute_param_loop: Fn(String, Int, Int, String) -> String = fn(sql, i, p
         sql
     } else {
         let placeholder = `__ONTO_PARAM_\{i}__`;
+        let quoted_placeholder = `'__ONTO_PARAM_\{i}__'`;
         let token = if dialect_name == "Postgres" { `$\{i + 1}` } else { "?" };
-        substitute_param_loop(string::replace(sql, placeholder, token), i + 1, param_count, dialect_name)
+        let s1 = string::replace(sql, quoted_placeholder, token);
+        substitute_param_loop(string::replace(s1, placeholder, token), i + 1, param_count, dialect_name)
     }
 };
 
@@ -1075,7 +1324,38 @@ def substitute_param_placeholders: Fn(String, Int, String) -> String = fn(sql, p
     substitute_param_loop(sql, 0, param_count, dialect_name)
 };
 
-def build_result: Fn(String, LowerEnv, Array(Value), String) -> Result(QueryResult, String) = fn(contract_id, env, steps, dialect_name) {
+def infer_key_columns: Fn(LowerEnv, proof::RelState, Option(Int)) -> Option(Array(String)) = fn(env, rel, max_rows) {
+    match max_rows {
+        Some(0) => Some([]),
+        Some(1) => Some([]),
+        _ => {
+            let hit = array::fold(rel.features.unique_keys, None.ty!(Option(Array(String))), fn(acc, key_sids) {
+                match acc {
+                    Some(x) => Some(x),
+                    None => {
+                        if array::length(key_sids) == 0 {
+                            None
+                        } else {
+                            let names = array::fold(key_sids, Some([].ty!(Array(String))), fn(kacc, sid) {
+                                match kacc {
+                                    None => None,
+                                    Some(xs) => match array::find(env.cols, fn(cm) { cm.slot_id == sid }) {
+                                        Some(cm) => Some(array::push(xs, cm.name)),
+                                        None => None,
+                                    },
+                                }
+                            });
+                            names
+                        }
+                    },
+                }
+            });
+            hit
+        },
+    }
+};
+
+def build_result: Fn(String, LowerEnv, Array(Value), String, Bool) -> Result(QueryResult, String) = fn(contract_id, env, steps, dialect_name, require_bound) {
     match (proof::rel_at(env.ctx, env.rel_id), osql::emit_sql(env.ctx, env.rel_id, env.callbacks)) {
         (Err(e), _) => Err(e),
         (_, Err(e)) => Err(e),
@@ -1094,6 +1374,12 @@ def build_result: Fn(String, LowerEnv, Array(Value), String) -> Result(QueryResu
                     } else { None },
                 },
             };
+            let bound_ok = env.has_viewport || match max_rows { Some(u) => u <= 100, None => False };
+            if require_bound && !bound_ok {
+                let reason = match max_rows { Some(u) => `\{u} rows`, None => "unbounded" };
+                Err(diag::format("remote-row-bound", `Remote execution requires a proven result bound (\{reason})`, "远程查询必须有有限行数上界。", "在同一个 query! 内用 order_by(...) |> fit_to_view()、order_by(...) |> top(n)（n <= 100）或 group_by(...) / count() 收口结果。"))
+            } else {
+            let keys = infer_key_columns(env, rel, max_rows);
             let cols = array::map(env.cols, fn(c) {
                 {
                     name: c.name,
@@ -1140,7 +1426,7 @@ def build_result: Fn(String, LowerEnv, Array(Value), String) -> Result(QueryResu
             let leaf: wire::LeafPlan = {
                 container,
                 max_rows,
-                key_columns: None,
+                key_columns: keys,
                 pivot: env.pivot,
                 sql: raw_sql,
                 bindings: [],
@@ -1160,9 +1446,9 @@ def build_result: Fn(String, LowerEnv, Array(Value), String) -> Result(QueryResu
                 intent: intent_val,
                 kind: env.term_kind,
                 columns: ev,
-                keys: None,
-                index_bound: None,
-                column_bound: None,
+                keys,
+                index_bound: env.index_bound,
+                column_bound: env.column_bound,
                 boundary_probe: None,
             };
             let deps = array::fold(env.parameters, [].ty!(Array(String)), fn(acc, p) {
@@ -1177,6 +1463,7 @@ def build_result: Fn(String, LowerEnv, Array(Value), String) -> Result(QueryResu
                 constants: env.constants,
                 references: env.references,
             })
+            }
         },
     }
 };
@@ -1206,22 +1493,38 @@ pub def encode_result: Fn(QueryResult, String) -> Value = fn(r, key) {
     }, dict::from_pairs([(key, result_type)])))
 };
 
-def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program, Declaration, Array(SavedRel)) -> (Outcome, Option(SavedRel)) = fn(model, cbs, contract_id, prog, decl, saved) {
+def finish_query: Fn(String, Declaration, Array(Value), String, Bool, LowerEnv) -> (Outcome, Option(SavedRel)) = fn(contract_id, decl, steps, dialect_name, is_output, env1) {
+    let sv: SavedRel = { name: decl.name, ctx: env1.ctx, rel_id: env1.rel_id, cols: env1.cols, aliases: env1.aliases, has_viewport: env1.has_viewport, kind: env1.term_kind };
+    if !is_output {
+        ({ exports: [], name: decl.name, result: None, diagnostics: [], blocked: [] }, Some(sv))
+    } else {
+        match build_result(contract_id, env1, steps, dialect_name, True) {
+            Err(e) => ({ exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, Some(sv)),
+            Ok(res) => ({ exports: [], name: decl.name, result: Some(res), diagnostics: [], blocked: [] }, Some(sv)),
+        }
+    }
+};
+
+def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program, Declaration, Array(SavedRel), Bool) -> (Outcome, Option(SavedRel)) = fn(model, cbs, contract_id, prog, decl, saved, is_output) {
     let ast = decl.ast;
     let start = field_of(ast, "start");
     let steps = arr_of(field_of(ast, "steps"));
-    let start_name = call_name(start);
-    let start_args = call_args(start);
+    let start_tag = tag_of(start);
+    let start_name = if start_tag == "call" { call_name(start) } else { "" };
+    let start_args = if start_tag == "call" { call_args(start) } else { [] };
     let dialect_name = match prog.dialect {
         typed::Dialect::Sqlite => "Sqlite",
         typed::Dialect::Postgres => "Postgres",
         typed::Dialect::Uql => "Uql",
     };
-    if start_name != "from" || array::length(start_args) != 1 {
+    let is_from = start_name == "from" && array::length(start_args) == 1;
+    let is_union = (start_name == "from_union!" || start_name == "from_union") && array::length(start_args) == 2;
+    let is_ref = start_tag == "ref";
+    if !is_from && !is_union && !is_ref {
         let d = mk_err(diag::at(start, "invalid-source", "query must start with from(...)", "查询起点须为 from(DATASET as alias)。", "使用 from(<DATASET> as d)。"));
         ({ exports: [], name: decl.name, result: None, diagnostics: [d], blocked: [] }, None)
     } else {
-        let arg0 = start_args[0];
+        let arg0 = if is_union { start_args[1] } else if is_from { start_args[0] } else { start };
         let (ds_expr, alias_nm) = if tag_of(arg0) == "bind" {
             (field_of(arg0, "value"), str_of(field_of(arg0, "name")))
         } else {
@@ -1242,6 +1545,7 @@ def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program
                             ctx: up.ctx,
                             rel_id: up.rel_id,
                             aliases: if alias_nm != "" { [{ name: alias_nm, ds_id: -1 }] } else { up.aliases },
+                            group_aliases: [],
                             cols: up.cols,
                             projected: True,
                             ordering: [],
@@ -1256,18 +1560,14 @@ def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program
                             has_viewport: False,
                             term_kind: None,
                             pivot: None,
+                            index_bound: None,
+                            column_bound: None,
                             callbacks: cbs,
                             slot_consts: [],
                         };
                         match run_steps(env0, steps, 0, False, []) {
                             Err(e) => ({ exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
-                            Ok(env1) => match build_result(contract_id, env1, steps, dialect_name) {
-                                Err(e) => ({ exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
-                                Ok(res) => {
-                                    let sv: SavedRel = { name: decl.name, ctx: env1.ctx, rel_id: env1.rel_id, cols: env1.cols, aliases: env1.aliases, has_viewport: env1.has_viewport, kind: env1.term_kind };
-                                    ({ exports: [], name: decl.name, result: Some(res), diagnostics: [], blocked: [] }, Some(sv))
-                                },
-                            },
+                            Ok(env1) => finish_query(contract_id, decl, steps, dialect_name, is_output, env1),
                         }
                     },
                 }
@@ -1281,6 +1581,7 @@ def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program
                             ctx: ctx1,
                             rel_id: rel0,
                             aliases: if alias_nm != "" { [{ name: alias_nm, ds_id }] } else { [] },
+                            group_aliases: [],
                             cols: [],
                             projected: False,
                             ordering: [],
@@ -1295,17 +1596,21 @@ def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program
                             has_viewport: False,
                             term_kind: None,
                             pivot: None,
+                            index_bound: None,
+                            column_bound: None,
                             callbacks: cbs,
                             slot_consts: [],
                         };
-                        match run_steps(env0, steps, 0, False, []) {
+                        let env_start_res = if is_union {
+                            apply_narrow_type_expr(env0, start_args[0])
+                        } else {
+                            Ok(env0)
+                        };
+                        match env_start_res {
                             Err(e) => ({ exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
-                            Ok(env1) => match build_result(contract_id, env1, steps, dialect_name) {
+                            Ok(env_s) => match run_steps(env_s, steps, 0, False, []) {
                                 Err(e) => ({ exports: [], name: decl.name, result: None, diagnostics: [mk_err(e)], blocked: [] }, None),
-                                Ok(res) => {
-                                    let sv: SavedRel = { name: decl.name, ctx: env1.ctx, rel_id: env1.rel_id, cols: env1.cols, aliases: env1.aliases, has_viewport: env1.has_viewport, kind: env1.term_kind };
-                                    ({ exports: [], name: decl.name, result: Some(res), diagnostics: [], blocked: [] }, Some(sv))
-                                },
+                                Ok(env1) => finish_query(contract_id, decl, steps, dialect_name, is_output, env1),
                             },
                         }
                     },
@@ -1317,9 +1622,15 @@ def compile_one: Fn(table::StaticModel, callback::CallbackTable, String, Program
 
 pub def compile_program: Fn(table::StaticModel, callback::CallbackTable, String, Program) -> ProgramResult = fn(model, cbs, contract_id, prog) {
     let initial: (Array(Outcome), Array(SavedRel), Bool) = ([], [], True);
+    let has_outputs = array::length(prog.outputs) > 0;
     let final_st = array::fold(prog.queries, initial, fn(acc, decl) {
         let (outs, saved, ok) = acc;
-        let (o, sv_opt) = compile_one(model, cbs, contract_id, prog, decl, saved);
+        let is_output = if has_outputs {
+            array::any(prog.outputs, fn(o) { o == decl.name })
+        } else {
+            True
+        };
+        let (o, sv_opt) = compile_one(model, cbs, contract_id, prog, decl, saved, is_output);
         let saved1 = match sv_opt { Some(sv) => array::push(saved, sv), None => saved };
         let ok1 = ok && o.diagnostics == [];
         (array::push(outs, o), saved1, ok1)
@@ -1354,12 +1665,12 @@ pub def compile_program: Fn(table::StaticModel, callback::CallbackTable, String,
                     Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_err(e)], blocked: [] }],
                     Ok((ctx1, rel1)) => {
                         let env_v: LowerEnv = {
-                            ctx: ctx1, rel_id: rel1, aliases: sv.aliases, cols: sv.cols, projected: True,
+                            ctx: ctx1, rel_id: rel1, aliases: sv.aliases, group_aliases: [], cols: sv.cols, projected: True,
                             ordering: [], references: [], parameters: [], constants: [], env_vars: prog.environment,
                             saved, notices: [], max_rows: prog.max_rows, sliced_limit: None,
-                            has_viewport: False, term_kind: Some(c.kind), pivot: None, callbacks: cbs, slot_consts: [],
+                            has_viewport: False, term_kind: Some(c.kind), pivot: None, index_bound: None, column_bound: None, callbacks: cbs, slot_consts: [],
                         };
-                        match build_result(contract_id, env_v, [], "Sqlite") {
+                        match build_result(contract_id, env_v, [], "Sqlite", False) {
                             Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_err(e)], blocked: [] }],
                             Ok(r) => [{ exports: [], name: key, result: Some(r), diagnostics: [], blocked: [] }],
                         }

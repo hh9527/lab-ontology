@@ -608,10 +608,44 @@ function registerPublishedType(logical, storage) {
   publishedTypes.push({ name, logical, storage, preferred: true });
 }
 
+function toPascalCase(id) {
+  return String(id)
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+    .join("");
+}
+
 // Register all domains up front
 for (const dom of ic.domains.values()) {
   const storage = dom.codec ? dom.codec.storage : "String";
   registerPublishedType(dom.name, storage);
+}
+
+// Register nominal entity identity types (*ById) for single-grain concrete datasets
+const nominalIdTypes = [];
+for (const ds of ic.datasets.values()) {
+  if (ds.grain.length !== 1) continue;
+  const gname = ds.grain[0];
+  const gf = ds.fields.find((f) => f.name === gname);
+  const storage = gf && (gf.type === "Integer" || gf.type === "Int") ? "Int" : "String";
+  const logical = `${toPascalCase(ds.id)}ById`;
+  registerPublishedType(logical, storage);
+  nominalIdTypes.push({ logical, storage });
+}
+// Also register trait *_id primary identity types (e.g., AbstractDevice.device_id -> DeviceById)
+for (const tr of ic.traits.values()) {
+  for (const tf of tr.fields) {
+    if (!tf.name.endsWith("_id") || tf.nullable) continue;
+    const base = tf.name.slice(0, -3);
+    if (!base) continue;
+    const storage = tf.type === "Integer" || tf.type === "Int" ? "Int" : "String";
+    const logical = `${toPascalCase(base)}ById`;
+    if (!publishedTypeKeys.has(`${NS_PREFIX}${logical}`)) {
+      registerPublishedType(logical, storage);
+      nominalIdTypes.push({ logical, storage });
+    }
+  }
 }
 
 const contractDatasets = [];
@@ -1133,6 +1167,9 @@ for (const [lg, st, ord, eqi, ipv4] of [
   ["Percent", "Float", true, true, false],
 ]) {
   addScalarType(lg, st, ord, eqi, ipv4, []);
+}
+for (const nid of nominalIdTypes) {
+  addScalarType(nid.logical, nid.storage, true, true, false, []);
 }
 for (const q of quantityUnits) {
   addScalarType(q.name, q.base, true, true, false, []);
