@@ -125,66 +125,120 @@ fn(left_grain, left_sliced, right_grain, right_sliced, scalar_cmp, prim_cmp, sec
     }
 };
 
-def emit_priority_ref_ast: Fn(PriorityBind, sql_ast::QueryNode, sql_ast::QueryNode, String, String, String, Array(String)) -> sql_ast::QueryNode =
-fn(bind, left_node, right_node, scalar_col, prim_col, sec_col, select_cols) {
+def emit_pair_cond_expr: Fn(MatchPair, String) -> sql_ast::Expr = fn(pair, right_alias) {
+    let lc = sql_ast::col("l", pair.left_col);
+    let rc = sql_ast::col(right_alias, pair.right_col);
+    let l_cmp = if pair.cmp == order::CMP_TEXT { sql_ast::un(sql_ast::LogicalOp::CollateBinary, lc) } else { lc };
+    let r_cmp = if pair.cmp == order::CMP_TEXT { sql_ast::un(sql_ast::LogicalOp::CollateBinary, rc) } else { rc };
+    let eq = sql_ast::bin(sql_ast::LogicalOp::Eq, l_cmp, r_cmp);
+    if pair.empty_is_missing {
+        sql_ast::bin(sql_ast::LogicalOp::And, eq, sql_ast::bin(sql_ast::LogicalOp::Ne, lc, sql_ast::lit_str("")))
+    } else {
+        eq
+    }
+};
+
+def emit_alt_cond_expr: Fn(Array(Array(MatchPair)), String) -> sql_ast::Expr = fn(alts, right_alias) {
+    let clauses = array::map(alts, fn(alt) {
+        sql_ast::and_exprs(array::map(alt, fn(pair) { emit_pair_cond_expr(pair, right_alias) }))
+    });
+    sql_ast::or_exprs(clauses)
+};
+
+def eligible_expr_ast: Fn(Bool, sql_ast::Expr) -> sql_ast::Expr = fn(empty_is_missing, e) {
+    if empty_is_missing {
+        sql_ast::bin(sql_ast::LogicalOp::Ne, e, sql_ast::lit_str(""))
+    } else {
+        sql_ast::un(sql_ast::LogicalOp::IsNotNull, e)
+    }
+};
+
+def emit_priority_ref_ast: Fn(PriorityBind, sql_ast::QueryNode, sql_ast::QueryNode, String, String, String, Array(sql_ast::SelectItem)) -> sql_ast::QueryNode =
+fn(bind, left_node, right_node, scalar_col, prim_col, sec_col, select_items) {
     let owner_node = if bind.reverse { left_node } else { right_node };
     let join_kind = if bind.is_left { sql_ast::JoinKind::Left } else { sql_ast::JoinKind::Inner };
     if bind.secondary_slot < 0 || sec_col == "" {
         if !bind.reverse {
-            let prim_ok = eligible_expr(bind.empty_is_missing, `r.\{prim_col} COLLATE BINARY`);
+            let r_prim = sql_ast::un(sql_ast::LogicalOp::CollateBinary, sql_ast::col("r", prim_col));
+            let l_sc = sql_ast::un(sql_ast::LogicalOp::CollateBinary, sql_ast::col("l", scalar_col));
+            let prim_ok = eligible_expr_ast(bind.empty_is_missing, r_prim);
             sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-                select_exprs: select_cols,
+                select_items: select_items,
                 from: sql_ast::FromSource::Subquery((left_node, "l")),
                 joins: [{
                     kind: join_kind,
                     source: sql_ast::FromSource::Subquery((right_node, "r")),
-                    on: Some(`\{prim_ok} AND l.\{scalar_col} COLLATE BINARY = r.\{prim_col} COLLATE BINARY`),
+                    on: Some(sql_ast::bin(sql_ast::LogicalOp::And, prim_ok, sql_ast::bin(sql_ast::LogicalOp::Eq, l_sc, r_prim))),
                 }],
             })
         } else {
-            let r_scalar = `r.\{scalar_col} COLLATE BINARY`;
-            let r_ok = eligible_expr(bind.empty_is_missing, r_scalar);
+            let r_scalar = sql_ast::un(sql_ast::LogicalOp::CollateBinary, sql_ast::col("r", scalar_col));
+            let l_prim = sql_ast::un(sql_ast::LogicalOp::CollateBinary, sql_ast::col("l", prim_col));
+            let r_ok = eligible_expr_ast(bind.empty_is_missing, r_scalar);
             sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-                select_exprs: select_cols,
+                select_items: select_items,
                 from: sql_ast::FromSource::Subquery((owner_node, "l")),
                 joins: [{
                     kind: join_kind,
                     source: sql_ast::FromSource::Subquery((right_node, "r")),
-                    on: Some(`\{r_ok} AND \{r_scalar} = l.\{prim_col} COLLATE BINARY`),
+                    on: Some(sql_ast::bin(sql_ast::LogicalOp::And, r_ok, sql_ast::bin(sql_ast::LogicalOp::Eq, r_scalar, l_prim))),
                 }],
             })
         }
     } else {
-        let probes = array::map(bind.primaries, fn(ps) {
-            let qt = qident(ps.phys_table);
-            let qc = qident(ps.phys_col);
-            if ps.guard_sql != "" {
-                `SELECT 1 FROM \{qt} AS src WHERE (\{ps.guard_sql}) AND candidate.\{sec_col} COLLATE BINARY = src.\{qc}`
+        let probe_arms: Array(sql_ast::UnionArm) = array::map(bind.primaries, fn(ps) {
+            let eq_w = sql_ast::bin(
+                sql_ast::LogicalOp::Eq,
+                sql_ast::un(sql_ast::LogicalOp::CollateBinary, sql_ast::col("candidate", sec_col)),
+                sql_ast::col("src", ps.phys_col),
+            );
+            let wheres = if ps.guard_sql != "" {
+                [sql_ast::Expr::Raw(`(\{ps.guard_sql})`), eq_w]
             } else {
-                `SELECT 1 FROM \{qt} AS src WHERE candidate.\{sec_col} COLLATE BINARY = src.\{qc}`
+                [eq_w]
+            };
+            {
+                distinct: False,
+                body: sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                    select_items: [sql_ast::item(sql_ast::lit_int(1))],
+                    from: sql_ast::FromSource::Table((ps.phys_table, "src")),
+                    wheres: wheres,
+                }),
             }
         });
-        let blocker_probes = join_s(probes, " UNION ALL ");
-        let sec_expr = `candidate.\{sec_col} COLLATE BINARY`;
-        let sec_ok = eligible_expr(bind.empty_is_missing, sec_expr);
+        let blocker_q = if array::length(probe_arms) == 1 {
+            probe_arms[0].body
+        } else {
+            sql_ast::QueryNode::Union(probe_arms)
+        };
+        let sec_expr = sql_ast::un(sql_ast::LogicalOp::CollateBinary, sql_ast::col("candidate", sec_col));
+        let sec_ok = eligible_expr_ast(bind.empty_is_missing, sec_expr);
         let eff_owners_node = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-            select_exprs: [
-                "candidate.*",
-                `CASE WHEN \{sec_ok} AND NOT EXISTS (\{blocker_probes}) THEN \{sec_expr} END AS __onto_secondary`,
+            select_items: [
+                sql_ast::item(sql_ast::star("candidate")),
+                sql_ast::aliased_item(
+                    sql_ast::Expr::Case((
+                        None.ty!(Option(sql_ast::Expr)),
+                        [(sql_ast::bin(sql_ast::LogicalOp::And, sec_ok, sql_ast::Expr::Exists((True, blocker_q))), sec_expr)],
+                        None.ty!(Option(sql_ast::Expr)),
+                    )),
+                    "__onto_secondary",
+                ),
             ],
             from: sql_ast::FromSource::Subquery((owner_node, "candidate")),
         });
         if !bind.reverse {
-            let prim_ok = eligible_expr(bind.empty_is_missing, prim_col);
+            let prim_c = sql_ast::bare_col(prim_col);
+            let prim_ok = eligible_expr_ast(bind.empty_is_missing, prim_c);
             let arm1 = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-                select_exprs: ["*", `\{prim_col} AS __onto_reference`],
+                select_items: [sql_ast::item(sql_ast::star("")), sql_ast::aliased_item(prim_c, "__onto_reference")],
                 from: sql_ast::FromSource::CteRef(("priority_owners", "")),
-                wheres: [sql_ast::WherePred::Raw(prim_ok)],
+                wheres: [prim_ok],
             });
             let arm2 = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-                select_exprs: ["*", "__onto_secondary AS __onto_reference"],
+                select_items: [sql_ast::item(sql_ast::star("")), sql_ast::aliased_item(sql_ast::bare_col("__onto_secondary"), "__onto_reference")],
                 from: sql_ast::FromSource::CteRef(("priority_owners", "")),
-                wheres: [sql_ast::WherePred::Raw("__onto_secondary IS NOT NULL")],
+                wheres: [sql_ast::un(sql_ast::LogicalOp::IsNotNull, sql_ast::bare_col("__onto_secondary"))],
             });
             let pref_node = sql_ast::QueryNode::Union([
                 { distinct: False, body: arm1 },
@@ -195,24 +249,36 @@ fn(bind, left_node, right_node, scalar_col, prim_col, sec_col, select_cols) {
                     { name: "priority_owners", materialized: True, body: eff_owners_node },
                     { name: "priority_references", materialized: True, body: pref_node },
                 ],
-                select_exprs: select_cols,
+                select_items: select_items,
                 from: sql_ast::FromSource::Subquery((left_node, "l")),
                 joins: [{
                     kind: join_kind,
                     source: sql_ast::FromSource::CteRef(("priority_references", "r")),
-                    on: Some(`l.\{scalar_col} COLLATE BINARY = r.__onto_reference`),
+                    on: Some(sql_ast::bin(
+                        sql_ast::LogicalOp::Eq,
+                        sql_ast::un(sql_ast::LogicalOp::CollateBinary, sql_ast::col("l", scalar_col)),
+                        sql_ast::col("r", "__onto_reference"),
+                    )),
                 }],
             })
         } else {
-            let r_scalar = `r.\{scalar_col} COLLATE BINARY`;
-            let r_ok = eligible_expr(bind.empty_is_missing, r_scalar);
+            let r_scalar = sql_ast::un(sql_ast::LogicalOp::CollateBinary, sql_ast::col("r", scalar_col));
+            let r_ok = eligible_expr_ast(bind.empty_is_missing, r_scalar);
             sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-                select_exprs: select_cols,
+                select_items: select_items,
                 from: sql_ast::FromSource::Subquery((eff_owners_node, "l")),
                 joins: [{
                     kind: join_kind,
                     source: sql_ast::FromSource::Subquery((right_node, "r")),
-                    on: Some(`\{r_ok} AND \{r_scalar} IN (l.\{prim_col}, l.__onto_secondary)`),
+                    on: Some(sql_ast::bin(
+                        sql_ast::LogicalOp::And,
+                        r_ok,
+                        sql_ast::logical(sql_ast::LogicalOp::InList(False), [
+                            r_scalar,
+                            sql_ast::col("l", prim_col),
+                            sql_ast::col("l", "__onto_secondary"),
+                        ]),
+                    )),
                 }],
             })
         }
@@ -228,7 +294,7 @@ fn(bind, left_sql, right_sql, scalar_col, prim_col, sec_col, select_cols) {
         scalar_col,
         prim_col,
         sec_col,
-        select_cols,
+        array::map(select_cols, fn(s) { sql_ast::item(sql_ast::Expr::Raw(s)) }),
     ))
 };
 
@@ -262,35 +328,49 @@ fn(left_grain, left_sliced, right_grain, right_sliced, right_keys, right_fixed, 
     }
 };
 
-def emit_resolve_ast_mode: Fn(ResolveCert, sql_ast::QueryNode, sql_ast::QueryNode, Array(String), Bool) -> sql_ast::QueryNode =
-fn(cert, left_node, right_node, select_cols, is_left) {
+def emit_resolve_ast_mode: Fn(ResolveCert, sql_ast::QueryNode, sql_ast::QueryNode, Array(sql_ast::SelectItem), Bool) -> sql_ast::QueryNode =
+fn(cert, left_node, right_node, select_items, is_left) {
     let join_kind = if is_left { sql_ast::JoinKind::Left } else { sql_ast::JoinKind::Inner };
     if cert.dead_right_elide {
         sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-            select_exprs: select_cols,
+            select_items: select_items,
             from: sql_ast::FromSource::Subquery((left_node, "l")),
         })
     } else if cert.direct {
         sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-            select_exprs: select_cols,
+            select_items: select_items,
             from: sql_ast::FromSource::Subquery((left_node, "l")),
             joins: [{
                 kind: join_kind,
                 source: sql_ast::FromSource::Subquery((right_node, "r")),
-                on: Some(render_alt_cond(cert.alternatives, "r")),
+                on: Some(emit_alt_cond_expr(cert.alternatives, "r")),
             }],
         })
     } else {
-        let on_r = render_alt_cond(cert.alternatives, "r");
-        let on_c = render_alt_cond(cert.alternatives, "c");
+        let on_r = emit_alt_cond_expr(cert.alternatives, "r");
+        let on_c = emit_alt_cond_expr(cert.alternatives, "c");
+        let cnt_inner = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+            select_items: [sql_ast::item(sql_ast::lit_int(1))],
+            from: sql_ast::FromSource::CteRef(("match_targets", "c")),
+            wheres: [on_c],
+            limit: sql_ast::LimitSpec::LimitOnly(2),
+        });
+        let cnt_outer = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+            select_items: [sql_ast::item(sql_ast::Expr::Agg((sql_ast::AggOp::CountStar, None.ty!(Option(sql_ast::Expr)), False)))],
+            from: sql_ast::FromSource::Subquery((cnt_inner, "")),
+        });
         sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
             ctes: [{ name: "match_targets", materialized: False, body: right_node }],
-            select_exprs: select_cols,
+            select_items: select_items,
             from: sql_ast::FromSource::Subquery((left_node, "l")),
             joins: [{
                 kind: join_kind,
                 source: sql_ast::FromSource::CteRef(("match_targets", "r")),
-                on: Some(`(\{on_r}) AND (SELECT COUNT(*) FROM (SELECT 1 FROM match_targets AS c WHERE \{on_c} LIMIT 2)) = 1`),
+                on: Some(sql_ast::bin(
+                    sql_ast::LogicalOp::And,
+                    on_r,
+                    sql_ast::bin(sql_ast::LogicalOp::Eq, sql_ast::Expr::ScalarSubquery(cnt_outer), sql_ast::lit_int(1)),
+                )),
             }],
         })
     }
@@ -302,7 +382,7 @@ fn(cert, left_sql, right_sql, select_cols, is_left) {
         cert,
         sql_ast::QueryNode::Raw(left_sql),
         sql_ast::QueryNode::Raw(right_sql),
-        select_cols,
+        array::map(select_cols, fn(s) { sql_ast::item(sql_ast::Expr::Raw(s)) }),
         is_left,
     ))
 };

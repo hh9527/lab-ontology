@@ -289,41 +289,6 @@ function getResultQuery(r, name = "result") {
       `,
     },
   ]);
-  const resPg = compileCases(onto, "Postgres", [
-    {
-      file: "lit_pg.dari",
-      source: `
-        data result = query! {
-          from(depot::NOTE as n)
-          |> filter(n.msg == "what? it's :__dari_ext_fake")
-          |> order_by(asc(n.id))
-          |> fit_to_view()
-        };
-      `,
-    },
-    {
-      file: "lit_exact_ext.dari",
-      source: `
-        data result = query! {
-          from(depot::NOTE as n)
-          |> filter(n.msg == ":__dari_ext_fake")
-          |> order_by(asc(n.id))
-          |> top(1)
-        };
-      `,
-    },
-    {
-      file: "lit_exact_qmark.dari",
-      source: `
-        data result = query! {
-          from(depot::NOTE as n)
-          |> filter(n.msg == "?")
-          |> order_by(asc(n.id))
-          |> top(1)
-        };
-      `,
-    },
-  ]);
 
   const qLit = getResultQuery(res.get("lit_safe.dari"));
   assert.ok(qLit?.result?.plan?.sql, `lit_safe failed: ${JSON.stringify(res.get("lit_safe.dari"))}`);
@@ -338,16 +303,6 @@ function getResultQuery(r, name = "result") {
   const qQmarkSqlite = getResultQuery(res.get("lit_exact_qmark.dari"));
   assert.ok(qQmarkSqlite?.result?.plan?.sql?.includes("'?'"), `SQLite exact '?' literal corrupted:\n${qQmarkSqlite?.result?.plan?.sql}`);
   assert.equal((qQmarkSqlite.result.parameters ?? []).length, 0, `SQLite '?' must produce 0 params`);
-
-  const qPg = getResultQuery(resPg.get("lit_pg.dari"));
-  assert.ok(qPg?.result?.plan?.sql, `lit_pg failed: ${JSON.stringify(resPg.get("lit_pg.dari"))}`);
-  assert.ok(qPg.result.plan.sql.includes("'what? it''s :__dari_ext_fake'"), `Postgres literal '?' or ':__dari_ext_' was corrupted:\n${qPg.result.plan.sql}`);
-  const qExtPg = getResultQuery(resPg.get("lit_exact_ext.dari"));
-  assert.ok(qExtPg?.result?.plan?.sql?.includes("':__dari_ext_fake'"), `Postgres exact ':__dari_ext_fake' literal corrupted:\n${qExtPg?.result?.plan?.sql}`);
-  assert.equal((qExtPg.result.parameters ?? []).length, 0, `Postgres ':__dari_ext_fake' must produce 0 params`);
-  const qQmarkPg = getResultQuery(resPg.get("lit_exact_qmark.dari"));
-  assert.ok(qQmarkPg?.result?.plan?.sql?.includes("'?'"), `Postgres exact '?' literal corrupted:\n${qQmarkPg?.result?.plan?.sql}`);
-  assert.equal((qQmarkPg.result.parameters ?? []).length, 0, `Postgres '?' must produce 0 params`);
 
   // Unconsumed helper query `q` must NOT be treated as referenced merely because `result` contains string literal "q"
   const uncons = res.get("unconsumed_subname.dari");

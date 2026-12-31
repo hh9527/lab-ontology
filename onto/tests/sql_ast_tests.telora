@@ -1,308 +1,420 @@
-// Unit tests for the thin recursive SQL AST (onto::sql_ast) and AST emission entrypoints.
+// Unit tests for onto::sql_ast full AST (logical + physical ops),
+// Sqlite/Uql dialect lowering, zero-scan optimization, backward slot liveness,
+// and rel_id DAG CTE hoisting.
 
 use std::array as array;
 use std::string as string;
 use std::test::{ Test, should_ok };
 use onto::capability as capability;
+use onto::callback as callback;
 use onto::proof as proof;
 use onto::sql as sql;
-use onto::sql_ast as sql_ast;
+use onto::sql_ast as ast;
 use onto::table as table;
 
 def assert_true: Fn(Bool, String) -> Unit = fn(cond, msg) {
     if !cond { fail!(msg) } else { () }
 };
 
-def assert_eq_str: Fn(String, String, String) -> Unit = fn(got, want, label) {
-    if got != want {
-        fail!(`\{label}: got '\{got}', want '\{want}'`)
-    } else {
-        ()
-    }
+def assert_false: Fn(Bool, String) -> Unit = fn(cond, msg) {
+    if cond { fail!(msg) } else { () }
 };
 
-def assert_eq_int: Fn(Int, Int, String) -> Unit = fn(got, want, label) {
-    if got != want {
-        fail!(`\{label}: got \{got}, want \{want}`)
-    } else {
-        ()
-    }
+def count_char: Fn(String, Int) -> Int = fn(s, ch) {
+    let n = string::byte_len(s);
+    array::fold(array::init(n, fn(i) { i }), 0, fn(acc, i) {
+        if string::byte_at(s, i) == ch { acc + 1 } else { acc }
+    })
 };
 
-def mk_model: Fn() -> table::StaticModel = fn() {
-    // strings: 0="WAREHOUSE", 1="wh_base", 2="id", 3="wh_key", 4="region", 5="region_txt",
-    //          6="ARM_A", 7="arm_a", 8="ARM_B", 9="arm_b", 10="UNION_AB"
-    table::empty_model() <~ {
-        strings: [
-            "WAREHOUSE", "wh_base", "id", "wh_key", "region", "region_txt",
-            "ARM_A", "arm_a", "ARM_B", "arm_b", "UNION_AB",
+def assert_balanced: Fn(String, String) -> Unit = fn(s, label) {
+    let opens = count_char(s, 40);
+    let closes = count_char(s, 41);
+    assert_true(opens == closes, `\{label}: unbalanced parens (\{opens} vs \{closes}): \{s}`);
+};
+
+pub def test_logical_to_physical_lowering_sqlite_vs_uql: Test = should_ok(fn() {
+    let col_x = ast::col("t0", "x");
+    let col_o = ast::col("t0", "o");
+
+    // 1. UnitScale
+    let unit_e = ast::un(ast::LogicalOp::UnitScale((1000, 1, True)), col_x);
+    let u_sq = ast::render_expr(ast::Dialect::Sqlite, unit_e);
+    let u_uq = ast::render_expr(ast::Dialect::Uql, unit_e);
+    assert_true(string::contains(u_sq, "checked_real(") && string::contains(u_sq, "AS REAL"), `sqlite UnitScale: \{u_sq}`);
+    assert_true(!string::contains(u_uq, "checked_real(") && string::contains(u_uq, "AS DOUBLE"), `uql UnitScale: \{u_uq}`);
+
+    // 2. FixedBucket
+    let fb_e = ast::bin(ast::LogicalOp::FixedBucket((60000, Some(10))), col_x, col_o);
+    let fb_sq = ast::render_expr(ast::Dialect::Sqlite, fb_e);
+    let fb_uq = ast::render_expr(ast::Dialect::Uql, fb_e);
+    assert_true(string::contains(fb_sq, "checked_millis(") && string::contains(fb_sq, "% 60000"), `sqlite FixedBucket: \{fb_sq}`);
+    assert_true(string::contains(fb_uq, "mod(") && string::contains(fb_uq, "AS BIGINT"), `uql FixedBucket: \{fb_uq}`);
+    assert_balanced(fb_sq, "fb_sq");
+    assert_balanced(fb_uq, "fb_uq");
+
+    // 3. UtcBucket (RFC3339Ms & EpochMs)
+    let ub_rfc_h = ast::un(ast::LogicalOp::UtcBucket((0, 1)), col_x);
+    assert_true(string::contains(ast::render_expr(ast::Dialect::Sqlite, ub_rfc_h), "strftime('%Y-%m-%dT%H:00:00.000Z'"), "sqlite UtcBucket RFC3339 hour");
+    assert_true(string::contains(ast::render_expr(ast::Dialect::Uql, ub_rfc_h), "time_floor("), "uql UtcBucket RFC3339 hour");
+
+    let ub_ep_d = ast::un(ast::LogicalOp::UtcBucket((1, 0)), col_x);
+    assert_true(string::contains(ast::render_expr(ast::Dialect::Sqlite, ub_ep_d), "checked_millis("), "sqlite UtcBucket epoch day");
+    assert_true(string::contains(ast::render_expr(ast::Dialect::Uql, ub_ep_d), "mod("), "uql UtcBucket epoch day");
+
+    // 4. Ungrouped count
+    let agg_e = ast::Expr::Agg((ast::AggOp::CountStar, None.ty!(Option(ast::Expr)), True));
+    assert_true(ast::render_expr(ast::Dialect::Sqlite, agg_e) == "COUNT(*)", "sqlite ungrouped count");
+    assert_true(ast::render_expr(ast::Dialect::Uql, agg_e) == "COALESCE(COUNT(*), 0)", "uql ungrouped count");
+
+    // 5. OrderItem default vs explicit NULLS
+    let q_ord = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::item(col_x)],
+        from: ast::FromSource::Table(("dev", "t0")),
+        order_bys: [
+            ast::order_item(col_x, True),
+            ast::order_item_nulls(ast::col("t0", "y"), False, True),
         ],
-        datasets: [
-            0, 1, table::DS_BASE, -1, 0, 1, 0, 2,   // ds 0: WAREHOUSE (fields 0..1)
-            6, 7, table::DS_BASE, -1, 1, 1, 2, 2,   // ds 1: ARM_A (fields 2..3)
-            8, 9, table::DS_BASE, -1, 2, 1, 4, 2,   // ds 2: ARM_B (fields 4..5)
-            10, 10, table::DS_UNIONSET, -1, 3, 1, 6, 2, // ds 3: UNION_AB (fields 6..7)
+    });
+    let s_ord_sq = ast::render_query(ast::Dialect::Sqlite, q_ord);
+    let s_ord_uq = ast::render_query(ast::Dialect::Uql, q_ord);
+    assert_true(string::contains(s_ord_sq, "t0.\"x\" ASC, t0.\"y\" DESC NULLS FIRST"), `sqlite order: \{s_ord_sq}`);
+    assert_true(string::contains(s_ord_uq, "t0.\"x\" ASC NULLS FIRST, t0.\"y\" DESC NULLS FIRST"), `uql order: \{s_ord_uq}`);
+
+    // 6. InSubnet & SafeDiv
+    let sub_exp = ast::render_expr(ast::Dialect::Sqlite, ast::un(ast::LogicalOp::InSubnet(("10.1.2.0/24", True)), col_x));
+    let sub_raw = ast::render_expr(ast::Dialect::Sqlite, ast::un(ast::LogicalOp::InSubnet(("10.1.2.0/20", True)), col_x));
+    assert_true(string::contains(sub_exp, "10.1.2.") && string::contains(sub_exp, "10.1.2/"), `cidr /24: \{sub_exp}`);
+    assert_true(string::contains(sub_raw, "onto_in_subnet("), `cidr /20: \{sub_raw}`);
+    let sd = ast::render_expr(ast::Dialect::Sqlite, ast::bin(ast::LogicalOp::SafeDiv, col_x, col_o));
+    assert_true(string::contains(sd, "THEN NULL ELSE"), `safediv: \{sd}`);
+    assert_balanced(sd, "safediv");
+});
+
+pub def test_fold_subqueries_and_union_unwrap: Test = should_ok(fn() {
+    let single_arm = ast::QueryNode::Union([{
+        distinct: False,
+        body: ast::QueryNode::Select(ast::empty_select() <~ {
+            select_items: [ast::aliased_item(ast::col("b", "id"), "id"), ast::aliased_item(ast::col("b", "name"), "name")],
+            from: ast::FromSource::Table(("devices", "b")),
+        }),
+    }]);
+    let outer = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::item(ast::col("t0", "id"))],
+        from: ast::FromSource::Subquery((single_arm, "t0")),
+    });
+    let folded_keep_root = ast::render(ast::optimize_with_cfg(outer, False));
+    let folded_root = ast::render(ast::optimize_with_cfg(outer, True));
+    assert_false(string::contains(folded_keep_root, "UNION"), `single arm unwrapped (keep root): \{folded_keep_root}`);
+    assert_true(string::contains(folded_keep_root, "FROM (SELECT b.\"id\" AS \"id\", b.\"name\" AS \"name\" FROM \"devices\" AS b) AS t0"), `keep root wrapper: \{folded_keep_root}`);
+    assert_true(folded_root == "SELECT b.\"id\" AS \"id\" FROM \"devices\" AS b", `fold root wrapper: \{folded_root}`);
+});
+
+pub def test_prune_node_cols_and_dedup_or: Test = should_ok(fn() {
+    let arm1 = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::col("_b", "id"), "id"),
+            ast::aliased_item(ast::col("_b", "cls"), "resource_class"),
+            ast::aliased_item(ast::col("_b", "site"), "site_id"),
         ],
-        dataset_keys: [0, 2, 4, 6],
+        from: ast::FromSource::Table(("net", "_b")),
+    });
+    let pruned = ast::render(ast::prune_node_cols(arm1, ["id"]));
+    assert_true(string::contains(pruned, "\"id\"") && !string::contains(pruned, "resource_class") && !string::contains(pruned, "site_id"), `pruned: \{pruned}`);
+    let pruned_empty = ast::render(ast::prune_node_cols(arm1, [].ty!(Array(String))));
+    assert_true(pruned_empty == "SELECT 1 FROM \"net\" AS _b", `pruned empty: \{pruned_empty}`);
+
+    let a = ast::bin(ast::LogicalOp::Eq, ast::col("t0", "a"), ast::lit_int(1));
+    let b = ast::bin(ast::LogicalOp::Eq, ast::col("t0", "b"), ast::lit_int(2));
+    let dedup = ast::dedup_or_exprs([ast::bin(ast::LogicalOp::Or, a, b), ast::bin(ast::LogicalOp::Or, b, a)]);
+    assert_true(array::length(dedup) == 2, `dedup len: \{array::length(dedup)}`);
+});
+
+pub def test_shift_param_slots_zero_scan: Test = should_ok(fn() {
+    let q = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::item(ast::col("t0", "id"))],
+        from: ast::FromSource::Table(("dev", "t0")),
+        wheres: [
+            ast::Expr::Param(ast::ParamRef::PredSlot(0)),
+            ast::bin(ast::LogicalOp::Eq, ast::col("t0", "s"), ast::Expr::Param(ast::ParamRef::CodecSlot(0))),
+            ast::bin(ast::LogicalOp::Ge, ast::col("t0", "ts"), ast::Expr::Param(ast::ParamRef::TimeSlot(0))),
+        ],
+    });
+    let shifted = ast::render(ast::shift_query_node(q, 2, 1, 3, 1, 4, 1));
+    assert_true(string::contains(shifted, "__ONTO_PRED_2__"), `pred shift: \{shifted}`);
+    assert_true(string::contains(shifted, "__ONTO_CODEC_3__"), `codec shift: \{shifted}`);
+    assert_true(string::contains(shifted, "__ONTO_TPARAM_4__"), `time shift: \{shifted}`);
+});
+
+pub def test_shadow_aware_rewrite_node_alias: Test = should_ok(fn() {
+    let inner = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::item(ast::lit_int(1))],
+        from: ast::FromSource::Table(("inner_t", "t0")),
+        wheres: [ast::bin(ast::LogicalOp::Eq, ast::col("t0", "x"), ast::lit_int(5))],
+    });
+    let outer = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::item(ast::col("t0", "id"))],
+        from: ast::FromSource::Table(("outer_t", "t0")),
+        wheres: [ast::Expr::Exists((False, inner))],
+    });
+    let inner_rewritten = ast::render(ast::rewrite_node_alias(inner, "t0", "_s"));
+    assert_true(string::contains(inner_rewritten, "t0.\"x\""), `shadowed inner unchanged: \{inner_rewritten}`);
+    let outer_e = ast::render_expr(ast::Dialect::Sqlite, ast::bin(ast::LogicalOp::Eq, ast::col("t0", "k"), ast::lit_int(1)));
+    assert_true(string::contains(outer_e, "t0.\"k\""), outer_e);
+    let _ = outer;
+});
+
+pub def test_in_list_subquery_single_parens: Test = should_ok(fn() {
+    let sub = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::item(ast::col("peer", "id"))],
+        from: ast::FromSource::Table(("devices", "peer")),
+    });
+    let pred = ast::logical(ast::LogicalOp::InList(False), [ast::col("t0", "id"), ast::Expr::ScalarSubquery(sub)]);
+    let s = ast::render_expr(ast::Dialect::Sqlite, pred);
+    assert_balanced(s, "in_list_subquery");
+    assert_false(string::contains(s, "IN (("), `no double parens around subquery: \{s}`);
+    assert_true(string::contains(s, "IN (SELECT peer.\"id\" FROM \"devices\" AS peer)"), `in_list_subquery: \{s}`);
+});
+
+pub def test_liveness_and_cte_hoisting_on_proof_dag: Test = should_ok(fn() {
+    let m = (table::empty_model()) <~ {
+        strings: ["Dev", "dev", "id", "id", "site", "site", "dead_col", "dead_col", "val", "val"],
+        datasets: [0, 1, table::DS_BASE, -1, 0, 1, 0, 4],
+        dataset_keys: [0],
         fields: [
-            0, 2, 3, table::TY_TEXT, 0, 0, // 0: WAREHOUSE.id
-            0, 4, 5, table::TY_TEXT, 0, 0, // 1: WAREHOUSE.region
-            1, 2, 3, table::TY_TEXT, 0, 0, // 2: ARM_A.id
-            1, 4, 5, table::TY_TEXT, 0, 0, // 3: ARM_A.region
-            2, 2, 3, table::TY_TEXT, 0, 0, // 4: ARM_B.id
-            2, 4, 5, table::TY_TEXT, 0, 0, // 5: ARM_B.region
-            3, 2, 3, table::TY_TEXT, 0, 0, // 6: UNION_AB.id
-            3, 4, 5, table::TY_TEXT, 0, 0, // 7: UNION_AB.region
-        ],
-        unionset_arms: [
-            3, 1, -1, table::MERGE_UNION_ALL,
-            3, 2, -1, table::MERGE_UNION_ALL,
+            0, 2, 3, table::TY_TEXT, 0, 0,
+            0, 4, 5, table::TY_TEXT, 0, 0,
+            0, 6, 7, table::TY_TEXT, 0, 0,
+            0, 8, 9, table::TY_INT, 0, 1,
         ],
         field_caps: [
             capability::CAP_ALL_DEFAULT,
             capability::CAP_ALL_DEFAULT,
             capability::CAP_ALL_DEFAULT,
             capability::CAP_ALL_DEFAULT,
-            capability::CAP_ALL_DEFAULT,
+        ],
+        field_sem_id: [0, 1, 2, 3],
+    };
+    let ctx0 = proof::new_ctx(m);
+    let s0 = match proof::scan(ctx0, 0) { Ok(p) => p, Err(e) => fail!(e) };
+    let r0 = match proof::rel_at(s0.0, s0.1) { Ok(r) => r, Err(e) => fail!(e) };
+    let id_sid = r0.features.visible_slots[0];
+    let site_sid = r0.features.visible_slots[1];
+    let val_sid = r0.features.visible_slots[3];
+    // Shared filtered base referenced twice (indeg >= 2)
+    let f1 = match proof::filter_nonnull(s0.0, s0.1, site_sid) { Ok(p) => p, Err(e) => fail!(e) };
+    let p_cnt = match proof::group_count(f1.0, f1.1, [site_sid], "n") { Ok(p) => p, Err(e) => fail!(e) };
+    let j = match proof::filter_exists(p_cnt.0, f1.1, site_sid, p_cnt.1, site_sid, True) { Ok(p) => p, Err(e) => fail!(e) };
+    let prj = match proof::project(j.0, j.1, [id_sid, site_sid]) { Ok(p) => p, Err(e) => fail!(e) };
+    let cfg = sql::dari_emit_cfg(sql::Dialect::Sqlite, None.ty!(Option(String)), False, "", [].ty!(Array(sql::SqlExternal)));
+    let bt = match sql::emit_sql_template_cfg(prj.0, prj.1, cfg, sql::empty_param_state()) { Ok(r) => r, Err(e) => fail!(e) };
+    assert_true(string::contains(bt.tmpl.sql, "WITH __onto_cte_"), `expected CTE hoisting: \{bt.tmpl.sql}`);
+    assert_false(string::contains(bt.tmpl.sql, "MATERIALIZED"), `CTE must not use MATERIALIZED: \{bt.tmpl.sql}`);
+    assert_false(string::contains(bt.tmpl.sql, "dead_col"), `dead_col must be pruned: \{bt.tmpl.sql}`);
+    assert_balanced(bt.tmpl.sql, "cte_hoist");
+
+    // Distinct must preserve all input columns
+    let d1 = match proof::distinct(f1.0, f1.1) { Ok(p) => p, Err(e) => fail!(e) };
+    let d_sql = match sql::emit_sql(d1.0, d1.1, callback::default_callbacks()) { Ok(s) => s, Err(e) => fail!(e) };
+    assert_true(string::contains(d_sql, "dead_col"), `DISTINCT preserves dead_col: \{d_sql}`);
+    let _ = val_sid;
+});
+
+pub def test_union_distinct_vs_all_column_pruning: Test = should_ok(fn() {
+    let arm_a = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::col("a", "city"), "city"),
+            ast::aliased_item(ast::col("a", "seq"), "seq"),
+        ],
+        from: ast::FromSource::Table(("src_a", "a")),
+    });
+    let arm_b = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::col("b", "city"), "city"),
+            ast::aliased_item(ast::col("b", "seq"), "seq"),
+        ],
+        from: ast::FromSource::Table(("src_b", "b")),
+    });
+    // Counterexample: (北京, 1) UNION (北京, 2) projected to city MUST keep `seq` before UNION dedup.
+    let u_distinct = ast::QueryNode::Union([
+        { distinct: False, body: arm_a },
+        { distinct: True, body: arm_b },
+    ]);
+    let pruned_distinct = ast::render(ast::prune_node_cols(u_distinct, ["city"]));
+    assert_true(string::contains(pruned_distinct, "\"seq\""), `UNION DISTINCT must NOT prune seq: \{pruned_distinct}`);
+    assert_true(string::contains(pruned_distinct, " UNION "), `UNION keyword preserved: \{pruned_distinct}`);
+
+    // UNION ALL with aligned arms MAY prune `seq`.
+    let u_all = ast::QueryNode::Union([
+        { distinct: False, body: arm_a },
+        { distinct: False, body: arm_b },
+    ]);
+    let pruned_all = ast::render(ast::prune_node_cols(u_all, ["city"]));
+    assert_false(string::contains(pruned_all, "\"seq\""), `UNION ALL aligned arms may prune seq: \{pruned_all}`);
+    assert_true(string::contains(pruned_all, "UNION ALL"), `UNION ALL preserved: \{pruned_all}`);
+
+    // UNION ALL alignment guard: if one arm has SELECT DISTINCT or *, neither arm is pruned.
+    let arm_b_distinct = ast::QueryNode::Select(ast::empty_select() <~ {
+        distinct: True,
+        select_items: [
+            ast::aliased_item(ast::col("b", "city"), "city"),
+            ast::aliased_item(ast::col("b", "seq"), "seq"),
+        ],
+        from: ast::FromSource::Table(("src_b", "b")),
+    });
+    let u_unaligned = ast::QueryNode::Union([
+        { distinct: False, body: arm_a },
+        { distinct: False, body: arm_b_distinct },
+    ]);
+    let pruned_unaligned = ast::render(ast::prune_node_cols(u_unaligned, ["city"]));
+    assert_true(string::contains(pruned_unaligned, "\"seq\""), `misaligned UNION ALL must keep seq in all arms: \{pruned_unaligned}`);
+});
+
+pub def test_ungrouped_agg_prune_and_fold_guards: Test = should_ok(fn() {
+    let agg_q = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::Expr::Agg((ast::AggOp::CountStar, None.ty!(Option(ast::Expr)), False)), "n"),
+            ast::aliased_item(ast::lit_int(1), "tag"),
+        ],
+        from: ast::FromSource::Table(("t", "t0")),
+    });
+    // Pruning to empty set must NOT turn SELECT COUNT(*) INTO SELECT 1.
+    let pruned = ast::render(ast::prune_node_cols(agg_q, [].ty!(Array(String))));
+    assert_true(string::contains(pruned, "COUNT(*)"), `ungrouped agg must not collapse on prune: \{pruned}`);
+
+    // Folding outer selecting only `tag` must NOT drop COUNT(*) from inner ungrouped agg.
+    let wrap_tag = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::item(ast::col("s", "tag"))],
+        from: ast::FromSource::Subquery((agg_q, "s")),
+    });
+    let folded_tag = ast::render(ast::optimize_with_cfg(wrap_tag, True));
+    assert_true(string::contains(folded_tag, "COUNT(*)"), `ungrouped agg must not be folded away: \{folded_tag}`);
+
+    // Folding outer selecting `n` (preserving agg) IS allowed.
+    let wrap_n = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("s", "n"), "cnt")],
+        from: ast::FromSource::Subquery((agg_q, "s")),
+    });
+    let folded_n = ast::render(ast::optimize_with_cfg(wrap_n, True));
+    assert_true(folded_n == "SELECT COUNT(*) AS \"cnt\" FROM \"t\" AS t0", `fold preserving agg: \{folded_n}`);
+});
+
+pub def test_order_alias_param_and_dedup_guards: Test = should_ok(fn() {
+    // 1. ORDER BY unqualified alias blocks both pruning and folding.
+    let ord_q = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::col("t0", "id"), "id"),
+            ast::aliased_item(ast::col("t0", "k"), "sort_k"),
+        ],
+        from: ast::FromSource::Table(("t", "t0")),
+        order_bys: [ast::order_item(ast::bare_col("sort_k"), True)],
+    });
+    let pruned_ord = ast::render(ast::prune_node_cols(ord_q, ["id"]));
+    assert_true(string::contains(pruned_ord, "sort_k"), `ORDER BY alias blocks prune: \{pruned_ord}`);
+    let wrap_ord = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::item(ast::col("s", "id"))],
+        from: ast::FromSource::Subquery((ord_q, "s")),
+    });
+    let folded_ord = ast::render(ast::optimize_with_cfg(wrap_ord, True));
+    assert_true(string::contains(folded_ord, "FROM (SELECT"), `ORDER BY alias blocks fold: \{folded_ord}`);
+
+    // 2. Positional parameter in SELECT blocks pruning and folding.
+    let param_q = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::col("t0", "id"), "id"),
+            ast::aliased_item(ast::Expr::Param(ast::ParamRef::Positional), "p"),
+        ],
+        from: ast::FromSource::Table(("t", "t0")),
+    });
+    let pruned_param = ast::render(ast::prune_node_cols(param_q, ["id"]));
+    assert_true(string::contains(pruned_param, "?"), `Param in dropped select item blocks prune: \{pruned_param}`);
+    let wrap_param = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::item(ast::col("s", "id"))],
+        from: ast::FromSource::Subquery((param_q, "s")),
+    });
+    let folded_param = ast::render(ast::optimize_with_cfg(wrap_param, True));
+    assert_true(string::contains(folded_param, "FROM (SELECT"), `Param in inner select blocks fold: \{folded_param}`);
+
+    // 3. Duplicate non-copyable expression (scalar subquery / agg) blocks folding.
+    let agg_inner = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::Expr::Agg((ast::AggOp::CountStar, None.ty!(Option(ast::Expr)), False)), "n"),
+        ],
+        from: ast::FromSource::Table(("t", "t0")),
+    });
+    let dup_outer = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::col("s", "n"), "n1"),
+            ast::aliased_item(ast::col("s", "n"), "n2"),
+        ],
+        from: ast::FromSource::Subquery((agg_inner, "s")),
+    });
+    let folded_dup = ast::render(ast::optimize_with_cfg(dup_outer, True));
+    assert_true(string::contains(folded_dup, "FROM (SELECT"), `duplicate non-copyable expr blocks fold: \{folded_dup}`);
+
+    // 4. dedup_or_exprs must NOT deduplicate parameterized OR branches.
+    let pe = ast::bin(ast::LogicalOp::Eq, ast::col("t0", "a"), ast::Expr::Param(ast::ParamRef::Positional));
+    let dedup_p = ast::dedup_or_exprs([pe, pe]);
+    assert_true(array::length(dedup_p) == 2, `dedup_or_exprs keeps param branches: \{array::length(dedup_p)}`);
+});
+
+pub def test_capture_avoiding_rewrite_and_cte_isolation: Test = should_ok(fn() {
+    let cte_body = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::item(ast::col("t0", "c"))],
+        from: ast::FromSource::Table(("cte_src", "c_src")),
+    });
+    let stmt = ast::QueryNode::Select(ast::empty_select() <~ {
+        ctes: [{ name: "my_cte", materialized: False, body: cte_body }],
+        select_items: [ast::item(ast::col("t0", "x"))],
+        from: ast::FromSource::Table(("inner_t", "t1")),
+        wheres: [ast::bin(ast::LogicalOp::Eq, ast::col("t0", "id"), ast::col("t1", "id"))],
+    });
+    let rewritten = ast::render(ast::rewrite_node_alias(stmt, "t0", "t1"));
+    assert_true(string::contains(rewritten, "AS __a_t1"), `inner t1 alpha-renamed to avoid capture: \{rewritten}`);
+    assert_true(string::contains(rewritten, "t1.\"id\" = __a_t1.\"id\""), `no variable capture in WHERE: \{rewritten}`);
+    assert_true(string::contains(rewritten, "SELECT t0.\"c\" FROM"), `CTE body unchanged for SQL alias: \{rewritten}`);
+});
+
+pub def test_project_over_distinct_and_cte_hoist_guards: Test = should_ok(fn() {
+    let m = (table::empty_model()) <~ {
+        strings: ["Row", "rows", "id", "id", "city", "city", "tag", "tag"],
+        datasets: [0, 1, table::DS_BASE, -1, 0, 1, 0, 3],
+        dataset_keys: [0],
+        fields: [
+            0, 2, 3, table::TY_INT, 0, 0,
+            0, 4, 5, table::TY_TEXT, 0, 0,
+            0, 6, 7, table::TY_INT, 0, 0,
+        ],
+        field_caps: [
             capability::CAP_ALL_DEFAULT,
             capability::CAP_ALL_DEFAULT,
             capability::CAP_ALL_DEFAULT,
         ],
-        field_sem_id: [20, -1, 20, -1, 20, -1, 20, -1],
-        field_origin_review: [1, -1, 1, -1, 1, -1, 1, -1],
-    }
-};
-
-def emit_ast_ok: Fn(proof::ProofCtx, Int) -> sql_ast::QueryNode = fn(ctx, rel_id) {
-    match sql::emit_sql_ast_cfg(ctx, rel_id, sql::legacy_emit_cfg(sql::Dialect::Sqlite), sql::empty_param_state()) {
-        Ok(ba) => ba.ast,
-        Err(e) => fail!(`emit_sql_ast_cfg failed: \{e}`),
-    }
-};
-
-def emit_sql_ok: Fn(proof::ProofCtx, Int) -> String = fn(ctx, rel_id) {
-    match sql::emit_sql_template(ctx, rel_id) {
-        Ok(t) => t.sql,
-        Err(e) => fail!(`emit_sql_template failed: \{e}`),
-    }
-};
-
-pub def test_scan_filter_order_slice_ast: Test = should_ok(fn() {
-    let ctx0 = proof::new_ctx(mk_model());
-    let (ctx1, r0) = match proof::scan(ctx0, 0) { Ok(x) => x, Err(e) => fail!(e) };
-    let id = match proof::find_slot_by_name(ctx1, r0, "id") { Some(s) => s, None => fail!("id") };
-    let region = match proof::find_slot_by_name(ctx1, r0, "region") { Some(s) => s, None => fail!("region") };
-    let (ctx2, r1) = match proof::filter_const(ctx1, r0, region, "=", "West", -1) { Ok(x) => x, Err(e) => fail!(e) };
-    let (ctx3, r2) = match proof::order_by(ctx2, r1, [(id, True)]) { Ok(x) => x, Err(e) => fail!(e) };
-    let (ctx4, r3) = match proof::slice(ctx3, r2, 10, 2) { Ok(x) => x, Err(e) => fail!(e) };
-
-    let ast = emit_ast_ok(ctx4, r3);
-    assert_eq_int(sql_ast::node_count(ast), 1, "simple query node_count");
-    match ast {
-        sql_ast::QueryNode::Select(stmt) => {
-            match stmt.from {
-                sql_ast::FromSource::Table(p) => {
-                    assert_eq_str(p.0, "\"wh_base\"", "table name");
-                    assert_eq_str(p.1, "t0", "table alias");
-                },
-                _ => fail!("expected FromSource::Table"),
-            };
-            assert_eq_int(array::length(stmt.wheres), 1, "where count");
-            match stmt.wheres[0] {
-                sql_ast::WherePred::Raw(_) => (),
-                _ => fail!("expected WherePred::Raw"),
-            };
-            match stmt.limit {
-                sql_ast::LimitSpec::Const(p) => {
-                    assert_eq_int(p.0, 10, "limit");
-                    assert_eq_int(p.1, 2, "offset");
-                },
-                _ => fail!("expected LimitSpec::Const"),
-            };
-        },
-        _ => fail!("expected QueryNode::Select"),
+        field_sem_id: [0, 1, 2],
     };
-    assert_eq_str(sql_ast::render(ast), emit_sql_ok(ctx4, r3), "render matches template");
-});
+    let ctx0 = proof::new_ctx(m);
+    let s0 = match proof::scan(ctx0, 0) { Ok(p) => p, Err(e) => fail!(e) };
+    let r0 = match proof::rel_at(s0.0, s0.1) { Ok(r) => r, Err(e) => fail!(e) };
+    let id_sid = r0.features.visible_slots[0];
+    let city_sid = r0.features.visible_slots[1];
+    let tag_sid = r0.features.visible_slots[2];
 
-pub def test_slice_filter_count_subquery_ast: Test = should_ok(fn() {
-    let ctx0 = proof::new_ctx(mk_model());
-    let (ctx1, r0) = match proof::scan(ctx0, 0) { Ok(x) => x, Err(e) => fail!(e) };
-    let id = match proof::find_slot_by_name(ctx1, r0, "id") { Some(s) => s, None => fail!("id") };
-    let region = match proof::find_slot_by_name(ctx1, r0, "region") { Some(s) => s, None => fail!("region") };
-    let (ctx2, r1) = match proof::order_by(ctx1, r0, [(id, True)]) { Ok(x) => x, Err(e) => fail!(e) };
-    let (ctx3, r2) = match proof::slice(ctx2, r1, 4, 0) { Ok(x) => x, Err(e) => fail!(e) };
-    let (ctx4, r3) = match proof::filter_const(ctx3, r2, region, "=", "West", -1) { Ok(x) => x, Err(e) => fail!(e) };
-    let (ctx5, r4) = match proof::group_count(ctx4, r3, [], "count") { Ok(x) => x, Err(e) => fail!(e) };
-
-    let ast = emit_ast_ok(ctx5, r4);
-    assert_true(sql_ast::node_count(ast) >= 2, "expected nested subquery node_count >= 2");
-    match ast {
-        sql_ast::QueryNode::Select(outer) => match outer.from {
-            sql_ast::FromSource::Subquery(p) => {
-                assert_eq_str(p.1, "t0", "subquery alias");
-                match p.0 {
-                    sql_ast::QueryNode::Select(inner) => match inner.limit {
-                        sql_ast::LimitSpec::Const(lp) => {
-                            assert_eq_int(lp.0, 4, "inner limit");
-                            assert_eq_int(lp.1, 0, "inner offset");
-                        },
-                        _ => fail!("expected inner LimitSpec::Const((4, 0))"),
-                    },
-                    _ => fail!("expected inner QueryNode::Select"),
-                };
-            },
-            _ => fail!("expected FromSource::Subquery"),
-        },
-        _ => fail!("expected outer QueryNode::Select"),
-    };
-    assert_eq_str(sql_ast::render(ast), emit_sql_ok(ctx5, r4), "render matches template");
-});
-
-pub def test_unionset_scan_ast: Test = should_ok(fn() {
-    let ctx0 = proof::new_ctx(mk_model());
-    let (ctx1, r0) = match proof::scan(ctx0, 3) { Ok(x) => x, Err(e) => fail!(e) };
-    let ast = emit_ast_ok(ctx1, r0);
-    match ast {
-        sql_ast::QueryNode::Select(stmt) => match stmt.from {
-            sql_ast::FromSource::Union(p) => {
-                assert_eq_int(array::length(p.0), 2, "two union arms");
-                assert_eq_str(p.1, "t0", "union alias");
-                assert_true(!p.0[1].distinct, "second arm is UNION ALL");
-            },
-            _ => fail!("expected FromSource::Union"),
-        },
-        _ => fail!("expected QueryNode::Select"),
-    };
-    let rendered = sql_ast::render(ast);
-    assert_true(string::contains(rendered, " UNION ALL "), `expected UNION ALL: \{rendered}`);
-    assert_eq_str(rendered, emit_sql_ok(ctx1, r0), "union render matches template");
-});
-
-pub def test_viewport_ast: Test = should_ok(fn() {
-    let ctx0 = proof::new_ctx(mk_model());
-    let (ctx1, r0) = match proof::scan(ctx0, 0) { Ok(x) => x, Err(e) => fail!(e) };
-    let id = match proof::find_slot_by_name(ctx1, r0, "id") { Some(s) => s, None => fail!("id") };
-    let vp: proof::ViewportSpec = { rel_id: r0, is_reduced: False, tie_slots: [id] };
-    let cfg = sql::dari_emit_cfg(sql::Dialect::Sqlite, None.ty!(Option(String)), False, "", [].ty!(Array(sql::SqlExternal)));
-    let (pa, ta) = match sql::emit_viewport_ast_cfg(ctx1, vp, cfg, sql::empty_param_state()) {
-        Ok(x) => x,
-        Err(e) => fail!(e),
-    };
-    let (pt, tt) = match sql::emit_viewport_templates_cfg(ctx1, vp, cfg, sql::empty_param_state()) {
-        Ok(x) => x,
-        Err(e) => fail!(e),
-    };
-    match pa.ast {
-        sql_ast::QueryNode::Select(stmt) => match stmt.limit {
-            sql_ast::LimitSpec::Tokens(lp) => {
-                assert_eq_str(lp.0, ":__dari_viewport_limit", "limit token");
-                assert_eq_str(lp.1, ":__dari_viewport_offset", "offset token");
-            },
-            _ => fail!("expected LimitSpec::Tokens"),
-        },
-        _ => fail!("expected page QueryNode::Select"),
-    };
-    match ta.ast {
-        sql_ast::QueryNode::Select(stmt) => match stmt.from {
-            sql_ast::FromSource::Subquery(p) => {
-                assert_eq_str(p.1, "viewport_rows", "total subquery alias");
-            },
-            _ => fail!("expected total FromSource::Subquery"),
-        },
-        _ => fail!("expected total QueryNode::Select"),
-    };
-    assert_eq_str(sql_ast::render(pa.ast), pt.tmpl.sql, "viewport page render parity");
-    assert_eq_str(sql_ast::render(ta.ast), tt.tmpl.sql, "viewport total render parity");
-});
-
-pub def test_filter_exists_subquery_pred_ast: Test = should_ok(fn() {
-    let ctx0 = proof::new_ctx(mk_model());
-    let (ctx1, r0) = match proof::scan(ctx0, 0) { Ok(x) => x, Err(e) => fail!(e) };
-    let id0 = match proof::find_slot_by_name(ctx1, r0, "id") { Some(s) => s, None => fail!("id0") };
-    let (ctx2, r1) = match proof::scan(ctx1, 1) { Ok(x) => x, Err(e) => fail!(e) };
-    let id1 = match proof::find_slot_by_name(ctx2, r1, "id") { Some(s) => s, None => fail!("id1") };
-    let (ctx3, r2) = match proof::filter_exists(ctx2, r0, id0, r1, id1, True) { Ok(x) => x, Err(e) => fail!(e) };
-
-    let ast = emit_ast_ok(ctx3, r2);
-    assert_true(sql_ast::node_count(ast) >= 3, "expected outer + peer + inner node_count >= 3");
-    match ast {
-        sql_ast::QueryNode::Select(stmt) => {
-            assert_eq_int(array::length(stmt.wheres), 1, "one where pred");
-            match stmt.wheres[0] {
-                sql_ast::WherePred::SubqueryPred(t) => match t.1 {
-                    sql_ast::QueryNode::Select(peer) => match peer.from {
-                        sql_ast::FromSource::Subquery(sp) => assert_eq_str(sp.1, "peer", "peer alias"),
-                        _ => fail!("expected peer FromSource::Subquery"),
-                    },
-                    _ => fail!("expected peer QueryNode::Select"),
-                },
-                _ => fail!("expected WherePred::SubqueryPred"),
-            };
-        },
-        _ => fail!("expected outer QueryNode::Select"),
-    };
-    assert_eq_str(sql_ast::render(ast), emit_sql_ok(ctx3, r2), "filter_exists render matches template");
-});
-
-pub def test_shift_query_node_noop_and_nested: Test = should_ok(fn() {
-    let inner = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-        select_exprs: ["t0.\"id\""],
-        from: sql_ast::FromSource::Table(("\"wh_base\"", "t0")),
-        wheres: [sql_ast::WherePred::Raw("(__ONTO_PRED_0__ AND t0.\"region\" = '__ONTO_TPARAM_0__' AND t0.\"ts\" >= __ONTO_TPARAM_0__)")],
-    });
-    let nested = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-        ctes: [{
-            name: "c0",
-            materialized: True,
-            body: sql_ast::QueryNode::Raw("SELECT __ONTO_CODEC_0__"),
-        }],
-        select_exprs: ["s.\"id\""],
-        from: sql_ast::FromSource::Subquery((inner, "s")),
-        wheres: [sql_ast::WherePred::Exists((True, sql_ast::QueryNode::Raw("SELECT 1 WHERE __ONTO_PRED_0__")))],
-    });
-
-    // Zero offsets/counts -> fast-path no-op preserves SQL verbatim.
-    let same = sql_ast::shift_query_node(nested, 0, 1, 0, 1, 0, 1);
-    assert_eq_str(sql_ast::render(same), sql_ast::render(nested), "noop shift unchanged");
-
-    // Non-zero shift updates placeholders outside quotes, leaves quoted literal intact.
-    let shifted = sql_ast::shift_query_node(nested, 2, 1, 3, 1, 4, 1);
-    let out = sql_ast::render(shifted);
-    assert_true(string::contains(out, "SELECT __ONTO_CODEC_3__"), `cte codec shifted: \{out}`);
-    assert_true(string::contains(out, "(__ONTO_PRED_2__ AND"), `inner pred shifted: \{out}`);
-    assert_true(string::contains(out, "'__ONTO_TPARAM_0__'"), `quoted time param untouched: \{out}`);
-    assert_true(string::contains(out, ">= __ONTO_TPARAM_4__"), `unquoted time param shifted: \{out}`);
-    assert_true(string::contains(out, "EXISTS (SELECT 1 WHERE __ONTO_PRED_2__)"), `exists pred shifted: \{out}`);
-});
-
-pub def test_rewrite_where_alias_correlated_and_shadowed: Test = should_ok(fn() {
-    let correlated_exists = sql_ast::WherePred::Exists((
-        True,
-        sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-            select_exprs: ["1"],
-            from: sql_ast::FromSource::Table(("\"leaf_tbl\"", "_esub_2")),
-            wheres: [sql_ast::WherePred::Raw("t0.\"id\" = _esub_2.\"child_id\"")],
-        }),
-    ));
-    let rw_corr = sql_ast::render_where_str(sql_ast::rewrite_where_alias(correlated_exists, "t0.", "_esub_3."));
+    // Project over Distinct MUST wrap SELECT DISTINCT in a subquery.
+    let p_ct = match proof::project(s0.0, s0.1, [city_sid, tag_sid]) { Ok(p) => p, Err(e) => fail!(e) };
+    let d = match proof::distinct(p_ct.0, p_ct.1) { Ok(p) => p, Err(e) => fail!(e) };
+    let p_city = match proof::project(d.0, d.1, [city_sid]) { Ok(p) => p, Err(e) => fail!(e) };
+    let p_sql = match sql::emit_sql(p_city.0, p_city.1, callback::default_callbacks()) { Ok(s) => s, Err(e) => fail!(e) };
     assert_true(
-        string::contains(rw_corr, "_esub_3.\"id\" = _esub_2.\"child_id\""),
-        `correlated EXISTS ref must rewrite: \{rw_corr}`,
+        string::contains(p_sql, "FROM (SELECT DISTINCT"),
+        `project over distinct must wrap SELECT DISTINCT: \{p_sql}`,
     );
 
-    let shadowed_sub = sql_ast::WherePred::SubqueryPred((
-        "(t0.\"id\" IN ",
-        sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-            select_exprs: ["t0.\"id\""],
-            from: sql_ast::FromSource::Table(("\"other_tbl\"", "t0")),
-            wheres: [sql_ast::WherePred::Raw("t0.\"flag\" = 1")],
-        }),
-        ")",
-    ));
-    let rw_shad = sql_ast::render_where_str(sql_ast::rewrite_where_alias(shadowed_sub, "t0.", "_esub_3."));
-    assert_true(
-        string::contains(rw_shad, "(_esub_3.\"id\" IN (SELECT t0.\"id\" FROM \"other_tbl\" AS t0 WHERE t0.\"flag\" = 1))"),
-        `outer ref rewrites, shadowed inner t0 stays untouched: \{rw_shad}`,
-    );
+    // Bottom-up subtree_has_pos: shared node whose DESCENDANT has positional `?` in legacy mode must NOT be hoisted.
+    let fc_q = match proof::filter_const(s0.0, s0.1, city_sid, "=", "?", -1) { Ok(p) => p, Err(e) => fail!(e) };
+    let cnt = match proof::group_count(fc_q.0, fc_q.1, [city_sid], "n") { Ok(p) => p, Err(e) => fail!(e) };
+    let ex = match proof::filter_exists(cnt.0, fc_q.1, city_sid, cnt.1, city_sid, True) { Ok(p) => p, Err(e) => fail!(e) };
+    let legacy_cfg = sql::legacy_emit_cfg(sql::Dialect::Sqlite);
+    let plan = sql::analyze_plan(ex.0, ex.1, legacy_cfg);
+    assert_true(array::length(plan.hoist_rels) == 0, "legacy mode with positional ? must not hoist");
+    let _ = id_sid;
 });

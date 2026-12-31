@@ -1192,6 +1192,10 @@ const modelJson = JSON.stringify({
   field_nominal_type: m.field_nominal_type ?? [],
   enum_map_otherwise: m.enum_map_otherwise ?? [],
   enum_map_wire_type: m.enum_map_wire_type ?? [],
+  field_exprs: m.field_exprs ?? [],
+  unionset_arm_asts: m.unionset_arm_asts ?? [],
+  ds_view_asts: m.ds_view_asts ?? [],
+  pred_asts: m.pred_asts ?? [],
 });
 const predIdsJson = JSON.stringify(preds.map((p) => p[1]));
 const predSqlsJson = JSON.stringify(preds.map((p) => p[2]));

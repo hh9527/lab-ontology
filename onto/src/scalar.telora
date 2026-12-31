@@ -9,6 +9,7 @@ use onto::fd as fd;
 use onto::measure as measure;
 use onto::order as order;
 use onto::predicate as pred;
+use onto::sql_ast as sql_ast;
 
 // Time encoding tags.
 def TIME_NONE: Int = -1;
@@ -1485,6 +1486,206 @@ def expr_uses_clock: Fn(ScalarExpr) -> Bool = fn(expr) {
     }
 };
 
+def cmp_op_logical: Fn(pred::Comparison) -> sql_ast::LogicalOp = fn(op) {
+    match op {
+        pred::Comparison::Eq => sql_ast::LogicalOp::Eq,
+        pred::Comparison::Ne => sql_ast::LogicalOp::Ne,
+        pred::Comparison::Lt => sql_ast::LogicalOp::Lt,
+        pred::Comparison::Lte => sql_ast::LogicalOp::Le,
+        pred::Comparison::Gt => sql_ast::LogicalOp::Gt,
+        pred::Comparison::Gte => sql_ast::LogicalOp::Ge,
+    }
+};
+
+def emit_scalar_ast_cfg: Fn(
+    ScalarExpr,
+    Fn(Int) -> Result(sql_ast::Expr, String),
+    Array(measure::MeasureUnit),
+    Array((Int, Int)),
+    Array(Int),
+    Bool,
+    sql_ast::Expr,
+) -> Result(sql_ast::Expr, String) = fn(expr, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+    match expr {
+        ScalarExpr::SlotRef(sid) => (slot_expr)(sid),
+        ScalarExpr::ClockNow(_) => Ok(clock_expr),
+        ScalarExpr::LitInt(n) => Ok(sql_ast::lit_int(n)),
+        ScalarExpr::LitReal(s) => Ok(sql_ast::lit_real(s)),
+        ScalarExpr::LitStr(s) => Ok(sql_ast::lit_str(s)),
+        ScalarExpr::LitBool(b) => Ok(sql_ast::lit_bool(b)),
+        ScalarExpr::Convert((inner, target)) => match emit_scalar_ast_cfg(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+            Err(e) => Err(e),
+            Ok(inner_e) => match infer_expr_unit(inner, slot_units) {
+                None => Err("cannot emit unit conversion without source unit"),
+                Some(from_u) => if from_u == target {
+                    Ok(inner_e)
+                } else {
+                    match unit_conversion(from_u, target) {
+                        Err(e) => Err(e),
+                        Ok(scale) => Ok(sql_ast::un(
+                            sql_ast::LogicalOp::UnitScale((scale.numerator, scale.denominator, wrap_checked_real)),
+                            inner_e,
+                        )),
+                    }
+                },
+            },
+        },
+        ScalarExpr::Add((l, r)) => match (
+            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+        ) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(le), Ok(re)) => Ok(sql_ast::bin(sql_ast::LogicalOp::Add, le, re)),
+        },
+        ScalarExpr::Sub((l, r)) => match (
+            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+        ) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(le), Ok(re)) => Ok(sql_ast::bin(sql_ast::LogicalOp::Sub, le, re)),
+        },
+        ScalarExpr::Mul((l, r)) => match (
+            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+        ) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(le), Ok(re)) => Ok(sql_ast::bin(sql_ast::LogicalOp::Mul, le, re)),
+        },
+        ScalarExpr::Div((l, r)) => match (
+            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+        ) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(le), Ok(re)) => Ok(sql_ast::bin(sql_ast::LogicalOp::SafeDiv, le, re)),
+        },
+        ScalarExpr::FixedBucket((val, width_ms, origin, count)) => {
+            if width_ms <= 0 || width_ms > EXACT_MILLIS_LIMIT {
+                Err("fixed_bucket width_ms out of range")
+            } else {
+                let count_ok = match count {
+                    None => True,
+                    Some(c) => c > 0 && c <= EXACT_MILLIS_LIMIT / width_ms,
+                };
+                if !count_ok {
+                    Err("fixed_bucket count out of range")
+                } else {
+                    match (
+                        emit_scalar_ast_cfg(val, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+                        emit_scalar_ast_cfg(origin, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+                    ) {
+                        (Err(e), _) => Err(e),
+                        (_, Err(e)) => Err(e),
+                        (Ok(ve), Ok(oe)) => Ok(sql_ast::bin(
+                            sql_ast::LogicalOp::FixedBucket((width_ms, count)),
+                            ve,
+                            oe,
+                        )),
+                    }
+                }
+            }
+        },
+        ScalarExpr::UtcBucket((kind, val)) => match emit_scalar_ast_cfg(val, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+            Err(e) => Err(e),
+            Ok(ve) => {
+                let enc = match val {
+                    ScalarExpr::SlotRef(sid) => {
+                        let se = lookup_time_enc(slot_time_enc, sid);
+                        if se == TIME_NONE { TIME_UTC_RFC3339_MS } else { se }
+                    },
+                    ScalarExpr::ClockNow(_) => TIME_EPOCH_MS,
+                    ScalarExpr::FixedBucket(_) => TIME_EPOCH_MS,
+                    _ => TIME_UTC_RFC3339_MS,
+                };
+                if kind != BUCKET_HOUR && kind != BUCKET_DAY {
+                    Err("unknown UTC bucket kind")
+                } else if enc != TIME_EPOCH_MS && enc != TIME_UTC_RFC3339_MS {
+                    Err("utc_bucket requires a known instant time encoding")
+                } else {
+                    Ok(sql_ast::un(sql_ast::LogicalOp::UtcBucket((kind, enc)), ve))
+                }
+            },
+        },
+        ScalarExpr::Cmp((op, l, r)) => match (
+            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+        ) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(le), Ok(re)) => Ok(sql_ast::bin(cmp_op_logical(op), le, re)),
+        },
+        ScalarExpr::IsSome(inner) => match emit_scalar_ast_cfg(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+            Err(e) => Err(e),
+            Ok(ie) => Ok(sql_ast::un(sql_ast::LogicalOp::IsNotNull, ie)),
+        },
+        ScalarExpr::IsNone(inner) => match emit_scalar_ast_cfg(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+            Err(e) => Err(e),
+            Ok(ie) => Ok(sql_ast::un(sql_ast::LogicalOp::IsNull, ie)),
+        },
+        ScalarExpr::Not(inner) => match emit_scalar_ast_cfg(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+            Err(e) => Err(e),
+            Ok(ie) => Ok(sql_ast::un(sql_ast::LogicalOp::Not, ie)),
+        },
+        ScalarExpr::And((l, r)) => match (
+            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+        ) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(le), Ok(re)) => Ok(sql_ast::bin(sql_ast::LogicalOp::And, le, re)),
+        },
+        ScalarExpr::Or((l, r)) => match (
+            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+        ) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(le), Ok(re)) => Ok(sql_ast::bin(sql_ast::LogicalOp::Or, le, re)),
+        },
+        ScalarExpr::Coalesce((l, r)) => match (
+            emit_scalar_ast_cfg(l, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg(r, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+        ) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(le), Ok(re)) => Ok(sql_ast::logical(sql_ast::LogicalOp::Coalesce, [le, re])),
+        },
+        ScalarExpr::CaseWhen((c, t, e)) => match (
+            emit_scalar_ast_cfg(c, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg(t, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+            emit_scalar_ast_cfg(e, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+        ) {
+            (Err(err), _, _) => Err(err),
+            (_, Err(err), _) => Err(err),
+            (_, _, Err(err)) => Err(err),
+            (Ok(ce), Ok(te), Ok(ee)) => Ok(sql_ast::Expr::Case((
+                None.ty!(Option(sql_ast::Expr)),
+                [(ce, te)],
+                Some(ee),
+            ))),
+        },
+        ScalarExpr::StrMatch((sid, kind, needle)) => match slot_expr(sid) {
+            Err(err) => Err(err),
+            Ok(col_e) => {
+                let norm_kind = if kind == 1 || kind == 3 { 1 } else if kind == 2 { 2 } else { 0 };
+                Ok(sql_ast::un(sql_ast::LogicalOp::StrMatch((norm_kind, needle)), col_e))
+            },
+        },
+        ScalarExpr::DenyNone(inner) => emit_scalar_ast_cfg(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr),
+        ScalarExpr::AllowNone(inner) => match emit_scalar_ast_cfg(inner, slot_expr, slot_units, slot_time_enc, slot_bools, wrap_checked_real, clock_expr) {
+            Err(e) => Err(e),
+            Ok(ie) => if is_bool_expr_with_slots(inner, slot_bools) {
+                Ok(sql_ast::un(sql_ast::LogicalOp::IsNotZero, ie))
+            } else {
+                Ok(ie)
+            },
+        },
+    }
+};
+
 def emit_scalar_sql_ctx_cfg: Fn(
     ScalarExpr,
     Fn(Int) -> Result(String, String),
@@ -1783,6 +1984,7 @@ pub use self::{
     emit_utc_bucket_sql_for_dialect,
     emit_utc_bucket_sql,
     expr_uses_clock,
+    emit_scalar_ast_cfg,
     emit_scalar_sql_ctx_cfg,
     emit_scalar_sql_ctx_for_dialect,
     emit_scalar_sql_ctx,

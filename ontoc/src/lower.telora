@@ -12,6 +12,7 @@ use onto::capability as capability;
 use onto::measure as measure;
 use onto::order as order;
 use onto::scalar as scalar;
+use onto::sql_ast as sql_ast;
 use onto::table as table;
 use onto::callback as callback;
 use ontoc::grammar as grammar;
@@ -146,6 +147,7 @@ type ParsedField = struct {
     allow_declared: Bool,
     explicit_caps: Bool,
     caps_mask: Int,
+    expr_ast: Option(sql_ast::Expr),
 };
 
 type ParsedFd = struct {
@@ -670,6 +672,7 @@ def parse_field_item: Fn(par::CstTree, par::CstNode) -> Result(ParsedField, Stri
                 allow_declared: False,
                 explicit_caps: False,
                 caps_mask: capability::CAP_NONE,
+                expr_ast: None.ty!(Option(sql_ast::Expr)),
             };
             let mod_nodes = par::children_by_field(nd, gf("mod"));
             array::fold(mod_nodes, Ok(init_field), fn(acc, mn) {
@@ -2106,6 +2109,7 @@ def trait_fields_to_parsed: Fn(ParsedTrait) -> Array(ParsedField) = fn(tr) {
             allow_declared: False,
             explicit_caps: False,
             caps_mask: capability::CAP_NONE,
+            expr_ast: None.ty!(Option(sql_ast::Expr)),
         }
     })
 };
@@ -2165,6 +2169,7 @@ def materialize_derive_field: Fn(ParsedDataset, ParsedDerive) -> ParsedField =
                 allow_declared: False,
                 explicit_caps: drv.explicit_caps,
                 caps_mask: if drv.explicit_caps { drv.caps_mask } else { capability::CAP_FILTER },
+                expr_ast: None.ty!(Option(sql_ast::Expr)),
             }
         } else if drv.callee == "null_if" {
             let src_opt = find_local(drv.arg0_str);
@@ -2172,6 +2177,25 @@ def materialize_derive_field: Fn(ParsedDataset, ParsedDerive) -> ParsedField =
             let ty = match src_opt { Some(sf) => sf.ty_name, None => "Integer" };
             let unit = if drv.unit_name != "" { drv.unit_name } else { match src_opt { Some(sf) => sf.unit_name, None => "" } };
             let expr_col = if drv.arg1_str != "" { `NULLIF($a.\{phys}, \{drv.arg1_str})` } else { phys };
+            let expr_ast = if drv.arg1_str != "" {
+                let rhs = match string::parse@[Int](drv.arg1_str) {
+                    Ok(n) => sql_ast::lit_int(n),
+                    Err(_) => {
+                        let ln = string::byte_len(drv.arg1_str);
+                        if ln >= 2 && string::byte_at(drv.arg1_str, 0) == 39 && string::byte_at(drv.arg1_str, ln - 1) == 39 {
+                            match string::slice_bytes(drv.arg1_str, 1, ln - 1) {
+                                Some(inner) => sql_ast::lit_str(string::replace(inner, "''", "'")),
+                                None => sql_ast::Expr::Raw(drv.arg1_str),
+                            }
+                        } else {
+                            sql_ast::Expr::Raw(drv.arg1_str)
+                        }
+                    },
+                };
+                Some(sql_ast::bin(sql_ast::LogicalOp::NullIf, sql_ast::col("$a", phys), rhs))
+            } else {
+                None.ty!(Option(sql_ast::Expr))
+            };
             {
                 name: drv.name,
                 ty_name: ty,
@@ -2187,24 +2211,45 @@ def materialize_derive_field: Fn(ParsedDataset, ParsedDerive) -> ParsedField =
                 allow_declared: False,
                 explicit_caps: drv.explicit_caps,
                 caps_mask: if drv.explicit_caps { drv.caps_mask } else { capability::CAP_FILTER },
+                expr_ast: expr_ast,
             }
         } else if drv.callee == "checked_nonnegative_int" {
-            let (raw_expr, is_text) = if drv.inner_callee == "null_if" {
+            let (raw_expr, raw_ast, is_text) = if drv.inner_callee == "null_if" {
                 let src_opt = find_local(drv.inner_arg0);
                 let phys = match src_opt { Some(sf) => sf.sql_col, None => drv.inner_arg0 };
                 let txt = match src_opt { Some(sf) => sf.ty_name == "Text", None => False };
                 let e = if drv.inner_arg1 != "" { `NULLIF($a.\{phys}, \{drv.inner_arg1})` } else { `$a.\{phys}` };
-                (e, txt)
+                let a = if drv.inner_arg1 != "" {
+                    let rhs = match string::parse@[Int](drv.inner_arg1) {
+                        Ok(n) => sql_ast::lit_int(n),
+                        Err(_) => sql_ast::Expr::Raw(drv.inner_arg1),
+                    };
+                    sql_ast::bin(sql_ast::LogicalOp::NullIf, sql_ast::col("$a", phys), rhs)
+                } else {
+                    sql_ast::col("$a", phys)
+                };
+                (e, a, txt)
             } else {
                 let src_opt = find_local(drv.arg0_str);
                 let phys = match src_opt { Some(sf) => sf.sql_col, None => drv.arg0_str };
                 let txt = match src_opt { Some(sf) => sf.ty_name == "Text", None => False };
-                (`$a.\{phys}`, txt)
+                (`$a.\{phys}`, sql_ast::col("$a", phys), txt)
             };
             let expr_col = if is_text {
                 `CASE WHEN \{raw_expr} IS NOT NULL AND \{raw_expr} <> '' AND CAST(\{raw_expr} AS INTEGER) >= 0 THEN CAST(\{raw_expr} AS INTEGER) ELSE NULL END`
             } else {
                 raw_expr
+            };
+            let expr_ast = if is_text {
+                let cast_e = sql_ast::un(sql_ast::LogicalOp::Cast(sql_ast::CastType::Integer), raw_ast);
+                let cond = sql_ast::and_exprs([
+                    sql_ast::un(sql_ast::LogicalOp::IsNotNull, raw_ast),
+                    sql_ast::bin(sql_ast::LogicalOp::Ne, raw_ast, sql_ast::lit_str("")),
+                    sql_ast::bin(sql_ast::LogicalOp::Ge, cast_e, sql_ast::lit_int(0)),
+                ]);
+                Some(sql_ast::Expr::Case((None.ty!(Option(sql_ast::Expr)), [(cond, cast_e)], Some(sql_ast::lit_null()))))
+            } else {
+                Some(raw_ast)
             };
             {
                 name: drv.name,
@@ -2221,11 +2266,15 @@ def materialize_derive_field: Fn(ParsedDataset, ParsedDerive) -> ParsedField =
                 allow_declared: False,
                 explicit_caps: drv.explicit_caps,
                 caps_mask: if drv.explicit_caps { drv.caps_mask } else { capability::CAP_FILTER },
+                expr_ast: expr_ast,
             }
         } else if drv.callee == "text_pair_low" || drv.callee == "text_pair_high" {
             let ca = match find_local(drv.arg0_str) { Some(sf) => sf.sql_col, None => drv.arg0_str };
             let cb = match find_local(drv.arg1_str) { Some(sf) => sf.sql_col, None => drv.arg1_str };
             let op = if drv.callee == "text_pair_low" { "<=" } else { ">=" };
+            let op_ast = if drv.callee == "text_pair_low" { sql_ast::LogicalOp::Le } else { sql_ast::LogicalOp::Ge };
+            let ea = sql_ast::col("$a", ca);
+            let eb = sql_ast::col("$a", cb);
             {
                 name: drv.name,
                 ty_name: "Text",
@@ -2241,6 +2290,11 @@ def materialize_derive_field: Fn(ParsedDataset, ParsedDerive) -> ParsedField =
                 allow_declared: False,
                 explicit_caps: drv.explicit_caps,
                 caps_mask: if drv.explicit_caps { drv.caps_mask } else { capability::CAP_FILTER | capability::CAP_GROUP },
+                expr_ast: Some(sql_ast::Expr::Case((
+                    None.ty!(Option(sql_ast::Expr)),
+                    [(sql_ast::bin(op_ast, ea, eb), ea)],
+                    Some(eb),
+                ))),
             }
         } else {
             {
@@ -2258,6 +2312,7 @@ def materialize_derive_field: Fn(ParsedDataset, ParsedDerive) -> ParsedField =
                 allow_declared: False,
                 explicit_caps: drv.explicit_caps,
                 caps_mask: if drv.explicit_caps { drv.caps_mask } else { capability::CAP_FILTER },
+                expr_ast: None.ty!(Option(sql_ast::Expr)),
             }
         }
     };
@@ -2590,6 +2645,7 @@ def materialize_unionset_trait_fields: Fn(ParsedOntology) -> ParsedOntology = fn
                         has_additive_axes: False, using_target: "", unit_name: "",
                         metric_name: "", allow_tokens: [].ty!(Array(String)), allow_declared: False,
                         explicit_caps: False, caps_mask: capability::CAP_NONE,
+                        expr_ast: None.ty!(Option(sql_ast::Expr)),
                     }),
                 }
             });
@@ -2662,11 +2718,12 @@ def materialize_unionset_trait_fields: Fn(ParsedOntology) -> ParsedOntology = fn
                         has_additive_axes: False, using_target: "", unit_name: "",
                         metric_name: "", allow_tokens: [].ty!(Array(String)), allow_declared: False,
                         explicit_caps: True, caps_mask: capability::CAP_FILTER | capability::CAP_GROUP,
+                        expr_ast: None.ty!(Option(sql_ast::Expr)),
                     }
                 } else {
                     let tgt_ds = find_role_target_ds(parsed, after_via_unions, ds.name, rv.target_rel);
                     match find_parsed_field(after_via_unions, tgt_ds, rv.target_field, 8) {
-                        Some(pf) => pf <~ { name: rv.name, sql_col: rv.name, nullable: True },
+                        Some(pf) => pf <~ { name: rv.name, sql_col: rv.name, nullable: True, expr_ast: None.ty!(Option(sql_ast::Expr)) },
                         None => {
                             {
                                 name: rv.name, ty_name: "Text", sql_col: rv.name,
@@ -2674,6 +2731,7 @@ def materialize_unionset_trait_fields: Fn(ParsedOntology) -> ParsedOntology = fn
                                 has_additive_axes: False, using_target: "", unit_name: "",
                                 metric_name: "", allow_tokens: [].ty!(Array(String)), allow_declared: False,
                                 explicit_caps: False, caps_mask: capability::CAP_NONE,
+                                expr_ast: None.ty!(Option(sql_ast::Expr)),
                             }
                         },
                     }
@@ -3769,6 +3827,7 @@ def build_via_union_arm_sql: Fn(
                                 has_additive_axes: False, using_target: "", unit_name: "",
                                 metric_name: "", allow_tokens: [].ty!(Array(String)), allow_declared: False,
                                 explicit_caps: False, caps_mask: capability::CAP_NONE,
+                                expr_ast: None.ty!(Option(sql_ast::Expr)),
                             };
                             build_trait_field_expr(parsed, datasets, enum_map_ids, default_codec_ids, r_ds_name, r_traits, dummy_rf, "_r")
                         };
@@ -3902,6 +3961,761 @@ def build_subset_of_union_view_sql: Fn(
         }
     };
 
+def encode_wire_ast_lit: Fn(String, Bool) -> sql_ast::Expr = fn(w, is_int) {
+    if is_int {
+        match string::parse@[Int](w) {
+            Ok(n) => sql_ast::lit_int(n),
+            Err(_) => sql_ast::lit_real(w),
+        }
+    } else {
+        let ln = string::byte_len(w);
+        if ln >= 2 && string::byte_at(w, 0) == 39 && string::byte_at(w, ln - 1) == 39 {
+            match string::slice_bytes(w, 1, ln - 1) {
+                Some(inner) => sql_ast::lit_str(string::replace(inner, "''", "'")),
+                None => sql_ast::lit_str(w),
+            }
+        } else {
+            sql_ast::lit_str(w)
+        }
+    }
+};
+
+def encode_term_ast_lit: Fn(Array(ParsedEnumMap), Array((String, Int)), String, String) -> sql_ast::Expr =
+    fn(enum_maps, default_codec_ids, domain_name, term_name) {
+        if term_name == "none" {
+            sql_ast::lit_null()
+        } else {
+            match find_codec_for_domain(enum_maps, default_codec_ids, domain_name) {
+                Some(em) => match array::find(em.entries, fn(e) { e.0 == term_name }) {
+                    Some(hit) => encode_wire_ast_lit(hit.1, em.wire_ty == "Integer"),
+                    None => sql_ast::lit_str(term_name),
+                },
+                None => sql_ast::lit_str(term_name),
+            }
+        }
+    };
+
+def compile_rel_expr_ast: Fn(
+    Array(ParsedDataset),
+    Array((String, String, Int)),
+    Array(ParsedEnumMap),
+    Array((String, Int)),
+    Array((String, Int)),
+    ParsedRelation,
+    ParsedRelExpr,
+) -> Result(sql_ast::Expr, String) =
+    fn(datasets, field_ids, enum_maps, enum_map_ids, default_codec_ids, rl, expr) {
+        match expr {
+            ParsedRelExpr::Group(inner) => compile_rel_expr_ast(
+                datasets, field_ids, enum_maps, enum_map_ids, default_codec_ids, rl, inner,
+            ),
+            ParsedRelExpr::Or(pair) => match (
+                compile_rel_expr_ast(datasets, field_ids, enum_maps, enum_map_ids, default_codec_ids, rl, pair.0),
+                compile_rel_expr_ast(datasets, field_ids, enum_maps, enum_map_ids, default_codec_ids, rl, pair.1),
+            ) {
+                (Ok(l), Ok(r)) => Ok(sql_ast::bin(sql_ast::LogicalOp::Or, l, r)),
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+            },
+            ParsedRelExpr::And(pair) => match (
+                compile_rel_expr_ast(datasets, field_ids, enum_maps, enum_map_ids, default_codec_ids, rl, pair.0),
+                compile_rel_expr_ast(datasets, field_ids, enum_maps, enum_map_ids, default_codec_ids, rl, pair.1),
+            ) {
+                (Ok(l), Ok(r)) => Ok(sql_ast::bin(sql_ast::LogicalOp::And, l, r)),
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+            },
+            ParsedRelExpr::Atom(at) => {
+                let side = at.0;
+                let fname = at.1;
+                let op = at.2;
+                let rhs = at.3;
+                let rhs_is_str = at.4;
+                let side_res = if side == "source" {
+                    Ok(("$left", rl.from_ds))
+                } else if side == "target" {
+                    Ok(("$right", rl.to_ds))
+                } else {
+                    Err(`relation '\{rl.name}' where predicate has unknown side '\{side}'`)
+                };
+                let op_res = if op == "==" {
+                    Ok(sql_ast::LogicalOp::Eq)
+                } else if op == "!=" {
+                    Ok(sql_ast::LogicalOp::Ne)
+                } else {
+                    Err(`relation '\{rl.name}' where predicate has unknown op '\{op}'`)
+                };
+                match (side_res, op_res) {
+                    (Err(e), _) => Err(e),
+                    (_, Err(e)) => Err(e),
+                    (Ok(si), Ok(lop)) => match (
+                        resolve_field_id_inherit(datasets, field_ids, si.1, fname, 8),
+                        find_parsed_field_inherit(datasets, si.1, fname, 8),
+                    ) {
+                        (Some(_), Some(f)) => {
+                            let rhs_e = if rhs_is_str {
+                                sql_ast::lit_str(rhs)
+                            } else {
+                                let em_id = resolve_field_em_id_with_maps(enum_maps, enum_map_ids, default_codec_ids, f);
+                                if em_id >= 0 && em_id < array::length(enum_maps) {
+                                    let em = enum_maps[em_id];
+                                    match array::find(em.entries, fn(e) { e.0 == rhs }) {
+                                        Some(hit) => encode_wire_ast_lit(hit.1, em.wire_ty == "Integer"),
+                                        None => sql_ast::lit_str(rhs),
+                                    }
+                                } else {
+                                    sql_ast::lit_str(rhs)
+                                }
+                            };
+                            Ok(sql_ast::bin(lop, sql_ast::col(si.0, f.sql_col), rhs_e))
+                        },
+                        _ => Err(`relation '\{rl.name}' where predicate references unknown field '\{si.1}.\{fname}'`),
+                    },
+                }
+            },
+        }
+    };
+
+def resolve_subset_eq_pred_ast: Fn(Array(ParsedDataset), Array(ParsedEnumMap), Array((String, Int)), Array((String, Int)), ParsedDataset) -> Option(sql_ast::Expr) =
+    fn(datasets, enum_maps, enum_map_ids, default_codec_ids, ds) {
+        if ds.pred_kind != 2 {
+            None.ty!(Option(sql_ast::Expr))
+        } else {
+            match find_parsed_field_inherit(datasets, ds.parent_name, ds.pred_field, 8) {
+                None => None.ty!(Option(sql_ast::Expr)),
+                Some(f) => {
+                    let em_id = resolve_field_em_id_with_maps(enum_maps, enum_map_ids, default_codec_ids, f);
+                    let wire_info = if em_id >= 0 && em_id < array::length(enum_maps) {
+                        let em = enum_maps[em_id];
+                        let ws = array::fold(em.entries, [].ty!(Array(String)), fn(acc, e) {
+                            if e.0 == ds.pred_val && !array::any(acc, fn(x) { x == e.1 }) {
+                                array::push(acc, e.1)
+                            } else {
+                                acc
+                            }
+                        });
+                        if array::length(ws) > 0 { (ws, em.wire_ty == "Integer") }
+                        else { ([ds.pred_val], False) }
+                    } else {
+                        ([ds.pred_val], False)
+                    };
+                    let lits = array::map(wire_info.0, fn(w) { encode_wire_ast_lit(w, wire_info.1) });
+                    let col_e = sql_ast::col("$alias", f.sql_col);
+                    if array::length(lits) > 1 {
+                        Some(sql_ast::logical(sql_ast::LogicalOp::InList(False), array::concat([[col_e], lits])))
+                    } else {
+                        Some(sql_ast::bin(sql_ast::LogicalOp::Eq, col_e, lits[0]))
+                    }
+                },
+            }
+        }
+    };
+
+def want_col: Fn(Option(Array(String)), String) -> Bool = fn(only_cols, nm) {
+    match only_cols {
+        None => True,
+        Some(cols) => {
+            let lc = lower_ascii_lower(nm);
+            array::any(cols, fn(c) { lower_ascii_lower(c) == lc })
+        },
+    }
+};
+
+def resolve_concrete_base_ast_depth: Fn(
+    Array(ParsedDataset),
+    Array(ParsedEnumMap),
+    Array((String, Int)),
+    Array((String, Int)),
+    String,
+    String,
+    Int,
+    Array(sql_ast::Expr),
+) -> (String, Array(sql_ast::Expr)) =
+    fn(datasets, enum_maps, enum_map_ids, default_codec_ids, ds_name, alias, depth, wheres_acc) {
+        if depth <= 0 {
+            ("", wheres_acc)
+        } else {
+            match find_parsed_ds(datasets, ds_name) {
+                None => ("", wheres_acc),
+                Some(ds) => if ds.kind == table::DS_SUBSET && ds.parent_name != "" {
+                    let next_w = if ds.pred_kind == 2 {
+                        match resolve_subset_eq_pred_ast(datasets, enum_maps, enum_map_ids, default_codec_ids, ds) {
+                            Some(pe) => array::push(wheres_acc, sql_ast::rewrite_expr_alias(pe, "$alias", alias)),
+                            None => wheres_acc,
+                        }
+                    } else if ds.pred_kind == 0 && ds.pred_sql != "" {
+                        array::push(wheres_acc, sql_ast::Expr::Raw(string::replace(ds.pred_sql, "$alias", alias)))
+                    } else {
+                        wheres_acc
+                    };
+                    resolve_concrete_base_ast_depth(datasets, enum_maps, enum_map_ids, default_codec_ids, ds.parent_name, alias, depth - 1, next_w)
+                } else {
+                    (ds.sql_table, wheres_acc)
+                },
+            }
+        }
+    };
+
+def resolve_concrete_base_ast: Fn(
+    Array(ParsedDataset),
+    Array(ParsedEnumMap),
+    Array((String, Int)),
+    Array((String, Int)),
+    String,
+    String,
+) -> (String, Array(sql_ast::Expr)) =
+    fn(datasets, enum_maps, enum_map_ids, default_codec_ids, ds_name, alias) {
+        resolve_concrete_base_ast_depth(datasets, enum_maps, enum_map_ids, default_codec_ids, ds_name, alias, 8, [].ty!(Array(sql_ast::Expr)))
+    };
+
+def render_field_ast_expr: Fn(ParsedField, String) -> sql_ast::Expr = fn(sf, alias) {
+    match sf.expr_ast {
+        Some(e) => sql_ast::rewrite_expr_alias(e, "$a", alias),
+        None => if string::contains(sf.sql_col, "$a.") {
+            sql_ast::Expr::Raw(`(\{string::replace(sf.sql_col, "$a.", `\{alias}.`)})`)
+        } else {
+            sql_ast::col(alias, sf.sql_col)
+        },
+    }
+};
+
+def build_trait_field_ast: Fn(
+    ParsedOntology,
+    Array(ParsedDataset),
+    Array((String, Int)),
+    Array((String, Int)),
+    String,
+    Array(String),
+    ParsedField,
+    String,
+) -> sql_ast::Expr =
+    fn(parsed, datasets, enum_map_ids, default_codec_ids, arm_ds_name, trait_names, field, alias) {
+        match find_impl_map_in_traits(datasets, parsed.impls, arm_ds_name, trait_names, field.name) {
+            Some(mp) => if mp.dfield == "none" {
+                sql_ast::lit_null()
+            } else if mp.codec_name != "" {
+                match find_parsed_field_inherit(datasets, arm_ds_name, mp.dfield, 8) {
+                    None => sql_ast::lit_null(),
+                    Some(sf) => {
+                        let src_expr = render_field_ast_expr(sf, alias);
+                        let src_em_id = resolve_field_em_id_with_maps(parsed.enum_maps, enum_map_ids, default_codec_ids, sf);
+                        match array::find(parsed.enum_maps, fn(em) { em.name == mp.codec_name }) {
+                            None => src_expr,
+                            Some(em) => {
+                                let whens = array::flat_map(em.entries, fn(e) {
+                                    let (wires, is_int) = collect_source_wires(parsed.enum_maps, src_em_id, e.0);
+                                    let dst_e = encode_term_ast_lit(parsed.enum_maps, default_codec_ids, field.ty_name, e.1);
+                                    array::map(wires, fn(w) {
+                                        (encode_wire_ast_lit(w, is_int), dst_e)
+                                    })
+                                });
+                                if array::length(whens) == 0 {
+                                    sql_ast::lit_null()
+                                } else {
+                                    sql_ast::Expr::Case((Some(src_expr), whens, Some(sql_ast::lit_null())))
+                                }
+                            },
+                        }
+                    },
+                }
+            } else {
+                match find_parsed_field_inherit(datasets, arm_ds_name, mp.dfield, 8) {
+                    Some(sf) => render_field_ast_expr(sf, alias),
+                    None => encode_term_ast_lit(parsed.enum_maps, default_codec_ids, field.ty_name, mp.dfield),
+                }
+            },
+            None => match find_parsed_field_inherit(datasets, arm_ds_name, field.name, 8) {
+                Some(sf) => render_field_ast_expr(sf, alias),
+                None => sql_ast::lit_null(),
+            },
+        }
+    };
+
+def resolve_step_join_cond_ast: Fn(
+    ParsedOntology,
+    Array(ParsedDataset),
+    ParsedViaStep,
+    String,
+    String,
+    String,
+) -> Option((String, sql_ast::Expr)) =
+    fn(parsed, datasets, step, cur_ds_name, cur_alias, next_alias) {
+        match array::find(parsed.relations, fn(r) { r.name == step.rel_name }) {
+            Some(rl) => {
+                let from_d = if step.is_rev { rl.to_ds } else { rl.from_ds };
+                let to_d = if step.is_rev { rl.from_ds } else { rl.to_ds };
+                if !ds_matches_rel_endpoint(datasets, cur_ds_name, from_d, 8) {
+                    None
+                } else {
+                    let conds = array::flat_map(rl.join_pairs, fn(jp) {
+                        let lf = if step.is_rev { jp.1 } else { jp.0 };
+                        let rf = if step.is_rev { jp.0 } else { jp.1 };
+                        match (
+                            find_parsed_field_inherit(datasets, from_d, lf, 8),
+                            find_parsed_field_inherit(datasets, to_d, rf, 8),
+                        ) {
+                            (Some(lsf), Some(rsf)) => [sql_ast::bin(sql_ast::LogicalOp::Eq, render_field_ast_expr(lsf, cur_alias), render_field_ast_expr(rsf, next_alias))],
+                            _ => [].ty!(Array(sql_ast::Expr)),
+                        }
+                    });
+                    if array::length(conds) == array::length(rl.join_pairs) && array::length(conds) > 0 {
+                        Some((to_d, sql_ast::and_exprs(conds)))
+                    } else {
+                        None
+                    }
+                }
+            },
+            None => match array::find(parsed.disj_relations, fn(r) { r.name == step.rel_name }) {
+                Some(drl) => {
+                    let from_d = if step.is_rev { drl.to_ds } else { drl.from_ds };
+                    let to_d = if step.is_rev { drl.from_ds } else { drl.to_ds };
+                    if !ds_matches_rel_endpoint(datasets, cur_ds_name, from_d, 8) {
+                        None
+                    } else {
+                        let conds = array::flat_map(drl.branches, fn(bp) {
+                            let lf = if step.is_rev { bp.1 } else { bp.0 };
+                            let rf = if step.is_rev { bp.0 } else { bp.1 };
+                            match (
+                                find_parsed_field_inherit(datasets, from_d, lf, 8),
+                                find_parsed_field_inherit(datasets, to_d, rf, 8),
+                            ) {
+                                (Some(lsf), Some(rsf)) => [sql_ast::bin(sql_ast::LogicalOp::Eq, render_field_ast_expr(lsf, cur_alias), render_field_ast_expr(rsf, next_alias))],
+                                _ => [].ty!(Array(sql_ast::Expr)),
+                            }
+                        });
+                        if array::length(conds) == array::length(drl.branches) && array::length(conds) > 0 {
+                            Some((to_d, sql_ast::or_exprs(conds)))
+                        } else {
+                            None
+                        }
+                    }
+                },
+                None => None,
+            },
+        }
+    };
+
+def build_resolve_role_joins_ast: Fn(
+    ParsedOntology,
+    Array(ParsedDataset),
+    Array((String, Int)),
+    Array((String, Int)),
+    ParsedDataset,
+    String,
+    String,
+) -> (Array(sql_ast::JoinClause), Array((String, String, String, String))) =
+    fn(parsed, datasets, enum_map_ids, default_codec_ids, u_ds, arm_ds_name, base_alias) {
+        let role_names = array::fold(u_ds.resolves, [].ty!(Array(String)), fn(acc, rv) {
+            push_unique_str(acc, rv.target_rel)
+        });
+        array::fold(array::enumerate(role_names), ([].ty!(Array(sql_ast::JoinClause)), [].ty!(Array((String, String, String, String)))), fn(acc, rp) {
+            let ri = rp.0;
+            let role_nm = rp.1;
+            let vr_opt = array::fold(parsed.via_rel_specs, None.ty!(Option((Array(Array(ParsedViaStep)), String))), fn(vacc, vr) {
+                match vacc {
+                    Some(_) => vacc,
+                    None => if vr.from_ds == u_ds.name && vr.role_from == role_nm {
+                        Some((vr.branches, vr.to_ds))
+                    } else if vr.to_ds == u_ds.name && vr.role_to == role_nm {
+                        Some((array::map(vr.branches, fn(br) { reverse_via_steps(br) }), vr.from_ds))
+                    } else {
+                        None
+                    },
+                }
+            });
+            match vr_opt {
+                None => acc,
+                Some((branches, tgt_endpoint)) => {
+                    let tgt_trait = match find_parsed_ds(datasets, tgt_endpoint) {
+                        Some(tds) => if tds.unionset_trait != "" { tds.unionset_trait } else { "" },
+                        None => "",
+                    };
+                    let matched_br = array::fold(branches, None.ty!(Option((Array(sql_ast::JoinClause), String, String))), fn(bacc, steps) {
+                        match bacc {
+                            Some(_) => bacc,
+                            None => {
+                                let walk = array::fold(array::enumerate(steps), Some((arm_ds_name, base_alias, [].ty!(Array(sql_ast::JoinClause)))), fn(wacc, sp) {
+                                    match wacc {
+                                        None => None,
+                                        Some((cur_ds, cur_al, jacc)) => {
+                                            let next_al = `_j\{ri}_\{sp.0}`;
+                                            match resolve_step_join_cond_ast(parsed, datasets, sp.1, cur_ds, cur_al, next_al) {
+                                                None => None,
+                                                Some((next_ds, on_cond)) => {
+                                                    let (next_tbl, next_w) = resolve_concrete_base_ast(datasets, parsed.enum_maps, enum_map_ids, default_codec_ids, next_ds, next_al);
+                                                    if next_tbl == "" {
+                                                        None
+                                                    } else {
+                                                        let full_on = sql_ast::and_exprs(array::concat([[on_cond], next_w]));
+                                                        let jc: sql_ast::JoinClause = {
+                                                            kind: sql_ast::JoinKind::Left,
+                                                            source: sql_ast::FromSource::Table((next_tbl, next_al)),
+                                                            on: Some(full_on),
+                                                        };
+                                                        Some((next_ds, next_al, array::push(jacc, jc)))
+                                                    }
+                                                },
+                                            }
+                                        },
+                                    }
+                                });
+                                match walk {
+                                    Some((fin_ds, fin_al, jlist)) => if array::length(jlist) > 0 { Some((jlist, fin_al, fin_ds)) } else { None },
+                                    None => None,
+                                }
+                            },
+                        }
+                    });
+                    match matched_br {
+                        None => acc,
+                        Some((jlist, fin_al, fin_ds)) => (
+                            array::concat([acc.0, jlist]),
+                            array::push(acc.1, (role_nm, fin_al, fin_ds, tgt_trait)),
+                        ),
+                    }
+                },
+            }
+        })
+    };
+
+def build_trait_union_arm_ast: Fn(
+    ParsedOntology,
+    Array(ParsedDataset),
+    Array((String, Int)),
+    Array((String, Int)),
+    ParsedDataset,
+    String,
+    Array(String),
+    Option(Array(String)),
+) -> Option(sql_ast::QueryNode) =
+    fn(parsed, datasets, enum_map_ids, default_codec_ids, u_ds, arm_ds_name, trait_names, only_cols) {
+        let (base_tbl, wheres) = resolve_concrete_base_ast(datasets, parsed.enum_maps, enum_map_ids, default_codec_ids, arm_ds_name, "_b");
+        if base_tbl == "" || array::length(u_ds.fields) == 0 {
+            None.ty!(Option(sql_ast::QueryNode))
+        } else {
+            let need_resolve = array::any(u_ds.resolves, fn(rv) { want_col(only_cols, rv.name) });
+            let (resolve_joins, role_map) = if need_resolve && array::length(u_ds.resolves) > 0 {
+                build_resolve_role_joins_ast(parsed, datasets, enum_map_ids, default_codec_ids, u_ds, arm_ds_name, "_b")
+            } else {
+                ([].ty!(Array(sql_ast::JoinClause)), [].ty!(Array((String, String, String, String))))
+            };
+            let base_sels = array::flat_map(u_ds.fields, fn(f) {
+                if !want_col(only_cols, f.name) {
+                    [].ty!(Array(sql_ast::SelectItem))
+                } else {
+                    let expr = match array::find(u_ds.resolves, fn(rv) { rv.name == f.name }) {
+                        Some(rv) => match array::find(role_map, fn(rm) { rm.0 == rv.target_rel }) {
+                            Some(rm) => {
+                                let trs = if rm.3 != "" { [rm.3] } else { [].ty!(Array(String)) };
+                                let dummy_f = f <~ { name: rv.target_field };
+                                build_trait_field_ast(parsed, datasets, enum_map_ids, default_codec_ids, rm.2, trs, dummy_f, rm.1)
+                            },
+                            None => sql_ast::lit_null(),
+                        },
+                        None => build_trait_field_ast(parsed, datasets, enum_map_ids, default_codec_ids, arm_ds_name, trait_names, f, "_b"),
+                    };
+                    [sql_ast::aliased_item(expr, f.name)]
+                }
+            });
+            let extra_cols = collect_union_boundary_cols(parsed, datasets, u_ds);
+            let extra_sels = array::flat_map(extra_cols, fn(ec) {
+                if !want_col(only_cols, ec) {
+                    [].ty!(Array(sql_ast::SelectItem))
+                } else if ds_has_sql_col_inherit(datasets, arm_ds_name, ec, 8) {
+                    [sql_ast::aliased_item(sql_ast::col("_b", ec), ec)]
+                } else {
+                    [sql_ast::aliased_item(sql_ast::lit_null(), ec)]
+                }
+            });
+            let sel_items = array::concat([base_sels, extra_sels]);
+            let final_items = if array::length(sel_items) > 0 { sel_items } else { [sql_ast::item(sql_ast::lit_int(1))] };
+            Some(sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                select_items: final_items,
+                from: sql_ast::FromSource::Table((base_tbl, "_b")),
+                joins: resolve_joins,
+                wheres: wheres,
+            }))
+        }
+    };
+
+def build_via_union_arm_ast: Fn(
+    ParsedOntology,
+    Array(ParsedDataset),
+    Array((String, Int)),
+    Array((String, Int)),
+    ParsedDataset,
+    ParsedUnionViaMember,
+    Option(Array(String)),
+) -> Option(sql_ast::QueryNode) =
+    fn(parsed, datasets, enum_map_ids, default_codec_ids, u_ds, vm, only_cols) {
+        let (l_tbl, l_wheres) = resolve_concrete_base_ast(datasets, parsed.enum_maps, enum_map_ids, default_codec_ids, vm.ds_name, "_l");
+        match array::find(parsed.relations, fn(r) { r.name == vm.rel_name }) {
+            None => None.ty!(Option(sql_ast::QueryNode)),
+            Some(rl) => {
+                let (r_ds_name, r_trait) = unwrap_single_member_owner(datasets, rl.to_ds, "", 8);
+                let r_ds_opt = find_parsed_ds(datasets, r_ds_name);
+                let r_is_union = match r_ds_opt {
+                    Some(rds) => rds.kind == table::DS_UNIONSET,
+                    None => False,
+                };
+                let extra_cols = collect_union_boundary_cols(parsed, datasets, u_ds);
+                let needed_r_cols = array::fold(extra_cols, array::fold(vm.assigns, array::map(rl.join_pairs, fn(jp) { jp.1 }), fn(acc, a) {
+                    if a.rhs_side == "right" && want_col(only_cols, a.lhs) { push_unique_str(acc, a.rhs_field) } else { acc }
+                }), fn(acc, ec) {
+                    if want_col(only_cols, ec) { push_unique_str(acc, ec) } else { acc }
+                });
+                let (r_from_opt, r_wheres) = if r_is_union {
+                    match r_ds_opt {
+                        Some(rds) => match build_full_unionset_ast(parsed, datasets, enum_map_ids, default_codec_ids, rds, Some(needed_r_cols)) {
+                            Some(unode) => (Some(sql_ast::FromSource::Subquery((unode, "_r"))), [].ty!(Array(sql_ast::Expr))),
+                            None => (None.ty!(Option(sql_ast::FromSource)), [].ty!(Array(sql_ast::Expr))),
+                        },
+                        None => (None.ty!(Option(sql_ast::FromSource)), [].ty!(Array(sql_ast::Expr))),
+                    }
+                } else {
+                    let (rt, rw) = resolve_concrete_base_ast(datasets, parsed.enum_maps, enum_map_ids, default_codec_ids, r_ds_name, "_r");
+                    (if rt != "" { Some(sql_ast::FromSource::Table((rt, "_r"))) } else { None.ty!(Option(sql_ast::FromSource)) }, rw)
+                };
+                match r_from_opt {
+                    None => None.ty!(Option(sql_ast::QueryNode)),
+                    Some(r_from) => if l_tbl == "" || array::length(u_ds.fields) == 0 {
+                        None.ty!(Option(sql_ast::QueryNode))
+                    } else {
+                        let r_traits = if r_trait != "" { [r_trait] } else { [].ty!(Array(String)) };
+                        let join_conds = array::map(rl.join_pairs, fn(jp) {
+                            let l_expr = match find_parsed_field_inherit(datasets, vm.ds_name, jp.0, 8) {
+                                Some(lf) => render_field_ast_expr(lf, "_l"),
+                                None => sql_ast::col("_l", jp.0),
+                            };
+                            let r_expr = if r_is_union {
+                                sql_ast::col("_r", jp.1)
+                            } else {
+                                let dummy_rf: ParsedField = {
+                                    name: jp.1, ty_name: "Text", sql_col: jp.1,
+                                    nullable: True, additive: False, additive_axes: [].ty!(Array(String)),
+                                    has_additive_axes: False, using_target: "", unit_name: "",
+                                    metric_name: "", allow_tokens: [].ty!(Array(String)), allow_declared: False,
+                                    explicit_caps: False, caps_mask: capability::CAP_NONE,
+                                    expr_ast: None.ty!(Option(sql_ast::Expr)),
+                                };
+                                build_trait_field_ast(parsed, datasets, enum_map_ids, default_codec_ids, r_ds_name, r_traits, dummy_rf, "_r")
+                            };
+                            sql_ast::bin(sql_ast::LogicalOp::Eq, l_expr, r_expr)
+                        });
+                        if array::length(join_conds) == 0 {
+                            None.ty!(Option(sql_ast::QueryNode))
+                        } else {
+                            let on_expr = sql_ast::and_exprs(array::concat([join_conds, r_wheres]));
+                            let base_sels = array::flat_map(u_ds.fields, fn(f) {
+                                if !want_col(only_cols, f.name) {
+                                    [].ty!(Array(sql_ast::SelectItem))
+                                } else {
+                                    let expr = match array::find(vm.assigns, fn(a) { a.lhs == f.name }) {
+                                        None => sql_ast::lit_null(),
+                                        Some(asgn) => if asgn.rhs_side == "left" {
+                                            match find_parsed_field_inherit(datasets, vm.ds_name, asgn.rhs_field, 8) {
+                                                Some(lf) => render_field_ast_expr(lf, "_l"),
+                                                None => sql_ast::lit_null(),
+                                            }
+                                        } else if r_is_union {
+                                            sql_ast::col("_r", asgn.rhs_field)
+                                        } else {
+                                            let dummy_f = f <~ { name: asgn.rhs_field };
+                                            build_trait_field_ast(parsed, datasets, enum_map_ids, default_codec_ids, r_ds_name, r_traits, dummy_f, "_r")
+                                        },
+                                    };
+                                    [sql_ast::aliased_item(expr, f.name)]
+                                }
+                            });
+                            let extra_sels = array::flat_map(extra_cols, fn(ec) {
+                                if !want_col(only_cols, ec) {
+                                    [].ty!(Array(sql_ast::SelectItem))
+                                } else if ds_has_sql_col_inherit(datasets, vm.ds_name, ec, 8) {
+                                    [sql_ast::aliased_item(sql_ast::col("_l", ec), ec)]
+                                } else if !r_is_union && ds_has_sql_col_inherit(datasets, r_ds_name, ec, 8) {
+                                    [sql_ast::aliased_item(sql_ast::col("_r", ec), ec)]
+                                } else if r_is_union {
+                                    [sql_ast::aliased_item(sql_ast::col("_r", ec), ec)]
+                                } else {
+                                    [sql_ast::aliased_item(sql_ast::lit_null(), ec)]
+                                }
+                            });
+                            let sel_items = array::concat([base_sels, extra_sels]);
+                            let final_items = if array::length(sel_items) > 0 { sel_items } else { [sql_ast::item(sql_ast::lit_int(1))] };
+                            Some(sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                select_items: final_items,
+                                from: sql_ast::FromSource::Table((l_tbl, "_l")),
+                                joins: [{ kind: sql_ast::JoinKind::Inner, source: r_from, on: Some(on_expr) }],
+                                wheres: l_wheres,
+                            }))
+                        }
+                    },
+                }
+            },
+        }
+    };
+
+def build_full_unionset_ast: Fn(
+    ParsedOntology,
+    Array(ParsedDataset),
+    Array((String, Int)),
+    Array((String, Int)),
+    ParsedDataset,
+    Option(Array(String)),
+) -> Option(sql_ast::QueryNode) =
+    fn(parsed, datasets, enum_map_ids, default_codec_ids, u_ds, only_cols) {
+        let has_distinct_union = array::length(u_ds.via_member_specs) == 0
+            && array::length(u_ds.arms) > 1
+            && array::any(u_ds.arms, fn(a) { a.2 == table::MERGE_DISTINCT });
+        let eff_only_cols = if has_distinct_union { None.ty!(Option(Array(String))) } else { only_cols };
+        let arms: Array(sql_ast::UnionArm) = if array::length(u_ds.via_member_specs) > 0 {
+            array::flat_map(u_ds.via_member_specs, fn(vm) {
+                match build_via_union_arm_ast(parsed, datasets, enum_map_ids, default_codec_ids, u_ds, vm, eff_only_cols) {
+                    Some(body) => [{ distinct: False, body: body }],
+                    None => [].ty!(Array(sql_ast::UnionArm)),
+                }
+            })
+        } else {
+            array::flat_map(u_ds.arms, fn(arm) {
+                let trs = if arm.1 != "" { [arm.1] } else if u_ds.unionset_trait != "" { [u_ds.unionset_trait] } else { [].ty!(Array(String)) };
+                match build_trait_union_arm_ast(parsed, datasets, enum_map_ids, default_codec_ids, u_ds, arm.0, trs, eff_only_cols) {
+                    Some(body) => [{ distinct: arm.2 == table::MERGE_DISTINCT, body: body }],
+                    None => [].ty!(Array(sql_ast::UnionArm)),
+                }
+            })
+        };
+        if array::length(arms) == 0 {
+            None.ty!(Option(sql_ast::QueryNode))
+        } else if array::length(arms) == 1 {
+            Some(arms[0].body)
+        } else {
+            Some(sql_ast::QueryNode::Union(arms))
+        }
+    };
+
+def build_subset_of_union_view_ast: Fn(
+    ParsedOntology,
+    Array(ParsedDataset),
+    Array((String, Int)),
+    Array((String, Int)),
+    ParsedDataset,
+) -> Option(sql_ast::QueryNode) =
+    fn(parsed, datasets, enum_map_ids, default_codec_ids, s_ds) {
+        if s_ds.kind != table::DS_SUBSET || s_ds.pred_kind != 1 || s_ds.pred_trait == "" {
+            None.ty!(Option(sql_ast::QueryNode))
+        } else {
+            match find_parsed_ds(datasets, s_ds.parent_name) {
+                None => None.ty!(Option(sql_ast::QueryNode)),
+                Some(p_ds) => if p_ds.kind != table::DS_UNIONSET {
+                    None.ty!(Option(sql_ast::QueryNode))
+                } else {
+                    let concrete_arms = array::flat_map(p_ds.arms, fn(arm) {
+                        match find_impl_inherit(datasets, parsed.impls, arm.0, s_ds.pred_trait, 8) {
+                            Some(_) => [(arm.0, arm.2)],
+                            None => array::flat_map(datasets, fn(cand) {
+                                if cand.kind == table::DS_SUBSET && cand.parent_name == arm.0 {
+                                    match find_impl_inherit(datasets, parsed.impls, cand.name, s_ds.pred_trait, 1) {
+                                        Some(_) => [(cand.name, arm.2)],
+                                        None => [].ty!(Array((String, Int))),
+                                    }
+                                } else {
+                                    [].ty!(Array((String, Int)))
+                                }
+                            }),
+                        }
+                    });
+                    let trait_names = if p_ds.unionset_trait != "" {
+                        [s_ds.pred_trait, p_ds.unionset_trait]
+                    } else {
+                        [s_ds.pred_trait]
+                    };
+                    let arms: Array(sql_ast::UnionArm) = array::flat_map(concrete_arms, fn(ca) {
+                        match build_trait_union_arm_ast(parsed, datasets, enum_map_ids, default_codec_ids, s_ds, ca.0, trait_names, None.ty!(Option(Array(String)))) {
+                            Some(body) => [{ distinct: ca.1 == table::MERGE_DISTINCT, body: body }],
+                            None => [].ty!(Array(sql_ast::UnionArm)),
+                        }
+                    });
+                    if array::length(arms) == 0 {
+                        None.ty!(Option(sql_ast::QueryNode))
+                    } else if array::length(arms) == 1 {
+                        Some(arms[0].body)
+                    } else {
+                        Some(sql_ast::QueryNode::Union(arms))
+                    }
+                },
+            }
+        }
+    };
+
+def build_all_field_expr_asts: Fn(ParsedOntology, Array((String, String, Int))) -> Array((Int, sql_ast::Expr)) =
+    fn(parsed, field_ids) {
+        array::fold(parsed.datasets, [].ty!(Array((Int, sql_ast::Expr))), fn(acc, ds) {
+            array::fold(ds.fields, acc, fn(facc, f) {
+                match f.expr_ast {
+                    None => facc,
+                    Some(e) => match lookup_field_id(field_ids, ds.name, f.name) {
+                        Some(fid) => array::push(facc, (fid, e)),
+                        None => facc,
+                    },
+                }
+            })
+        })
+    };
+
+def build_all_unionset_arm_asts: Fn(
+    ParsedOntology,
+    Array((String, Int)),
+    Array((String, Int)),
+    Array(Int),
+) -> Array((Int, sql_ast::QueryNode)) =
+    fn(parsed, enum_map_ids, default_codec_ids, unionset_arms) {
+        let count = array::length(unionset_arms) / table::UNION_ARM_STRIDE;
+        array::fold(array::init(count, fn(i) { i }), [].ty!(Array((Int, sql_ast::QueryNode))), fn(acc, idx) {
+            let base = idx * table::UNION_ARM_STRIDE;
+            let u_id = table::int_at(unionset_arms, base, -1);
+            let arm_ds_id = table::int_at(unionset_arms, base + 1, -1);
+            let arm_tr_id = table::int_at(unionset_arms, base + 2, -1);
+            if u_id < 0 || u_id >= array::length(parsed.datasets) || arm_ds_id < 0 || arm_ds_id >= array::length(parsed.datasets) {
+                acc
+            } else {
+                let u_ds = parsed.datasets[u_id];
+                let arm_ds = parsed.datasets[arm_ds_id];
+                let ast_opt = if array::length(u_ds.via_member_specs) > 0 {
+                    match array::find(u_ds.via_member_specs, fn(vm) { vm.ds_name == arm_ds.name }) {
+                        Some(vm) => build_via_union_arm_ast(parsed, parsed.datasets, enum_map_ids, default_codec_ids, u_ds, vm, None.ty!(Option(Array(String)))),
+                        None => None.ty!(Option(sql_ast::QueryNode)),
+                    }
+                } else {
+                    let tr_nm = if arm_tr_id >= 0 && arm_tr_id < array::length(parsed.traits) {
+                        parsed.traits[arm_tr_id].name
+                    } else {
+                        u_ds.unionset_trait
+                    };
+                    let trs = if tr_nm != "" { [tr_nm] } else { [].ty!(Array(String)) };
+                    build_trait_union_arm_ast(parsed, parsed.datasets, enum_map_ids, default_codec_ids, u_ds, arm_ds.name, trs, None.ty!(Option(Array(String))))
+                };
+                match ast_opt {
+                    Some(node) => array::push(acc, (idx, node)),
+                    None => acc,
+                }
+            }
+        })
+    };
+
+def build_all_ds_view_asts: Fn(
+    ParsedOntology,
+    Array((String, Int)),
+    Array((String, Int)),
+) -> Array((Int, sql_ast::QueryNode)) =
+    fn(parsed, enum_map_ids, default_codec_ids) {
+        array::fold(array::enumerate(parsed.datasets), [].ty!(Array((Int, sql_ast::QueryNode))), fn(acc, ep) {
+            match build_subset_of_union_view_ast(parsed, parsed.datasets, enum_map_ids, default_codec_ids, ep.1) {
+                Some(node) => array::push(acc, (ep.0, node)),
+                None => acc,
+            }
+        })
+    };
+
 def enrich_base_resolve_sql_cols: Fn(
     ParsedOntology,
     Array((String, Int)),
@@ -3939,46 +4753,66 @@ def enrich_base_resolve_sql_cols: Fn(
                                     find_parsed_ds(datasets, to_ds_nm),
                                 ) {
                                     (Some(lsf), Some(tds)) => {
-                                        let l_expr = render_field_sql_expr(lsf, "$a");
-                                        let guard = if eam {
-                                            `\{l_expr} IS NOT NULL AND \{l_expr} <> ''`
+                                        let l_ast = render_field_ast_expr(lsf, "$a");
+                                        let guard_ast = if eam {
+                                            sql_ast::bin(sql_ast::LogicalOp::And, sql_ast::un(sql_ast::LogicalOp::IsNotNull, l_ast), sql_ast::bin(sql_ast::LogicalOp::Ne, l_ast, sql_ast::lit_str("")))
                                         } else {
-                                            `\{l_expr} IS NOT NULL`
+                                            sql_ast::un(sql_ast::LogicalOp::IsNotNull, l_ast)
                                         };
-                                        let r_col = match find_parsed_field_inherit(datasets, to_ds_nm, rf_nm, 8) {
-                                            Some(rsf) => if tds.kind == table::DS_UNIONSET {
-                                                lower_quote_ident(rsf.name)
+                                        let r_col_raw = match find_parsed_field_inherit(datasets, to_ds_nm, rf_nm, 8) {
+                                            Some(rsf) => if tds.kind == table::DS_UNIONSET { rsf.name } else { rsf.sql_col },
+                                            None => rf_nm,
+                                        };
+                                        let only_r_cols = if rv.using_dom == "" {
+                                            [rf_nm, rv.target_field]
+                                        } else {
+                                            [rf_nm]
+                                        };
+                                        let sub_from_ast_opt = if tds.kind == table::DS_UNIONSET {
+                                            match build_full_unionset_ast(parsed, datasets, enum_map_ids, default_codec_ids, tds, Some(only_r_cols)) {
+                                                Some(unode) => Some(sql_ast::FromSource::Subquery((unode, "_r"))),
+                                                None => None.ty!(Option(sql_ast::FromSource)),
+                                            }
+                                        } else {
+                                            let (bt, _) = resolve_concrete_base_ast(datasets, parsed.enum_maps, enum_map_ids, default_codec_ids, to_ds_nm, "_r");
+                                            if bt != "" { Some(sql_ast::FromSource::Table((bt, "_r"))) } else { None.ty!(Option(sql_ast::FromSource)) }
+                                        };
+                                        match sub_from_ast_opt {
+                                            None => f,
+                                            Some(sub_from_ast) => if rv.using_dom == "" {
+                                                let t_col_raw = match find_parsed_field_inherit(datasets, to_ds_nm, rv.target_field, 8) {
+                                                    Some(tsf) => if tds.kind == table::DS_UNIONSET { tsf.name } else { tsf.sql_col },
+                                                    None => rv.target_field,
+                                                };
+                                                let sq_node = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                                    select_items: [sql_ast::item(sql_ast::col("_r", t_col_raw))],
+                                                    from: sub_from_ast,
+                                                    wheres: [guard_ast, sql_ast::bin(sql_ast::LogicalOp::Eq, sql_ast::col("_r", r_col_raw), l_ast)],
+                                                    limit: sql_ast::LimitSpec::LimitOnly(1),
+                                                });
+                                                f <~ { expr_ast: Some(sql_ast::Expr::ScalarSubquery(sq_node)) }
                                             } else {
-                                                lower_quote_ident(rsf.sql_col)
+                                                let w_miss = encode_term_ast_lit(parsed.enum_maps, default_codec_ids, rv.using_dom, "Missing");
+                                                let w_unm = encode_term_ast_lit(parsed.enum_maps, default_codec_ids, rv.using_dom, "Unmatched");
+                                                let w_res = encode_term_ast_lit(parsed.enum_maps, default_codec_ids, rv.using_dom, "Resolved");
+                                                let w_amb = encode_term_ast_lit(parsed.enum_maps, default_codec_ids, rv.using_dom, "Ambiguous");
+                                                let cnt_node = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                                    select_items: [sql_ast::item(sql_ast::Expr::Agg((sql_ast::AggOp::CountStar, None.ty!(Option(sql_ast::Expr)), False)))],
+                                                    from: sub_from_ast,
+                                                    wheres: [sql_ast::bin(sql_ast::LogicalOp::Eq, sql_ast::col("_r", r_col_raw), l_ast)],
+                                                });
+                                                let cnt_e = sql_ast::Expr::ScalarSubquery(cnt_node);
+                                                let case_e = sql_ast::Expr::Case((
+                                                    None.ty!(Option(sql_ast::Expr)),
+                                                    [
+                                                        (sql_ast::un(sql_ast::LogicalOp::Not, guard_ast), w_miss),
+                                                        (sql_ast::bin(sql_ast::LogicalOp::Eq, cnt_e, sql_ast::lit_int(0)), w_unm),
+                                                        (sql_ast::bin(sql_ast::LogicalOp::Eq, cnt_e, sql_ast::lit_int(1)), w_res),
+                                                    ],
+                                                    Some(w_amb),
+                                                ));
+                                                f <~ { expr_ast: Some(case_e) }
                                             },
-                                            None => lower_quote_ident(rf_nm),
-                                        };
-                                        let sub_from = if tds.kind == table::DS_UNIONSET {
-                                            let usql = build_full_unionset_sql(parsed, datasets, enum_map_ids, default_codec_ids, tds);
-                                            if usql != "" { `(\{usql}) AS _r` } else { "" }
-                                        } else {
-                                            let (bt, _) = resolve_concrete_base(datasets, parsed.enum_maps, enum_map_ids, default_codec_ids, to_ds_nm, "_r");
-                                            if bt != "" { `\{lower_quote_ident(bt)} AS _r` } else { "" }
-                                        };
-                                        if sub_from == "" {
-                                            f
-                                        } else if rv.using_dom == "" {
-                                            let t_col = match find_parsed_field_inherit(datasets, to_ds_nm, rv.target_field, 8) {
-                                                Some(tsf) => if tds.kind == table::DS_UNIONSET {
-                                                    lower_quote_ident(tsf.name)
-                                                } else {
-                                                    lower_quote_ident(tsf.sql_col)
-                                                },
-                                                None => lower_quote_ident(rv.target_field),
-                                            };
-                                            f <~ { sql_col: `(SELECT _r.\{t_col} FROM \{sub_from} WHERE \{guard} AND _r.\{r_col} = \{l_expr} LIMIT 1)` }
-                                        } else {
-                                            let w_miss = encode_term_sql_lit(parsed.enum_maps, default_codec_ids, rv.using_dom, "Missing");
-                                            let w_unm = encode_term_sql_lit(parsed.enum_maps, default_codec_ids, rv.using_dom, "Unmatched");
-                                            let w_res = encode_term_sql_lit(parsed.enum_maps, default_codec_ids, rv.using_dom, "Resolved");
-                                            let w_amb = encode_term_sql_lit(parsed.enum_maps, default_codec_ids, rv.using_dom, "Ambiguous");
-                                            let cnt = `(SELECT COUNT(*) FROM \{sub_from} WHERE _r.\{r_col} = \{l_expr})`;
-                                            f <~ { sql_col: `CASE WHEN NOT (\{guard}) THEN \{w_miss} WHEN \{cnt} = 0 THEN \{w_unm} WHEN \{cnt} = 1 THEN \{w_res} ELSE \{w_amb} END` }
                                         }
                                     },
                                     _ => f,
@@ -4077,6 +4911,7 @@ type DatasetLayout = struct {
     fds: Array(Int),
     fd_fields: Array(Int),
     predicates: Array((String, Int, String)),
+    pred_asts: Array((Int, sql_ast::Expr)),
 };
 
 type TraitLayout = struct {
@@ -4100,6 +4935,7 @@ type RelationLayout = struct {
     rel_join_pairs: Array(Int),
     rel_pred_cb: Array(Int),
     predicates: Array((String, Int, String)),
+    pred_asts: Array((Int, sql_ast::Expr)),
 };
 
 type PriorityRelationLayout = struct {
@@ -4263,6 +5099,7 @@ def pack_datasets: Fn(ParsedOntology, AssignedIds, FieldLayout) -> Result(Datase
             fds: [].ty!(Array(Int)),
             fd_fields: [].ty!(Array(Int)),
             predicates: [].ty!(Array((String, Int, String))),
+            pred_asts: [].ty!(Array((Int, sql_ast::Expr))),
         };
         array::fold(array::enumerate(parsed.datasets), Ok(init), fn(acc, entry) {
             match acc {
@@ -4367,9 +5204,13 @@ def pack_datasets: Fn(ParsedOntology, AssignedIds, FieldLayout) -> Result(Datase
                                             };
                                             let pred_out = if ds.kind == table::DS_SUBSET && pred_tmpl != "" {
                                                 let cb_id = array::length(st.predicates);
-                                                (cb_id, array::push(st.predicates, (`subset_\{ds.name}`, cb_id, pred_tmpl)))
+                                                let next_pa = match resolve_subset_eq_pred_ast(parsed.datasets, parsed.enum_maps, ids.enum_map_ids, ids.default_codec_ids, ds) {
+                                                    Some(ast_e) => array::push(st.pred_asts, (cb_id, ast_e)),
+                                                    None => st.pred_asts,
+                                                };
+                                                (cb_id, array::push(st.predicates, (`subset_\{ds.name}`, cb_id, pred_tmpl)), next_pa)
                                             } else {
-                                                (-1, st.predicates)
+                                                (-1, st.predicates, st.pred_asts)
                                             };
                                             let frange = fl.field_ranges[ds_id];
                                             let next_datasets = array::concat([
@@ -4385,6 +5226,7 @@ def pack_datasets: Fn(ParsedOntology, AssignedIds, FieldLayout) -> Result(Datase
                                                 fds: fd_out.0,
                                                 fd_fields: fd_out.1,
                                                 predicates: pred_out.1,
+                                                pred_asts: pred_out.2,
                                             })
                                         },
                                     }
@@ -4546,13 +5388,15 @@ def pack_relations: Fn(
     FieldLayout,
     Array(String),
     Array((String, Int, String)),
-) -> Result(RelationLayout, String) = fn(parsed, ids, fl, strings, predicates) {
+    Array((Int, sql_ast::Expr)),
+) -> Result(RelationLayout, String) = fn(parsed, ids, fl, strings, predicates, pred_asts_in) {
     let init: RelationLayout = {
         strings,
         relations: [].ty!(Array(Int)),
         rel_join_pairs: [].ty!(Array(Int)),
         rel_pred_cb: [].ty!(Array(Int)),
         predicates,
+        pred_asts: pred_asts_in,
     };
     array::fold(parsed.relations, Ok(init), fn(acc, rl) {
         match acc {
@@ -4585,14 +5429,20 @@ def pack_relations: Fn(
                             }
                         });
                         let pred_res = match rl.where_expr {
-                            None => Ok((-1, st.predicates)),
-                            Some(wex) => match compile_rel_expr(
-                                parsed.datasets, fl.field_ids, parsed.enum_maps, ids.enum_map_ids, ids.default_codec_ids, rl, wex,
+                            None => Ok((-1, st.predicates, st.pred_asts)),
+                            Some(wex) => match (
+                                compile_rel_expr(parsed.datasets, fl.field_ids, parsed.enum_maps, ids.enum_map_ids, ids.default_codec_ids, rl, wex),
+                                compile_rel_expr_ast(parsed.datasets, fl.field_ids, parsed.enum_maps, ids.enum_map_ids, ids.default_codec_ids, rl, wex),
                             ) {
-                                Err(e) => Err(e),
-                                Ok(sql_expr) => {
+                                (Err(e), _) => Err(e),
+                                (_, Err(e)) => Err(e),
+                                (Ok(sql_expr), Ok(ast_expr)) => {
                                     let cb_id = array::length(st.predicates);
-                                    Ok((cb_id, array::push(st.predicates, (`rel_\{rl.name}`, cb_id, sql_expr))))
+                                    Ok((
+                                        cb_id,
+                                        array::push(st.predicates, (`rel_\{rl.name}`, cb_id, sql_expr)),
+                                        array::push(st.pred_asts, (cb_id, ast_expr)),
+                                    ))
                                 },
                             },
                         };
@@ -4612,6 +5462,7 @@ def pack_relations: Fn(
                                     rel_join_pairs: next_jp,
                                     rel_pred_cb: next_rel_cb,
                                     predicates: pred_out.1,
+                                    pred_asts: pred_out.2,
                                 })
                             },
                         }
@@ -5412,7 +6263,7 @@ def lower_parsed: Fn(ParsedOntology) -> Result(LoweredOntology, String) = fn(raw
                             Err(e) => Err(e),
                             Ok(il) => match pack_union_arms(parsed, ids) {
                                 Err(e) => Err(e),
-                                Ok(unionset_arms) => match pack_relations(parsed, ids, fl, il.strings, il.predicates) {
+                                Ok(unionset_arms) => match pack_relations(parsed, ids, fl, il.strings, il.predicates, dl.pred_asts) {
                                     Err(e) => Err(e),
                                     Ok(rl) => match pack_priority_relations(parsed, ids, fl, rl.strings) {
                                         Err(e) => Err(e),
@@ -5435,9 +6286,12 @@ def lower_parsed: Fn(ParsedOntology) -> Result(LoweredOntology, String) = fn(raw
                                                 let role_l = pack_roles(parsed, ids, fml.strings);
                                                 let ds_req_trait = pack_required_traits(parsed, ids);
                                                 let via_l = pack_via_relations(parsed, ids, role_l);
-                                                let arm_sql_pass = build_all_unionset_arm_sqls(parsed, ids.enum_map_ids, ids.default_codec_ids, unionset_arms, via_l.strings);
-                                                let view_sql_pass = build_all_ds_view_sqls(parsed, ids.enum_map_ids, ids.default_codec_ids, arm_sql_pass.0);
-                                                match pack_domain_deps(parsed, view_sql_pass.0) {
+                                                let arm_asts = build_all_unionset_arm_asts(parsed, ids.enum_map_ids, ids.default_codec_ids, unionset_arms);
+                                                let view_asts = build_all_ds_view_asts(parsed, ids.enum_map_ids, ids.default_codec_ids);
+                                                let field_expr_asts = build_all_field_expr_asts(parsed, fl.field_ids);
+                                                let empty_arm_sqls = array::init(array::length(unionset_arms) / table::UNION_ARM_STRIDE, fn(_) { -1 });
+                                                let empty_view_sqls = array::init(array::length(parsed.datasets), fn(_) { -1 });
+                                                match pack_domain_deps(parsed, via_l.strings) {
                                                     Err(e) => Err(e),
                                                     Ok(dd_l) => {
                                                         let model: table::StaticModel = {
@@ -5487,12 +6341,16 @@ def lower_parsed: Fn(ParsedOntology) -> Result(LoweredOntology, String) = fn(raw
                                                             rel_via_specs: via_l.rel_via_specs,
                                                             rel_via_branches: via_l.rel_via_branches,
                                                             rel_via_hops: via_l.rel_via_hops,
-                                                            unionset_arm_sql: arm_sql_pass.1,
-                                                            ds_view_sql: view_sql_pass.1,
+                                                            unionset_arm_sql: empty_arm_sqls,
+                                                            ds_view_sql: empty_view_sqls,
                                                             domain_deps: dd_l.domain_deps,
                                                             field_nominal_type: fml.field_nominal_type,
                                                             enum_map_otherwise: cl.enum_map_otherwise,
                                                             enum_map_wire_type: cl.enum_map_wire_type,
+                                                            field_exprs: field_expr_asts,
+                                                            unionset_arm_asts: arm_asts,
+                                                            ds_view_asts: view_asts,
+                                                            pred_asts: rl.pred_asts,
                                                         };
                                                         let manifest = build_publication_manifest(parsed, model, fl.field_ids);
                                                         Ok({
