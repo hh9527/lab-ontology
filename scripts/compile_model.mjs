@@ -66,9 +66,9 @@ let m;
 let preds;
 if (reuseLower && fs.existsSync(OUT_FILE)) {
   const existing = fs.readFileSync(OUT_FILE, "utf8");
-  const mm = existing.match(/def MODEL_STATIC:[^=]+=\s*match json::decode@\[table::StaticModel\]\(("(?:\\.|[^"\\])*")\)/);
-  const pm = existing.match(/def MODEL_PRED_IDS:[^=]+=\s*match json::decode@\[Array\(Int\)\]\(("(?:\\.|[^"\\])*")\)/);
-  const sm = existing.match(/def MODEL_PRED_SQLS:[^=]+=\s*match json::decode@\[Array\(String\)\]\(("(?:\\.|[^"\\])*")\)/);
+  const mm = existing.match(/(?:def|static) MODEL_STATIC:[^=]+=\s*match json::decode@\[table::StaticModel\]\(("(?:\\.|[^"\\])*")\)/);
+  const pm = existing.match(/(?:def|static) MODEL_PRED_IDS:[^=]+=\s*match json::decode@\[Array\(Int\)\]\(("(?:\\.|[^"\\])*")\)/);
+  const sm = existing.match(/(?:def|static) MODEL_PRED_SQLS:[^=]+=\s*match json::decode@\[Array\(String\)\]\(("(?:\\.|[^"\\])*")\)/);
   if (!mm || !pm || !sm) {
     console.error("[compile_model] --reuse-lower failed: could not parse existing generated file");
     process.exit(1);
@@ -1253,9 +1253,11 @@ const generatedCode = `// Generated from ${SOURCE_NAME} by onto/scripts/compile_
 use std::array as array;
 use std::json as json;
 use std::string as string;
+use std::value::{ Value };
 use onto::table as table;
 use onto::callback as callback;
 use onto::publication as publication;
+use onto::typed_query as typed;
 
 pub trait CompiledOntology {
     decl model: Fn(Self) -> table::StaticModel;
@@ -1266,29 +1268,29 @@ pub type GeneratedModel = struct {
     _tag: Int,
 };
 
-def MODEL_STATIC: table::StaticModel = match json::decode@[table::StaticModel](${JSON.stringify(modelJson)}) {
+static MODEL_STATIC: table::StaticModel = match json::decode@[table::StaticModel](${JSON.stringify(modelJson)}) {
     Ok(v) => v,
     Err(_) => table::empty_model(),
 };
 
-def MODEL_PRED_IDS: Array(Int) = match json::decode@[Array(Int)](${JSON.stringify(predIdsJson)}) {
+static MODEL_PRED_IDS: Array(Int) = match json::decode@[Array(Int)](${JSON.stringify(predIdsJson)}) {
     Ok(v) => v,
     Err(_) => [].ty!(Array(Int)),
 };
 
-def MODEL_PRED_SQLS: Array(String) = match json::decode@[Array(String)](${JSON.stringify(predSqlsJson)}) {
+static MODEL_PRED_SQLS: Array(String) = match json::decode@[Array(String)](${JSON.stringify(predSqlsJson)}) {
     Ok(v) => v,
     Err(_) => [].ty!(Array(String)),
 };
 
 pub def MODEL_NAMESPACE: String = ${JSON.stringify(NS)};
 pub def MODEL_CONTRACT_ID: String = ${JSON.stringify(contractId)};
-pub def MODEL_CONTRACT_JSON: String = ${JSON.stringify(contractJson)};
+pub static MODEL_CONTRACT: Value = publication::decode_json_val("contract", ${JSON.stringify(contractJson)});
 pub def MODEL_KNOWLEDGE_JSON: String = ${JSON.stringify(knowledgeJson)};
 pub def MODEL_UNION_FIELDS_JSON: String = ${JSON.stringify(unionFieldsJson)};
-pub def MODEL_TYPE_SYMBOLS_JSON: String = ${JSON.stringify(typeSymbolsJson)};
-pub def MODEL_SCALAR_TYPES_JSON: String = ${JSON.stringify(scalarTypesJson)};
-pub def MODEL_NAV_EDGES: Array(publication::Navigation) = match json::decode@[Array(publication::Navigation)](${JSON.stringify(navEdgesJson)}) {
+pub static MODEL_TYPE_SYMBOLS: Array(typed::PublishedType) = publication::decode_type_symbols(${JSON.stringify(typeSymbolsJson)});
+pub static MODEL_SCALAR_TYPES: Array(typed::TypeRef) = publication::decode_scalar_types(${JSON.stringify(scalarTypesJson)});
+pub static MODEL_NAV_EDGES: Array(publication::Navigation) = match json::decode@[Array(publication::Navigation)](${JSON.stringify(navEdgesJson)}) {
     Ok(v) => v,
     Err(_) => [].ty!(Array(publication::Navigation)),
 };
