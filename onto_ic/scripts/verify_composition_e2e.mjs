@@ -103,6 +103,7 @@ try {
   const progB = `
     data total = query! {
       from(ic::NETWORK_DEVICE as d)
+        |> group_by({})
         |> project({ n: count() })
         |> into_one()
     };
@@ -143,8 +144,8 @@ try {
     data rows = query! {
       from(ic::NETWORK_DEVICE as d)
         |> connect(allow_none(d->site) as s)
-        |> filter(exists(d->alarms_by_device_id as a, is_some(a.alarm_sequence_number)))
-        |> project({ device: d.name, site: s.name })
+        |> filter(exists(d->alarms_by_device_id as a, is_some(a.csn)))
+        |> project({ device: d.name, site: s.site_name })
         |> order_by(asc($.device))
         |> top(5)
     };

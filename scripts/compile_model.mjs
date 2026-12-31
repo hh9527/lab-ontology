@@ -16,7 +16,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
-const DEFAULT_TELORA = path.resolve(ROOT, "../../telora/target/release/telora");
+const DEFAULT_TELORA = path.resolve(ROOT, "../telora/target/release/telora");
 const TELORA_BIN = process.env.TELORA_BIN || DEFAULT_TELORA;
 
 function parseArgs(argv) {

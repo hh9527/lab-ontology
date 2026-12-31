@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 
 const IC_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
-const PLATFORM_SCRIPT = path.resolve(IC_ROOT, "../onto/scripts/compile_model.mjs");
+const PLATFORM_SCRIPT = path.resolve(IC_ROOT, "../scripts/compile_model.mjs");
 const args = [
   PLATFORM_SCRIPT,
   "--input", path.join(IC_ROOT, "ic.onto"),

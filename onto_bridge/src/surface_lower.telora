@@ -1,0 +1,934 @@
+// Thin adapter bridging `onto/dari`'s `PublishedModel` / `Program` contract
+// to the ported `onto2` pure `Value`-AST binding engine (`crate::onto2_bind`).
+use std::array as array;
+use std::codec as codec;
+use std::dict as dict;
+use std::diagnostics as reports;
+use std::hash as hash;
+use std::json as json;
+use std::string as string;
+use std::value::{ Value };
+use onto::bounds as obounds;
+use onto::callback as callback;
+use onto::capability as ocap;
+use onto::measure as omeasure;
+use onto::proof as proof;
+use onto::scalar as oscalar;
+use onto::sql as osql;
+use onto::table as table;
+use crate::diagnostics as diag;
+use crate::intent as intent;
+use crate::onto2_bind as o2bind;
+use crate::onto2_diag as o2diag;
+use crate::protocol_wire as wire;
+use crate::quantity as quantity;
+use crate::typed_query as typed;
+
+pub type External = struct { name: String, logical: String, nullable: Bool, value: Option(Value), unit: Option(String) };
+pub type Constant = struct { index: Int, logical: String, value: Value, factor: Option(Float) };
+pub type Reference = struct { at: Int, alias: String, dataset: String, member: Option(String) };
+pub type Binding = struct { name: String, field: Option(String), logical: String };
+pub use onto::publication::{ Navigation, NavigationRequest };
+pub type Resolver = Fn(NavigationRequest) -> Array(Navigation);
+pub type Notice = struct { at: Int, end: Int, code: String, message: String, suggestion: String };
+pub type ResultOrder = struct { key: String, direction: String };
+pub type QueryResult = struct {
+    warnings: Array(Notice),
+    proof: wire::Proof,
+    ordering: Array(ResultOrder),
+    parameters: Array(Binding),
+    dependencies: Array(String),
+    constants: Array(Constant),
+    references: Array(Reference),
+};
+pub type Declaration = struct { name: String, ast: Value };
+pub type Conversion = struct { name: String, kind: String };
+pub type ProjectionInput = struct { name: String, source: String, member: String, optional: Bool };
+pub type Visibility = struct { name: String, first: Int };
+pub type Program = struct {
+    version: Int,
+    dialect: typed::Dialect,
+    max_rows: Option(Int),
+    environment: Array(External),
+    queries: Array(Declaration),
+    outputs: Array(String),
+    conversions: Array(Conversion),
+    projections: Option(Array(ProjectionInput)),
+    visibility: Option(Array(Visibility)),
+};
+pub type Export = struct { name: String, column: Int, lift: Bool };
+pub type Outcome = struct {
+    exports: Array(Export),
+    name: String,
+    result: Option(QueryResult),
+    diagnostics: Array(reports::Diagnostic),
+    blocked: Array(String),
+};
+pub type ProgramResult = struct {
+    accepted: Bool,
+    queries: Array(Outcome),
+    variants: Array(Outcome),
+};
+pub type SourceHint = struct {
+    at: Int,
+    dataset: String,
+    row: Option(String),
+    columns: Array((String, Option(Bool))),
+};
+pub type ResultColumn = struct {
+    name: String,
+    scalar: crate::typed_expression::CheckedExpression(Int),
+    cardinality: Option(Int),
+};
+pub type Bounds = struct {
+    min_rows: Option(Int),
+    max_rows: Option(Int),
+    pivot: Option(wire::Pivot),
+    pivot_column_bound: Option(Int),
+    pivot_index_bound: Option(Int),
+};
+pub type Shape = struct {
+    bounds: Bounds,
+    source: String,
+    kind: String,
+    columns: Array(ResultColumn),
+    boundary_tie: Bool,
+};
+
+pub def duration_millis: Fn(String, Int) -> Option(Int) = fn(unit, n) {
+    match unit {
+        "milliseconds" => Some(n),
+        "seconds" => Some(n * 1000),
+        "minutes" => Some(n * 60000),
+        "hours" => Some(n * 3600000),
+        "days" => Some(n * 86400000),
+        _ => None,
+    }
+};
+
+// --- Small Value AST helpers ---
+def field_opt: Fn(Value, String) -> Option(Value) = fn(v, key) {
+    match v {
+        Value::Object(fs) => dict::get(fs, key),
+        _ => None,
+    }
+};
+
+def str_of: Fn(Value) -> String = fn(v) {
+    match v { Value::String(s) => s, _ => "" }
+};
+
+def int_of: Fn(Value) -> Int = fn(v) {
+    match v { Value::Int(n) => n, _ => 0 }
+};
+
+def arr_of: Fn(Value) -> Array(Value) = fn(v) {
+    match v { Value::Array(xs) => xs, _ => [].ty!(Array(Value)) }
+};
+
+def tag_of: Fn(Value) -> String = fn(v) {
+    match field_opt(v, "k") { Some(Value::String(s)) => s, _ => "" }
+};
+
+def strip_ns: Fn(String) -> String = fn(sym) {
+    let parts = string::split(sym, "::");
+    let n = array::length(parts);
+    if n == 0 { sym } else { parts[n - 1] }
+};
+
+def ref_path_strs: Fn(Value) -> Array(String) = fn(v) {
+    match field_opt(v, "path") {
+        Some(Value::Array(xs)) => array::flat_map(xs, fn(item) {
+            match item { Value::String(s) => [s], _ => [] }
+        }),
+        _ => [],
+    }
+};
+
+def find_ds_id: Fn(table::StaticModel, String) -> Option(Int) = fn(m, raw_sym) {
+    let short = strip_ns(raw_sym);
+    match table::find_ds_by_name(m, short) {
+        Some(id) => Some(id),
+        None => table::find_ds_by_name(m, raw_sym),
+    }
+};
+
+// --- source_hint for LSP completion ---
+pub def source_hint: Fn(table::StaticModel, String, Value) -> SourceHint = fn(m, namespace, call_ast) {
+    let at = match field_opt(call_ast, "at") { Some(Value::Int(n)) => n, _ => 0 };
+    let args: Array(Value) = match field_opt(call_ast, "args") { Some(Value::Array(xs)) => xs, _ => [] };
+    if array::length(args) == 0 {
+        fail!("from requires a dataset argument")
+    } else {
+        let first = args[0];
+        let raw_ref = if tag_of(first) == "bind" {
+            match field_opt(first, "value") { Some(x) => x, None => first }
+        } else { first };
+        let path = ref_path_strs(raw_ref);
+        if array::length(path) == 0 {
+            fail!("expected dataset symbol")
+        } else {
+            let sym = path[0];
+            match find_ds_id(m, sym) {
+                None => fail!(`unknown dataset: \{sym}`),
+                Some(ds_id) => {
+                    let fids = table::ds_field_ids(m, ds_id);
+                    let cols = array::map(fids, fn(fid) {
+                        (table::field_name(m, fid), Some(table::field_nullable(m, fid)))
+                    });
+                    let qualified = if string::contains(sym, "::") || namespace == "" { sym } else { `\{namespace}::\{sym}` };
+                    { at, dataset: qualified, row: None, columns: cols }
+                },
+            }
+        }
+    }
+};
+
+// --- Pure AST normalizer: onto/dari `query_ast` -> onto2 `onto2_bind` ---
+def normalize_narrow_traits: Fn(Value) -> Array(Value) = fn(type_arg) {
+    let base_path = ref_path_strs(type_arg);
+    let base_items = if array::length(base_path) > 0 {
+        [Value::String(base_path[0])]
+    } else { [] };
+    let extra_traits = match field_opt(type_arg, "traits") {
+        Some(Value::Array(xs)) => array::flat_map(xs, fn(tr) {
+            match tr {
+                Value::String(s) => [Value::String(s)],
+                _ => {
+                    let tp = ref_path_strs(tr);
+                    if array::length(tp) > 0 { [Value::String(tp[0])] } else { [] }
+                },
+            }
+        }),
+        _ => [],
+    };
+    array::concat([base_items, extra_traits])
+};
+
+def normalize_node: Fn(Value) -> Value = fn(v) {
+    match v {
+        Value::Object(fs) => {
+            let k = tag_of(v);
+            if k == "literal" {
+                let lt = match dict::get(fs, "literal") { Some(Value::String(s)) => s, _ => "" };
+                let lv = match dict::get(fs, "value") { Some(x) => x, None => Value::None };
+                let (new_lt, new_lv) = match lt {
+                    "String" => ("string", lv),
+                    "Int" => ("number", Value::String(`\{int_of(lv)}`)),
+                    "Float" => ("number", Value::String(json::stringify(lv))),
+                    "Bool" => ("bool", lv),
+                    "None" => ("none", Value::None),
+                    _ => (lt, lv),
+                };
+                Value::Object(dict::merge(fs, { literal: Value::String(new_lt), value: new_lv }))
+            } else if k == "call" {
+                let nm = match dict::get(fs, "name") { Some(Value::String(s)) => s, _ => "" };
+                let raw_args: Array(Value) = match dict::get(fs, "args") { Some(Value::Array(xs)) => xs, _ => [] };
+                if nm == "narrow" && array::length(raw_args) == 1 {
+                    let at = match dict::get(fs, "at") { Some(x) => x, None => Value::Int(0) };
+                    let stop = match dict::get(fs, "end") { Some(x) => x, None => at };
+                    Value::Object({
+                        k: Value::String("narrow"),
+                        at,
+                        end: stop,
+                        traits: Value::Array(normalize_narrow_traits(raw_args[0])),
+                    })
+                } else {
+                    let mapped = array::map(raw_args, normalize_node);
+                    Value::Object(dict::merge(fs, { args: Value::Array(mapped) }))
+                }
+            } else if k == "pipeline" {
+                let start = match dict::get(fs, "start") { Some(x) => normalize_node(x), None => v };
+                let steps = match dict::get(fs, "steps") { Some(Value::Array(xs)) => array::map(xs, normalize_node), _ => [] };
+                let at = match dict::get(fs, "at") { Some(x) => x, None => Value::Int(0) };
+                let stop = match dict::get(fs, "end") { Some(x) => x, None => at };
+                array::fold(steps, start, fn(acc, st) {
+                    Value::Object({ k: Value::String("pipe"), at, end: stop, left: acc, right: st })
+                })
+            } else {
+                let pairs = array::map(dict::pairs(fs), fn(entry) {
+                    let key = entry.0;
+                    let val = entry.1;
+                    let new_val = match val {
+                        Value::Object(_) => normalize_node(val),
+                        Value::Array(xs) => Value::Array(array::map(xs, normalize_node)),
+                        _ => val,
+                    };
+                    (key, new_val)
+                });
+                Value::Object(dict::from_pairs(pairs))
+            }
+        },
+        Value::Array(xs) => Value::Array(array::map(xs, normalize_node)),
+        _ => v,
+    }
+};
+
+def normalize_query_root: Fn(Value) -> Value = fn(ast) {
+    match ast {
+        Value::Object(fs) => {
+            let start = match dict::get(fs, "start") { Some(x) => normalize_node(x), None => Value::None };
+            let steps = match dict::get(fs, "steps") { Some(Value::Array(xs)) => array::map(xs, normalize_node), _ => [] };
+            Value::Object(dict::merge(fs, { start, steps: Value::Array(steps) }))
+        },
+        _ => ast,
+    }
+};
+
+// --- Metadata helpers ---
+def field_type_to_result_type: Fn(Int) -> intent::ResultType = fn(ft) {
+    if ft == table::TY_INT { intent::ResultType::Int }
+    else if ft == table::TY_FLOAT { intent::ResultType::Float }
+    else if ft == table::TY_BOOL { intent::ResultType::Bool }
+    else { intent::ResultType::String }
+};
+
+def measure_unit_to_quant: Fn(omeasure::MeasureUnit) -> Option(quantity::Quant) = fn(u) {
+    match u {
+        omeasure::MeasureUnit::Watts => Some(quantity::Quant::Watts),
+        omeasure::MeasureUnit::Percent => Some(quantity::Quant::Percent),
+        omeasure::MeasureUnit::Ratio => Some(quantity::Quant::Ratio),
+        omeasure::MeasureUnit::Milliseconds => Some(quantity::Quant::Milliseconds),
+        omeasure::MeasureUnit::Named(nm) => quantity::parse_quant(nm),
+        _ => None,
+    }
+};
+
+def field_unit_to_quant: Fn(table::StaticModel, Int) -> Option(quantity::Quant) = fn(m, fid) {
+    match omeasure::unit_from_tag(table::field_unit_at(m, fid), m.strings) {
+        Some(u) => measure_unit_to_quant(u),
+        None => None,
+    }
+};
+
+def mk_err: Fn(String) -> reports::Diagnostic = fn(msg) {
+    { severity: reports::Severity::Error, message: msg, locs: [] }
+};
+
+def span_err_to_diag: Fn(o2diag::SpanError) -> reports::Diagnostic = fn(se) {
+    let dummy = Value::Object({ at: Value::Int(se.start), end: Value::Int(se.end) });
+    mk_err(diag::at(dummy, se.code, se.message, "", ""))
+};
+
+def rewrite_pg_params_loop: Fn(String, Int, Int, Int, String) -> String = fn(sql, i, n, p_idx, acc) {
+    if i >= n { acc }
+    else {
+        let ch = match string::slice_bytes(sql, i, i + 1) { Some(s) => s, None => "" };
+        if ch == "?" {
+            rewrite_pg_params_loop(sql, i + 1, n, p_idx + 1, `\{acc}$\{p_idx}`)
+        } else {
+            rewrite_pg_params_loop(sql, i + 1, n, p_idx, `\{acc}\{ch}`)
+        }
+    }
+};
+
+def extract_references: Fn(Value) -> Array(Reference) = fn(ast) {
+    match field_opt(ast, "start") {
+        None => [],
+        Some(start) => {
+            if tag_of(start) == "call" {
+                let nm = match field_opt(start, "name") { Some(Value::String(s)) => s, _ => "" };
+                let args: Array(Value) = match field_opt(start, "args") { Some(Value::Array(xs)) => xs, _ => [] };
+                if nm == "from" && array::length(args) >= 1 {
+                    let arg0 = args[0];
+                    let (ds_expr, alias_nm) = if tag_of(arg0) == "bind" {
+                        (match field_opt(arg0, "value") { Some(x) => x, None => arg0 }, match field_opt(arg0, "name") { Some(Value::String(s)) => s, _ => "" })
+                    } else { (arg0, "") };
+                    let path = ref_path_strs(ds_expr);
+                    if array::length(path) > 0 {
+                        let at = match field_opt(ds_expr, "at") { Some(Value::Int(i)) => i, _ => 0 };
+                        [{ at, alias: alias_nm, dataset: path[0], member: None }]
+                    } else { [] }
+                } else { [] }
+            } else { [] }
+        },
+    }
+};
+
+def field_type_from_reduction: Fn(proof::ProofCtx, Int, Option(Int)) -> (intent::ResultType, Option(quantity::Quant), Bool, Option(String)) =
+    fn(ctx, cap, in_s_opt) {
+        if cap == ocap::CAP_COUNT || cap == proof::AGG_COUNT_DISTINCT {
+            (intent::ResultType::Int, None, False, None)
+        } else if cap == ocap::CAP_MEAN {
+            let q = match in_s_opt {
+                Some(in_s) => {
+                    let ifid = proof::slot_field_id(ctx, in_s);
+                    if ifid >= 0 { field_unit_to_quant(ctx.model, ifid) } else { None }
+                },
+                None => None,
+            };
+            (intent::ResultType::Float, q, True, None)
+        } else {
+            match in_s_opt {
+                Some(in_s) => {
+                    let ifid = proof::slot_field_id(ctx, in_s);
+                    if ifid >= 0 {
+                        let tenc = table::field_time_enc_at(ctx.model, ifid);
+                        let st = if tenc == 0 { intent::ResultType::EpochMillis }
+                            else if tenc == 1 { intent::ResultType::DateTimeUtc }
+                            else { field_type_to_result_type(table::field_type(ctx.model, ifid)) };
+                        let q = field_unit_to_quant(ctx.model, ifid);
+                        (st, q, True, None)
+                    } else {
+                        (intent::ResultType::Float, None, True, None)
+                    }
+                },
+                None => (intent::ResultType::Float, None, True, None),
+            }
+        }
+    };
+
+def infer_plan_slot_type: Fn(proof::ProofCtx, proof::RelState, Int) -> Option((intent::ResultType, Option(quantity::Quant), Bool, Option(String))) =
+    fn(ctx, rel, sid) {
+        match rel.plan {
+            proof::PlanNode::GroupCount((_, _, out_s, _)) =>
+                if out_s == sid { Some((intent::ResultType::Int, None, False, None)) } else { None },
+            proof::PlanNode::GroupSum((_, _, in_s, out_s, _)) =>
+                if out_s == sid { Some(field_type_from_reduction(ctx, ocap::CAP_SUM, Some(in_s))) } else { None },
+            proof::PlanNode::Reduce((_, cap, _, in_s_opt, out_s, _)) =>
+                if out_s == sid { Some(field_type_from_reduction(ctx, cap, in_s_opt)) } else { None },
+            proof::PlanNode::ReduceColumn((_, cap, in_s, out_s, _)) =>
+                if out_s == sid { Some(field_type_from_reduction(ctx, cap, Some(in_s))) } else { None },
+            proof::PlanNode::ReduceMany((_, _, _, aggs)) =>
+                match array::find(aggs, fn(a) { a.2 == sid }) {
+                    Some(a) => Some(field_type_from_reduction(ctx, a.0, a.1)),
+                    None => None,
+                },
+            proof::PlanNode::ReduceManyCond((_, _, _, aggs, conds)) =>
+                match array::find(aggs, fn(a) { a.2 == sid }) {
+                    Some(a) => Some(field_type_from_reduction(ctx, a.0, a.1)),
+                    None => match array::find(conds, fn(c) { c.1 == sid }) {
+                        Some(_) => Some((intent::ResultType::Int, None, False, None)),
+                        None => None,
+                    },
+                },
+            proof::PlanNode::PairReductions((_, _, _, _, _, specs)) =>
+                match array::find(specs, fn(sp) { sp.0 == sid }) {
+                    Some(sp) => if sp.3 { None } else { Some(field_type_from_reduction(ctx, sp.5, Some(sp.4))) },
+                    None => None,
+                },
+            _ => None,
+        }
+    };
+
+def build_col_summary: Fn(proof::ProofCtx, proof::RelState, (String, String, Int), Bool) -> (wire::ColumnSummary, wire::ResultColumnEvidence) = fn(ctx, rel, col, is_count_term) {
+    let cname = col.0;
+    let sid = col.2;
+    let fid = if sid >= 0 { proof::slot_field_id(ctx, sid) } else { -1 };
+    let nullable_base = if sid >= 0 { proof::is_slot_nullable(rel, sid) } else { False };
+    let col_info =
+        if sid < 0 || (is_count_term && fid < 0) {
+            (intent::ResultType::Int, None.ty!(Option(quantity::Quant)), False, None.ty!(Option(String)))
+        } else if fid >= 0 {
+            let tenc = table::field_time_enc_at(ctx.model, fid);
+            let ty = table::field_type(ctx.model, fid);
+            let s = if tenc == 0 { intent::ResultType::EpochMillis }
+                else if tenc == 1 { intent::ResultType::DateTimeUtc }
+                else { field_type_to_result_type(ty) };
+            let q = field_unit_to_quant(ctx.model, fid);
+            (s, q, nullable_base, None.ty!(Option(String)))
+        } else {
+            match array::find(rel.features.scalar_outputs, fn(so) { so.slot == sid }) {
+                Some(so) => {
+                    let (s, lo) = match so.field.logical {
+                        oscalar::Logical::Int => (intent::ResultType::Int, None.ty!(Option(String))),
+                        oscalar::Logical::Real => (intent::ResultType::Float, None.ty!(Option(String))),
+                        oscalar::Logical::Bool => (intent::ResultType::Bool, None.ty!(Option(String))),
+                        oscalar::Logical::Instant => (if so.field.time_enc == 1 { intent::ResultType::DateTimeUtc } else { intent::ResultType::EpochMillis }, None.ty!(Option(String))),
+                        oscalar::Logical::Duration => (intent::ResultType::Int, Some("Duration")),
+                        oscalar::Logical::Text => (intent::ResultType::String, None.ty!(Option(String))),
+                        oscalar::Logical::Enum(_) => (intent::ResultType::String, None.ty!(Option(String))),
+                    };
+                    let q = match so.field.unit {
+                        Some(u) => measure_unit_to_quant(u),
+                        None => None,
+                    };
+                    (s, q, nullable_base, lo)
+                },
+                None => match array::find(rel.features.slot_time_enc, fn(p) { p.0 == sid }) {
+                    Some((_, 0)) => (intent::ResultType::EpochMillis, None, nullable_base, None),
+                    Some((_, 1)) => (intent::ResultType::DateTimeUtc, None, nullable_base, None),
+                    _ => match infer_plan_slot_type(ctx, rel, sid) {
+                        Some(info) => info,
+                        None => {
+                            let caps = proof::slot_cap_in(rel, sid);
+                            if ocap::has_cap(caps, ocap::CAP_COUNT) && !ocap::has_cap(caps, ocap::CAP_SUM) && !ocap::has_cap(caps, ocap::CAP_MEAN) {
+                                (intent::ResultType::Int, None, False, None)
+                            } else if ocap::has_cap(caps, ocap::CAP_SUM) || ocap::has_cap(caps, ocap::CAP_MEAN) {
+                                (intent::ResultType::Float, None, nullable_base, None)
+                            } else {
+                                (intent::ResultType::String, None, nullable_base, None)
+                            }
+                        },
+                    },
+                },
+            }
+        };
+    let st = col_info.0;
+    let quant = col_info.1;
+    let nullable = col_info.2;
+    let logical_override = col_info.3;
+    let measure: Option(quantity::MetricMeasure) = match quant {
+        Some(q) => Some({ metric: cname, quant: q, calculations: None, display_precision: None }),
+        None => None,
+    };
+    let logical = match logical_override {
+        Some(lo) => lo,
+        None => match quant {
+            Some(q) => quantity::quant_name(q),
+            None => wire::storage_wire_name(st),
+        },
+    };
+    let cs: wire::ColumnSummary = { name: cname, logical, storage: st, nullable, wire_encoding: None, measure, cardinality: None };
+    let ev: wire::ResultColumnEvidence = { name: cname, nullable, cardinality: None };
+    (cs, ev)
+};
+
+def extract_pivot_field_name: Fn(Value) -> String = fn(v) {
+    let k = tag_of(v);
+    if k == "projection" || k == "ref" {
+        let p = ref_path_strs(v);
+        if array::length(p) > 0 { p[array::length(p) - 1] } else { "" }
+    } else if k == "literal" {
+        match field_opt(v, "value") { Some(Value::String(s)) => s, _ => "" }
+    } else { "" }
+};
+
+def extract_pivot_spec: Fn(Array(Value)) -> Option(wire::Pivot) = fn(steps) {
+    let pivot_step_opt = array::find(steps, fn(st) {
+        tag_of(st) == "call" && match field_opt(st, "name") { Some(Value::String("pivot")) => True, _ => False }
+    });
+    match pivot_step_opt {
+        None => None,
+        Some(pst) => {
+            let args: Array(Value) = match field_opt(pst, "args") { Some(Value::Array(xs)) => xs, _ => [] };
+            if array::length(args) == 0 { None }
+            else {
+                let fields: Array(Value) = match field_opt(args[0], "fields") { Some(Value::Array(xs)) => xs, _ => [] };
+                let init: (String, String, String, Int, Option(String)) = ("", "", "", 10, None.ty!(Option(String)));
+                let parsed = array::fold(fields, init, fn(acc, fv) {
+                    let nm = match field_opt(fv, "name") { Some(Value::String(s)) => s, _ => "" };
+                    let val = match field_opt(fv, "value") { Some(x) => x, None => Value::None };
+                    if nm == "index" { (extract_pivot_field_name(val), acc.1, acc.2, acc.3, acc.4) }
+                    else if nm == "columns" { (acc.0, extract_pivot_field_name(val), acc.2, acc.3, acc.4) }
+                    else if nm == "values" { (acc.0, acc.1, extract_pivot_field_name(val), acc.3, acc.4) }
+                    else if nm == "max_columns" {
+                        let mc = if tag_of(val) == "literal" {
+                            match field_opt(val, "value") {
+                                Some(Value::Int(n)) => n,
+                                Some(Value::String(s)) => match string::parse@[Int](s) { Ok(n) => n, Err(_) => acc.3 },
+                                _ => acc.3,
+                            }
+                        } else { acc.3 };
+                        (acc.0, acc.1, acc.2, mc, acc.4)
+                    } else if nm == "rank_columns" {
+                        (acc.0, acc.1, acc.2, acc.3, Some("rank"))
+                    } else { acc }
+                });
+                let ftv_has_col_rank = array::any(steps, fn(st) {
+                    if tag_of(st) == "call" && match field_opt(st, "name") { Some(Value::String("fit_to_view")) => True, _ => False } {
+                        let fargs: Array(Value) = match field_opt(st, "args") { Some(Value::Array(xs)) => xs, _ => [] };
+                        if array::length(fargs) == 0 { False }
+                        else {
+                            let ffs: Array(Value) = match field_opt(fargs[0], "fields") { Some(Value::Array(xs)) => xs, _ => [] };
+                            array::any(ffs, fn(fv) {
+                                match field_opt(fv, "name") { Some(Value::String("columns")) => True, _ => False }
+                            })
+                        }
+                    } else { False }
+                });
+                let rank_cols: Option(String) = if ftv_has_col_rank { Some("rank") } else { parsed.4 };
+                if parsed.0 != "" && parsed.1 != "" && parsed.2 != "" {
+                    Some({
+                        index: parsed.0,
+                        columns: parsed.1,
+                        values: parsed.2,
+                        max_rows: None,
+                        max_columns: parsed.3,
+                        rank_columns: rank_cols,
+                    })
+                } else { None }
+            }
+        },
+    }
+};
+
+def infer_key_columns: Fn(Array((String, String, Int)), proof::RelState, Option(Int)) -> Option(Array(String)) = fn(out_cols, rel, max_rows) {
+    match max_rows {
+        Some(0) => Some([]),
+        Some(1) => Some([]),
+        _ => array::fold(rel.features.unique_keys, None.ty!(Option(Array(String))), fn(acc, key_sids) {
+            match acc {
+                Some(x) => Some(x),
+                None => {
+                    if array::length(key_sids) == 0 { None }
+                    else {
+                        array::fold(key_sids, Some([].ty!(Array(String))), fn(kacc, sid) {
+                            match kacc {
+                                None => None,
+                                Some(xs) => match array::find(out_cols, fn(c) { c.2 == sid }) {
+                                    Some(c) => Some(array::push(xs, c.0)),
+                                    None => None,
+                                },
+                            }
+                        })
+                    }
+                },
+            }
+        }),
+    }
+};
+
+def build_result: Fn(String, proof::ProofCtx, Int, Array((String, String, Int)), o2bind::DariSqlTemplate, callback::CallbackTable, Value, Array(External), String, Bool, Option(String), Bool) -> Result(QueryResult, o2diag::SpanError) =
+    fn(contract_id, ctx, rel_id, out_cols, tmpl, cbs, raw_ast, env_vars, dialect_name, require_bound, kind_override, force_table_container) {
+        let bound_res = if require_bound && tmpl.kind == 0 {
+            proof::check_result_bound(ctx, rel_id)
+        } else {
+            Ok(0)
+        };
+        match bound_res {
+            Err(e) => Err(o2diag::span_err("remote-row-bound", e, 0, 0)),
+            Ok(_) => match (proof::rel_at(ctx, rel_id), osql::apply_sql_template(tmpl.tmpl, cbs)) {
+                (Err(e), _) => Err(o2diag::span_err("query-emit", e, 0, 0)),
+                (_, Err(e)) => Err(o2diag::span_err("query-emit", e, 0, 0)),
+                (Ok(rel), Ok(sql0)) => {
+                    let raw_sql = if dialect_name == "Postgres" {
+                        rewrite_pg_params_loop(sql0, 0, string::byte_len(sql0), 1, "")
+                    } else { sql0 };
+                    let total_sql_res = match tmpl.aux_tmpl {
+                        None => Ok(None.ty!(Option(String))),
+                        Some(at) => match osql::apply_sql_template(at, cbs) {
+                            Ok(s) => Ok(Some(if dialect_name == "Postgres" {
+                                rewrite_pg_params_loop(s, 0, string::byte_len(s), 1, "")
+                            } else { s })),
+                            Err(e) => Err(o2diag::span_err("query-emit", e, 0, 0)),
+                        },
+                    };
+                    match total_sql_res {
+                        Err(e) => Err(e),
+                        Ok(total_sql) => {
+                            let steps = arr_of(match field_opt(raw_ast, "steps") { Some(x) => x, None => Value::Array([]) });
+                            let last_step_name = if array::length(steps) > 0 {
+                                let last = steps[array::length(steps) - 1];
+                                if tag_of(last) == "call" {
+                                    match field_opt(last, "name") { Some(Value::String(s)) => s, _ => "" }
+                                } else { "" }
+                            } else { "" };
+                            let is_count_term = last_step_name == "count" || last_step_name == "count_distinct";
+                            let eff_cols: Array((String, String, Int)) = if is_count_term {
+                                if array::length(rel.features.visible_slots) > 0 {
+                                    [("count", "count", rel.features.visible_slots[0])]
+                                } else {
+                                    [("count", "count", -1)]
+                                }
+                            } else if array::length(out_cols) > 0 {
+                                out_cols
+                            } else {
+                                array::map(array::enumerate(rel.features.visible_slots), fn(p) {
+                                    let sid = p.1;
+                                    let fid = proof::slot_field_id(ctx, sid);
+                                    if fid >= 0 { (table::field_name(ctx.model, fid), table::field_col(ctx.model, fid), sid) }
+                                    else { (`col_\{p.0}`, "", sid) }
+                                })
+                            };
+                            let summaries = array::map(eff_cols, fn(c) { build_col_summary(ctx, rel, c, is_count_term) });
+                            let cols = array::map(summaries, fn(p) { p.0 });
+                            let ev = array::map(summaries, fn(p) { p.1 });
+                            let min_rows = rel.features.bounds.lower;
+                            let is_viewport = !force_table_container && (tmpl.kind == 1 || (tmpl.kind == 2 && last_step_name == "fit_to_view"));
+                            let max_rows = match rel.features.bounds.upper {
+                                Some(u) => Some(if is_viewport && u > 100 { 100 } else { u }),
+                                None => if is_viewport { Some(100) } else { None },
+                            };
+                            let keys = infer_key_columns(eff_cols, rel, max_rows);
+                            let container = if is_viewport { "viewport" } else { "table" };
+                            let pivot_spec: Option(wire::Pivot) = if tmpl.kind == 2 {
+                                extract_pivot_spec(steps)
+                            } else { None };
+                            let p_bounds = match pivot_spec {
+                                None => (None.ty!(Option(Int)), None.ty!(Option(Int))),
+                                Some(ps) => {
+                                    let idx_sid = match array::find(eff_cols, fn(c) { c.0 == ps.index }) { Some(c) => Some(c.2), None => None };
+                                    let col_sid = match array::find(eff_cols, fn(c) { c.0 == ps.columns }) { Some(c) => Some(c.2), None => None };
+                                    let ib = match idx_sid {
+                                        Some(s) => obounds::min_upper(proof::pivot_axis_bound(ctx, rel_id, s), rel.features.bounds.upper),
+                                        None => rel.features.bounds.upper,
+                                    };
+                                    let cb = match col_sid {
+                                        Some(s) => obounds::min_upper(proof::pivot_axis_bound(ctx, rel_id, s), rel.features.bounds.upper),
+                                        None => None.ty!(Option(Int)),
+                                    };
+                                    (ib, cb)
+                                },
+                            };
+                            let index_bound = p_bounds.0;
+                            let column_bound = p_bounds.1;
+                            let step_ids = array::map(array::enumerate(steps), fn(p) { `s\{p.0}` });
+                            let intent_steps = array::map(array::enumerate(steps), fn(p) {
+                                Value::Object({ id: Value::String(`s\{p.0}`), kind: Value::String(tag_of(p.1)) })
+                            });
+                            let intent_val = Value::Object({ steps: Value::Array(intent_steps) });
+                            let digest = hash::sha256(json::stringify(intent_val));
+                            let receipt: wire::ProofReceipt = {
+                                contractId: contract_id,
+                                inputDigest: digest,
+                                consumedStepIds: step_ids,
+                            };
+                            let vp: Option(wire::ViewportContract) = if is_viewport {
+                                Some({ default_limit: 20, max_limit: 100, has_overview: False, business_pivot: pivot_spec })
+                            } else { None };
+                            let total_bindings: Option(Array(Value)) = if is_viewport { Some([]) } else { None };
+                            let leaf: wire::LeafPlan = {
+                                container,
+                                max_rows,
+                                key_columns: keys,
+                                pivot: pivot_spec,
+                                sql: raw_sql,
+                                bindings: [],
+                                total_sql,
+                                total_bindings,
+                            };
+                            let checked: wire::CheckedLeaf = {
+                                leaf,
+                                summary: { columns: cols, min_rows },
+                                receipt,
+                                viewport: vp,
+                                top_probe: None,
+                                overview: None,
+                            };
+                            let term_kind: Option(String) = match kind_override {
+                                Some(k) => Some(k),
+                                None => if last_step_name == "into_one" { Some("into_one") }
+                                    else if last_step_name == "into_opt" { Some("into_opt") }
+                                    else if is_count_term { Some("into_scalar") }
+                                    else { None },
+                            };
+                            let pf: wire::Proof = {
+                                checked,
+                                intent: intent_val,
+                                kind: term_kind,
+                                columns: ev,
+                                keys,
+                                index_bound,
+                                column_bound,
+                                boundary_probe: None,
+                            };
+                            let refs = extract_references(raw_ast);
+                            let params: Array(Binding) = [];
+                            let deps: Array(String) = array::map(env_vars, fn(e) { e.name });
+                            Ok({
+                                warnings: [],
+                                proof: pf,
+                                ordering: [],
+                                parameters: params,
+                                dependencies: deps,
+                                constants: [],
+                                references: refs,
+                            })
+                        },
+                    }
+                },
+            },
+        }
+    };
+
+pub def encode_result: Fn(QueryResult, String) -> Value = fn(r, key) {
+    let checked = wire::encode_checked_plan(r.proof);
+    let checked = match checked {
+        Value::Object(fields) => Value::Object(dict::merge(fields, { ordering: codec::encode(r.ordering) })),
+        _ => fail!("invalid checked plan"),
+    };
+    let result_type = match checked {
+        Value::Object(fields) => Value::Object(dict::from_pairs(array::filter(dict::pairs(fields), fn(entry) {
+            let k = entry.0;
+            k == "columns" || k == "container" || k == "result_evidence" || k == "key_columns" || k == "min_rows" || k == "max_rows" || k == "receipt" || k == "result_kind" || k == "viewport" ||
+            k == "ordering" || k == "boundary_tie" || k == "pivot" || k == "pivot_index_bound" || k == "pivot_column_bound"
+        }))),
+        _ => fail!("invalid checked result"),
+    };
+    Value::Object(dict::merge({
+        plan: checked,
+        intent: r.proof.intent,
+        warnings: codec::encode(r.warnings),
+        parameters: codec::encode(r.parameters),
+        dependencies: codec::encode(r.dependencies),
+        constants: codec::encode(r.constants),
+        references: codec::encode(r.references),
+    }, dict::from_pairs([(key, result_type)])))
+};
+
+pub def compile_program: Fn(table::StaticModel, callback::CallbackTable, String, Program) -> ProgramResult = fn(model, cbs, contract_id, prog) {
+    let dialect_name = match prog.dialect {
+        typed::Dialect::Sqlite => "Sqlite",
+        typed::Dialect::Postgres => "Postgres",
+        typed::Dialect::Uql => "Uql",
+    };
+    let windows = array::flat_map(prog.environment, fn(e) {
+        if e.logical == "TimeRange" {
+            let ms = match e.value {
+                Some(Value::Int(n)) => n,
+                _ => 86400000,
+            };
+            [(e.name, ms)]
+        } else { [] }
+    });
+    let nq_data = array::flat_map(prog.environment, fn(e) {
+        let parts = string::split(e.name, ".");
+        if array::length(parts) > 1 { [e.name, parts[0]] } else { [e.name] }
+    });
+    let has_outputs = array::length(prog.outputs) > 0;
+    let init_st: (proof::ProofCtx, Array(o2bind::UpstreamEntry), Array(Outcome), Array(Outcome), Bool) = (proof::new_ctx(model), [], [], [], True);
+    let final_st = array::fold(array::enumerate(prog.queries), init_st, fn(acc, entry) {
+        let q_idx = entry.0;
+        let decl = entry.1;
+        let (ctx, upstreams, outs, extra_variants, ok) = acc;
+        let is_output = if has_outputs {
+            array::any(prog.outputs, fn(o) { o == decl.name })
+        } else {
+            True
+        };
+        let norm_ast = normalize_query_root(decl.ast);
+        match o2bind::compile_query_ast(ctx, upstreams, windows, nq_data, decl.name, norm_ast) {
+            Err(se) => {
+                let o: Outcome = { exports: [], name: decl.name, result: None, diagnostics: [span_err_to_diag(se)], blocked: [] };
+                (ctx, upstreams, array::push(outs, o), extra_variants, False)
+            },
+            Ok((ctx1, rel_id, out_cols, tmpl)) => {
+                let upstreams1 = array::push(upstreams, (decl.name, rel_id, out_cols));
+                if !is_output {
+                    let needle = `"\{decl.name}"`;
+                    let later = array::slice(prog.queries, q_idx + 1, array::length(prog.queries));
+                    let referenced_later = array::any(later, fn(lq) {
+                        string::contains(json::stringify(lq.ast), needle)
+                    });
+                    if !referenced_later && tmpl.kind == 0 {
+                        match proof::check_result_bound(ctx1, rel_id) {
+                            Err(e) => {
+                                let se = o2diag::span_err("remote-row-bound", e, 0, 0);
+                                let o: Outcome = { exports: [], name: decl.name, result: None, diagnostics: [span_err_to_diag(se)], blocked: [] };
+                                (ctx1, upstreams1, array::push(outs, o), extra_variants, False)
+                            },
+                            Ok(_) => {
+                                let o: Outcome = { exports: [], name: decl.name, result: None, diagnostics: [], blocked: [] };
+                                (ctx1, upstreams1, array::push(outs, o), extra_variants, ok)
+                            },
+                        }
+                    } else {
+                        let o: Outcome = { exports: [], name: decl.name, result: None, diagnostics: [], blocked: [] };
+                        (ctx1, upstreams1, array::push(outs, o), extra_variants, ok)
+                    }
+                } else {
+                    match build_result(contract_id, ctx1, rel_id, out_cols, tmpl, cbs, decl.ast, prog.environment, dialect_name, True, None.ty!(Option(String)), False) {
+                        Err(se) => {
+                            let o: Outcome = { exports: [], name: decl.name, result: None, diagnostics: [span_err_to_diag(se)], blocked: [] };
+                            (ctx1, upstreams1, array::push(outs, o), extra_variants, False)
+                        },
+                        Ok(res) => {
+                            let o: Outcome = { exports: [], name: decl.name, result: Some(res), diagnostics: [], blocked: [] };
+                            let extra1 = if tmpl.kind == 2 && res.proof.checked.leaf.container == "viewport" {
+                                match build_result(contract_id, ctx1, rel_id, out_cols, tmpl, cbs, decl.ast, prog.environment, dialect_name, False, None.ty!(Option(String)), True) {
+                                    Ok(cres) => array::push(extra_variants, { exports: [], name: `\{decl.name}#complete`, result: Some(cres), diagnostics: [], blocked: [] }),
+                                    Err(_) => extra_variants,
+                                }
+                            } else { extra_variants };
+                            (ctx1, upstreams1, array::push(outs, o), extra1, ok)
+                        },
+                    }
+                }
+            },
+        }
+    });
+    let shared_ctx = final_st.0;
+    let upstreams = final_st.1;
+    let outs = final_st.2;
+    let pivot_variants = final_st.3;
+    let ok = final_st.4;
+    let conv_variants = array::flat_map(prog.conversions, fn(c) {
+        match array::find(upstreams, fn(up) { up.0 == c.name }) {
+            None => [],
+            Some(up) => {
+                let res = if c.kind == "into_one" {
+                    match proof::rel_at(shared_ctx, up.1) {
+                        Err(e) => Err(e),
+                        Ok(r) => if r.features.bounds.lower == 1 && r.features.bounds.upper == Some(1) {
+                            proof::into_one(shared_ctx, up.1)
+                        } else {
+                            Err("into_one requires exactly one row")
+                        },
+                    }
+                } else {
+                    match proof::rel_at(shared_ctx, up.1) {
+                        Err(e) => Err(e),
+                        Ok(r) => match r.features.bounds.upper {
+                            Some(u) => if u <= 1 { Ok((shared_ctx, up.1)) } else { Err("into_opt requires at most one row") },
+                            None => Err("into_opt requires at most one row"),
+                        },
+                    }
+                };
+                let key = `\{c.name}#\{c.kind}`;
+                match res {
+                    Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_err(e)], blocked: [] }],
+                    Ok((ctx1, rel1)) => match proof::rel_at(ctx1, rel1) {
+                        Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_err(e)], blocked: [] }],
+                        Ok(_r) => match osql::emit_sql_template(ctx1, rel1) {
+                            Err(e) => [{ exports: [], name: key, result: None, diagnostics: [mk_err(e)], blocked: [] }],
+                            Ok(tmpl) => {
+                                let dt: o2bind::DariSqlTemplate = { name: key, tmpl, same_grain: False, population: 0, kind: 0, aux_tmpl: None };
+                                match build_result(contract_id, ctx1, rel1, up.2, dt, cbs, Value::Object({}), prog.environment, dialect_name, False, Some(c.kind), False) {
+                                    Err(se) => [{ exports: [], name: key, result: None, diagnostics: [span_err_to_diag(se)], blocked: [] }],
+                                    Ok(r) => [{ exports: [], name: key, result: Some(r), diagnostics: [], blocked: [] }],
+                                }
+                            },
+                        },
+                    },
+                }
+            },
+        }
+    });
+    let variants = array::concat([pivot_variants, conv_variants]);
+    { accepted: ok, queries: outs, variants }
+};
+
+pub def materialized_row: Fn(Shape, String) -> Shape = fn(input, op) {
+    let min_rows = match input.bounds.min_rows { Some(n) => n, None => 0 };
+    let ok = match input.bounds.max_rows {
+        Some(u) => if op == "into_opt" { u <= 1 } else { min_rows == 1 && u == 1 },
+        None => False,
+    };
+    if ok { input <~ { kind: op } }
+    else if op == "into_opt" { fail!("into_opt requires at most one row") }
+    else { fail!("into_one requires exactly one row") }
+};
+
+pub def shape: Fn(Outcome, Array(quantity::PublishedQuantityUnit)) -> Option(Shape) = fn(outcome, _units) {
+    match outcome.result {
+        None => None,
+        Some(r) => {
+            let checked = r.proof.checked;
+            let kind = match r.proof.kind {
+                Some(k) => k,
+                None => checked.leaf.container,
+            };
+            let columns = array::map(array::enumerate(checked.summary.columns), fn(entry) {
+                let col = entry.1;
+                let scalar: crate::typed_expression::CheckedExpression(Int) = {
+                    plan: entry.0,
+                    logical: col.logical,
+                    storage: col.storage,
+                    nullable: col.nullable,
+                    encoding: col.wire_encoding,
+                    measure: col.measure,
+                };
+                { name: col.name, scalar, cardinality: col.cardinality }
+            });
+            let bounds: Bounds = {
+                min_rows: Some(checked.summary.min_rows),
+                max_rows: checked.leaf.max_rows,
+                pivot: checked.leaf.pivot,
+                pivot_column_bound: r.proof.column_bound,
+                pivot_index_bound: r.proof.index_bound,
+            };
+            Some({ source: outcome.name, kind, columns, boundary_tie: r.proof.boundary_probe != None, bounds })
+        },
+    }
+};
