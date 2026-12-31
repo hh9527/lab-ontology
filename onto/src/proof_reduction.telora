@@ -1,0 +1,298 @@
+// Pure localized grouping, observation contribution, and reduction proofs.
+// Zero ProofCtx, zero PlanNode dependency.
+
+use std::array as array;
+use onto::bounds as bounds;
+use onto::capability as capability;
+use onto::fd as fd;
+use onto::join_nullability as join_null;
+use onto::measure as measure;
+use onto::order as order;
+use onto::predicate as pred;
+use onto::proof_types::{
+    AGG_COUNT_DISTINCT, GRAIN_DETAIL, GRAIN_REDUCED, OP_GROUP_BY, POP_SELECTED,
+    ProofErr, RelFeatures, pop_transition, proof_err,
+};
+use onto::replay as replay;
+use onto::scalar as scalar;
+
+def lookup_cap: Fn(Array((Int, Int)), Int, Int) -> Int = fn(pairs, key, fallback) {
+    match array::find(pairs, fn(p) { p.0 == key }) {
+        Some(p) => p.1,
+        None => fallback,
+    }
+};
+
+def project_domain_facts_local: Fn(Array(pred::DomainFact), Array(Int)) -> Array(pred::DomainFact) =
+    fn(domains, keep) {
+        array::filter(domains, fn(df) { fd::contains_int(keep, df.slot.id) })
+    };
+
+def project_value_pairs_local: Fn(Array(pred::ValuePair), Array(Int)) -> Array(pred::ValuePair) =
+    fn(pairs, keep) {
+        array::filter(pairs, fn(vp) {
+            fd::contains_int(keep, vp.first) && fd::contains_int(keep, vp.second)
+        })
+    };
+
+def prove_group_keys: Fn(RelFeatures, Array(Int)) -> Result(Array(Int), ProofErr) =
+    fn(f, group_slots) {
+        match array::find(group_slots, fn(sid) { !fd::contains_int(f.visible_slots, sid) }) {
+            Some(bad_gv) => Err(proof_err("query-reduction", bad_gv, "reduce_many: one or more group_by slots are not visible")),
+            None => match array::find(group_slots, fn(sid) { !capability::can_group(lookup_cap(f.slot_caps, sid, capability::CAP_ALL_DEFAULT)) }) {
+                Some(bad_grp) => Err(proof_err("query-reduction", bad_grp, "reduce_many: one or more group_by slots are not groupable")),
+                None => Ok(fd::dedup_ints(group_slots)),
+            },
+        }
+    };
+
+def prove_group_payload: Fn(
+    RelFeatures,
+    Array(Int),
+    Array((Int, String)),
+) -> Result(Array(Int), ProofErr) = fn(f, groups, keep_fd_slots) {
+    let keep_sids = fd::dedup_ints(array::map(keep_fd_slots, fn(p) { p.0 }));
+    match array::find(keep_sids, fn(sid) { !fd::contains_int(f.visible_slots, sid) }) {
+        Some(bad_kv) => Err(proof_err("query-reduction", bad_kv, "reduce_many: one or more projected columns are not visible")),
+        None => match array::find(keep_sids, fn(ksid) {
+            !fd::contains_int(groups, ksid) && !fd::determines_with_fixed(groups, f.fixed_slots, [ksid], f.fds)
+        }) {
+            Some(bad_fd) => Err(proof_err("query-entity-dependency", bad_fd, "reduce_many: projected column is not functionally determined by group_by key")),
+            None => Ok(keep_sids),
+        },
+    }
+};
+
+def resolve_measure_source: Fn(Array(measure::Source), Int) -> Result(measure::Source, String) =
+    fn(observations, msid) {
+        let cands = array::filter(observations, fn(src) { measure::has_measure_slot(src, msid) });
+        let n = array::length(cands);
+        if n == 0 {
+            Err("slot is not a declared measure")
+        } else if n > 1 {
+            Err("ambiguous measure evidence for slot")
+        } else {
+            Ok(cands[0])
+        }
+    };
+
+def prove_obs_count: Fn(Array(measure::Source), measure::Request, Array(Int), Array(Int), Array(fd::FdRule), String) -> Result(measure::Proof, String) =
+    fn(sources, req, groups, fixed_slots, fds, first_err) {
+        match array::get(sources, 0) {
+            None => if first_err != "" {
+                Err(first_err)
+            } else {
+                Err("no observation source available for count")
+            },
+            Some(src) => {
+                let determined = fd::closure_with_fixed(
+                    array::concat([groups, measure::source_key(src)]),
+                    fixed_slots,
+                    fds,
+                );
+                match measure::prove_source(src, req, determined, capability::CAP_ADDITIVE_DEFAULT, capability::STAT_NONE) {
+                    Ok(p) => Ok(p),
+                    Err(e) => {
+                        let next_err = if first_err != "" { first_err } else { e };
+                        prove_obs_count(array::slice(sources, 1, array::length(sources)), req, groups, fixed_slots, fds, next_err)
+                    },
+                }
+            },
+        }
+    };
+
+def prove_contribution: Fn(
+    Array(measure::Source),
+    Array(Int),
+    Array(Int),
+    Array(fd::FdRule),
+    Array(Int),
+    Array((Int, Int)),
+    Array((Int, Int)),
+    Int,
+    Option(Int),
+    Int,
+) -> Result(measure::Proof, String) = fn(
+    observations,
+    groups,
+    fixed_slots,
+    fds,
+    visible_slots,
+    slot_caps,
+    slot_stats,
+    red_bit,
+    opt_msid,
+    eff_cap,
+) {
+    let req: measure::Request = {
+        reduction: red_bit,
+        input: opt_msid,
+        group: groups,
+    };
+    if red_bit == AGG_COUNT_DISTINCT {
+        match opt_msid {
+            None => Err("count_distinct requires 1 field argument"),
+            Some(msid) => if !fd::contains_int(visible_slots, msid) {
+                Err(`reduce_many: slot \{msid} is not visible`)
+            } else if !capability::can_group(lookup_cap(slot_caps, msid, capability::CAP_ALL_DEFAULT)) {
+                Err("count_distinct: field is not groupable (equality is not defined)")
+            } else {
+                Ok({
+                    reduction: AGG_COUNT_DISTINCT,
+                    input: Some(msid),
+                    group: groups,
+                    unit: measure::MeasureUnit::Count,
+                    nullable: False,
+                    grain: GRAIN_REDUCED,
+                })
+            },
+        }
+    } else {
+        match opt_msid {
+            Some(msid) => if !fd::contains_int(visible_slots, msid) {
+                Err(`reduce_many: measure slot \{msid} is not visible`)
+            } else {
+                match resolve_measure_source(observations, msid) {
+                    Err(e) => Err(e),
+                    Ok(src) => {
+                        let determined = fd::closure_with_fixed(
+                            array::concat([groups, measure::source_key(src)]),
+                            fixed_slots,
+                            fds,
+                        );
+                        measure::prove_source(src, req, determined, eff_cap, lookup_cap(slot_stats, msid, capability::STAT_NONE))
+                    },
+                }
+            },
+            None => if red_bit != capability::CAP_COUNT {
+                Err("numeric reduction requires a measure")
+            } else {
+                prove_obs_count(observations, req, groups, fixed_slots, fds, "")
+            },
+        }
+    }
+};
+
+def build_reduction_features: Fn(
+    RelFeatures,
+    Int,
+    Array(Int),
+    Array(Int),
+    Array((Int, Option(Int), Int, String)),
+    Array(Int),
+    Array(Int),
+    Array(scalar::ScalarOutput),
+    Array((Int, Int)),
+    Option(Int),
+) -> RelFeatures = fn(
+    f,
+    rel_id,
+    groups,
+    keep_sids,
+    agg_specs,
+    agg_slots,
+    agg_nulls,
+    agg_scalar_outs,
+    agg_caps,
+    dom_upper,
+) {
+    let kept_base = if array::length(keep_sids) > 0 { keep_sids } else { groups };
+    let next_visible = fd::concat_unique(kept_base, agg_slots);
+    let next_pop = if array::length(f.root_key_slots) > 0 && fd::determines_with_fixed(groups, f.fixed_slots, f.root_key_slots, f.fds) {
+        POP_SELECTED
+    } else {
+        pop_transition(f.population, OP_GROUP_BY)
+    };
+    let kept_nulls = array::filter(f.nullable_slots, fn(s) { fd::contains_int(kept_base, s) });
+    let next_nulls = fd::concat_unique(kept_nulls, agg_nulls);
+    let kept_known_null = array::filter(f.known_null_slots, fn(s) { fd::contains_int(kept_base, s) });
+    let kept_fixed = array::filter(f.fixed_slots, fn(s) { fd::contains_int(kept_base, s) });
+    let kept_caps = array::concat([
+        array::filter(f.slot_caps, fn(p) { fd::contains_int(kept_base, p.0) }),
+        agg_caps,
+    ]);
+    let kept_stats = array::concat([
+        array::filter(f.slot_stats, fn(p) { fd::contains_int(kept_base, p.0) }),
+        array::map(agg_slots, fn(os) { (os, capability::STAT_NONE) }),
+    ]);
+    let grp_domains = project_domain_facts_local(f.pred_domains, kept_base);
+    let grp_eq = project_value_pairs_local(f.pred_equal, kept_base);
+    let grp_diff = project_value_pairs_local(f.pred_different, kept_base);
+    let pred_upper = pred::predicate_key_upper(
+        [groups],
+        array::filter(f.fixed_slots, fn(s) { fd::contains_int(groups, s) }),
+        [].ty!(Array(fd::FdRule)),
+        project_domain_facts_local(f.pred_domains, groups),
+    );
+    let grp_upper = bounds::min_upper(pred_upper, dom_upper);
+    let next_bounds = bounds::on_group(f.bounds, array::length(groups) == 0, grp_upper);
+    let next_keys = if fd::subset_ints(groups, next_visible) {
+        [groups]
+    } else {
+        [kept_base]
+    };
+    let base_fds = fd::project_rules(f.fds, kept_base);
+    let next_fds = if array::length(next_visible) > 0 {
+        fd::add_unique_rules(base_fds, [{ lhs: groups, rhs: next_visible }])
+    } else {
+        base_fds
+    };
+    let replay_aggs = array::map(agg_specs, fn(sp) { (sp.2, sp.1, sp.0) });
+    let next_replay = replay::publish_replay(
+        !f.population_truncated && !f.sliced,
+        !f.population_truncated && !f.sliced,
+        if f.grain == GRAIN_DETAIL { measure::OBS_OBSERVATIONS } else { measure::OBS_REDUCED },
+        rel_id,
+        groups,
+        f.visible_slots,
+        next_visible,
+        replay_aggs,
+    );
+    {
+        root_ds: f.root_ds,
+        active_ds: f.active_ds,
+        population: next_pop,
+        grain: GRAIN_REDUCED,
+        sliced: False,
+        slice_window: None.ty!(Option((Int, Int))),
+        population_truncated: f.population_truncated,
+        same_grain: False,
+        unique_keys: next_keys,
+        fds: next_fds,
+        visible_slots: next_visible,
+        root_key_slots: f.root_key_slots,
+        order_slots: [].ty!(Array(Int)),
+        active_traits: f.active_traits,
+        alias_ds: f.alias_ds,
+        alias_mult: f.alias_mult,
+        nullable_slots: next_nulls,
+        known_null_slots: kept_known_null,
+        fixed_slots: kept_fixed,
+        slot_caps: kept_caps,
+        slot_stats: kept_stats,
+        join_masks: [].ty!(Array(join_null::Mask)),
+        pred_domains: grp_domains,
+        pred_equal: grp_eq,
+        pred_different: grp_diff,
+        bounds: next_bounds,
+        observations: [].ty!(Array(measure::Source)),
+        ordered_total: False,
+        order_tie_slots: [].ty!(Array(Int)),
+        active_arms: f.active_arms,
+        sort_certs: [].ty!(Array((Int, order::OrderCert))),
+        private_slots: [].ty!(Array(Int)),
+        reference_only_keys: [].ty!(Array(Array(Int))),
+        pair_tie_slots: [].ty!(Array(Int)),
+        scalar_outputs: array::concat([
+            array::filter(f.scalar_outputs, fn(so) { fd::contains_int(kept_base, so.slot) }),
+            agg_scalar_outs,
+        ]),
+        slot_time_enc: array::filter(f.slot_time_enc, fn(p) { fd::contains_int(kept_base, p.0) }),
+        replay: next_replay,
+    }
+};
+
+pub use self::{
+    prove_group_keys, prove_group_payload, resolve_measure_source,
+    prove_obs_count, prove_contribution, build_reduction_features,
+};

@@ -1,0 +1,131 @@
+// Pure localized projection feature transition.
+// Depends only on RelFeatures and pure rule helpers (no ProofCtx, no PlanNode).
+
+use std::array as array;
+use onto::fd as fd;
+use onto::join_nullability as join_null;
+use onto::measure as measure;
+use onto::pair as pair;
+use onto::proof_types::{ RelFeatures };
+use onto::replay as replay;
+
+def minimize_key_for: Fn(Array(Int), Array(Int), Array(fd::FdRule), Array(Int), Int) -> Array(Int) =
+    fn(cur, fixed_slots, fds, target_uk, idx) {
+        if idx >= array::length(cur) {
+            cur
+        } else {
+            let without = array::filter(cur, fn(s) { s != cur[idx] });
+            if array::length(without) > 0 && fd::determines_with_fixed(without, fixed_slots, target_uk, fds) {
+                minimize_key_for(without, fixed_slots, fds, target_uk, idx)
+            } else {
+                minimize_key_for(cur, fixed_slots, fds, target_uk, idx + 1)
+            }
+        }
+    };
+
+def project_unique_keys: Fn(Array(Array(Int)), Array(Int), Array(fd::FdRule), Array(Int)) -> Array(Array(Int)) =
+    fn(unique_keys, fixed_slots, fds, keep) {
+        array::fold(unique_keys, [].ty!(Array(Array(Int))), fn(acc, uk) {
+            if fd::subset_ints(uk, keep) {
+                array::push(acc, uk)
+            } else if array::length(uk) > 0 && array::length(keep) > 0 && fd::determines_with_fixed(keep, fixed_slots, uk, fds) {
+                let min_k = minimize_key_for(keep, fixed_slots, fds, uk, 0);
+                if array::any(acc, fn(prev) { fd::subset_ints(prev, min_k) && fd::subset_ints(min_k, prev) }) {
+                    acc
+                } else {
+                    array::push(acc, min_k)
+                }
+            } else {
+                acc
+            }
+        })
+    };
+
+def trim_order_prefix_loop: Fn(Array(Int), Array(Int), Int, Array(Int)) -> Array(Int) =
+    fn(order_slots, keep_slots, idx, acc) {
+        match array::get(order_slots, idx) {
+            None => acc,
+            Some(sid) => if fd::contains_int(keep_slots, sid) {
+                trim_order_prefix_loop(order_slots, keep_slots, idx + 1, array::push(acc, sid))
+            } else {
+                acc
+            },
+        }
+    };
+
+def trim_order_prefix: Fn(Array(Int), Array(Int)) -> Array(Int) = fn(order_slots, keep_slots) {
+    trim_order_prefix_loop(order_slots, keep_slots, 0, [].ty!(Array(Int)))
+};
+
+// Single authoritative projection transition shared by project, project_aliased,
+// and project_scalars. Preserves exact surviving reference_only_keys (never
+// minimizing real row keys into reference_only_keys).
+def project_features: Fn(
+    RelFeatures,
+    Array(Int),
+    Option(replay::ReplayState),
+    Bool,
+) -> RelFeatures = fn(f, keep, replay_in, trim_time_enc) {
+    let surv_priv = pair::surviving_private_on_project(
+        f.grain, f.sliced, keep, f.private_slots, f.unique_keys, f.fixed_slots, f.fds,
+    );
+    let keep_with_priv = fd::concat_unique(keep, surv_priv);
+    // Project FDs BEFORE hiding dropped slots so transitive dependencies and surviving private endpoints survive.
+    let proj_fds = fd::project_rules(f.fds, keep_with_priv);
+    let proj_keys = project_unique_keys(f.unique_keys, f.fixed_slots, f.fds, keep);
+    let proj_ref_only = array::filter(f.reference_only_keys, fn(rk) { fd::subset_ints(rk, keep_with_priv) });
+    let proj_order = trim_order_prefix(f.order_slots, keep);
+    let proj_masks = join_null::project(f.join_masks, keep);
+    let proj_nulls = array::filter(f.nullable_slots, fn(s) { fd::contains_int(keep, s) });
+    let proj_known_null = array::filter(f.known_null_slots, fn(s) { fd::contains_int(keep, s) });
+    // Keep pred_domains, pred_equal, pred_different, fixed_slots so hidden slots
+    // remain available for equality chains and predicate_key_upper.
+    let id_map = array::map(keep, fn(s) { (s, s) });
+    let proj_obs = array::map(f.observations, fn(src) { measure::rebind(src, id_map) });
+    let proj_certs = array::filter(f.sort_certs, fn(p) { fd::contains_int(proj_order, p.0) });
+    let proj_ties = array::filter(f.order_tie_slots, fn(s) { fd::contains_int(keep, s) });
+    let ties_intact = array::length(proj_ties) == array::length(f.order_tie_slots);
+    let proj_closure = fd::closure_with_fixed(proj_order, f.fixed_slots, proj_fds);
+    let proj_real_keys = pair::non_reference_keys(proj_keys, proj_ref_only);
+    let proj_det_vis = array::length(proj_order) > 0 && fd::subset_ints(keep, proj_closure);
+    let proj_has_key = array::length(proj_real_keys) > 0;
+    let next_ordered_total = if f.sliced {
+        f.ordered_total
+    } else {
+        f.ordered_total && array::length(proj_order) > 0 && ((ties_intact && proj_has_key) || proj_det_vis)
+    };
+    let next_order_ties = if f.sliced {
+        f.order_tie_slots
+    } else if next_ordered_total && ties_intact {
+        proj_ties
+    } else {
+        [].ty!(Array(Int))
+    };
+    let next_time_enc = if trim_time_enc {
+        array::filter(f.slot_time_enc, fn(p) { fd::contains_int(keep, p.0) })
+    } else {
+        f.slot_time_enc
+    };
+    f <~ {
+        unique_keys: proj_keys,
+        fds: proj_fds,
+        visible_slots: keep,
+        order_slots: proj_order,
+        nullable_slots: proj_nulls,
+        known_null_slots: proj_known_null,
+        join_masks: proj_masks,
+        observations: proj_obs,
+        ordered_total: next_ordered_total,
+        order_tie_slots: next_order_ties,
+        sort_certs: proj_certs,
+        private_slots: surv_priv,
+        reference_only_keys: proj_ref_only,
+        scalar_outputs: array::filter(f.scalar_outputs, fn(so) { fd::contains_int(keep, so.slot) }),
+        slot_time_enc: next_time_enc,
+        replay: replay::project_replay(replay_in, keep),
+    }
+};
+
+pub use self::{
+    minimize_key_for, project_unique_keys, trim_order_prefix, project_features,
+};
