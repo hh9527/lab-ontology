@@ -1260,6 +1260,7 @@ const modelJson = JSON.stringify({
   enum_order_levels: m.enum_order_levels ?? [],
   enum_order_terms: m.enum_order_terms ?? [],
   field_private: m.field_private ?? [],
+  field_ref_only: m.field_ref_only ?? [],
   ds_ref_only_key: m.ds_ref_only_key ?? [],
   field_time_enc: m.field_time_enc ?? [],
   rel_pred_cb: m.rel_pred_cb ?? [],
