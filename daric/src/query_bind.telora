@@ -864,6 +864,55 @@ def finish_connect_checked: Fn(BindState, String, Value, Result((proof::ProofCtx
         }
     };
 
+def bind_lookup_identity_result: Fn(BindState, String, UpstreamEntry, Value, proof::ProofCtx, proof::TransformResult) -> Result(BindState, diag::SpanError) =
+    fn(st, new_alias, up, err_v, nctx, tr) {
+        match proof::rel_at(nctx, tr.rel_id) {
+            Err(e) => Err(err_at(err_v, "query-connect", e)),
+            Ok(nr) => {
+                let r_idx = array::length(nr.features.alias_ds) - 1;
+                let cfields = array::flat_map(up.2, fn(col) {
+                    match array::find(tr.slot_remap, fn(p) { p.0 == col.2 }) {
+                        Some(p) => [(new_alias, col.0, p.1)],
+                        None => [].ty!(Array((String, String, Int))),
+                    }
+                });
+                Ok(st <~ {
+                    ctx: nctx,
+                    rel_id: tr.rel_id,
+                    aliases: array::push(st.aliases, (new_alias, r_idx)),
+                    composed_fields: array::concat([st.composed_fields, cfields]),
+                })
+            },
+        }
+    };
+
+def build_query_out_cols: Fn(proof::ProofCtx, Int, proof::RelState, Array((String, Int))) -> Array((String, String, Int)) =
+    fn(ctx, rel_id, rel, dollar_slots) {
+        let is_proj_aliased = proof::relation_uses_aliased_output(ctx, rel_id);
+        if array::length(dollar_slots) > 0 {
+            array::map(dollar_slots, fn(p) {
+                let dname = p.0;
+                let sid = p.1;
+                let sql_nm = if is_proj_aliased {
+                    dname
+                } else {
+                    let fid = proof::slot_field_id(ctx, sid);
+                    if fid >= 0 { table::field_col(ctx.model, fid) } else { dname }
+                };
+                (dname, sql_nm, sid)
+            })
+        } else {
+            array::flat_map(rel.features.visible_slots, fn(sid) {
+                let fid = proof::slot_field_id(ctx, sid);
+                if fid >= 0 {
+                    [(table::field_name(ctx.model, fid), table::field_col(ctx.model, fid), sid)]
+                } else {
+                    [].ty!(Array((String, String, Int)))
+                }
+            })
+        }
+    };
+
 def apply_connect_value: Fn(BindState, Value, Array(Value)) -> Result(BindState, diag::SpanError) =
     fn(st, step_v, args) {
         match array::get(args, 0) {
@@ -1034,30 +1083,9 @@ def apply_connect_value: Fn(BindState, Value, Array(Value)) -> Result(BindState,
                                                 };
                                                 match match_pair {
                                                     None => Err(err_at(edge_v, "query-connect", `connect: no matching key column between current relation and peer '\{peer_nm}'`)),
-                                                    Some((lsid, rsid)) => match proof::lookup_identity_mode(st.ctx, st.rel_id, up.1, lsid, rsid, is_left) {
+                                                    Some((lsid, rsid)) => match proof::lookup_identity_mode_result(st.ctx, st.rel_id, up.1, lsid, rsid, is_left) {
                                                         Err(e) => Err(err_at(edge_v, "query-connect", e)),
-                                                        Ok((nctx, nrel)) => match proof::rel_at(nctx, nrel) {
-                                                            Err(e) => Err(err_at(edge_v, "query-connect", e)),
-                                                            Ok(nr) => {
-                                                                let r_idx = array::length(nr.features.alias_ds) - 1;
-                                                                let rmap = match nr.plan {
-                                                                    proof::PlanNode::LookupIdentity(info) => info.4,
-                                                                    _ => [].ty!(Array((Int, Int))),
-                                                                };
-                                                                let cfields = array::flat_map(up.2, fn(col) {
-                                                                    match array::find(rmap, fn(p) { p.0 == col.2 }) {
-                                                                        Some(p) => [(new_alias, col.0, p.1)],
-                                                                        None => [].ty!(Array((String, String, Int))),
-                                                                    }
-                                                                });
-                                                                Ok(st <~ {
-                                                                    ctx: nctx,
-                                                                    rel_id: nrel,
-                                                                    aliases: array::push(st.aliases, (new_alias, r_idx)),
-                                                                    composed_fields: array::concat([st.composed_fields, cfields]),
-                                                                })
-                                                            },
-                                                        },
+                                                        Ok((nctx, tr)) => bind_lookup_identity_result(st, new_alias, up, edge_v, nctx, tr),
                                                     },
                                                 }
                                             },
@@ -2347,6 +2375,281 @@ def agg_name_bit: Fn(Value) -> Option(Int) = fn(v) {
     }
 };
 
+type GroupedProjectAcc = struct {
+    aggs: Array((Int, Option(Int), String, (Int, Int))),
+    keep_fd: Array((Int, String, (Int, Int))),
+    conds: Array((proof::SqlPred, String, (Int, Int))),
+    post_ops: Array((String, String, String, String)),
+};
+
+def collect_grouped_project_items: Fn(BindState, Array(Value)) -> Result(GroupedProjectAcc, diag::SpanError) =
+    fn(st, fields) {
+        let init_acc: GroupedProjectAcc = {
+            aggs: [].ty!(Array((Int, Option(Int), String, (Int, Int)))),
+            keep_fd: [].ty!(Array((Int, String, (Int, Int)))),
+            conds: [].ty!(Array((proof::SqlPred, String, (Int, Int)))),
+            post_ops: [].ty!(Array((String, String, String, String))),
+        };
+        let add_one_agg = fn(cur_aggs: Array((Int, Option(Int), String, (Int, Int))), av: Value, anm: String) {
+            match agg_name_bit(av) {
+                Some(rb) => if rb == capability::CAP_COUNT {
+                    Ok(array::push(cur_aggs, (rb, None, anm, diag::span_of_value(av))))
+                } else {
+                    match qast_get_items(av, "args") {
+                        Ok(ca) => match array::get(ca, 0) {
+                            Some(a0) => match resolve_field_value(st, a0, "aggregate") {
+                                Ok(msid) => Ok(array::push(cur_aggs, (rb, Some(msid), anm, diag::span_of_value(av)))),
+                                Err(e) => Err(e),
+                            },
+                            None => Err(err_at(av, "query-reduction", "aggregate requires 1 field argument")),
+                        },
+                        Err(e) => Err(err_at(av, "query-syntax", e)),
+                    }
+                },
+                None => Err(err_at(av, "query-reduction", "expected aggregate expression")),
+            }
+        };
+        array::fold(fields, Ok(init_acc), fn(acc, fv) {
+            match acc {
+                Err(e) => Err(e),
+                Ok(ast) => match (qast_get_str(fv, "name"), qast_get_field(fv, "value")) {
+                    (Ok(out_nm), Ok(val_v)) => match agg_name_bit(val_v) {
+                        Some(red_bit) => {
+                            if red_bit == capability::CAP_COUNT {
+                                Ok(ast <~ { aggs: array::push(ast.aggs, (capability::CAP_COUNT, None, out_nm, diag::span_of_value(val_v))) })
+                            } else {
+                                match qast_get_items(val_v, "args") {
+                                    Err(e) => Err(err_at(val_v, "query-syntax", e)),
+                                    Ok(cargs) => match array::get(cargs, 0) {
+                                        Some(a0) => match resolve_field_value(st, a0, "aggregate") {
+                                            Ok(msid) => Ok(ast <~ { aggs: array::push(ast.aggs, (red_bit, Some(msid), out_nm, diag::span_of_value(val_v))) }),
+                                            Err(e) => Err(e),
+                                        },
+                                        None => Err(err_at(val_v, "query-reduction", "aggregate requires 1 field argument")),
+                                    },
+                                }
+                            }
+                        },
+                        None => match call_name_and_args(val_v) {
+                            Ok(("count_if", cargs)) => match array::get(cargs, 0) {
+                                Some(p0) => match lower_filter_to_sql_pred(st, p0) {
+                                    Ok(sp) => Ok(ast <~ { conds: array::push(ast.conds, (sp, out_nm, diag::span_of_value(val_v))) }),
+                                    Err(e) => Err(e),
+                                },
+                                None => Err(err_at(val_v, "query-reduction", "count_if requires 1 predicate argument")),
+                            },
+                            _ => match (qast_get_str(val_v, "k"), qast_get_str(val_v, "op"), qast_get_field(val_v, "left"), qast_get_field(val_v, "right")) {
+                                (Ok("binary"), Ok(op), Ok(lv), Ok(rv)) =>
+                                    if (op == "+" || op == "-") && agg_name_bit(lv) != None && agg_name_bit(rv) != None {
+                                        let l_nm = `_pa_\{array::length(ast.post_ops)}_l`;
+                                        let r_nm = `_pa_\{array::length(ast.post_ops)}_r`;
+                                        match add_one_agg(ast.aggs, lv, l_nm) {
+                                            Err(e) => Err(e),
+                                            Ok(a1) => match add_one_agg(a1, rv, r_nm) {
+                                                Err(e) => Err(e),
+                                                Ok(a2) => Ok(ast <~ {
+                                                    aggs: a2,
+                                                    post_ops: array::push(ast.post_ops, (out_nm, op, l_nm, r_nm)),
+                                                }),
+                                            },
+                                        }
+                                    } else {
+                                        match resolve_field_value(st, val_v, "grouped project") {
+                                            Ok(sid) => Ok(ast <~ { keep_fd: array::push(ast.keep_fd, (sid, out_nm, diag::span_of_value(val_v))) }),
+                                            Err(e) => Err(e),
+                                        }
+                                    },
+                                _ => match resolve_field_value(st, val_v, "grouped project") {
+                                    Ok(sid) => Ok(ast <~ { keep_fd: array::push(ast.keep_fd, (sid, out_nm, diag::span_of_value(val_v))) }),
+                                    Err(e) => Err(e),
+                                },
+                            },
+                        },
+                    },
+                    (Err(e), _) => Err(err_at(fv, "query-syntax", e)),
+                    (_, Err(e)) => Err(err_at(fv, "query-syntax", e)),
+                },
+            }
+        })
+    };
+
+def apply_post_agg_ops: Fn(
+    BindState,
+    Value,
+    proof::ProofCtx,
+    proof::TransformResult,
+    Array((String, Int)),
+    Array((String, String, String, String)),
+) -> Result(BindState, diag::SpanError) = fn(st, step_v, red_ctx, red_tr, all_d, post_ops) {
+    if array::length(post_ops) == 0 {
+        Ok(st <~ {
+            ctx: red_ctx,
+            rel_id: red_tr.rel_id,
+            dollar_slots: all_d,
+            prev_dollar_slots: [].ty!(Array((String, Int))),
+            pending_group: None,
+        })
+    } else {
+        let synth_names = array::flat_map(post_ops, fn(po) { [po.2, po.3] });
+        let keep_existing = array::filter(all_d, fn(p) {
+            !array::any(synth_names, fn(sn) { sn == p.0 })
+        });
+        let sc_items_res = array::fold(post_ops, Ok([].ty!(Array((String, scalar::ScalarExpr)))), fn(acc, po) {
+            match acc {
+                Err(e) => Err(e),
+                Ok(out) => match (lookup_alias(all_d, po.2), lookup_alias(all_d, po.3)) {
+                    (Some(ls), Some(rs)) => {
+                        let expr = if po.1 == "+" {
+                            scalar::ScalarExpr::Add((scalar::ScalarExpr::SlotRef(ls), scalar::ScalarExpr::SlotRef(rs)))
+                        } else {
+                            scalar::ScalarExpr::Sub((scalar::ScalarExpr::SlotRef(ls), scalar::ScalarExpr::SlotRef(rs)))
+                        };
+                        Ok(array::push(out, (po.0, expr)))
+                    },
+                    _ => Err(err_at(step_v, "query-scalar", "internal: missing post-agg operand")),
+                },
+            }
+        });
+        match sc_items_res {
+            Err(e) => Err(e),
+            Ok(sc_items) => {
+                let base_sid = proof::slot_count(red_ctx);
+                let keep_sids = array::concat([
+                    array::map(keep_existing, fn(p) { p.1 }),
+                    array::init(array::length(sc_items), fn(i) { base_sid + i }),
+                ]);
+                match proof::project_scalars_result(red_ctx, red_tr.rel_id, sc_items, keep_sids) {
+                    Err(e) => Err(err_at(step_v, "query-scalar", e)),
+                    Ok((ctx2, tr2)) => {
+                        let new_d = array::concat([keep_existing, tr2.output_slots]);
+                        Ok(st <~ {
+                            ctx: ctx2,
+                            rel_id: tr2.rel_id,
+                            dollar_slots: new_d,
+                            prev_dollar_slots: [].ty!(Array((String, Int))),
+                            pending_group: None,
+                        })
+                    },
+                }
+            },
+        }
+    }
+};
+
+def apply_grouped_project_value: Fn(
+    BindState,
+    Value,
+    Array((String, Int, (Int, Int))),
+    Array(Value),
+) -> Result(BindState, diag::SpanError) = fn(st, step_v, g_items, fields) {
+    let group_slots = array::map(g_items, fn(p) { p.1 });
+    match collect_grouped_project_items(st, fields) {
+        Err(e) => Err(e),
+        Ok(ar) => {
+            let aggs = array::map(ar.aggs, fn(a) { (a.0, a.1, a.2) });
+            let keep_fd = array::map(ar.keep_fd, fn(k) { (k.0, k.1) });
+            let conds = array::map(ar.conds, fn(c) { (c.0, c.1) });
+            let red_res = if array::length(conds) > 0 {
+                proof::reduce_many_cond_checked_result(st.ctx, st.rel_id, group_slots, keep_fd, aggs, conds)
+            } else {
+                proof::reduce_many_checked_result(st.ctx, st.rel_id, group_slots, keep_fd, aggs)
+            };
+            match red_res {
+                Err(pe) => {
+                    let slot_spans = array::concat([
+                        array::map(ar.aggs, fn(a) {
+                            let s = match a.1 { Some(msid) => msid, None => -1 };
+                            (s, a.3)
+                        }),
+                        array::map(ar.keep_fd, fn(k) { (k.0, k.2) }),
+                        array::map(g_items, fn(g) { (g.1, g.2) }),
+                    ]);
+                    match array::find(slot_spans, fn(p) { pe.slot >= 0 && p.0 == pe.slot }) {
+                        Some(hit) => Err(diag::span_err(pe.code, pe.message, hit.1.0, hit.1.1)),
+                        None => Err(err_at(step_v, pe.code, pe.message)),
+                    }
+                },
+                Ok((red_ctx, red_tr)) => {
+                    let keep_dollars = array::map(keep_fd, fn(p) { (p.1, p.0) });
+                    let all_d = array::concat([keep_dollars, red_tr.output_slots]);
+                    apply_post_agg_ops(st, step_v, red_ctx, red_tr, all_d, ar.post_ops)
+                },
+            }
+        },
+    }
+};
+
+def apply_plain_project_value: Fn(BindState, Value, Array(Value)) -> Result(BindState, diag::SpanError) =
+    fn(st, step_v, fields) {
+        let proj_res = array::fold(fields, Ok([].ty!(Array((String, Int)))), fn(acc, fv) {
+            match acc {
+                Err(e) => Err(e),
+                Ok(out) => match (qast_get_str(fv, "name"), qast_get_field(fv, "value")) {
+                    (Ok(out_nm), Ok(val_v)) => {
+                        if agg_name_bit(val_v) != None {
+                            Err(err_at(val_v, "query-reduction", "aggregate requires a preceding group_by(...)"))
+                        } else {
+                            match resolve_field_value(st, val_v, "project") {
+                                Ok(sid) => Ok(array::push(out, (out_nm, sid))),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    },
+                    (Err(e), _) => Err(err_at(fv, "query-syntax", e)),
+                    (_, Err(e)) => Err(err_at(fv, "query-syntax", e)),
+                },
+            }
+        });
+        match proj_res {
+            Err(e) => Err(e),
+            Ok(items) => {
+                let pa_items = array::map(items, fn(p) { (p.1, p.0) });
+                match proof::project_aliased(st.ctx, st.rel_id, pa_items) {
+                    Err(e) => Err(err_at(step_v, "query-project", e)),
+                    Ok(res) => Ok(st <~ {
+                        ctx: res.0,
+                        rel_id: res.1,
+                        dollar_slots: items,
+                    }),
+                }
+            },
+        }
+    };
+
+def apply_scalar_project_value: Fn(BindState, Value, Array(Value)) -> Result(BindState, diag::SpanError) =
+    fn(st, step_v, fields) {
+        let s_res = array::fold(fields, Ok([].ty!(Array((String, scalar::ScalarExpr)))), fn(acc, fv) {
+            match acc {
+                Err(e) => Err(e),
+                Ok(out) => match (qast_get_str(fv, "name"), qast_get_field(fv, "value")) {
+                    (Ok(out_nm), Ok(val_v)) => {
+                        if agg_name_bit(val_v) != None {
+                            Err(err_at(val_v, "query-reduction", "aggregate requires a preceding group_by(...)"))
+                        } else {
+                            match lower_scalar_value(st, val_v) {
+                                Ok(se) => Ok(array::push(out, (out_nm, se))),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    },
+                    (Err(e), _) => Err(err_at(fv, "query-syntax", e)),
+                    (_, Err(e)) => Err(err_at(fv, "query-syntax", e)),
+                },
+            }
+        });
+        match s_res {
+            Err(e) => Err(e),
+            Ok(items) => match proof::project_scalars_result(st.ctx, st.rel_id, items, [].ty!(Array(Int))) {
+                Err(e) => Err(err_at(step_v, "query-scalar", e)),
+                Ok((ctx2, tr2)) => Ok(st <~ {
+                    ctx: ctx2,
+                    rel_id: tr2.rel_id,
+                    dollar_slots: tr2.output_slots,
+                }),
+            },
+        }
+    };
+
 def apply_project_value: Fn(BindState, Value, Array(Value)) -> Result(BindState, diag::SpanError) =
     fn(st, step_v, args) {
         let fields_res = match array::get(args, 0) {
@@ -2356,199 +2659,7 @@ def apply_project_value: Fn(BindState, Value, Array(Value)) -> Result(BindState,
         match fields_res {
             Err(e) => Err(e),
             Ok(fields) => match st.pending_group {
-                Some(g_items) => {
-                    let group_slots = array::map(g_items, fn(p) { p.1 });
-                    let init_acc = (
-                        [].ty!(Array((Int, Option(Int), String, (Int, Int)))),          // 0: base aggs
-                        [].ty!(Array((Int, String, (Int, Int)))),                        // 1: keep FD cols
-                        [].ty!(Array((proof::SqlPred, String, (Int, Int)))),             // 2: count_if aggs
-                        [].ty!(Array((String, String, String, String))),                 // 3: post-agg binops (out_nm, op, lhs_nm, rhs_nm)
-                    );
-                    let agg_res = array::fold(fields, Ok(init_acc), fn(acc, fv) {
-                        match acc {
-                            Err(e) => Err(e),
-                            Ok(ast) => match (qast_get_str(fv, "name"), qast_get_field(fv, "value")) {
-                                (Ok(out_nm), Ok(val_v)) => match agg_name_bit(val_v) {
-                                    Some(red_bit) => {
-                                        if red_bit == capability::CAP_COUNT {
-                                            Ok((array::push(ast.0, (capability::CAP_COUNT, None, out_nm, diag::span_of_value(val_v))), ast.1, ast.2, ast.3))
-                                        } else {
-                                            match qast_get_items(val_v, "args") {
-                                                Err(e) => Err(err_at(val_v, "query-syntax", e)),
-                                                Ok(cargs) => match array::get(cargs, 0) {
-                                                    Some(a0) => match resolve_field_value(st, a0, "aggregate") {
-                                                        Ok(msid) => Ok((array::push(ast.0, (red_bit, Some(msid), out_nm, diag::span_of_value(val_v))), ast.1, ast.2, ast.3)),
-                                                        Err(e) => Err(e),
-                                                    },
-                                                    None => Err(err_at(val_v, "query-reduction", "aggregate requires 1 field argument")),
-                                                },
-                                            }
-                                        }
-                                    },
-                                    None => match call_name_and_args(val_v) {
-                                        Ok(("count_if", cargs)) => match array::get(cargs, 0) {
-                                            Some(p0) => match lower_filter_to_sql_pred(st, p0) {
-                                                Ok(sp) => Ok((ast.0, ast.1, array::push(ast.2, (sp, out_nm, diag::span_of_value(val_v))), ast.3)),
-                                                Err(e) => Err(e),
-                                            },
-                                            None => Err(err_at(val_v, "query-reduction", "count_if requires 1 predicate argument")),
-                                        },
-                                        _ => match (qast_get_str(val_v, "k"), qast_get_str(val_v, "op"), qast_get_field(val_v, "left"), qast_get_field(val_v, "right")) {
-                                            (Ok("binary"), Ok(op), Ok(lv), Ok(rv)) =>
-                                                if (op == "+" || op == "-") && agg_name_bit(lv) != None && agg_name_bit(rv) != None {
-                                                    let l_nm = `_pa_\{array::length(ast.3)}_l`;
-                                                    let r_nm = `_pa_\{array::length(ast.3)}_r`;
-                                                    let add_one = fn(cur_aggs: Array((Int, Option(Int), String, (Int, Int))), av: Value, anm: String) {
-                                                        match agg_name_bit(av) {
-                                                            Some(rb) => if rb == capability::CAP_COUNT {
-                                                                Ok(array::push(cur_aggs, (rb, None, anm, diag::span_of_value(av))))
-                                                            } else {
-                                                                match qast_get_items(av, "args") {
-                                                                    Ok(ca) => match array::get(ca, 0) {
-                                                                        Some(a0) => match resolve_field_value(st, a0, "aggregate") {
-                                                                            Ok(msid) => Ok(array::push(cur_aggs, (rb, Some(msid), anm, diag::span_of_value(av)))),
-                                                                            Err(e) => Err(e),
-                                                                        },
-                                                                        None => Err(err_at(av, "query-reduction", "aggregate requires 1 field argument")),
-                                                                    },
-                                                                    Err(e) => Err(err_at(av, "query-syntax", e)),
-                                                                }
-                                                            },
-                                                            None => Err(err_at(av, "query-reduction", "expected aggregate expression")),
-                                                        }
-                                                    };
-                                                    match add_one(ast.0, lv, l_nm) {
-                                                        Err(e) => Err(e),
-                                                        Ok(a1) => match add_one(a1, rv, r_nm) {
-                                                            Err(e) => Err(e),
-                                                            Ok(a2) => Ok((a2, ast.1, ast.2, array::push(ast.3, (out_nm, op, l_nm, r_nm)))),
-                                                        },
-                                                    }
-                                                } else {
-                                                    match resolve_field_value(st, val_v, "grouped project") {
-                                                        Ok(sid) => Ok((ast.0, array::push(ast.1, (sid, out_nm, diag::span_of_value(val_v))), ast.2, ast.3)),
-                                                        Err(e) => Err(e),
-                                                    }
-                                                },
-                                            _ => match resolve_field_value(st, val_v, "grouped project") {
-                                                Ok(sid) => Ok((ast.0, array::push(ast.1, (sid, out_nm, diag::span_of_value(val_v))), ast.2, ast.3)),
-                                                Err(e) => Err(e),
-                                            },
-                                        },
-                                    },
-                                },
-                                (Err(e), _) => Err(err_at(fv, "query-syntax", e)),
-                                (_, Err(e)) => Err(err_at(fv, "query-syntax", e)),
-                            },
-                        }
-                    });
-                    match agg_res {
-                        Err(e) => Err(e),
-                        Ok(ar) => {
-                            let aggs_sp = ar.0;
-                            let keep_fd_sp = ar.1;
-                            let cond_sp = ar.2;
-                            let post_ops = ar.3;
-                            let aggs = array::map(aggs_sp, fn(a) { (a.0, a.1, a.2) });
-                            let keep_fd = array::map(keep_fd_sp, fn(k) { (k.0, k.1) });
-                            let conds = array::map(cond_sp, fn(c) { (c.0, c.1) });
-                            let red_res = if array::length(conds) > 0 {
-                                proof::reduce_many_cond_checked(st.ctx, st.rel_id, group_slots, keep_fd, aggs, conds)
-                            } else {
-                                proof::reduce_many_checked(st.ctx, st.rel_id, group_slots, keep_fd, aggs)
-                            };
-                            match red_res {
-                                Err(pe) => {
-                                    let slot_spans = array::concat([
-                                        array::map(aggs_sp, fn(a) {
-                                            let s = match a.1 { Some(msid) => msid, None => -1 };
-                                            (s, a.3)
-                                        }),
-                                        array::map(keep_fd_sp, fn(k) { (k.0, k.2) }),
-                                        array::map(g_items, fn(g) { (g.1, g.2) }),
-                                    ]);
-                                    match array::find(slot_spans, fn(p) { pe.slot >= 0 && p.0 == pe.slot }) {
-                                        Some(hit) => Err(diag::span_err(pe.code, pe.message, hit.1.0, hit.1.1)),
-                                        None => Err(err_at(step_v, pe.code, pe.message)),
-                                    }
-                                },
-                                Ok(res) => match proof::rel_at(res.0, res.1) {
-                                    Err(e) => Err(err_at(step_v, "query-reduction", e)),
-                                    Ok(rel) => {
-                                        let keep_dollars = array::map(keep_fd, fn(p) { (p.1, p.0) });
-                                        let agg_dollars = match rel.plan {
-                                            proof::PlanNode::ReduceMany(info) =>
-                                                array::map(info.3, fn(sp) { (sp.3, sp.2) }),
-                                            proof::PlanNode::ReduceManyCond(info) =>
-                                                array::concat([
-                                                    array::map(info.3, fn(sp) { (sp.3, sp.2) }),
-                                                    array::map(info.4, fn(cs) { (cs.2, cs.1) }),
-                                                ]),
-                                            _ => [].ty!(Array((String, Int))),
-                                        };
-                                        let all_d = array::concat([keep_dollars, agg_dollars]);
-                                        if array::length(post_ops) == 0 {
-                                            Ok(st <~ {
-                                                ctx: res.0,
-                                                rel_id: res.1,
-                                                dollar_slots: all_d,
-                                                prev_dollar_slots: [].ty!(Array((String, Int))),
-                                                pending_group: None,
-                                            })
-                                        } else {
-                                            let synth_names = array::flat_map(post_ops, fn(po) { [po.2, po.3] });
-                                            let keep_existing = array::filter(all_d, fn(p) {
-                                                !array::any(synth_names, fn(sn) { sn == p.0 })
-                                            });
-                                            let sc_items_res = array::fold(post_ops, Ok([].ty!(Array((String, scalar::ScalarExpr)))), fn(acc, po) {
-                                                match acc {
-                                                    Err(e) => Err(e),
-                                                    Ok(out) => match (lookup_alias(all_d, po.2), lookup_alias(all_d, po.3)) {
-                                                        (Some(ls), Some(rs)) => {
-                                                            let expr = if po.1 == "+" {
-                                                                scalar::ScalarExpr::Add((scalar::ScalarExpr::SlotRef(ls), scalar::ScalarExpr::SlotRef(rs)))
-                                                            } else {
-                                                                scalar::ScalarExpr::Sub((scalar::ScalarExpr::SlotRef(ls), scalar::ScalarExpr::SlotRef(rs)))
-                                                            };
-                                                            Ok(array::push(out, (po.0, expr)))
-                                                        },
-                                                        _ => Err(err_at(step_v, "query-scalar", "internal: missing post-agg operand")),
-                                                    },
-                                                }
-                                            });
-                                            match sc_items_res {
-                                                Err(e) => Err(e),
-                                                Ok(sc_items) => {
-                                                    let base_sid = proof::slot_count(res.0);
-                                                    let keep_sids = array::concat([
-                                                        array::map(keep_existing, fn(p) { p.1 }),
-                                                        array::init(array::length(sc_items), fn(i) { base_sid + i }),
-                                                    ]);
-                                                    match proof::project_scalars(res.0, res.1, sc_items, keep_sids) {
-                                                        Err(e) => Err(err_at(step_v, "query-scalar", e)),
-                                                        Ok((ctx2, r2)) => {
-                                                            let new_d = array::concat([
-                                                                keep_existing,
-                                                                array::map(array::enumerate(sc_items), fn(ep) { (ep.1.0, base_sid + ep.0) }),
-                                                            ]);
-                                                            Ok(st <~ {
-                                                                ctx: ctx2,
-                                                                rel_id: r2,
-                                                                dollar_slots: new_d,
-                                                                prev_dollar_slots: [].ty!(Array((String, Int))),
-                                                                pending_group: None,
-                                                            })
-                                                        },
-                                                    }
-                                                },
-                                            }
-                                        }
-                                    },
-                                },
-                            }
-                        },
-                    }
-                },
+                Some(g_items) => apply_grouped_project_value(st, step_v, g_items, fields),
                 None => {
                     let has_scalar = array::any(fields, fn(fv) {
                         match qast_get_field(fv, "value") {
@@ -2560,87 +2671,9 @@ def apply_project_value: Fn(BindState, Value, Array(Value)) -> Result(BindState,
                         }
                     });
                     if !has_scalar {
-                        let proj_res = array::fold(fields, Ok([].ty!(Array((String, Int)))), fn(acc, fv) {
-                            match acc {
-                                Err(e) => Err(e),
-                                Ok(out) => match (qast_get_str(fv, "name"), qast_get_field(fv, "value")) {
-                                    (Ok(out_nm), Ok(val_v)) => {
-                                        if agg_name_bit(val_v) != None {
-                                            Err(err_at(val_v, "query-reduction", "aggregate requires a preceding group_by(...)"))
-                                        } else {
-                                            match resolve_field_value(st, val_v, "project") {
-                                                Ok(sid) => Ok(array::push(out, (out_nm, sid))),
-                                                Err(e) => Err(e),
-                                            }
-                                        }
-                                    },
-                                    (Err(e), _) => Err(err_at(fv, "query-syntax", e)),
-                                    (_, Err(e)) => Err(err_at(fv, "query-syntax", e)),
-                                },
-                            }
-                        });
-                        match proj_res {
-                            Err(e) => Err(e),
-                            Ok(items) => {
-                                let pa_items = array::map(items, fn(p) { (p.1, p.0) });
-                                match proof::project_aliased(st.ctx, st.rel_id, pa_items) {
-                                    Err(e) => Err(err_at(step_v, "query-project", e)),
-                                    Ok(res) => Ok(st <~ {
-                                        ctx: res.0,
-                                        rel_id: res.1,
-                                        dollar_slots: items,
-                                    }),
-                                }
-                            },
-                        }
+                        apply_plain_project_value(st, step_v, fields)
                     } else {
-                        let s_res = array::fold(fields, Ok([].ty!(Array((String, scalar::ScalarExpr)))), fn(acc, fv) {
-                            match acc {
-                                Err(e) => Err(e),
-                                Ok(out) => match (qast_get_str(fv, "name"), qast_get_field(fv, "value")) {
-                                    (Ok(out_nm), Ok(val_v)) => {
-                                        if agg_name_bit(val_v) != None {
-                                            Err(err_at(val_v, "query-reduction", "aggregate requires a preceding group_by(...)"))
-                                        } else {
-                                            match lower_scalar_value(st, val_v) {
-                                                Ok(se) => Ok(array::push(out, (out_nm, se))),
-                                                Err(e) => Err(e),
-                                            }
-                                        }
-                                    },
-                                    (Err(e), _) => Err(err_at(fv, "query-syntax", e)),
-                                    (_, Err(e)) => Err(err_at(fv, "query-syntax", e)),
-                                },
-                            }
-                        });
-                        match (s_res, proof::rel_at(st.ctx, st.rel_id)) {
-                            (Ok(items), Ok(rel)) => {
-                                let n_items = array::length(items);
-                                let _ = rel;
-                                    let base_sid = proof::slot_count(st.ctx);
-                                    let _ = n_items;
-                                    match proof::project_scalars(st.ctx, st.rel_id, items, [].ty!(Array(Int))) {
-                                        Err(e) => Err(err_at(step_v, "query-scalar", e)),
-                                        Ok(res) => match proof::rel_at(res.0, res.1) {
-                                            Err(e) => Err(err_at(step_v, "query-scalar", e)),
-                                            Ok(new_rel) => {
-                                                let next_dollars = match new_rel.plan {
-                                                    proof::PlanNode::ProjectScalars(info) =>
-                                                        array::map(info.1, fn(c) { (c.1, c.0) }),
-                                                    _ => array::map(array::enumerate(items), fn(ep) { (ep.1.0, base_sid + ep.0) }),
-                                                };
-                                                Ok(st <~ {
-                                                    ctx: res.0,
-                                                    rel_id: res.1,
-                                                    dollar_slots: next_dollars,
-                                                })
-                                            },
-                                        },
-                                    }
-                            },
-                            (Err(e), _) => Err(e),
-                            (_, Err(e)) => Err(err_at(step_v, "query-scalar", e)),
-                        }
+                        apply_scalar_project_value(st, step_v, fields)
                     }
                 },
             },
@@ -3062,30 +3095,9 @@ pub def compile_query_ast: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((Stri
                                                                         (Ok(lsid), Ok(rsegs)) => match last_str(rsegs) {
                                                                             Ok(rcol_nm) => match array::find(up.2, fn(c) { c.0 == rcol_nm }) {
                                                                                 None => Err(err_at(rv, "unknown-field", `lookup_identity: column '\{rcol_nm}' not found on '\{qnm}'`)),
-                                                                                Some(rc) => match proof::lookup_identity(st.ctx, st.rel_id, up.1, lsid, rc.2) {
+                                                                                Some(rc) => match proof::lookup_identity_mode_result(st.ctx, st.rel_id, up.1, lsid, rc.2, True) {
                                                                                     Err(e) => Err(err_at(step_v, "query-connect", e)),
-                                                                                    Ok((nctx, nrel)) => match proof::rel_at(nctx, nrel) {
-                                                                                        Err(e) => Err(err_at(step_v, "query-connect", e)),
-                                                                                        Ok(nr) => {
-                                                                                            let r_idx = array::length(nr.features.alias_ds) - 1;
-                                                                                            let rmap = match nr.plan {
-                                                                                                proof::PlanNode::LookupIdentity(info) => info.4,
-                                                                                                _ => [].ty!(Array((Int, Int))),
-                                                                                            };
-                                                                                            let cfields = array::flat_map(up.2, fn(col) {
-                                                                                                match array::find(rmap, fn(p) { p.0 == col.2 }) {
-                                                                                                    Some(p) => [(new_alias, col.0, p.1)],
-                                                                                                    None => [].ty!(Array((String, String, Int))),
-                                                                                                }
-                                                                                            });
-                                                                                            Ok(st <~ {
-                                                                                                ctx: nctx,
-                                                                                                rel_id: nrel,
-                                                                                                aliases: array::push(st.aliases, (new_alias, r_idx)),
-                                                                                                composed_fields: array::concat([st.composed_fields, cfields]),
-                                                                                            })
-                                                                                        },
-                                                                                    },
+                                                                                    Ok((nctx, tr)) => bind_lookup_identity_result(st, new_alias, up, step_v, nctx, tr),
                                                                                 },
                                                                             },
                                                                             Err(e) => Err(err_at(rv, "query-connect", e)),
@@ -3269,33 +3281,7 @@ pub def compile_query_ast: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((Stri
                             Some(term) => match proof::rel_at(fst.ctx, fst.rel_id) {
                                 Err(e) => Err(err_at(qast_v, "query-emit", e)),
                                 Ok(rel) => {
-                                    let is_proj_aliased = match rel.plan {
-                                        proof::PlanNode::ProjectAliased(_) => True,
-                                        proof::PlanNode::ProjectScalars(_) => True,
-                                        _ => False,
-                                    };
-                                    let out_cols = if array::length(fst.dollar_slots) > 0 {
-                                        array::map(fst.dollar_slots, fn(p) {
-                                            let dname = p.0;
-                                            let sid = p.1;
-                                            let sql_nm = if is_proj_aliased {
-                                                dname
-                                            } else {
-                                                let fid = proof::slot_field_id(fst.ctx, sid);
-                                                if fid >= 0 { table::field_col(fst.ctx.model, fid) } else { dname }
-                                            };
-                                            (dname, sql_nm, sid)
-                                        })
-                                    } else {
-                                        array::flat_map(rel.features.visible_slots, fn(sid) {
-                                            let fid = proof::slot_field_id(fst.ctx, sid);
-                                            if fid >= 0 {
-                                                [(table::field_name(fst.ctx.model, fid), table::field_col(fst.ctx.model, fid), sid)]
-                                            } else {
-                                                [].ty!(Array((String, String, Int)))
-                                            }
-                                        })
-                                    };
+                                    let out_cols = build_query_out_cols(fst.ctx, fst.rel_id, rel, fst.dollar_slots);
                                     Ok((fst.ctx, fst.rel_id, out_cols, {
                                         name: qname,
                                         tmpl: term.1,
@@ -3308,37 +3294,7 @@ pub def compile_query_ast: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((Stri
                             },
                             None => match (proof::rel_at(fst.ctx, fst.rel_id), sql::emit_sql_template(fst.ctx, fst.rel_id)) {
                                 (Ok(rel), Ok(tmpl)) => {
-                                    let is_proj_aliased = match rel.plan {
-                                        proof::PlanNode::ProjectAliased(_) => True,
-                                        proof::PlanNode::ProjectScalars(_) => True,
-                                        _ => False,
-                                    };
-                                    let out_cols = if array::length(fst.dollar_slots) > 0 {
-                                        array::map(fst.dollar_slots, fn(p) {
-                                            let dname = p.0;
-                                            let sid = p.1;
-                                            let sql_nm = if is_proj_aliased {
-                                                dname
-                                            } else {
-                                                let fid = proof::slot_field_id(fst.ctx, sid);
-                                                if fid >= 0 {
-                                                    table::field_col(fst.ctx.model, fid)
-                                                } else {
-                                                    dname
-                                                }
-                                            };
-                                            (dname, sql_nm, sid)
-                                        })
-                                    } else {
-                                        array::flat_map(rel.features.visible_slots, fn(sid) {
-                                            let fid = proof::slot_field_id(fst.ctx, sid);
-                                            if fid >= 0 {
-                                                [(table::field_name(fst.ctx.model, fid), table::field_col(fst.ctx.model, fid), sid)]
-                                            } else {
-                                                [].ty!(Array((String, String, Int)))
-                                            }
-                                        })
-                                    };
+                                    let out_cols = build_query_out_cols(fst.ctx, fst.rel_id, rel, fst.dollar_slots);
                                     Ok((fst.ctx, fst.rel_id, out_cols, {
                                         name: qname,
                                         tmpl: tmpl,
