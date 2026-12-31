@@ -83,6 +83,7 @@ type HoistedCteMeta = struct {
 };
 
 type PlanAnalysis = struct {
+    root_rel_id: Int,
     needed_slots: Array(Option(Array(Int))),
     needed_via_boundary: Array(Bool),
     hoist_rels: Array(Int),
@@ -92,10 +93,13 @@ type PlanAnalysis = struct {
 type BuildEnv = struct {
     plan: PlanAnalysis,
     active_rel_id: Int,
+    narrow_arm_subsets: Array((Int, Array(Int))),
+    narrow_trait_cols: Array((Int, String)),
 };
 
 def empty_plan_analysis: Fn() -> PlanAnalysis = fn() {
     {
+        root_rel_id: -1,
         needed_slots: [].ty!(Array(Option(Array(Int)))),
         needed_via_boundary: [].ty!(Array(Bool)),
         hoist_rels: [].ty!(Array(Int)),
@@ -107,6 +111,36 @@ def empty_build_env: Fn() -> BuildEnv = fn() {
     {
         plan: empty_plan_analysis(),
         active_rel_id: -1,
+        narrow_arm_subsets: [].ty!(Array((Int, Array(Int)))),
+        narrow_trait_cols: [].ty!(Array((Int, String))),
+    }
+};
+
+def is_onto_tie_select_item: Fn(sql_ast::SelectItem) -> Bool = fn(si) {
+    match si.alias {
+        Some(a) => string::starts_with(a, "__onto_tie_"),
+        None => match si.expr {
+            sql_ast::Expr::Col(p) => string::starts_with(p.1, "__onto_tie_"),
+            _ => False,
+        },
+    }
+};
+
+def strip_root_tie_select_items: Fn(Array(sql_ast::SelectItem)) -> Array(sql_ast::SelectItem) = fn(items) {
+    let kept = array::filter(items, fn(si) { !is_onto_tie_select_item(si) });
+    if array::length(kept) > 0 { kept } else { items }
+};
+
+def strip_root_tie_node: Fn(sql_ast::QueryNode) -> sql_ast::QueryNode = fn(node) {
+    match node {
+        sql_ast::QueryNode::Select(stmt) => if stmt.distinct {
+            node
+        } else {
+            sql_ast::QueryNode::Select(stmt <~ {
+                select_items: strip_root_tie_select_items(stmt.select_items),
+            })
+        },
+        other => other,
     }
 };
 
@@ -782,17 +816,22 @@ def render_order_cert_item: Fn(sql_ast::Expr, order::OrderCert) -> Option(sql_as
     }
 };
 
-def needed_col_names_lc: Fn(proof::ProofCtx, Int, Option(Array(Int)), Bool) -> Option(Array(String)) =
-    fn(ctx, ds_id, need_opt, need_via) {
+def needed_col_names_lc: Fn(proof::ProofCtx, Int, Option(Array(Int)), Bool, Array((Int, String))) -> Option(Array(String)) =
+    fn(ctx, ds_id, need_opt, need_via, narrow_trait_cols) {
         match need_opt {
             None => None.ty!(Option(Array(String))),
             Some(sids) => {
                 let slot_names = array::flat_map(sids, fn(sid) {
-                    let fid = proof::slot_field_id(ctx, sid);
-                    if fid >= 0 {
-                        [ascii_lower(table::field_name(ctx.model, fid))]
-                    } else {
-                        [].ty!(Array(String))
+                    match array::find(narrow_trait_cols, fn(p) { p.0 == sid }) {
+                        Some(p) => [ascii_lower(p.1)],
+                        None => {
+                            let fid = proof::slot_field_id(ctx, sid);
+                            if fid >= 0 {
+                                [ascii_lower(table::field_name(ctx.model, fid))]
+                            } else {
+                                [].ty!(Array(String))
+                            }
+                        },
                     }
                 });
                 let extra_names = if need_via {
@@ -805,8 +844,34 @@ def needed_col_names_lc: Fn(proof::ProofCtx, Int, Option(Array(Int)), Bool) -> O
         }
     };
 
-def unionset_arms_filtered: Fn(proof::ProofCtx, Int, Option(Array(Int)), Option(Array(String))) -> Result(Array(sql_ast::UnionArm), String) =
-    fn(ctx, ds_id, active_arms, prune_cols_lc) {
+def apply_arm_subset_wheres: Fn(table::StaticModel, sql_ast::QueryNode, Array(Int)) -> sql_ast::QueryNode =
+    fn(model, body, sub_ds_ids) {
+        let preds = array::flat_map(sub_ds_ids, fn(sds) {
+            let pcb = table::ds_pred_cb_id(model, sds);
+            if pcb >= 0 {
+                match table::pred_ast_at(model, pcb) {
+                    Some(pe) => [sql_ast::rewrite_expr_alias(pe, "$alias", "_b")],
+                    None => [].ty!(Array(sql_ast::Expr)),
+                }
+            } else {
+                [].ty!(Array(sql_ast::Expr))
+            }
+        });
+        if array::length(preds) == 0 {
+            body
+        } else {
+            let combined = sql_ast::or_exprs(preds);
+            match body {
+                sql_ast::QueryNode::Select(stmt) => sql_ast::QueryNode::Select(stmt <~ {
+                    wheres: array::push(stmt.wheres, combined),
+                }),
+                other => other,
+            }
+        }
+    };
+
+def unionset_arms_filtered: Fn(proof::ProofCtx, Int, Option(Array(Int)), Array((Int, Array(Int))), Option(Array(String))) -> Result(Array(sql_ast::UnionArm), String) =
+    fn(ctx, ds_id, active_arms, active_arm_subsets, prune_cols_lc) {
         let model = ctx.model;
         let all_count = array::length(model.unionset_arms) / table::UNION_ARM_STRIDE;
         let all_arms = array::fold(array::init(all_count, fn(i) { i }), [].ty!(Array((Int, Int, Int, Int, String))), fn(acc, idx) {
@@ -820,27 +885,29 @@ def unionset_arms_filtered: Fn(proof::ProofCtx, Int, Option(Array(Int)), Option(
                 acc
             }
         });
-        let arms = match active_arms {
-            None => all_arms,
-            Some(idxs) => array::fold(idxs, [].ty!(Array((Int, Int, Int, Int, String))), fn(acc, local_idx) {
+        let indexed_arms: Array((Int, (Int, Int, Int, Int, String))) = match active_arms {
+            None => array::enumerate(all_arms),
+            Some(idxs) => array::fold(idxs, [].ty!(Array((Int, (Int, Int, Int, Int, String)))), fn(acc, local_idx) {
                 match array::get(all_arms, local_idx) {
-                    Some(a) => array::push(acc, a),
+                    Some(a) => array::push(acc, (local_idx, a)),
                     None => acc,
                 }
             }),
         };
-        if array::length(arms) == 0 {
+        if array::length(indexed_arms) == 0 {
             Err(`unionset '\{table::ds_name(model, ds_id)}' has no surviving arms`)
         } else {
             let shared_fids = table::ds_field_ids(model, ds_id);
-            let has_distinct_union = array::length(arms) > 1
-                && array::any(arms, fn(a) { a.3 == table::MERGE_DISTINCT });
-            let raw_arms = array::map(arms, fn(arm) {
+            let has_distinct_union = array::length(indexed_arms) > 1
+                && array::any(indexed_arms, fn(ia) { ia.1.3 == table::MERGE_DISTINCT });
+            let raw_arms = array::map(indexed_arms, fn(ia) {
+                let local_idx = ia.0;
+                let arm = ia.1;
                 let global_idx = arm.0;
                 let arm_ds = arm.1;
                 let merge = arm.3;
                 let pre_sql = arm.4;
-                let body = match table::unionset_arm_ast_at(model, global_idx) {
+                let base_body = match table::unionset_arm_ast_at(model, global_idx) {
                     Some(ast) => ast,
                     None => if pre_sql != "" {
                         sql_ast::QueryNode::Raw(pre_sql)
@@ -854,6 +921,10 @@ def unionset_arms_filtered: Fn(proof::ProofCtx, Int, Option(Array(Int)), Option(
                             from: sql_ast::FromSource::Table((table::ds_sql_table(model, arm_ds), "")),
                         })
                     },
+                };
+                let body = match array::find(active_arm_subsets, fn(p) { p.0 == local_idx }) {
+                    Some(p) => apply_arm_subset_wheres(model, base_body, p.1),
+                    None => base_body,
                 };
                 { distinct: merge == table::MERGE_DISTINCT, body }
             });
@@ -888,7 +959,7 @@ def emit_target_table_source: Fn(proof::ProofCtx, Int, String, Option(Array(Stri
                 if view_sql != "" {
                     Ok(sql_ast::FromSource::RawView((view_sql, alias)))
                 } else if table::ds_kind(model, tgt_ds) == table::DS_UNIONSET {
-                    match unionset_arms_filtered(ctx, tgt_ds, None.ty!(Option(Array(Int))), prune_cols_lc) {
+                    match unionset_arms_filtered(ctx, tgt_ds, None.ty!(Option(Array(Int))), [].ty!(Array((Int, Array(Int)))), prune_cols_lc) {
                         Err(e) => Err(e),
                         Ok(arms) => Ok(sql_ast::FromSource::Union((arms, alias))),
                     }
@@ -1200,14 +1271,21 @@ def plan_cost: Fn(proof::ProofCtx, Int) -> Int = fn(ctx, rel_id) {
     }
 };
 
-def analyze_plan: Fn(proof::ProofCtx, Int, SqlEmitCfg) -> PlanAnalysis = fn(ctx, root_rel_id, cfg) {
+def analyze_plan_with_extra: Fn(proof::ProofCtx, Int, SqlEmitCfg, Array(Int)) -> PlanAnalysis = fn(ctx, root_rel_id, cfg, extra_root_slots) {
     let n = array::length(ctx.rels);
     if root_rel_id < 0 || root_rel_id >= n {
         empty_plan_analysis()
     } else {
         let init_reach = mark_bool_at(array::init(n, fn(_) { False }), root_rel_id, True);
         let init_touched = mark_bool_at(array::init(n, fn(_) { False }), root_rel_id, True);
-        let init_need = array::init(n, fn(_) { None.ty!(Option(Array(Int))) });
+        let init_need0 = array::init(n, fn(_) { None.ty!(Option(Array(Int))) });
+        let init_need = if array::length(extra_root_slots) > 0 {
+            let root_vis = ctx.rels[root_rel_id].features.visible_slots;
+            let seeded = fd::concat_unique(root_vis, extra_root_slots);
+            array::init(n, fn(i) { if i == root_rel_id { Some(seeded) } else { init_need0[i] } })
+        } else {
+            init_need0
+        };
         let init_via = array::init(n, fn(_) { False });
         let init_indeg = array::init(n, fn(_) { 0 });
         let init_disq = array::init(n, fn(_) { False });
@@ -1227,6 +1305,7 @@ def analyze_plan: Fn(proof::ProofCtx, Int, SqlEmitCfg) -> PlanAnalysis = fn(ctx,
                 let rel = ctx.rels[r];
                 let my_need = need[r];
                 let my_disq = disq[r];
+                let my_via = via[r];
                 let my_pos = has_pos[r] || plan_uses_positional_param(ctx, r, cfg);
                 let add_edge = fn(s: (Array(Bool), Array(Bool), Array(Option(Array(Int))), Array(Bool), Array(Int), Array(Bool), Array(Bool)), child: Int, child_need: Option(Array(Int)), mark_disq: Bool, mark_via: Bool) {
                     if child < 0 || child >= n {
@@ -1252,24 +1331,27 @@ def analyze_plan: Fn(proof::ProofCtx, Int, SqlEmitCfg) -> PlanAnalysis = fn(ctx,
                 let s0 = (reach, touched, need, via, indeg, disq, mark_bool_at(has_pos, r, my_pos));
                 match rel.plan {
                     proof::PlanNode::Scan(_) => s0,
-                    proof::PlanNode::Narrow(info) => add_edge(s0, info.0, if info.3 >= 0 { None.ty!(Option(Array(Int))) } else { my_need }, info.2 >= 0, False),
+                    proof::PlanNode::Narrow(info) => add_edge(s0, info.0, if info.3 >= 0 { None.ty!(Option(Array(Int))) } else { my_need }, info.2 >= 0, my_via),
                     proof::PlanNode::FilterMember(info) => {
                         let pruned_empty = match rel.features.active_arms {
                             Some(xs) => array::length(xs) == 0,
                             None => False,
                         };
-                        if pruned_empty { s0 } else { add_edge(s0, info.0, my_need, True, False) }
+                        if pruned_empty { s0 } else { add_edge(s0, info.0, my_need, True, my_via) }
                     },
-                    proof::PlanNode::Slice(info) => add_edge(s0, info.0, my_need, False, False),
-                    proof::PlanNode::FilterNonNull(info) => add_extra(s0, info.0, [info.1], False, False),
-                    proof::PlanNode::FilterNull(info) => add_extra(s0, info.0, [info.1], False, False),
-                    proof::PlanNode::FilterConst(info) => add_extra(s0, info.0, [info.1], False, False),
-                    proof::PlanNode::FilterIn(info) => add_extra(s0, info.0, [info.1], False, False),
-                    proof::PlanNode::FilterInRange(info) => add_extra(s0, info.0, [info.1], False, False),
-                    proof::PlanNode::FilterSlotCmp(info) => add_extra(s0, info.0, [info.1, info.3], False, False),
+                    proof::PlanNode::Slice(info) => {
+                        let ts = array::map(info.3, fn(sp) { sp.0 });
+                        add_extra(s0, info.0, array::concat([ts, rel.features.order_tie_slots]), False, my_via)
+                    },
+                    proof::PlanNode::FilterNonNull(info) => add_extra(s0, info.0, [info.1], False, my_via),
+                    proof::PlanNode::FilterNull(info) => add_extra(s0, info.0, [info.1], False, my_via),
+                    proof::PlanNode::FilterConst(info) => add_extra(s0, info.0, [info.1], False, my_via),
+                    proof::PlanNode::FilterIn(info) => add_extra(s0, info.0, [info.1], False, my_via),
+                    proof::PlanNode::FilterInRange(info) => add_extra(s0, info.0, [info.1], False, my_via),
+                    proof::PlanNode::FilterSlotCmp(info) => add_extra(s0, info.0, [info.1, info.3], False, my_via),
                     proof::PlanNode::FilterPred(info) => {
                         let ss = sql_pred_slots_and_sqs(info.1);
-                        let s1 = add_extra(s0, info.0, ss.0, False, False);
+                        let s1 = add_extra(s0, info.0, ss.0, False, my_via);
                         array::fold(ss.1, s1, fn(sc, sq) {
                             add_edge(sc, sq.0, Some([sq.1]), False, False)
                         })
@@ -1277,37 +1359,39 @@ def analyze_plan: Fn(proof::ProofCtx, Int, SqlEmitCfg) -> PlanAnalysis = fn(ctx,
                     proof::PlanNode::FilterScalar(info) => {
                         let es = scalar_expr_slots(info.1);
                         let rs = array::flat_map(info.3, fn(rq) { collect_req_nonnull_slots(rq) });
-                        add_extra(s0, info.0, array::concat([es, rs]), False, False)
+                        add_extra(s0, info.0, array::concat([es, rs]), False, my_via)
                     },
                     proof::PlanNode::Project(info) => {
+                        let kept_base = array::concat([info.1, rel.features.hidden_row_key]);
                         let pn = match my_need {
                             None => Some(info.1),
-                            Some(xs) => Some(array::filter(info.1, fn(s) { fd::contains_int(xs, s) })),
+                            Some(xs) => Some(array::filter(kept_base, fn(s) { fd::contains_int(xs, s) })),
                         };
                         add_edge(s0, info.0, pn, False, False)
                     },
                     proof::PlanNode::ProjectAliased(info) => {
                         let src_sids = array::map(info.1, fn(p) { p.0 });
+                        let kept_base = array::concat([src_sids, rel.features.hidden_row_key]);
                         let pn = match my_need {
                             None => Some(src_sids),
-                            Some(xs) => Some(array::filter(src_sids, fn(s) { fd::contains_int(xs, s) })),
+                            Some(xs) => Some(array::filter(kept_base, fn(s) { fd::contains_int(xs, s) })),
                         };
                         add_edge(s0, info.0, pn, False, False)
                     },
                     proof::PlanNode::Distinct(info) => {
                         if info.1 {
-                            add_edge(s0, info.0, my_need, False, False)
+                            add_edge(s0, info.0, my_need, False, my_via)
                         } else {
-                            add_edge(s0, info.0, None.ty!(Option(Array(Int))), False, False)
+                            add_edge(s0, info.0, Some(rel.features.visible_slots), False, my_via)
                         }
                     },
                     proof::PlanNode::OrderBy(info) => {
                         let sp_sids = array::map(info.1, fn(sp) { sp.0 });
-                        add_extra(s0, info.0, array::concat([sp_sids, rel.features.order_tie_slots]), False, False)
+                        add_extra(s0, info.0, array::concat([sp_sids, rel.features.order_tie_slots]), False, my_via)
                     },
                     proof::PlanNode::Associate(info) => {
                         let l_jps = array::map(info.3, fn(jp) { jp.0 });
-                        add_extra(s0, info.0, l_jps, False, False)
+                        add_extra(s0, info.0, l_jps, False, my_via)
                     },
                     proof::PlanNode::ViaAssoc(info) => add_edge(s0, info.0, my_need, False, True),
                     proof::PlanNode::FilterExists(info) => {
@@ -1318,14 +1402,14 @@ def analyze_plan: Fn(proof::ProofCtx, Int, SqlEmitCfg) -> PlanAnalysis = fn(ctx,
                         if pruned_empty {
                             s0
                         } else {
-                            let s1 = add_extra(s0, info.0, [info.1], False, False);
+                            let s1 = add_extra(s0, info.0, [info.1], False, my_via);
                             add_edge(s1, info.2, Some([info.3]), False, False)
                         }
                     },
                     proof::PlanNode::FilterRelExists(info) => {
                         let l_jps = array::map(info.3, fn(jp) { jp.0 });
                         let r_jps = array::map(info.3, fn(jp) { jp.1 });
-                        let s1 = add_extra(s0, info.0, l_jps, False, False);
+                        let s1 = add_extra(s0, info.0, l_jps, False, my_via);
                         add_edge(s1, info.1, Some(r_jps), False, False)
                     },
                     proof::PlanNode::FilterEdgeExists(info) => {
@@ -1336,7 +1420,7 @@ def analyze_plan: Fn(proof::ProofCtx, Int, SqlEmitCfg) -> PlanAnalysis = fn(ctx,
                         let r_needed = array::fold(info.4, [info.3], fn(ra, pair) {
                             if slot_is_needed(my_need, pair.1) { array::push(ra, pair.0) } else { ra }
                         });
-                        let s1 = add_extra(s0, info.0, [info.2], False, False);
+                        let s1 = add_extra(s0, info.0, [info.2], False, my_via);
                         add_edge(s1, info.1, Some(r_needed), False, False)
                     },
                     proof::PlanNode::AssociatePriority(info) => {
@@ -1354,7 +1438,7 @@ def analyze_plan: Fn(proof::ProofCtx, Int, SqlEmitCfg) -> PlanAnalysis = fn(ctx,
                         let r_needed = array::fold(info.4, r_bind, fn(ra, pair) {
                             if slot_is_needed(my_need, pair.1) { array::push(ra, pair.0) } else { ra }
                         });
-                        let s1 = add_extra(s0, info.0, l_bind, False, False);
+                        let s1 = add_extra(s0, info.0, l_bind, False, my_via);
                         add_edge(s1, info.1, Some(r_needed), False, False)
                     },
                     proof::PlanNode::ResolveRef(info) => {
@@ -1364,7 +1448,7 @@ def analyze_plan: Fn(proof::ProofCtx, Int, SqlEmitCfg) -> PlanAnalysis = fn(ctx,
                         let r_needed = array::fold(info.4, r_alt, fn(ra, pair) {
                             if slot_is_needed(my_need, pair.1) { array::push(ra, pair.0) } else { ra }
                         });
-                        let s1 = add_extra(s0, info.0, l_alt, False, False);
+                        let s1 = add_extra(s0, info.0, l_alt, False, my_via);
                         add_edge(s1, info.1, Some(r_needed), False, False)
                     },
                     proof::PlanNode::PairReductions(info) => {
@@ -1450,12 +1534,17 @@ def analyze_plan: Fn(proof::ProofCtx, Int, SqlEmitCfg) -> PlanAnalysis = fn(ctx,
             }
         });
         {
+            root_rel_id,
             needed_slots: need_slots,
             needed_via_boundary: via_flags,
             hoist_rels,
             hoisted_meta: [].ty!(Array(HoistedCteMeta)),
         }
     }
+};
+
+def analyze_plan: Fn(proof::ProofCtx, Int, SqlEmitCfg) -> PlanAnalysis = fn(ctx, root_rel_id, cfg) {
+    analyze_plan_with_extra(ctx, root_rel_id, cfg, [].ty!(Array(Int)))
 };
 
 // ---------- SqlPred -> sql_ast::Expr ----------
@@ -2225,34 +2314,53 @@ def apply_order_by_query: Fn(proof::ProofCtx, proof::RelState, Int, SqlQuery, Ar
                     Err(e) => Err(e),
                     Ok(os) => {
                         let sorted_sids = array::map(specs, fn(sp) { sp.0 });
-                        let final_os_res = array::fold(rel.features.order_tie_slots, Ok(os), fn(acc, tsid) {
-                            match acc {
-                                Err(e) => Err(e),
-                                Ok(cur) => if fd::contains_int(sorted_sids, tsid) {
-                                    Ok(cur)
-                                } else {
-                                    match slot_expr_synth(ctx, q.synth_aliases, tsid) {
-                                        Ok(tcol_e) => Ok(array::push(cur, sql_ast::order_item(cmp_col_expr(ctx, tsid, tcol_e), True))),
-                                        Err(e) => Err(`order_by: cannot emit tie-breaker slot \{tsid}: \{e}`),
-                                    }
-                                },
-                            }
-                        });
-                        match final_os_res {
-                            Err(e) => Err(e),
-                            Ok(final_os) => Ok(q <~ {
-                                order_bys: final_os,
-                                order_by_slots: array::concat([sorted_sids, rel.features.order_tie_slots]),
-                            }),
-                        }
+                        Ok(q <~ {
+                            order_bys: os,
+                            order_by_slots: sorted_sids,
+                        })
                     },
                 }
             },
         }
     };
 
-def apply_slice_query: Fn(SqlQuery, Int, Int) -> Result(SqlQuery, String) =
-    fn(q_in, lim, off) {
+def append_tie_order_bys: Fn(
+    proof::ProofCtx, SqlQuery, Array((Int, Bool)), Array(Int), Array(sql_ast::OrderItem)
+) -> Result((Array(sql_ast::OrderItem), Array(Int)), String) = fn(ctx, q, explicit_ties, auto_ties, base_order_bys) {
+    let seen0 = q.order_by_slots;
+    let exp_res = array::fold(explicit_ties, Ok((base_order_bys, seen0)), fn(acc, sp) {
+        match acc {
+            Err(e) => Err(e),
+            Ok((cur, seen)) => if fd::contains_int(seen, sp.0) {
+                Ok((cur, seen))
+            } else {
+                match slot_expr_synth(ctx, q.synth_aliases, sp.0) {
+                    Ok(tcol_e) => Ok((array::push(cur, sql_ast::order_item(cmp_col_expr(ctx, sp.0, tcol_e), sp.1)), array::push(seen, sp.0))),
+                    Err(e) => Err(`tie-breaker slot \{sp.0}: \{e}`),
+                }
+            },
+        }
+    });
+    match exp_res {
+        Err(e) => Err(e),
+        Ok((cur1, seen1)) => array::fold(auto_ties, Ok((cur1, seen1)), fn(acc, tsid) {
+            match acc {
+                Err(e) => Err(e),
+                Ok((cur, seen)) => if fd::contains_int(seen, tsid) {
+                    Ok((cur, seen))
+                } else {
+                    match slot_expr_synth(ctx, q.synth_aliases, tsid) {
+                        Ok(tcol_e) => Ok((array::push(cur, sql_ast::order_item(cmp_col_expr(ctx, tsid, tcol_e), True)), array::push(seen, tsid))),
+                        Err(e) => Err(`tie-breaker slot \{tsid}: \{e}`),
+                    }
+                },
+            }
+        }),
+    }
+};
+
+def apply_slice_query: Fn(proof::ProofCtx, proof::RelState, SqlQuery, Int, Int, Array((Int, Bool))) -> Result(SqlQuery, String) =
+    fn(ctx, rel, q_in, lim, off, explicit_ties) {
         let q = match q_in.raw_node {
             Some(_) => unwrap_raw_node(q_in) <~ { select_items: visible_select_for_raw(q_in) },
             None => q_in,
@@ -2266,7 +2374,22 @@ def apply_slice_query: Fn(SqlQuery, Int, Int) -> Result(SqlQuery, String) =
         };
         match bounds::compose_slice_window(prev_win, lim, off) {
             Err(e) => Err(e),
-            Ok(eff) => Ok(q <~ { limit: Some(eff.0), offset: Some(eff.1) }),
+            Ok(eff) => {
+                let ord_res = if array::length(explicit_ties) > 0 || array::length(rel.features.order_tie_slots) > 0 {
+                    append_tie_order_bys(ctx, q, explicit_ties, rel.features.order_tie_slots, q.order_bys)
+                } else {
+                    Ok((q.order_bys, q.order_by_slots))
+                };
+                match ord_res {
+                    Err(e) => Err(e),
+                    Ok((full_ords, full_slots)) => Ok(q <~ {
+                        order_bys: full_ords,
+                        order_by_slots: full_slots,
+                        limit: Some(eff.0),
+                        offset: Some(eff.1),
+                    }),
+                }
+            },
         }
     };
 
@@ -2411,12 +2534,13 @@ def apply_filter_scalar_query: Fn(proof::ProofCtx, proof::RelState, Int, SqlQuer
         }
     };
 
-def emit_scan_query: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCfg, ParamState, BuildEnv) -> Result(SqlQuery, String) =
-    fn(ctx, ds_id, narrowed_arm_ds, eff_arms, cfg, ps, env) {
+def emit_scan_query: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), Array((Int, Array(Int))), Array((Int, String)), SqlEmitCfg, ParamState, BuildEnv) -> Result(SqlQuery, String) =
+    fn(ctx, ds_id, narrowed_arm_ds, eff_arms, eff_arm_subsets, eff_narrow_cols, cfg, ps, env) {
         let kind = table::ds_kind(ctx.model, ds_id);
         let need_opt = need_slot_at(env.plan, env.active_rel_id);
         let need_via = need_via_at(env.plan, env.active_rel_id);
-        let prune_cols_lc = needed_col_names_lc(ctx, ds_id, need_opt, need_via);
+        let prune_cols_lc = needed_col_names_lc(ctx, ds_id, need_opt, need_via, eff_narrow_cols);
+        let extra_synths = array::map(eff_narrow_cols, fn(p) { (p.0, sql_ast::col("t0", p.1)) });
         if narrowed_arm_ds >= 0 {
             Ok(empty_query_cfg(cfg, ps) <~ {
                 from: sql_ast::FromSource::Table((table::ds_sql_table(ctx.model, narrowed_arm_ds), "t0")),
@@ -2451,9 +2575,13 @@ def emit_scan_query: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                 },
             }
         } else if kind == table::DS_UNIONSET {
-            match unionset_arms_filtered(ctx, ds_id, eff_arms, prune_cols_lc) {
+            match unionset_arms_filtered(ctx, ds_id, eff_arms, eff_arm_subsets, prune_cols_lc) {
                 Err(e) => Err(e),
-                Ok(arms) => Ok(empty_query_cfg(cfg, ps) <~ { from: sql_ast::FromSource::Union((arms, "t0")) }),
+                Ok(arms) => Ok(empty_query_cfg(cfg, ps) <~ {
+                    from: sql_ast::FromSource::Union((arms, "t0")),
+                    synth_aliases: extra_synths,
+                    out_aliases: eff_narrow_cols,
+                }),
             }
         } else {
             Ok(empty_query_cfg(cfg, ps) <~ {
@@ -2477,7 +2605,14 @@ def apply_from_query: Fn(proof::ProofCtx, proof::RelState, (Int, Array((Int, Int
                 } else {
                     triples
                 };
-                let needed_triples = array::filter(active_triples, fn(tr) { slot_is_needed(need_opt, tr.1) });
+                let is_root = env.active_rel_id == env.plan.root_rel_id;
+                let needed_triples = array::filter(active_triples, fn(tr) {
+                    if is_root {
+                        fd::contains_int(rel.features.visible_slots, tr.1)
+                    } else {
+                        slot_is_needed(need_opt, tr.1)
+                    }
+                });
                 let s_aliases = array::map(active_triples, fn(tr) {
                     let cn = match slot_output_col_name(ctx, up_q.out_aliases, up_q.synth_aliases, tr.0) {
                         Ok(c) => bare_col_ident(c),
@@ -2689,9 +2824,13 @@ def apply_pair_reductions_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int,
         let r_groups = info.3;
         let pp = info.4;
         let out_meta = info.5;
-        match build_and_ast_env(ctx, left_rel, -1, None.ty!(Option(Array(Int))), cfg, ps, env) {
+        let pair_env = env <~ {
+            narrow_arm_subsets: [].ty!(Array((Int, Array(Int)))),
+            narrow_trait_cols: [].ty!(Array((Int, String))),
+        };
+        match build_and_ast_env(ctx, left_rel, -1, None.ty!(Option(Array(Int))), cfg, ps, pair_env) {
             Err(e) => Err(e),
-            Ok((lq, lnode)) => match build_and_ast_env(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq), env) {
+            Ok((lq, lnode)) => match build_and_ast_env(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq), pair_env) {
                 Err(e) => Err(e),
                 Ok((rq, rnode)) => {
                     let l_kcols = array::map(array::enumerate(l_groups), fn(ep) { `k\{ep.0}` });
@@ -2983,7 +3122,7 @@ def apply_distinct_query: Fn(proof::ProofCtx, proof::RelState, (Int, Bool, Bool)
                     });
                     let q0 = empty_query_cfg(cfg, param_state_of(inner_q));
                     Ok(q0 <~ {
-                        from: sql_ast::FromSource::Subquery((inner_node, "distinct_input")),
+                        from: sql_ast::FromSource::Subquery((strip_root_tie_node(inner_node), "distinct_input")),
                         select_items: [sql_ast::item(sql_ast::star(""))],
                         distinct: True,
                         narrowed_arm_ds: narrowed_arm_ds,
@@ -3000,7 +3139,7 @@ def apply_distinct_query: Fn(proof::ProofCtx, proof::RelState, (Int, Bool, Bool)
                 Err(e) => Err(e),
                 Ok(q_in) => match wrap_query_for_stage(ctx, parent_rel, q_in, True, True) {
                     Err(e) => Err(e),
-                    Ok(q) => Ok(q <~ { distinct: True }),
+                    Ok(q) => Ok(q <~ { select_items: strip_root_tie_select_items(q.select_items), distinct: True }),
                 },
             }
         }
@@ -4086,7 +4225,19 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                             None => rel.features.active_arms,
                         };
                         match rel.plan {
-                            proof::PlanNode::Scan(ds_id) => emit_scan_query(ctx, ds_id, narrowed_arm_ds, eff_arms, cfg, ps, env),
+                            proof::PlanNode::Scan(ds_id) => {
+                                let eff_subsets = if array::length(rel.features.active_arm_subsets) > 0 {
+                                    rel.features.active_arm_subsets
+                                } else {
+                                    env.narrow_arm_subsets
+                                };
+                                let eff_tcols = if array::length(rel.features.narrow_trait_cols) > 0 {
+                                    rel.features.narrow_trait_cols
+                                } else {
+                                    env.narrow_trait_cols
+                                };
+                                emit_scan_query(ctx, ds_id, narrowed_arm_ds, eff_arms, eff_subsets, eff_tcols, cfg, ps, env)
+                            },
                             proof::PlanNode::FromQuery(info) => apply_from_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
                             proof::PlanNode::LookupIdentity(info) => apply_lookup_identity_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
                             proof::PlanNode::AssociatePriority(info) => apply_associate_priority_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
@@ -4097,15 +4248,34 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                                 let arm_ds = info.2;
                                 let guard_cb = info.3;
                                 let next_arm = if arm_ds >= 0 && table::ds_kind(ctx.model, arm_ds) != table::DS_UNIONSET { arm_ds } else { narrowed_arm_ds };
-                                match build_query_env(ctx, parent_rel, next_arm, eff_arms, cfg, ps, env) {
+                                let next_env = env <~ {
+                                    narrow_arm_subsets: if array::length(rel.features.active_arm_subsets) > 0 {
+                                        rel.features.active_arm_subsets
+                                    } else {
+                                        env.narrow_arm_subsets
+                                    },
+                                    narrow_trait_cols: if array::length(rel.features.narrow_trait_cols) > 0 {
+                                        rel.features.narrow_trait_cols
+                                    } else {
+                                        env.narrow_trait_cols
+                                    },
+                                };
+                                match build_query_env(ctx, parent_rel, next_arm, eff_arms, cfg, ps, next_env) {
                                     Err(e) => Err(e),
                                     Ok(q_in) => {
                                         let q = unwrap_raw_node(q_in);
+                                        let with_narrow_cols = array::fold(rel.features.narrow_trait_cols, q.synth_aliases, fn(acc, p) {
+                                            upsert_synth_alias(acc, p.0, sql_ast::col("t0", p.1))
+                                        });
+                                        let with_narrow_out = array::fold(rel.features.narrow_trait_cols, q.out_aliases, fn(acc, p) {
+                                            upsert_out_alias(acc, p.0, p.1)
+                                        });
+                                        let q_n = q <~ { synth_aliases: with_narrow_cols, out_aliases: with_narrow_out };
                                         if guard_cb >= 0 {
-                                            let (q1, pe) = push_pred_expr(ctx.model, q, guard_cb, "t0", "");
+                                            let (q1, pe) = push_pred_expr(ctx.model, q_n, guard_cb, "t0", "");
                                             Ok(q1 <~ { wheres: array::push(q1.wheres, pe) })
                                         } else {
-                                            Ok(q)
+                                            Ok(q_n)
                                         }
                                     },
                                 }
@@ -4158,21 +4328,41 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                             proof::PlanNode::Project(info) => {
                                 let parent_rel = info.0;
                                 let keep = info.1;
+                                let is_root = env.active_rel_id == env.plan.root_rel_id;
                                 let need_opt = need_slot_at(env.plan, env.active_rel_id);
                                 let eff_keep = array::filter(keep, fn(sid) { slot_is_needed(need_opt, sid) });
+                                let hidden_keep = if is_root {
+                                    [].ty!(Array(Int))
+                                } else {
+                                    array::filter(rel.features.hidden_row_key, fn(sid) {
+                                        !fd::contains_int(eff_keep, sid) && slot_is_needed(need_opt, sid)
+                                    })
+                                };
                                 match build_query_env(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps, env) {
                                     Err(e) => Err(e),
                                     Ok(q_in) => match wrap_query_for_project(ctx, parent_rel, q_in) {
                                         Err(e) => Err(e),
-                                        Ok(q) => match slot_exprs_all_synth(ctx, q.synth_aliases, eff_keep) {
-                                            Err(e) => Err(e),
-                                            Ok(cols) => Ok(q <~ {
-                                                select_items: if array::length(cols) == 0 {
-                                                    [sql_ast::item(sql_ast::lit_int(1))]
-                                                } else {
-                                                    array::map(cols, fn(ce) { sql_ast::item(ce) })
-                                                },
-                                            }),
+                                        Ok(q) => match (slot_exprs_all_synth(ctx, q.synth_aliases, eff_keep), slot_exprs_all_synth(ctx, q.synth_aliases, hidden_keep)) {
+                                            (Err(e), _) => Err(e),
+                                            (_, Err(e)) => Err(e),
+                                            (Ok(cols), Ok(hcols)) => {
+                                                let base_sels = array::map(cols, fn(ce) { sql_ast::item(ce) });
+                                                let hid_sels = array::map(array::enumerate(hidden_keep), fn(ep) {
+                                                    sql_ast::aliased_item(hcols[ep.0], `__onto_tie_\{ep.1}`)
+                                                });
+                                                let next_out = array::fold(hidden_keep, q.out_aliases, fn(oa, sid) {
+                                                    upsert_out_alias(oa, sid, `__onto_tie_\{sid}`)
+                                                });
+                                                let all_sels = array::concat([base_sels, hid_sels]);
+                                                Ok(q <~ {
+                                                    select_items: if array::length(all_sels) == 0 {
+                                                        [sql_ast::item(sql_ast::lit_int(1))]
+                                                    } else {
+                                                        all_sels
+                                                    },
+                                                    out_aliases: next_out,
+                                                })
+                                            },
                                         },
                                     },
                                 }
@@ -4180,8 +4370,17 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                             proof::PlanNode::ProjectAliased(info) => {
                                 let parent_rel = info.0;
                                 let pairs = info.1;
+                                let is_root = env.active_rel_id == env.plan.root_rel_id;
                                 let need_opt = need_slot_at(env.plan, env.active_rel_id);
                                 let eff_pairs = array::filter(pairs, fn(p) { slot_is_needed(need_opt, p.0) });
+                                let eff_sids = array::map(eff_pairs, fn(p) { p.0 });
+                                let hidden_keep = if is_root {
+                                    [].ty!(Array(Int))
+                                } else {
+                                    array::filter(rel.features.hidden_row_key, fn(sid) {
+                                        !fd::contains_int(eff_sids, sid) && slot_is_needed(need_opt, sid)
+                                    })
+                                };
                                 match build_query_env(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps, env) {
                                     Err(e) => Err(e),
                                     Ok(q_in) => match wrap_query_for_project(ctx, parent_rel, q_in) {
@@ -4201,10 +4400,30 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                                             });
                                             match res {
                                                 Err(e) => Err(e),
-                                                Ok(out) => Ok(q <~ {
-                                                    select_items: if array::length(out.0) == 0 { [sql_ast::item(sql_ast::lit_int(1))] } else { out.0 },
-                                                    out_aliases: out.1,
-                                                }),
+                                                Ok(out) => {
+                                                    let hres = array::fold(hidden_keep, Ok(out), fn(acc, sid) {
+                                                        match acc {
+                                                            Err(e) => Err(e),
+                                                            Ok(st) => match slot_expr_synth(ctx, q.synth_aliases, sid) {
+                                                                Err(e) => Err(e),
+                                                                Ok(ce) => {
+                                                                    let anm = `__onto_tie_\{sid}`;
+                                                                    Ok((
+                                                                        array::push(st.0, sql_ast::aliased_item(ce, anm)),
+                                                                        upsert_out_alias(st.1, sid, anm),
+                                                                    ))
+                                                                },
+                                                            },
+                                                        }
+                                                    });
+                                                    match hres {
+                                                        Err(e) => Err(e),
+                                                        Ok(hout) => Ok(q <~ {
+                                                            select_items: if array::length(hout.0) == 0 { [sql_ast::item(sql_ast::lit_int(1))] } else { hout.0 },
+                                                            out_aliases: hout.1,
+                                                        }),
+                                                    }
+                                                },
                                             }
                                         },
                                     },
@@ -4245,7 +4464,7 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                             },
                             proof::PlanNode::Slice(info) => match build_query_env(ctx, info.0, narrowed_arm_ds, eff_arms, cfg, ps, env) {
                                 Err(e) => Err(e),
-                                Ok(q_in) => apply_slice_query(q_in, info.1, info.2),
+                                Ok(q_in) => apply_slice_query(ctx, rel, q_in, info.1, info.2, info.3),
                             },
                             proof::PlanNode::ProjectScalars(info) => apply_project_scalars_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
                             proof::PlanNode::FilterScalar(info) => match (proof::rel_at(ctx, info.0), build_query_env(ctx, info.0, narrowed_arm_ds, eff_arms, cfg, ps, env)) {
@@ -4377,7 +4596,12 @@ def build_and_ast_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmit
 
 def build_hoisted_ctes: Fn(proof::ProofCtx, PlanAnalysis, SqlEmitCfg, ParamState) -> Result((BuildEnv, Array(sql_ast::Cte), Array((Int, String)), Array((Int, String)), Array((String, String, String)), ParamState), String) =
     fn(ctx, plan0, cfg, ps0) {
-        let init_env: BuildEnv = { plan: plan0, active_rel_id: -1 };
+        let init_env: BuildEnv = {
+            plan: plan0,
+            active_rel_id: -1,
+            narrow_arm_subsets: [].ty!(Array((Int, Array(Int)))),
+            narrow_trait_cols: [].ty!(Array((Int, String))),
+        };
         let init_res = Ok((init_env, [].ty!(Array(sql_ast::Cte)), [].ty!(Array((Int, String))), [].ty!(Array((Int, String))), [].ty!(Array((String, String, String))), ps0));
         array::fold(plan0.hoist_rels, init_res, fn(acc, h_rel) {
             match acc {
@@ -4419,6 +4643,8 @@ def build_hoisted_ctes: Fn(proof::ProofCtx, PlanAnalysis, SqlEmitCfg, ParamState
                         let next_env: BuildEnv = {
                             plan: env.plan <~ { hoisted_meta: array::push(env.plan.hoisted_meta, meta) },
                             active_rel_id: -1,
+                            narrow_arm_subsets: [].ty!(Array((Int, Array(Int)))),
+                            narrow_trait_cols: [].ty!(Array((Int, String))),
                         };
                         Ok((
                             next_env,
@@ -4462,7 +4688,7 @@ def emit_sql_ast_cfg: Fn(proof::ProofCtx, Int, SqlEmitCfg, ParamState) -> Result
                 Err(e) => Err(e),
                 Ok((q, ast0)) => {
                     let shifted_root = sql_ast::shift_query_node(
-                        ast0,
+                        strip_root_tie_node(ast0),
                         array::length(h_preds),
                         array::length(q.pred_reqs),
                         array::length(h_codecs),
@@ -4509,7 +4735,7 @@ def emit_sql_template_unoptimized_cfg: Fn(proof::ProofCtx, Int, SqlEmitCfg, Para
             Err(e) => Err(e),
             Ok((q, ast)) => Ok({
                 tmpl: {
-                    sql: sql_ast::render_query(cfg.dialect, ast),
+                    sql: sql_ast::render_query(cfg.dialect, strip_root_tie_node(ast)),
                     pred_reqs: q.pred_reqs,
                     codec_reqs: q.codec_reqs,
                     time_params: q.time_params,
@@ -4588,7 +4814,8 @@ def emit_sql: Fn(proof::ProofCtx, Int, callback::CallbackTable) -> Result(String
 
 def emit_viewport_ast_cfg: Fn(proof::ProofCtx, proof::ViewportSpec, SqlEmitCfg, ParamState) -> Result((BoundSqlAst, BoundSqlAst), String) =
     fn(ctx, vp, cfg, ps) {
-        let plan = analyze_plan(ctx, vp.rel_id, cfg);
+        let extra_vp_slots = array::concat([vp.tie_slots, array::map(vp.explicit_tie_specs, fn(sp) { sp.0 })]);
+        let plan = analyze_plan_with_extra(ctx, vp.rel_id, cfg, extra_vp_slots);
         match build_hoisted_ctes(ctx, plan, cfg, ps) {
             Err(e) => Err(e),
             Ok((env, top_ctes, h_preds, h_codecs, h_tps, ps1)) => match (proof::rel_at(ctx, vp.rel_id), build_query_env(ctx, vp.rel_id, -1, None.ty!(Option(Array(Int))), cfg, ps1, env)) {
@@ -4597,21 +4824,12 @@ def emit_viewport_ast_cfg: Fn(proof::ProofCtx, proof::ViewportSpec, SqlEmitCfg, 
                         Some(_) => unwrap_raw_node(q_in) <~ { select_items: visible_select_for_raw(q_in) },
                         None => q_in,
                     };
-                    let order_bys_res = array::fold(vp.tie_slots, Ok(q.order_bys), fn(acc, tsid) {
-                        match acc {
-                            Err(e) => Err(e),
-                            Ok(cur) => if fd::contains_int(q.order_by_slots, tsid) {
-                                Ok(cur)
-                            } else {
-                                match slot_expr_synth(ctx, q.synth_aliases, tsid) {
-                                    Ok(tcol_e) => Ok(array::push(cur, sql_ast::order_item(cmp_col_expr(ctx, tsid, tcol_e), True))),
-                                    Err(e) => Err(`viewport: cannot emit tie-breaker slot \{tsid}: \{e}`),
-                                }
-                            },
-                        }
-                    });
+                    let order_bys_res = match append_tie_order_bys(ctx, q, vp.explicit_tie_specs, vp.tie_slots, q.order_bys) {
+                        Ok(pair) => Ok(pair.0),
+                        Err(e) => Err(`viewport: cannot emit \{e}`),
+                    };
                     let select_list_res = if array::length(q.select_items) > 0 {
-                        Ok(q.select_items)
+                        Ok(if q.distinct { q.select_items } else { strip_root_tie_select_items(q.select_items) })
                     } else {
                         match slot_exprs_all_synth(ctx, q.synth_aliases, rel.features.visible_slots) {
                             Err(e) => Err(e),
@@ -4708,21 +4926,12 @@ def emit_viewport_templates_unoptimized_cfg: Fn(proof::ProofCtx, proof::Viewport
                     Some(_) => unwrap_raw_node(q_in) <~ { select_items: visible_select_for_raw(q_in) },
                     None => q_in,
                 };
-                let order_bys_res = array::fold(vp.tie_slots, Ok(q.order_bys), fn(acc, tsid) {
-                    match acc {
-                        Err(e) => Err(e),
-                        Ok(cur) => if fd::contains_int(q.order_by_slots, tsid) {
-                            Ok(cur)
-                        } else {
-                            match slot_expr_synth(ctx, q.synth_aliases, tsid) {
-                                Ok(tcol_e) => Ok(array::push(cur, sql_ast::order_item(cmp_col_expr(ctx, tsid, tcol_e), True))),
-                                Err(e) => Err(`viewport: cannot emit tie-breaker slot \{tsid}: \{e}`),
-                            }
-                        },
-                    }
-                });
+                let order_bys_res = match append_tie_order_bys(ctx, q, vp.explicit_tie_specs, vp.tie_slots, q.order_bys) {
+                    Ok(pair) => Ok(pair.0),
+                    Err(e) => Err(`viewport: cannot emit \{e}`),
+                };
                 let select_list_res = if array::length(q.select_items) > 0 {
-                    Ok(q.select_items)
+                    Ok(if q.distinct { q.select_items } else { strip_root_tie_select_items(q.select_items) })
                 } else {
                     match slot_exprs_all_synth(ctx, q.synth_aliases, rel.features.visible_slots) {
                         Err(e) => Err(e),
@@ -5358,7 +5567,7 @@ def ir_build_plan: Fn(proof::ProofCtx, Int) -> Result(IrBuildState, String) =
                         }
                     },
                 },
-                proof::PlanNode::Slice((parent, lim, off)) => match ir_build_plan(ctx, parent) {
+                proof::PlanNode::Slice((parent, lim, off, _)) => match ir_build_plan(ctx, parent) {
                     Err(e) => Err(e),
                     Ok(st) => {
                         let prev_win = if st.limit_val != None || st.offset_val != None {

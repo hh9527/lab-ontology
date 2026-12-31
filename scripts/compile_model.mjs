@@ -1175,6 +1175,7 @@ const modelJson = JSON.stringify({
   field_time_enc: m.field_time_enc ?? [],
   rel_pred_cb: m.rel_pred_cb ?? [],
   rel_priority_specs: m.rel_priority_specs ?? [],
+  rel_priority_to_trait: m.rel_priority_to_trait ?? [],
   rel_disj_specs: m.rel_disj_specs ?? [],
   rel_disj_branches: m.rel_disj_branches ?? [],
   rel_roles: m.rel_roles ?? [],

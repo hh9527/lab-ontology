@@ -1,0 +1,343 @@
+// Unit tests for:
+//   1. Minimal hidden tie-breaker selection (minimize_tie_against, pick_min_tie_slots)
+//   2. Separate order_by vs truncation/viewport tie-breakers & hidden __onto_tie_* only in subquery
+//   3. slice_with_ties keeping order_slots clean and dropping redundant auto_ties
+//   4. Leaf-subset narrow (ALL_DEVICES |> narrow(IsManaged) refines PON_DEV to OLT | ONU, excluding SPL)
+
+use std::array as array;
+use std::string as string;
+use std::test::{ Test, should_ok };
+use onto::callback as callback;
+use onto::capability as cap;
+use onto::fd as fd;
+use onto::proof as proof;
+use onto::proof_projection as proof_proj;
+use onto::sql as sql;
+use onto::sql_ast as sql_ast;
+use onto::table as table;
+
+def assert_true: Fn(Bool, String) -> Unit = fn(cond, msg) {
+    if cond { () } else { fail!(msg) }
+};
+
+def assert_false: Fn(Bool, String) -> Unit = fn(cond, msg) {
+    if !cond { () } else { fail!(msg) }
+};
+
+def assert_eq_int: Fn(Int, Int, String) -> Unit = fn(got, want, msg) {
+    if got == want { () } else { fail!(`\{msg}: got=\{got}, want=\{want}`) }
+};
+
+def assert_eq_ints: Fn(Array(Int), Array(Int), String) -> Unit = fn(got, want, msg) {
+    if got == want { () } else { fail!(`\{msg}: mismatch len \{array::length(got)} vs \{array::length(want)}`) }
+};
+
+def unwrap_rel: Fn(Result((proof::ProofCtx, Int), String), String) -> (proof::ProofCtx, Int) =
+    fn(res, msg) {
+        match res {
+            Ok(p) => p,
+            Err(e) => fail!(`\{msg}: \{e}`),
+        }
+    };
+
+def get_rel: Fn(proof::ProofCtx, Int) -> proof::RelState = fn(ctx, rid) {
+    match proof::rel_at(ctx, rid) {
+        Ok(r) => r,
+        Err(e) => fail!(e),
+    }
+};
+
+def slot_of: Fn(proof::ProofCtx, Int, Int) -> Int = fn(ctx, rid, fid) {
+    match proof::find_slot(ctx, rid, fid) {
+        Some(s) => s,
+        None => fail!(`missing slot for fid \{fid}`),
+    }
+};
+
+def select_clause: Fn(String) -> String = fn(sql_text) {
+    let parts = string::split(sql_text, " FROM ");
+    parts[0]
+};
+
+def order_by_clause: Fn(String) -> String = fn(sql_text) {
+    let parts = string::split(sql_text, "ORDER BY ");
+    if array::length(parts) < 2 {
+        ""
+    } else {
+        let after = parts[array::length(parts) - 1];
+        let cut_lim = string::split(after, " LIMIT ");
+        cut_lim[0]
+    }
+};
+
+def build_tie_model: Fn() -> table::StaticModel = fn() {
+    let base = table::empty_model();
+    let cap_all = cap::CAP_ALL_DEFAULT;
+    let cap_no_sort = cap::CAP_FILTER | cap::CAP_GROUP;
+    base <~ {
+        strings: [
+            "items", "t_items", "tenant_id", "id", "name", "score", "blob",
+        ],
+        // ds 0: items(tenant_id, id [PK], name, score, blob [no-sort])
+        datasets: [
+            0, 1, table::DS_BASE, -1, 0, 2, 0, 5,
+        ],
+        ds_pred_cb: [-1],
+        ds_obs_unique: [1],
+        dataset_keys: [0, 1],
+        fields: [
+            0, 2, 2, table::TY_TEXT, 0, 0, // 0: tenant_id
+            0, 3, 3, table::TY_TEXT, 0, 0, // 1: id
+            0, 4, 4, table::TY_TEXT, 0, 0, // 2: name
+            0, 5, 5, table::TY_INT,  0, 0, // 3: score
+            0, 6, 6, table::TY_TEXT, 0, 0, // 4: blob
+        ],
+        field_caps: [cap_all, cap_all, cap_all, cap_all, cap_no_sort],
+    }
+};
+
+// 1. Pure minimization rules on minimize_tie_against & pick_min_tie_slots
+pub def test_minimal_tie_selection: Test = should_ok(fn() {
+    let no_fds = [].ty!(Array(fd::FdRule));
+    let all_sortable = [(0, cap::CAP_ALL_DEFAULT), (1, cap::CAP_ALL_DEFAULT), (2, cap::CAP_ALL_DEFAULT), (3, cap::CAP_ALL_DEFAULT)];
+
+    // Fixed slot on composite key (0, 1) with fixed=[0] -> [1]
+    assert_eq_ints(
+        proof_proj::minimize_tie_against([], [2], [0], no_fds, [0, 1]),
+        [1],
+        "fixed slot dropped from composite key",
+    );
+
+    // Prefix already in order_by: (0, 1) with base=[0] -> [1]
+    assert_eq_ints(
+        proof_proj::minimize_tie_against([0], [0, 2], [], no_fds, [0, 1]),
+        [1],
+        "order_by prefix dropped from composite key",
+    );
+
+    // Full determination by base_sids + fixed_slots -> []
+    assert_eq_ints(
+        proof_proj::minimize_tie_against([0], [0, 2], [1], no_fds, [0, 1]),
+        [],
+        "fully determined key yields empty tie",
+    );
+
+    // Redundant hidden slot dropped before visible slot (0 hidden, 1 visible, 0 <-> 1)
+    let bi_fds: Array(fd::FdRule) = [{ lhs: [0], rhs: [1] }, { lhs: [1], rhs: [0] }];
+    assert_eq_ints(
+        proof_proj::minimize_tie_against([], [1], [], bi_fds, [0, 1]),
+        [1],
+        "hidden redundant slot dropped before visible",
+    );
+
+    // Shorter candidate wins: [(0, 1), (2)] -> [2]
+    assert_eq_ints(
+        proof_proj::pick_min_tie_slots([], [0, 1], [], no_fds, all_sortable, [[0, 1], [2]]),
+        [2],
+        "shorter key beats longer visible key",
+    );
+
+    // Visible candidate beats hidden candidate on length tie: [(0), (1)] with visible=[1] -> [1]
+    assert_eq_ints(
+        proof_proj::pick_min_tie_slots([], [1], [], no_fds, all_sortable, [[0], [1]]),
+        [1],
+        "visible key beats hidden key on tie",
+    );
+
+    // Non-sortable candidate skipped in favor of sortable candidate
+    let caps_no0 = [(0, cap::CAP_FILTER), (1, cap::CAP_ALL_DEFAULT)];
+    assert_eq_ints(
+        proof_proj::pick_min_tie_slots([], [0], [], no_fds, caps_no0, [[0], [1]]),
+        [1],
+        "non-sortable key skipped",
+    );
+});
+
+// 2. Fixed slot shrinks hidden tie column on composite PK; order_by stays clean;
+//    compose_from keeps __onto_tie_* only inside subquery, never in root SELECT.
+pub def test_hidden_tie_fixed_pk_and_compose_from: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(build_tie_model());
+    let s0 = unwrap_rel(proof::scan(ctx0, 0), "scan items");
+    let ten = slot_of(s0.0, s0.1, 0);
+    let id = slot_of(s0.0, s0.1, 1);
+    let name = slot_of(s0.0, s0.1, 2);
+    let score = slot_of(s0.0, s0.1, 3);
+
+    // Fix tenant_id -> composite key (tenant_id, id) only needs hidden [id]!
+    let f1 = unwrap_rel(proof::filter_const(s0.0, s0.1, ten, "=", "t1", -1), "filter tenant_id");
+    let p1 = unwrap_rel(proof::project(f1.0, f1.1, [name, score]), "project drop composite pk");
+    let pf1 = get_rel(p1.0, p1.1).features;
+    assert_eq_ints(pf1.hidden_row_key, [id], "fixed tenant_id leaves minimal hidden_row_key [id]");
+
+    let ord = unwrap_rel(proof::order_by(p1.0, p1.1, [(score, False)]), "order_by score desc");
+    let of1 = get_rel(ord.0, ord.1).features;
+    assert_true(of1.ordered_total, "ordered_total stays true via hidden_row_key");
+    assert_eq_ints(of1.order_slots, [score], "order_slots contains only score");
+    assert_eq_ints(of1.order_tie_slots, [id], "order_tie_slots minimized to [id]");
+
+    // Plain order_by SQL must NOT mix hidden id into ORDER BY or SELECT.
+    let ord_sql = match sql::emit_sql(ord.0, ord.1, callback::default_callbacks()) {
+        Ok(s) => s,
+        Err(e) => fail!(`emit_sql ord failed: \{e}`),
+    };
+    let ord_sel = select_clause(ord_sql);
+    let ord_ob = order_by_clause(ord_sql);
+    assert_false(string::contains(ord_sel, "id"), `ord SELECT leaked id: \{ord_sel}`);
+    assert_false(string::contains(ord_ob, "id"), `ord ORDER BY leaked tie id: \{ord_ob}`);
+
+    // fit_to_view succeeds and root SELECT still omits __onto_tie_ / id.
+    let vp = match proof::fit_to_view(ord.0, ord.1) {
+        Ok(v) => v,
+        Err(e) => fail!(`fit_to_view failed: \{e}`),
+    };
+    assert_eq_ints(vp.tie_slots, [id], "viewport tie_slots minimized to [id]");
+    let vp_pair = match sql::emit_viewport(ord.0, vp, callback::default_callbacks()) {
+        Ok(p) => p,
+        Err(e) => fail!(`emit_viewport failed: \{e}`),
+    };
+    let vp_sel = select_clause(vp_pair.0);
+    let vp_ob = order_by_clause(vp_pair.0);
+    assert_false(string::contains(vp_sel, "__onto_tie_"), `vp root SELECT leaked __onto_tie_: \{vp_sel}`);
+    assert_true(string::contains(vp_ob, "\"id\" COLLATE BINARY ASC") || string::contains(vp_ob, "\"id\" ASC"), `vp ORDER BY missing minimal id ASC: \{vp_ob}`);
+
+    // compose_from propagates hidden_row_key via __onto_tie_* only in subquery, never in root SELECT.
+    let cf = unwrap_rel(proof::compose_from(ord.0, ord.1, []), "compose_from");
+    let cf_sql = match sql::emit_sql(cf.0, cf.1, callback::default_callbacks()) {
+        Ok(s) => s,
+        Err(e) => fail!(`emit_sql cf failed: \{e}`),
+    };
+    assert_false(string::contains(select_clause(cf_sql), "__onto_tie_"), `compose_from root SELECT leaked __onto_tie_: \{cf_sql}`);
+    assert_true(array::length(get_rel(cf.0, cf.1).features.hidden_row_key) == 1, "compose_from preserved 1-slot hidden_row_key");
+});
+
+// 3. slice_with_ties keeps order_slots clean and drops redundant auto_ties.
+pub def test_slice_with_ties_drops_redundant_auto: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(build_tie_model());
+    let s0 = unwrap_rel(proof::scan(ctx0, 0), "scan items");
+    let ten = slot_of(s0.0, s0.1, 0);
+    let id = slot_of(s0.0, s0.1, 1);
+    let score = slot_of(s0.0, s0.1, 3);
+
+    let p0 = unwrap_rel(proof::project(s0.0, s0.1, [ten, id, score]), "project ten, id, score");
+    let ord = unwrap_rel(proof::order_by(p0.0, p0.1, [(score, False)]), "order_by score");
+    assert_eq_ints(get_rel(ord.0, ord.1).features.order_tie_slots, [ten, id], "order_tie_slots before slice");
+
+    // Partial explicit tie (tenant_id) shrinks auto_ties to [id].
+    let sl1 = unwrap_rel(proof::slice_with_ties(ord.0, ord.1, 5, 0, [(ten, True)]), "slice with partial tie");
+    assert_eq_ints(get_rel(sl1.0, sl1.1).features.order_slots, [score], "slice keeps order_slots clean");
+    assert_eq_ints(get_rel(sl1.0, sl1.1).features.order_tie_slots, [id], "slice drops explicit tenant_id from auto_ties");
+
+    // Full explicit tie (tenant_id, id) clears auto_ties completely.
+    let sl2 = unwrap_rel(proof::slice_with_ties(ord.0, ord.1, 5, 0, [(ten, True), (id, False)]), "slice with full tie");
+    assert_eq_ints(get_rel(sl2.0, sl2.1).features.order_slots, [score], "slice2 keeps order_slots clean");
+    assert_eq_ints(get_rel(sl2.0, sl2.1).features.order_tie_slots, [], "slice2 clears redundant auto_ties");
+
+    let sl2_sql = match sql::emit_sql(sl2.0, sl2.1, callback::default_callbacks()) {
+        Ok(s) => s,
+        Err(e) => fail!(`emit_sql sl2 failed: \{e}`),
+    };
+    let ob2 = order_by_clause(sl2_sql);
+    assert_true(string::contains(ob2, "\"score\" DESC"), `sl2 missing score DESC: \{ob2}`);
+    assert_true(string::contains(ob2, "\"tenant_id\" COLLATE BINARY ASC") || string::contains(ob2, "\"tenant_id\" ASC"), `sl2 missing tenant_id ASC: \{ob2}`);
+    assert_true(string::contains(ob2, "\"id\" COLLATE BINARY DESC") || string::contains(ob2, "\"id\" DESC"), `sl2 missing id DESC: \{ob2}`);
+});
+
+// 4. ALL_DEVICES |> narrow(IsManaged) refines PON_DEV arm to OLT | ONU, excluding SPL.
+def build_narrow_model: Fn() -> table::StaticModel = fn() {
+    let base = table::empty_model();
+    let cap_all = cap::CAP_ALL_DEFAULT;
+    let pred_olt = sql_ast::bin(
+        sql_ast::LogicalOp::Eq,
+        sql_ast::col("$alias", "kind"),
+        sql_ast::lit_str("OLT"),
+    );
+    let pred_onu = sql_ast::bin(
+        sql_ast::LogicalOp::Eq,
+        sql_ast::col("$alias", "kind"),
+        sql_ast::lit_str("ONU"),
+    );
+    let pred_spl = sql_ast::bin(
+        sql_ast::LogicalOp::Eq,
+        sql_ast::col("$alias", "kind"),
+        sql_ast::lit_str("SPL"),
+    );
+    let arm_net = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+        select_items: [sql_ast::aliased_item(sql_ast::col("_b", "id"), "id")],
+        from: sql_ast::FromSource::Table(("t_net", "_b")),
+    });
+    let arm_pon = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+        select_items: [sql_ast::aliased_item(sql_ast::col("_b", "id"), "id")],
+        from: sql_ast::FromSource::Table(("t_pon", "_b")),
+    });
+    base <~ {
+        strings: [
+            "NET_DEV", "t_net", "PON_DEV", "t_pon", "PON_OLT", "PON_ONU", "SPL", "ALL_DEVICES",
+            "id", "kind", "IsDevice", "IsManaged",
+        ],
+        // ds 0: NET_DEV, ds 1: PON_DEV, ds 2: PON_OLT, ds 3: PON_ONU, ds 4: SPL, ds 5: ALL_DEVICES
+        datasets: [
+            0, 1, table::DS_BASE,     -1, 0, 1, 0, 1,
+            2, 3, table::DS_BASE,     -1, 1, 1, 1, 2,
+            4, 3, table::DS_SUBSET,    1, 2, 0, 0, 0,
+            5, 3, table::DS_SUBSET,    1, 2, 0, 0, 0,
+            6, 3, table::DS_SUBSET,    1, 2, 0, 0, 0,
+            7, 7, table::DS_UNIONSET, -1, 2, 1, 3, 1,
+        ],
+        ds_pred_cb: [-1, -1, 0, 1, 2, -1],
+        pred_asts: [(0, pred_olt), (1, pred_onu), (2, pred_spl)],
+        ds_obs_unique: [1, 1, 1, 1, 1, 1],
+        dataset_keys: [0, 1, 3],
+        fields: [
+            0, 8, 8, table::TY_TEXT, 0, 0, // 0: NET_DEV.id
+            1, 8, 8, table::TY_TEXT, 0, 0, // 1: PON_DEV.id
+            1, 9, 9, table::TY_TEXT, 0, 0, // 2: PON_DEV.kind
+            5, 8, 8, table::TY_TEXT, 0, 0, // 3: ALL_DEVICES.id
+        ],
+        field_caps: [cap_all, cap_all, cap_all, cap_all],
+        // traits: 0=IsDevice, 1=IsManaged
+        traits: [
+            10, 0, 0, -1,
+            11, 0, 0, -1,
+        ],
+        // IsDevice on NET_DEV, PON_DEV; IsManaged on NET_DEV, PON_OLT, PON_ONU (NOT PON_DEV, NOT SPL)
+        trait_impls: [
+            0, 0, -1, 0, 0,
+            1, 0, -1, 0, 0,
+            0, 1, -1, 0, 0,
+            2, 1, -1, 0, 0,
+            3, 1, -1, 0, 0,
+        ],
+        unionset_arms: [
+            5, 0, 0, table::MERGE_UNION_ALL,
+            5, 1, 0, table::MERGE_UNION_ALL,
+        ],
+        unionset_arm_asts: [
+            (0, arm_net),
+            (1, arm_pon),
+        ],
+    }
+};
+
+pub def test_narrow_refines_leaf_subsets: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(build_narrow_model());
+    let s0 = unwrap_rel(proof::scan(ctx0, 5), "scan ALL_DEVICES");
+    let n1 = unwrap_rel(proof::narrow(s0.0, s0.1, 1), "narrow IsManaged");
+    let f = get_rel(n1.0, n1.1).features;
+
+    // Both arms remain active (NET_DEV direct, PON_DEV via leaf subsets OLT & ONU).
+    match f.active_arms {
+        Some(arms) => assert_eq_ints(arms, [0, 1], "active_arms keeps NET_DEV and PON_DEV"),
+        None => fail!("expected active_arms Some([0, 1])"),
+    };
+    assert_eq_int(array::length(f.active_arm_subsets), 1, "one arm has subset refinement");
+    assert_eq_int(f.active_arm_subsets[0].0, 1, "PON_DEV arm index 1 refined");
+    assert_eq_ints(f.active_arm_subsets[0].1, [2, 3], "PON_DEV refined to OLT(2), ONU(3)");
+
+    let q_sql = match sql::emit_sql(n1.0, n1.1, callback::default_callbacks()) {
+        Ok(s) => s,
+        Err(e) => fail!(`emit_sql narrow failed: \{e}`),
+    };
+    assert_true(string::contains(q_sql, "OLT"), `narrow SQL missing OLT: \{q_sql}`);
+    assert_true(string::contains(q_sql, "ONU"), `narrow SQL missing ONU: \{q_sql}`);
+    assert_false(string::contains(q_sql, "SPL"), `narrow SQL leaked SPL: \{q_sql}`);
+});
