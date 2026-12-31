@@ -43,6 +43,14 @@ use onto::sql as sql;
 use onto::table as table;
 use crate::query_diag as diag;
 
+pub type BindWarning = struct {
+    at: Int,
+    end: Int,
+    code: String,
+    message: String,
+    suggestion: String,
+};
+
 pub type DariSqlTemplate = struct {
     name: String,
     tmpl: sql::SqlTemplate,
@@ -50,6 +58,7 @@ pub type DariSqlTemplate = struct {
     population: Int,
     kind: Int,
     aux_tmpl: Option(sql::SqlTemplate),
+    warnings: Array(BindWarning),
 };
 
 type CompiledDariQuery = struct {
@@ -76,12 +85,24 @@ type BindState = struct {
     non_query_data: Array(String),
     upstream: Array(UpstreamEntry),
     terminal: Option((Int, sql::SqlTemplate, Option(sql::SqlTemplate))),
+    warnings: Array(BindWarning),
 };
 
 pub type UpstreamEntry = (String, Int, Array((String, String, Int)));
 
 def err_at: Fn(Value, String, String) -> diag::SpanError = fn(v, code, msg) {
     diag::err_at_value(v, code, msg)
+};
+
+def warn_nullable_negation: Fn(Value) -> BindWarning = fn(v) {
+    let sp = diag::span_of_value(v);
+    {
+        at: sp.0,
+        end: sp.1,
+        code: "nullable-negation-predicate",
+        message: "可空列的否定或下界比较（!=, <, <=, !）会排除空值。",
+        suggestion: "请使用 unwrap_or(..., False) 或 deny_none(...) 明确空值处理方式。",
+    }
 };
 
 def err_role: Fn(Value, String, String) -> diag::SpanError = fn(v, code, msg) {
@@ -749,6 +770,7 @@ def init_compose_state: Fn(proof::ProofCtx, Array((String, Int)), Array(String),
                         non_query_data: nq_data,
                         upstream: upstream,
                         terminal: None.ty!(Option((Int, sql::SqlTemplate, Option(sql::SqlTemplate)))),
+                        warnings: [].ty!(Array(BindWarning)),
                     })
                 },
             },
@@ -802,6 +824,7 @@ def apply_start_value: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((String, 
                                                         non_query_data: nq_data,
                                                         upstream: upstream,
                                                         terminal: None.ty!(Option((Int, sql::SqlTemplate, Option(sql::SqlTemplate)))),
+                        warnings: [].ty!(Array(BindWarning)),
                                                     }),
                                                 },
                                             },
@@ -1823,6 +1846,7 @@ def apply_filter_exists_call: Fn(BindState, Value, Array(UpstreamEntry), Array(V
                                                                 non_query_data: st.non_query_data,
                                                                 upstream: upstream,
                                                                 terminal: None.ty!(Option((Int, sql::SqlTemplate, Option(sql::SqlTemplate)))),
+                        warnings: [].ty!(Array(BindWarning)),
                                                             };
                                                             let child_res = match array::get(cargs, 1) {
                                                                 None => Ok(child_st0),
@@ -1907,6 +1931,7 @@ def apply_filter_exists_value_call: Fn(BindState, Value, Array(UpstreamEntry), A
                                         non_query_data: st.non_query_data,
                                         upstream: upstream,
                                         terminal: None.ty!(Option((Int, sql::SqlTemplate, Option(sql::SqlTemplate)))),
+                        warnings: [].ty!(Array(BindWarning)),
                                     };
                                     let parts = split_and_values(pred_v);
                                     let init_part = (child_st0, [].ty!(Array((Int, Int))));
@@ -1966,13 +1991,14 @@ def apply_filter_exists_value_call: Fn(BindState, Value, Array(UpstreamEntry), A
 
 def checked_filter_pred: Fn(BindState, Value, proof::SqlPred, Bool) -> Result(BindState, diag::SpanError) =
     fn(st, pred, sp, explicit_deny_none) {
-        if !explicit_deny_none && proof::sql_pred_needs_missing_policy(st.ctx, st.rel_id, sp) {
-            Err(err_at(pred, "missing-policy-required", "reverse/negated predicate (!=, <, <=, !) over outer-join-nullable field requires explicit missing policy (unwrap_or(..., False) or deny_none(...))"))
+        let next_warns = if !explicit_deny_none && proof::sql_pred_needs_missing_policy(st.ctx, st.rel_id, sp) {
+            array::push(st.warnings, warn_nullable_negation(pred))
         } else {
-            match proof::filter_pred(st.ctx, st.rel_id, sp) {
-                Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1 }),
-                Err(e) => Err(err_at(pred, "query-filter", e)),
-            }
+            st.warnings
+        };
+        match proof::filter_pred(st.ctx, st.rel_id, sp) {
+            Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1, warnings: next_warns }),
+            Err(e) => Err(err_at(pred, "query-filter", e)),
         }
     };
 
@@ -2108,12 +2134,15 @@ def apply_filter_value_mode: Fn(BindState, Value, Array(UpstreamEntry), Array(Va
                             } else {
                                 match resolve_field_value(st, lv, "filter cmp") {
                                     Err(e) => Err(e),
-                                    Ok(sid) => if !explicit_deny_none && proof::slot_is_join_padded_nullable(st.ctx, st.rel_id, sid) {
-                                        Err(err_at(lv, "missing-policy-required", "reverse/negated predicate (!=, <, <=, !) over outer-join-nullable field requires explicit missing policy (unwrap_or(..., False) or deny_none(...))"))
-                                    } else {
+                                    Ok(sid) => {
+                                        let next_warns = if !explicit_deny_none && proof::slot_is_currently_nullable(st.ctx, st.rel_id, sid) {
+                                            array::push(st.warnings, warn_nullable_negation(lv))
+                                        } else {
+                                            st.warnings
+                                        };
                                         match resolve_val_for_slot(st, sid, rv) {
                                             Ok(vp) => match proof::filter_const(st.ctx, st.rel_id, sid, "!=", vp.0, vp.1) {
-                                                Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1 }),
+                                                Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1, warnings: next_warns }),
                                                 Err(e) => Err(err_at(pred, "query-filter", e)),
                                             },
                                             Err(e) => Err(e),
@@ -2134,12 +2163,15 @@ def apply_filter_value_mode: Fn(BindState, Value, Array(UpstreamEntry), Array(Va
                             } else if (op == "<" || op == "<=" || op == ">" || op == ">=") && !is_field_like(rv) {
                                 match resolve_field_value(st, lv, "filter cmp") {
                                     Err(e) => Err(e),
-                                    Ok(sid) => if !explicit_deny_none && (op == "<" || op == "<=") && proof::slot_is_join_padded_nullable(st.ctx, st.rel_id, sid) {
-                                        Err(err_at(lv, "missing-policy-required", "reverse/negated predicate (!=, <, <=, !) over outer-join-nullable field requires explicit missing policy (unwrap_or(..., False) or deny_none(...))"))
-                                    } else {
+                                    Ok(sid) => {
+                                        let next_warns = if !explicit_deny_none && (op == "<" || op == "<=") && proof::slot_is_currently_nullable(st.ctx, st.rel_id, sid) {
+                                            array::push(st.warnings, warn_nullable_negation(lv))
+                                        } else {
+                                            st.warnings
+                                        };
                                         match resolve_val_for_slot(st, sid, rv) {
                                             Ok(vp) => match proof::filter_const(st.ctx, st.rel_id, sid, op, vp.0, vp.1) {
-                                                Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1 }),
+                                                Ok(res) => Ok(st <~ { ctx: res.0, rel_id: res.1, warnings: next_warns }),
                                                 Err(e) => Err(err_at(pred, "query-filter", e)),
                                             },
                                             Err(e) => Err(e),
@@ -3392,6 +3424,7 @@ pub def compile_query_ast: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((Stri
                                         population: rel.features.population,
                                         kind: term.0,
                                         aux_tmpl: term.2,
+                                        warnings: fst.warnings,
                                     }))
                                 },
                             },
@@ -3405,6 +3438,7 @@ pub def compile_query_ast: Fn(proof::ProofCtx, Array(UpstreamEntry), Array((Stri
                                         population: rel.features.population,
                                         kind: 0,
                                         aux_tmpl: None.ty!(Option(sql::SqlTemplate)),
+                                        warnings: fst.warnings,
                                     }))
                                 },
                                 (Err(e), _) => Err(err_at(qast_v, "query-emit", e)),
