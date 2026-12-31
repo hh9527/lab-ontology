@@ -4,7 +4,7 @@
 //   3. Two domains sharing wire `"C"` stay distinct in published types & knowledge enums
 //   4. Real `dist/dari_ic.wasm`: SERVER_KPI.cpu_usage has metric="cpu_utilization" & no Sum;
 //      SERVER_KPI has grain_keys=["res_id","ts"] & identity_keys=["res_id"];
-//      STORAGE_FC_SWITCH has extension fields (port_count, domain_id, fabric_wwn) while parent does not
+//      FC_SWITCH has extension fields (port_count, domain_id, fabric_wwn) while parent does not
 //   5. Changing only `--term-mappings` changes `contract_id` & `knowledge.data.revision` (cache invalidation)
 
 import assert from "node:assert/strict";
@@ -149,15 +149,15 @@ if (fs.existsSync(WASM_PATH)) {
   const kpiDs = kData.catalog.find((d) => d.id === "server_kpi");
   assert.deepEqual(kpiDs.grain_keys, ["res_id", "ts"]);
   assert.deepEqual(kpiDs.identity_keys, ["res_id"]);
-  const fcSwitchPe = kData.prepared_entities.find((e) => e.id === "storage_fc_switch");
-  const storagePe = kData.prepared_entities.find((e) => e.id === "storage_cpu_owner");
-  assert.ok(fcSwitchPe, "storage_fc_switch missing");
-  assert.ok(storagePe, "storage_cpu_owner missing");
+  const fcSwitchPe = kData.prepared_entities.find((e) => e.id === "fc_switch");
+  const storagePe = kData.prepared_entities.find((e) => e.id === "storage_device");
+  assert.ok(fcSwitchPe, "fc_switch missing");
+  assert.ok(storagePe, "storage_device missing");
   const fcFields = new Set(fcSwitchPe.fields.map((f) => f.name));
   const parentFields = new Set(storagePe.fields.map((f) => f.name));
   for (const extF of ["port_count", "domain_id", "fabric_wwn"]) {
-    assert.ok(fcFields.has(extF), `STORAGE_FC_SWITCH missing extension field ${extF}`);
-    assert.ok(!parentFields.has(extF), `STORAGE_CPU_OWNER parent must not gain extension field ${extF}`);
+    assert.ok(fcFields.has(extF), `FC_SWITCH missing extension field ${extF}`);
+    assert.ok(!parentFields.has(extF), `STORAGE_DEVICE parent must not gain extension field ${extF}`);
   }
   console.log("[auth-pub] Real IC WASM checks PASSED");
 } else {

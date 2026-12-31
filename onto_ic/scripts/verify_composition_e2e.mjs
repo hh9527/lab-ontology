@@ -139,12 +139,12 @@ try {
     record("(b2) compile group_by+count+Table", false, e.message);
   }
 
-  // (c) Relation traversal connect(allow_none(d->site) as s) + filter(exists(d->alarms_by_device_id as a, ...))
+  // (c) Relation traversal connect(allow_none(d->site) as s) + filter(exists(d->main_alarms as a, ...))
   const progC = `
     data rows = query! {
       from(ic::NETWORK_DEVICE as d)
         |> connect(allow_none(d->site) as s)
-        |> filter(exists(d->alarms_by_device_id as a, is_some(a.csn)))
+        |> filter(exists(d->main_alarms as a, is_some(a.alarm_sequence_number)))
         |> project({ device: d.name, site: s.site_name })
         |> order_by(asc($.device))
         |> top(5)
