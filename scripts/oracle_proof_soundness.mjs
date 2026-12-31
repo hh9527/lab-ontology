@@ -217,17 +217,66 @@ function tupleKey(row, cols) {
   return cols.map((ci) => encodeVal(row[`c${ci}`])).join("\x1f");
 }
 
+function isNullish(v) {
+  return v === null || v === undefined;
+}
+
+function isAllNull(row, cols) {
+  return cols.length > 0 && cols.every((ci) => isNullish(row[`c${ci}`]));
+}
+
+function cmpNonNull(a, b) {
+  if (typeof a === "number" && typeof b === "number") return a < b ? -1 : a > b ? 1 : 0;
+  if (typeof a === "bigint" && typeof b === "bigint") return a < b ? -1 : a > b ? 1 : 0;
+  const sa = String(a), sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+function evalCountIfPred(kind, pr, offset) {
+  const status = pr[`c${offset + 0}`];
+  const grp = pr[`c${offset + 1}`];
+  const pSite = pr[`c${offset + 2}`];
+  const bSite = pr[`c${offset + 3}`];
+  const val = pr[`c${offset + 4}`];
+  switch (kind) {
+    case 0: return !isNullish(status) && String(status) === "up";
+    case 1: return !isNullish(grp) && String(grp) !== "g1";
+    case 2: return isNullish(pSite);
+    case 3: return !isNullish(bSite);
+    case 4: return !isNullish(pSite) && !isNullish(val) && Number(val) >= 10;
+    case 5: return isNullish(pSite) || (!isNullish(status) && String(status) === "down");
+    case 6: return !isNullish(status) && String(status) !== "up";
+    default: throw new Error(`unknown count_if_pred_kind: ${kind}`);
+  }
+}
+
+function checkNegSentinel(c, counters) {
+  const errs = [];
+  counters.rejectChecks++;
+  if (c.must_reject_failed) {
+    errs.push(c.obs_error || "UNSOUND: illegal measure reduction was accepted");
+    return errs;
+  }
+  if (c.expected_err_code && c.actual_err_code !== c.expected_err_code) {
+    errs.push(`wrong reject error code: expected=${c.expected_err_code} got=${c.actual_err_code} msg=${c.actual_err_msg}`);
+  }
+  if (c.expected_err_substr && !(c.actual_err_msg || "").toLowerCase().includes(c.expected_err_substr.toLowerCase())) {
+    errs.push(`wrong reject reason: expected substr=${JSON.stringify(c.expected_err_substr)} in msg=${JSON.stringify(c.actual_err_msg)}`);
+  }
+  return errs;
+}
+
 function checkCaseOnDb(c, dbName, db, counters) {
   const errs = [];
   if (c.is_neg_sentinel) {
-    counters.rejectChecks++;
-    if (c.must_reject_failed) {
-      errs.push(c.obs_error || "UNSOUND: illegal measure reduction was accepted");
-    }
-    return errs;
+    return checkNegSentinel(c, counters);
   }
   if (c.obs_error) {
-    errs.push(`SQL emission error: ${c.obs_error}`);
+    errs.push(`SQL emission error (${c.seed_expected || "explore"}): ${c.obs_error}`);
+    return errs;
+  }
+  if (c.pre_obs_required && (!c.pre_obs_sql || c.pre_obs_error)) {
+    errs.push(`missing required pre_obs_sql: ${c.pre_obs_error || "empty pre_obs_sql"}`);
     return errs;
   }
   let rawRows, obsRows;
@@ -272,8 +321,7 @@ function checkCaseOnDb(c, dbName, db, counters) {
   for (const ci of c.nonnull_cols) {
     counters.nullChecks++;
     for (let r = 0; r < obsRows.length; r++) {
-      const v = obsRows[r][`c${ci}`];
-      if (v === null || v === undefined) {
+      if (isNullish(obsRows[r][`c${ci}`])) {
         errs.push(`nonnull violation at c${ci} row ${r}`);
         break;
       }
@@ -283,7 +331,7 @@ function checkCaseOnDb(c, dbName, db, counters) {
     counters.nullChecks++;
     for (let r = 0; r < obsRows.length; r++) {
       const v = obsRows[r][`c${ci}`];
-      if (v !== null && v !== undefined) {
+      if (!isNullish(v)) {
         errs.push(`known_null violation at c${ci} row ${r}: got ${encodeVal(v)}`);
         break;
       }
@@ -304,26 +352,33 @@ function checkCaseOnDb(c, dbName, db, counters) {
     }
   }
 
-  // Functional dependencies
+  // Functional dependencies (with active-witness counters)
   for (const fd of c.fds) {
     counters.fdChecks++;
+    const nonTrivial = fd.rhs.some((ri) => !fd.lhs.includes(ri));
+    if (nonTrivial) counters.fdNonTrivialRhs++;
     const map = new Map();
+    const lhsAllNullSeen = new Set();
     for (let r = 0; r < obsRows.length; r++) {
-      const lk = tupleKey(obsRows[r], fd.lhs);
-      const rk = tupleKey(obsRows[r], fd.rhs);
+      const row = obsRows[r];
+      const lk = tupleKey(row, fd.lhs);
+      const rk = tupleKey(row, fd.rhs);
+      const allNullL = isAllNull(row, fd.lhs);
       if (map.has(lk)) {
+        counters.fdRepeatedLhs++;
+        if (allNullL) counters.fdAllNullCollision++;
         if (map.get(lk) !== rk) {
           errs.push(`FD violation [${fd.lhs.join(",")}] -> [${fd.rhs.join(",")}]: lhs=${JSON.stringify(lk)} rhs1=${JSON.stringify(map.get(lk))} rhs2=${JSON.stringify(rk)}`);
           break;
         }
       } else {
         map.set(lk, rk);
+        if (allNullL) lhsAllNullSeen.add(lk);
       }
     }
   }
 
-  // Total order: if row has a real key, eff_order_cols (order_slots + order_tie_slots)
-  // must have zero ties; on grainless relations, any tied rows must agree on ALL visible columns.
+  // Total order: tie uniqueness + adjacent-row ASC/DESC & NULLS FIRST/LAST direction check
   if (c.ordered_total && c.order_cols.length > 0) {
     counters.orderChecks++;
     if (c.has_row_key) {
@@ -351,14 +406,47 @@ function checkCaseOnDb(c, dbName, db, counters) {
     }
   }
 
-  // Extremum symmetry (least/greatest)
+  if (c.order_cols.length > 0 && c.order_dirs && c.order_dirs.length === c.order_cols.length && c.order_dirs.some((d) => d !== 0)) {
+    counters.orderDirChecks++;
+    for (let r = 1; r < obsRows.length; r++) {
+      const prev = obsRows[r - 1];
+      const curr = obsRows[r];
+      let decided = false;
+      for (let i = 0; i < c.order_cols.length; i++) {
+        const d = c.order_dirs[i];
+        if (d === 0) { decided = true; break; }
+        const ci = c.order_cols[i];
+        const a = prev[`c${ci}`];
+        const b = curr[`c${ci}`];
+        const aN = isNullish(a), bN = isNullish(b);
+        if (aN && bN) continue;
+        const nf = (c.order_nulls_first && c.order_nulls_first[i] === 1);
+        let cmp;
+        if (aN) cmp = nf ? -1 : 1;
+        else if (bN) cmp = nf ? 1 : -1;
+        else cmp = d > 0 ? cmpNonNull(a, b) : -cmpNonNull(a, b);
+        if (cmp > 0) {
+          errs.push(`order direction violation row ${r - 1}->${r} col c${ci} dir=${d} nf=${nf}: ${encodeVal(a)} vs ${encodeVal(b)}`);
+          decided = true;
+          break;
+        }
+        if (cmp < 0) {
+          decided = true;
+          break;
+        }
+      }
+      if (errs.length > 0) break;
+    }
+  }
+
+  // Extremum symmetry + exact operand check (least/greatest)
   if (c.check_extremum) {
     counters.extChecks++;
     for (let r = 0; r < obsRows.length; r++) {
       const lo = obsRows[r][`c${c.ext_lo_col}`];
       const hi = obsRows[r][`c${c.ext_hi_col}`];
-      const loNull = lo === null || lo === undefined;
-      const hiNull = hi === null || hi === undefined;
+      const loNull = isNullish(lo);
+      const hiNull = isNullish(hi);
       if (loNull !== hiNull) {
         errs.push(`extremum NULL asymmetry row ${r}: lo=${encodeVal(lo)} hi=${encodeVal(hi)}`);
         break;
@@ -367,11 +455,28 @@ function checkCaseOnDb(c, dbName, db, counters) {
         errs.push(`extremum order violation row ${r}: lo=${encodeVal(lo)} > hi=${encodeVal(hi)}`);
         break;
       }
+      if (c.ext_a_col >= 0 && c.ext_b_col >= 0) {
+        const a = obsRows[r][`c${c.ext_a_col}`];
+        const b = obsRows[r][`c${c.ext_b_col}`];
+        if (isNullish(a) || isNullish(b)) {
+          if (!loNull || !hiNull) {
+            errs.push(`extremum operand NULL propagation violation row ${r}: a=${encodeVal(a)} b=${encodeVal(b)} lo=${encodeVal(lo)} hi=${encodeVal(hi)}`);
+            break;
+          }
+        } else {
+          const expLo = cmpNonNull(a, b) <= 0 ? a : b;
+          const expHi = cmpNonNull(a, b) >= 0 ? a : b;
+          if (lo !== expLo || hi !== expHi) {
+            errs.push(`extremum operand mismatch row ${r}: a=${encodeVal(a)} b=${encodeVal(b)} expected (${encodeVal(expLo)}, ${encodeVal(expHi)}) got (${encodeVal(lo)}, ${encodeVal(hi)})`);
+            break;
+          }
+        }
+      }
     }
   }
 
-  // Measure multiplicity (CONTRIB_AT_MOST_ONCE), exact deduplicated SUM parity, & count_distinct parity
-  if (c.pre_obs_sql && c.measure_agg_mode > 0) {
+  // Measure multiplicity (CONTRIB_AT_MOST_ONCE), bijective group-set check, & exact aggregate parity
+  if (c.measure_agg_mode > 0 && c.pre_obs_sql) {
     counters.measureChecks++;
     let preRows;
     try {
@@ -380,6 +485,7 @@ function checkCaseOnDb(c, dbName, db, counters) {
       errs.push(`pre_obs SQL error: ${e.message}`);
       return errs;
     }
+    const mode = c.measure_agg_mode; // 1=SUM, 2=MEAN, 3=COUNT_DISTINCT, 4=MIN, 5=MAX
     const kLen = c.pre_obs_key_len;
     const gLen = c.pre_obs_grp_len;
     const keyCols = Array.from({ length: kLen }, (_, i) => i);
@@ -387,14 +493,11 @@ function checkCaseOnDb(c, dbName, db, counters) {
     const valIdx = kLen + gLen;
 
     const seenByGrp = new Map();
-    const dedupSumByGrp = new Map();
-    const distinctByGrp = new Map();
+    const expByGrp = new Map();
+    const mkAcc = () => ({ sum: 0, count: 0, min: null, max: null, set: new Set() });
 
-    if (gLen === 0 && c.measure_agg_mode === 3) {
-      distinctByGrp.set("", new Set());
-    }
-    if (gLen === 0 && c.measure_agg_mode === 1) {
-      dedupSumByGrp.set("", { sum: 0, any: false });
+    if (gLen === 0 && preRows.length === 0) {
+      expByGrp.set("", mkAcc());
     }
 
     for (let r = 0; r < preRows.length; r++) {
@@ -403,78 +506,335 @@ function checkCaseOnDb(c, dbName, db, counters) {
       const ok = tupleKey(pr, keyCols);
       const v = pr[`c${valIdx}`];
 
-      if (c.measure_agg_mode === 3) {
-        if (!distinctByGrp.has(gk)) distinctByGrp.set(gk, new Set());
-        if (v !== null && v !== undefined) distinctByGrp.get(gk).add(encodeVal(v));
-      } else {
-        if (v !== null && v !== undefined) {
-          if (!seenByGrp.has(gk)) seenByGrp.set(gk, new Set());
-          const s = seenByGrp.get(gk);
-          if (s.has(ok)) {
-            errs.push(`CONTRIB_AT_MOST_ONCE violation in group=${JSON.stringify(gk)} dup obs_key=${JSON.stringify(ok)}`);
-            break;
-          }
-          s.add(ok);
-          if (c.measure_agg_mode === 1) {
-            if (!dedupSumByGrp.has(gk)) dedupSumByGrp.set(gk, { sum: 0, any: false });
-            const acc = dedupSumByGrp.get(gk);
-            acc.sum += Number(v);
-            acc.any = true;
-          }
-        } else if (c.measure_agg_mode === 1 && !dedupSumByGrp.has(gk)) {
-          dedupSumByGrp.set(gk, { sum: 0, any: false });
+      if (!expByGrp.has(gk)) expByGrp.set(gk, mkAcc());
+      const acc = expByGrp.get(gk);
+
+      if (mode === 3) {
+        if (!isNullish(v)) acc.set.add(encodeVal(v));
+      } else if (!isNullish(v)) {
+        if (!seenByGrp.has(gk)) seenByGrp.set(gk, new Set());
+        const s = seenByGrp.get(gk);
+        if (s.has(ok)) {
+          errs.push(`CONTRIB_AT_MOST_ONCE violation in group=${JSON.stringify(gk)} dup obs_key=${JSON.stringify(ok)}`);
+          break;
         }
+        s.add(ok);
+        const nv = Number(v);
+        acc.sum += nv;
+        acc.count += 1;
+        if (acc.min === null || nv < acc.min) acc.min = nv;
+        if (acc.max === null || nv > acc.max) acc.max = nv;
       }
     }
 
-    if (errs.length === 0 && (c.measure_agg_mode === 1 || c.measure_agg_mode === 3) && c.measure_agg_col >= 0) {
+    if (errs.length === 0 && c.measure_agg_col >= 0) {
       const obsGrpCols = Array.from({ length: gLen }, (_, i) => i);
+      const seenObsGrps = new Map();
       for (let r = 0; r < obsRows.length; r++) {
         const orow = obsRows[r];
         const gk = gLen === 0 ? "" : tupleKey(orow, obsGrpCols);
-        const gotRaw = orow[`c${c.measure_agg_col}`];
-        if (c.measure_agg_mode === 1) {
-          const exp = dedupSumByGrp.get(gk);
-          if (!exp || !exp.any) {
-            if (gotRaw !== null && gotRaw !== undefined) {
-              errs.push(`SUM parity violation group=${JSON.stringify(gk)}: expected NULL got ${encodeVal(gotRaw)}`);
-              break;
-            }
-          } else if (gotRaw === null || gotRaw === undefined || Number(gotRaw) !== exp.sum) {
-            errs.push(`SUM parity violation group=${JSON.stringify(gk)}: expected ${exp.sum} got ${encodeVal(gotRaw)}`);
+        if (seenObsGrps.has(gk)) {
+          errs.push(`duplicate output group violation: group=${JSON.stringify(gk)}`);
+          break;
+        }
+        seenObsGrps.set(gk, orow[`c${c.measure_agg_col}`]);
+      }
+      if (errs.length === 0) {
+        for (const gk of expByGrp.keys()) {
+          if (!seenObsGrps.has(gk)) {
+            errs.push(`missing output group violation: expected group=${JSON.stringify(gk)} absent from obsRows`);
             break;
           }
-        } else {
-          const expSet = distinctByGrp.get(gk);
-          const expCount = expSet ? expSet.size : 0;
-          if (gotRaw === null || gotRaw === undefined || Number(gotRaw) !== expCount) {
-            errs.push(`count_distinct parity violation group=${JSON.stringify(gk)}: expected ${expCount} got ${encodeVal(gotRaw)}`);
+        }
+      }
+      if (errs.length === 0) {
+        for (const gk of seenObsGrps.keys()) {
+          if (!expByGrp.has(gk)) {
+            errs.push(`extra output group violation: unexpected group=${JSON.stringify(gk)} in obsRows`);
             break;
+          }
+        }
+      }
+      if (errs.length === 0) {
+        for (const [gk, acc] of expByGrp.entries()) {
+          const gotRaw = seenObsGrps.get(gk);
+          if (mode === 1) {
+            if (acc.count === 0) {
+              if (!isNullish(gotRaw)) { errs.push(`SUM parity violation group=${JSON.stringify(gk)}: expected NULL got ${encodeVal(gotRaw)}`); break; }
+            } else if (isNullish(gotRaw) || Number(gotRaw) !== acc.sum) {
+              errs.push(`SUM parity violation group=${JSON.stringify(gk)}: expected ${acc.sum} got ${encodeVal(gotRaw)}`); break;
+            }
+          } else if (mode === 2) {
+            if (acc.count === 0) {
+              if (!isNullish(gotRaw)) { errs.push(`MEAN parity violation group=${JSON.stringify(gk)}: expected NULL got ${encodeVal(gotRaw)}`); break; }
+            } else if (isNullish(gotRaw) || Math.abs(Number(gotRaw) - acc.sum / acc.count) > 1e-9) {
+              errs.push(`MEAN parity violation group=${JSON.stringify(gk)}: expected ${acc.sum / acc.count} got ${encodeVal(gotRaw)}`); break;
+            }
+          } else if (mode === 3) {
+            const expCount = acc.set.size;
+            if (isNullish(gotRaw) || Number(gotRaw) !== expCount) {
+              errs.push(`count_distinct parity violation group=${JSON.stringify(gk)}: expected ${expCount} got ${encodeVal(gotRaw)}`); break;
+            }
+          } else if (mode === 4) {
+            if (acc.count === 0) {
+              if (!isNullish(gotRaw)) { errs.push(`MIN parity violation group=${JSON.stringify(gk)}: expected NULL got ${encodeVal(gotRaw)}`); break; }
+            } else if (isNullish(gotRaw) || Number(gotRaw) !== acc.min) {
+              errs.push(`MIN parity violation group=${JSON.stringify(gk)}: expected ${acc.min} got ${encodeVal(gotRaw)}`); break;
+            }
+          } else if (mode === 5) {
+            if (acc.count === 0) {
+              if (!isNullish(gotRaw)) { errs.push(`MAX parity violation group=${JSON.stringify(gk)}: expected NULL got ${encodeVal(gotRaw)}`); break; }
+            } else if (isNullish(gotRaw) || Number(gotRaw) !== acc.max) {
+              errs.push(`MAX parity violation group=${JSON.stringify(gk)}: expected ${acc.max} got ${encodeVal(gotRaw)}`); break;
+            }
           }
         }
       }
     }
   }
 
-  // count_if bounds: 0 <= count_if <= count_total, never NULL
+  // Exact count_if & count_all parity with bijective group-set check
   if (c.count_if_col >= 0 && c.count_total_col >= 0) {
     counters.countIfChecks++;
-    for (let r = 0; r < obsRows.length; r++) {
-      const nif = obsRows[r][`c${c.count_if_col}`];
-      const ntot = obsRows[r][`c${c.count_total_col}`];
-      if (nif === null || nif === undefined || ntot === null || ntot === undefined) {
-        errs.push(`count_if NULL violation row ${r}: n_if=${encodeVal(nif)} n_all=${encodeVal(ntot)}`);
-        break;
+    if (c.count_if_pred_kind >= 0 && c.pre_obs_sql) {
+      let preRows;
+      try {
+        preRows = db.prepare(c.pre_obs_sql).all();
+      } catch (e) {
+        errs.push(`count_if pre_obs SQL error: ${e.message}`);
+        return errs;
       }
-      const a = Number(nif), b = Number(ntot);
-      if (a < 0 || a > b) {
-        errs.push(`count_if bound violation row ${r}: n_if=${a} n_all=${b}`);
-        break;
+      const gLen = c.pre_obs_grp_len;
+      const grpCols = Array.from({ length: gLen }, (_, i) => i);
+      const expByGrp = new Map();
+      if (gLen === 0 && preRows.length === 0) {
+        expByGrp.set("", { all: 0, matched: 0 });
+      }
+      for (let r = 0; r < preRows.length; r++) {
+        const pr = preRows[r];
+        const gk = gLen === 0 ? "" : tupleKey(pr, grpCols);
+        if (!expByGrp.has(gk)) expByGrp.set(gk, { all: 0, matched: 0 });
+        const acc = expByGrp.get(gk);
+        acc.all += 1;
+        if (evalCountIfPred(c.count_if_pred_kind, pr, gLen)) acc.matched += 1;
+      }
+      const obsGrpCols = Array.from({ length: gLen }, (_, i) => i);
+      const seenObsGrps = new Map();
+      for (let r = 0; r < obsRows.length; r++) {
+        const orow = obsRows[r];
+        const gk = gLen === 0 ? "" : tupleKey(orow, obsGrpCols);
+        if (seenObsGrps.has(gk)) {
+          errs.push(`count_if duplicate output group violation: group=${JSON.stringify(gk)}`);
+          break;
+        }
+        seenObsGrps.set(gk, { nif: orow[`c${c.count_if_col}`], ntot: orow[`c${c.count_total_col}`] });
+      }
+      if (errs.length === 0) {
+        for (const gk of expByGrp.keys()) {
+          if (!seenObsGrps.has(gk)) { errs.push(`count_if missing output group: ${JSON.stringify(gk)}`); break; }
+        }
+      }
+      if (errs.length === 0) {
+        for (const gk of seenObsGrps.keys()) {
+          if (!expByGrp.has(gk)) { errs.push(`count_if extra output group: ${JSON.stringify(gk)}`); break; }
+        }
+      }
+      if (errs.length === 0) {
+        for (const [gk, acc] of expByGrp.entries()) {
+          const got = seenObsGrps.get(gk);
+          if (isNullish(got.nif) || isNullish(got.ntot)) {
+            errs.push(`count_if NULL violation group=${JSON.stringify(gk)}: n_if=${encodeVal(got.nif)} n_all=${encodeVal(got.ntot)}`);
+            break;
+          }
+          if (Number(got.ntot) !== acc.all || Number(got.nif) !== acc.matched) {
+            errs.push(`count_if parity violation group=${JSON.stringify(gk)}: expected (${acc.matched}/${acc.all}) got (${got.nif}/${got.ntot})`);
+            break;
+          }
+        }
+      }
+    } else {
+      for (let r = 0; r < obsRows.length; r++) {
+        const nif = obsRows[r][`c${c.count_if_col}`];
+        const ntot = obsRows[r][`c${c.count_total_col}`];
+        if (isNullish(nif) || isNullish(ntot)) {
+          errs.push(`count_if NULL violation row ${r}: n_if=${encodeVal(nif)} n_all=${encodeVal(ntot)}`);
+          break;
+        }
+        const a = Number(nif), b = Number(ntot);
+        if (a < 0 || a > b) {
+          errs.push(`count_if bound violation row ${r}: n_if=${a} n_all=${b}`);
+          break;
+        }
       }
     }
   }
 
   return errs;
+}
+
+function runIndependentGoldenChecks(casesByFamily) {
+  const errs = [];
+  const goldenDb = makeDb("golden_hand", {
+    sites: [["S1", "Alpha", "east"], ["S2", "Beta", "west"]],
+    devs: [["d1", "S1", null, "g1", 10, "up"], ["d2", "S2", null, "g2", 20, "down"]],
+    kpis: [],
+    edges: [["d1", "S1"], ["d1", "S2"], ["d2", "S2"]],
+    raws: [],
+    powers: [["d1", 1, 100, 50, 100], ["d2", 1, 300, 60, 300]],
+  });
+  const byId = new Map();
+  for (const cs of Object.values(casesByFamily)) {
+    for (const c of cs) byId.set(c.id, c);
+  }
+  const recover = byId.get("measure/recover/L=F/sum_ts");
+  if (!recover || !recover.sql_obs) errs.push("golden: missing measure/recover/L=F/sum_ts");
+  else {
+    const rows = goldenDb.db.prepare(recover.sql_obs).all();
+    if (rows.length !== 1 || Number(rows[0][`c${recover.measure_agg_col}`]) !== 400) {
+      errs.push(`golden: measure/recover/L=F/sum_ts expected [{c${recover.measure_agg_col}:400}], got ${JSON.stringify(rows)}`);
+    }
+  }
+  const meanG = byId.get("measure/base/mean_watts_global");
+  if (!meanG || !meanG.sql_obs) errs.push("golden: missing measure/base/mean_watts_global");
+  else {
+    const rows = goldenDb.db.prepare(meanG.sql_obs).all();
+    if (rows.length !== 1 || Math.abs(Number(rows[0][`c${meanG.measure_agg_col}`]) - 200) > 1e-9) {
+      errs.push(`golden: measure/base/mean_watts_global expected 200, got ${JSON.stringify(rows)}`);
+    }
+  }
+  // All-NULL group B + valid group A (100)
+  const nullGrpDb = makeDb("golden_null_grp", {
+    sites: [],
+    devs: [["dA", null, null, "A", 1, "up"], ["dB", null, null, "B", 1, "up"]],
+    kpis: [],
+    edges: [],
+    raws: [],
+    powers: [["dA", 1, 100, 10, 100], ["dB", 1, null, 20, null]],
+  });
+  const sumGrpTs = byId.get("measure/n1_dev/L=F/sum_grp_ts");
+  if (!sumGrpTs || !sumGrpTs.sql_obs) errs.push("golden: missing measure/n1_dev/L=F/sum_grp_ts");
+  else {
+    const rows = nullGrpDb.db.prepare(sumGrpTs.sql_obs).all();
+    const got = new Map(rows.map((r) => [r.c0, r[`c${sumGrpTs.measure_agg_col}`]]));
+    if (got.size !== 2 || Number(got.get("A")) !== 100 || !got.has("B") || !isNullish(got.get("B"))) {
+      errs.push(`golden: all-NULL group B expected {A:100, B:null}, got ${JSON.stringify(rows)}`);
+    }
+  }
+  // Empty table invariants: global SUM -> 1 row (NULL), global count_if -> 1 row (0/0), grouped SUM -> 0 rows
+  const emptyDb = DBS[0].db;
+  const sumGlobal = byId.get("measure/base/sum_watts_global_ts1");
+  if (sumGlobal && sumGlobal.sql_obs) {
+    const rows = emptyDb.prepare(sumGlobal.sql_obs).all();
+    if (rows.length !== 1 || !isNullish(rows[0][`c${sumGlobal.measure_agg_col}`])) {
+      errs.push(`golden: empty global SUM expected 1 row NULL, got ${JSON.stringify(rows)}`);
+    }
+  } else errs.push("golden: missing measure/base/sum_watts_global_ts1");
+  const cifGlobal = byId.get("count_if/s=0/g=0/p=0");
+  if (cifGlobal && cifGlobal.sql_obs) {
+    const rows = emptyDb.prepare(cifGlobal.sql_obs).all();
+    if (rows.length !== 1 || Number(rows[0][`c${cifGlobal.count_total_col}`]) !== 0 || Number(rows[0][`c${cifGlobal.count_if_col}`]) !== 0) {
+      errs.push(`golden: empty global count_if expected 1 row (0/0), got ${JSON.stringify(rows)}`);
+    }
+  } else errs.push("golden: missing count_if/s=0/g=0/p=0");
+  const sumGrouped = byId.get("measure/base/sum_watts_by_ts");
+  if (sumGrouped && sumGrouped.sql_obs) {
+    const rows = emptyDb.prepare(sumGrouped.sql_obs).all();
+    if (rows.length !== 0) errs.push(`golden: empty grouped SUM expected 0 rows, got ${JSON.stringify(rows)}`);
+  } else errs.push("golden: missing measure/base/sum_watts_by_ts");
+  return errs;
+}
+
+function runVerifierSelfTest() {
+  const mkCounters = () => ({ fdChecks: 0, fdRepeatedLhs: 0, fdAllNullCollision: 0, fdNonTrivialRhs: 0, ukChecks: 0, nullChecks: 0, boundChecks: 0, orderChecks: 0, orderDirChecks: 0, extChecks: 0, measureChecks: 0, rejectChecks: 0, countIfChecks: 0 });
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE t (k TEXT, g TEXT, v INTEGER); INSERT INTO t VALUES ('k1','A',100),('k2','B',NULL);`);
+  const results = [];
+  const expectFail = (name, fn) => {
+    const e = fn();
+    if (e.length === 0) results.push({ name, ok: false, msg: "FAULT NOT CAUGHT (returned 0 errors)" });
+    else results.push({ name, ok: true, msg: e[0] });
+  };
+  // 1. Positive accept seed returning Err
+  expectFail("positive_seed_failed", () => checkCaseOnDb({
+    id: "measure/double/sum_then_sum",
+    seed_expected: "accept",
+    is_neg_sentinel: false,
+    obs_error: "expected accept seed failed: boom",
+  }, "selftest", db, mkCounters()));
+  // 2. Negative seed rejecting with wrong error code
+  expectFail("wrong_reject_error_code", () => checkCaseOnDb({
+    id: "measure/neg/fanout_edge/L=F/sum_ts",
+    seed_expected: "reject",
+    is_neg_sentinel: true,
+    must_reject_failed: false,
+    expected_err_code: "query-reduction",
+    expected_err_substr: "at most one",
+    actual_err_code: "unknown-field",
+    actual_err_msg: "field not found",
+  }, "selftest", db, mkCounters()));
+  // 3. Valid SUM case with cleared pre_obs_sql
+  expectFail("missing_pre_obs_sql", () => checkCaseOnDb({
+    id: "measure/base/sum_watts_by_ts",
+    seed_expected: "accept",
+    is_neg_sentinel: false,
+    obs_error: "",
+    pre_obs_required: true,
+    pre_obs_sql: "",
+    pre_obs_error: "",
+    sql_raw: "SELECT g, SUM(v) FROM t GROUP BY g",
+    sql_obs: "SELECT g AS c0, SUM(v) AS c1 FROM t GROUP BY g",
+    measure_agg_mode: 1,
+    measure_agg_col: 1,
+  }, "selftest", db, mkCounters()));
+  // 4a. Missing all-NULL group B
+  const baseSum = {
+    id: "selftest/sum",
+    seed_expected: "accept",
+    is_neg_sentinel: false,
+    obs_error: "",
+    num_cols: 2,
+    fds: [], unique_keys: [], nonnull_cols: [], known_null_cols: [],
+    has_bound_upper: false, bound_upper: 0, into_one_ok: false, into_opt_ok: false,
+    ordered_total: false, order_cols: [], order_dirs: [], order_nulls_first: [],
+    has_row_key: false, check_extremum: false, ext_lo_col: -1, ext_hi_col: -1, ext_a_col: -1, ext_b_col: -1,
+    pre_obs_required: true,
+    pre_obs_sql: "SELECT k AS c0, g AS c1, v AS c2 FROM t",
+    pre_obs_error: "",
+    pre_obs_key_len: 1, pre_obs_grp_len: 1,
+    measure_agg_mode: 1, measure_agg_col: 1,
+    count_if_col: -1, count_total_col: -1, count_if_pred_kind: -1,
+  };
+  expectFail("missing_all_null_group_B", () => checkCaseOnDb({
+    ...baseSum,
+    sql_raw: "SELECT g AS c0, SUM(v) AS c1 FROM t WHERE g = 'A' GROUP BY g",
+    sql_obs: "SELECT g AS c0, SUM(v) AS c1 FROM t WHERE g = 'A' GROUP BY g",
+  }, "selftest", db, mkCounters()));
+  // 4b. Extra spurious group C
+  expectFail("extra_group_C", () => checkCaseOnDb({
+    ...baseSum,
+    sql_raw: "SELECT g AS c0, SUM(v) AS c1 FROM t GROUP BY g UNION ALL SELECT 'C' AS c0, NULL AS c1",
+    sql_obs: "SELECT g AS c0, SUM(v) AS c1 FROM t GROUP BY g UNION ALL SELECT 'C' AS c0, NULL AS c1",
+  }, "selftest", db, mkCounters()));
+  // 4c. Duplicate output group A
+  expectFail("duplicate_group_A", () => checkCaseOnDb({
+    ...baseSum,
+    sql_raw: "SELECT g AS c0, SUM(v) AS c1 FROM t GROUP BY g UNION ALL SELECT 'A' AS c0, 100 AS c1",
+    sql_obs: "SELECT g AS c0, SUM(v) AS c1 FROM t GROUP BY g UNION ALL SELECT 'A' AS c0, 100 AS c1",
+  }, "selftest", db, mkCounters()));
+
+  console.log("\nProof Oracle Verifier Fault-Injection Self-Test");
+  let failed = 0;
+  for (const r of results) {
+    console.log(`  [${r.ok ? "PASS" : "FAIL"}] ${r.name}: ${r.msg}`);
+    if (!r.ok) failed++;
+  }
+  if (failed > 0) process.exit(1);
+  console.log(`[proof-oracle] ALL ${results.length}/${results.length} FAULT INJECTIONS CAUGHT!`);
+  process.exit(0);
+}
+
+if (args.has("--self-test")) {
+  runVerifierSelfTest();
 }
 
 if (needsRebuild()) buildOracleWasm();
@@ -485,10 +845,15 @@ const { TeloraWasmGc } = await import(
 const rt = new TeloraWasmGc(fs.readFileSync(ORACLE_WASM), fs.readFileSync(HOST_WASM));
 
 const FAMILIES = ["fd_join_ref", "scalar_chain", "bounds_order", "measure_fanout"];
-const counters = { fdChecks: 0, ukChecks: 0, nullChecks: 0, boundChecks: 0, orderChecks: 0, extChecks: 0, measureChecks: 0, rejectChecks: 0, countIfChecks: 0 };
+const counters = {
+  fdChecks: 0, fdRepeatedLhs: 0, fdAllNullCollision: 0, fdNonTrivialRhs: 0,
+  ukChecks: 0, nullChecks: 0, boundChecks: 0, orderChecks: 0, orderDirChecks: 0,
+  extChecks: 0, measureChecks: 0, rejectChecks: 0, countIfChecks: 0,
+};
 const summary = [];
 const allFailures = [];
-let totalCases = 0, totalRuns = 0, totalPassed = 0, totalFailed = 0;
+const casesByFamily = {};
+let totalCases = 0, totalRuns = 0, totalPassed = 0, totalFailed = 0, totalDroppedFdLhs = 0;
 
 for (const fam of FAMILIES) {
   const t0 = performance.now();
@@ -501,8 +866,23 @@ for (const fam of FAMILIES) {
     continue;
   }
   const cases = resp.ok.cases ?? [];
+  casesByFamily[fam] = cases;
   let runs = 0, passed = 0, failed = 0;
   for (const c of cases) {
+    totalDroppedFdLhs += c.dropped_fd_lhs_hidden || 0;
+    if (c.is_neg_sentinel) {
+      // Negative sentinels are static proof rejections: check ONCE (not 4x across DBs)
+      runs++;
+      const errs = checkNegSentinel(c, counters);
+      if (errs.length > 0) {
+        failed++;
+        allFailures.push({ fam, id: c.id, db: "<static>", sqlRaw: "", sqlObs: "", err: errs.join("; ") });
+      } else {
+        passed++;
+        if (verbose) console.log(`  [OK-REJ] ${c.id} (code=${c.actual_err_code})`);
+      }
+      continue;
+    }
     for (const { name: dbName, db } of DBS) {
       runs++;
       const errs = checkCaseOnDb(c, dbName, db, counters);
@@ -525,27 +905,40 @@ for (const fam of FAMILIES) {
   totalFailed += failed;
 }
 
+const goldenErrs = runIndependentGoldenChecks(casesByFamily);
+for (const ge of goldenErrs) {
+  totalFailed++;
+  allFailures.push({ fam: "golden", id: "<hand>", db: "<golden>", sqlRaw: "", sqlObs: "", err: ge });
+}
+
 console.log("\nProof-vs-SQLite Soundness Oracle");
-console.log("Family        Cases  SQLiteRuns  Passed  Failed   Time");
+console.log("Family        Cases      Runs  Passed  Failed   Time");
 console.log("--------------------------------------------------------");
 for (const s of summary) {
   console.log(
-    `${s.fam.padEnd(13)} ${String(s.cases).padStart(5)}  ${String(s.runs).padStart(10)}  ${String(s.passed).padStart(6)}  ${String(s.failed).padStart(6)}  ${s.ms.toFixed(0).padStart(4)}ms`
+    `${s.fam.padEnd(13)} ${String(s.cases).padStart(5)}  ${String(s.runs).padStart(8)}  ${String(s.passed).padStart(6)}  ${String(s.failed).padStart(6)}  ${s.ms.toFixed(0).padStart(4)}ms`
   );
 }
 console.log("--------------------------------------------------------");
 console.log(
-  `${"TOTAL".padEnd(13)} ${String(totalCases).padStart(5)}  ${String(totalRuns).padStart(10)}  ${String(totalPassed).padStart(6)}  ${String(totalFailed).padStart(6)}`
+  `${"TOTAL".padEnd(13)} ${String(totalCases).padStart(5)}  ${String(totalRuns).padStart(8)}  ${String(totalPassed).padStart(6)}  ${String(totalFailed).padStart(6)}`
 );
-console.log(`Checks exercised: fd=${counters.fdChecks} uk=${counters.ukChecks} null=${counters.nullChecks} bound=${counters.boundChecks} order=${counters.orderChecks} extremum=${counters.extChecks} measure=${counters.measureChecks} reject=${counters.rejectChecks} count_if=${counters.countIfChecks}`);
+console.log(
+  `Checks exercised: fd=${counters.fdChecks} (rep=${counters.fdRepeatedLhs} nullCol=${counters.fdAllNullCollision} nonTriv=${counters.fdNonTrivialRhs} dropLhs=${totalDroppedFdLhs}) ` +
+  `uk=${counters.ukChecks} null=${counters.nullChecks} bound=${counters.boundChecks} order=${counters.orderChecks} orderDir=${counters.orderDirChecks} ` +
+  `extremum=${counters.extChecks} measure=${counters.measureChecks} reject=${counters.rejectChecks} count_if=${counters.countIfChecks} golden=${goldenErrs.length === 0 ? "PASS" : "FAIL"}`
+);
 
 const nonVacuous =
   summary.every((s) => s.cases > 0) &&
   counters.fdChecks > 0 &&
+  counters.fdRepeatedLhs > 0 &&
+  counters.fdNonTrivialRhs > 0 &&
   counters.ukChecks > 0 &&
   counters.nullChecks > 0 &&
   counters.boundChecks > 0 &&
   counters.orderChecks > 0 &&
+  counters.orderDirChecks > 0 &&
   counters.extChecks > 0 &&
   counters.measureChecks > 0 &&
   counters.rejectChecks > 0 &&
