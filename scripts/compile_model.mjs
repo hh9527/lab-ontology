@@ -266,6 +266,8 @@ for (const rel of manifest.relations ?? []) {
     fromSym: rel.from_ds,
     toSym: rel.to_ds,
     cardName: rel.card_name || "",
+    fromCard: rel.from_card || "",
+    toCard: rel.to_card || "",
     fromRole: rel.from_role || null,
     toRole: rel.to_role || null,
     optional: Boolean(rel.optional),
@@ -577,9 +579,13 @@ function buildDatasetMembers(ds) {
     const allowToks = Array.isArray(f.allow_tokens) ? f.allow_tokens : [];
     const isMeasure = Boolean(f.metric_name || unitName || f.additive || allowToks.length > 0);
     const metricName = f.metric_name || f.name;
+    const allowDeclared = Boolean(f.allow_declared);
     const allowedReductions = computeAllowedReductions(f);
-    const measure = isMeasure && unitName
-      ? { metric: metricName, quant: unitName, calculations: allowToks.length > 0 ? allowToks : null }
+    const allowState = allowDeclared
+      ? (allowedReductions.length > 0 ? "explicit" : "forbidden")
+      : (allowedReductions.length > 0 ? "inferred" : "undeclared");
+    const measure = isMeasure
+      ? { metric: metricName, quant: unitName || null, calculations: allowToks.length > 0 ? allowToks : (allowDeclared ? [] : null), allow_state: allowState }
       : null;
 
     const filters = computeFilters(f, logical, storage);
@@ -650,7 +656,7 @@ function buildDatasetMembers(ds) {
         ? "Avg"
         : allowedReductions.includes("Sum")
           ? "Sum"
-          : allowedReductions[0] || "Avg";
+          : (allowedReductions[0] || null);
       kMeasures.push({
         id: f.name,
         field_name: f.name,
@@ -658,6 +664,7 @@ function buildDatasetMembers(ds) {
         distinct: false,
         metric: metricName,
         allowed_reductions: allowedReductions,
+        allow_state: allowState,
         additive: Boolean(f.additive),
         additive_axes: f.additive_axes ?? [],
         unit: unitName || null,
@@ -807,8 +814,8 @@ for (const rel of ic.relations) {
   const toId = rel.toSym.toLowerCase();
   if (!concreteDatasetIds.has(fromId) || !concreteDatasetIds.has(toId)) continue;
   const fullSym = `${NS_PREFIX}relations::${rel.sym}`;
-  const toCard = rel.optional ? "Optional" : "One";
-  const fromCard = "Many0";
+  const fromCard = rel.fromCard || "Many0";
+  const toCard = rel.toCard || (rel.optional ? "Optional" : "One");
   const entry = {
     id: fullSym,
     symbol: fullSym,
