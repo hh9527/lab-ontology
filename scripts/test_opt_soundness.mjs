@@ -270,4 +270,86 @@ function runRows(db, qObj, label) {
   console.log("[opt-soundness] #5 Disjunctive o->site FD + group_by(o) PASSED");
 }
 
+// ---------------------------------------------------------------------------
+// #6 least(a, b) / greatest(a, b) in group_by + filter: symmetric NULL
+// propagation and unordered pair grouping on real SQLite.
+// ---------------------------------------------------------------------------
+{
+  const onto = `
+    ontology opt;
+    dataset LINK from "link" {
+      id: Text from "id";
+      policy id(filter, group, sort);
+      a_id: Text? from "aId";
+      policy a_id(filter, group, sort);
+      z_id: Text? from "zId";
+      policy z_id(filter, group, sort);
+      grain(id);
+    }
+  `;
+  const res = compileCases(onto, "Sqlite", [
+    {
+      file: "extremum_pair.dari",
+      source: `
+        data result = query! {
+          from(opt::LINK as l)
+          |> group_by({
+              lo: least(l.a_id, l.z_id),
+              hi: greatest(l.a_id, l.z_id)
+          })
+          |> project({
+              lo: $.lo,
+              hi: $.hi,
+              n: count_distinct(l.id)
+          })
+          |> filter($.lo != $.hi)
+          |> order_by(asc($.lo), asc($.hi))
+          |> fit_to_view()
+        };
+      `,
+    },
+    {
+      file: "extremum_filter.dari",
+      source: `
+        data result = query! {
+          from(opt::LINK as l)
+          |> filter(least(l.a_id, l.z_id) == "a" && greatest(l.a_id, l.z_id) == "b")
+          |> project({ id: l.id })
+          |> order_by(asc($.id))
+          |> fit_to_view()
+        };
+      `,
+    },
+  ]);
+  const rPair = res.get("extremum_pair.dari");
+  assert.equal(Boolean(rPair?.batch?.accepted), true, `extremum_pair must be accepted: ${JSON.stringify(rPair)}`);
+  const rFlt = res.get("extremum_filter.dari");
+  assert.equal(Boolean(rFlt?.batch?.accepted), true, `extremum_filter must be accepted: ${JSON.stringify(rFlt)}`);
+
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE link (id TEXT PRIMARY KEY, aId TEXT, zId TEXT);`);
+  db.prepare("INSERT INTO link VALUES (?, ?, ?)").run("l1", "a", "b");
+  db.prepare("INSERT INTO link VALUES (?, ?, ?)").run("l2", "b", "a");
+  db.prepare("INSERT INTO link VALUES (?, ?, ?)").run("l3", null, "x");
+  db.prepare("INSERT INTO link VALUES (?, ?, ?)").run("l4", "x", null);
+  db.prepare("INSERT INTO link VALUES (?, ?, ?)").run("l5", "c", "c");
+
+  const outPair = runRows(db, getResultQuery(rPair), "extremum_pair");
+  assert.deepEqual(
+    outPair.rows.map((row) => ({ lo: row.lo, hi: row.hi, n: Number(row.n) })),
+    [{ lo: "a", hi: "b", n: 2 }],
+    `extremum_pair unexpected rows: ${JSON.stringify(outPair.rows)}\nSQL: ${outPair.sql}`,
+  );
+  const outFlt = runRows(db, getResultQuery(rFlt), "extremum_filter");
+  assert.deepEqual(
+    outFlt.rows.map((row) => row.id),
+    ["l1", "l2"],
+    `extremum_filter unexpected rows: ${JSON.stringify(outFlt.rows)}\nSQL: ${outFlt.sql}`,
+  );
+  // Confirm NULL rows (l3, l4) yield symmetric NULL from both least and greatest
+  const nullCheckSql = outPair.sql;
+  assert.ok(nullCheckSql.includes("IS NULL"), `Expected symmetric IS NULL guard in SQL: ${nullCheckSql}`);
+  console.log("[opt-soundness] #6 least/greatest symmetric NULL + unordered pair PASSED");
+}
+
 console.log("[opt-soundness] ALL CHECKS PASSED");
