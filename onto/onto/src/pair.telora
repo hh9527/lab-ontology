@@ -1,0 +1,335 @@
+// Pure private-endpoint preservation and paired-reduction proof/SQL helpers.
+// Strictly localized: pure Int/Bool/String data and capability/fd/measure/order helpers.
+
+use std::array as array;
+use std::fmt as fmt;
+use onto::capability as capability;
+use onto::fd as fd;
+use onto::measure as measure;
+use onto::order as order;
+
+// ---------------------------------------------------------------------------
+// 1. P30.2 Private Endpoints & reference_only_keys helpers
+// ---------------------------------------------------------------------------
+
+def same_int_set: Fn(Array(Int), Array(Int)) -> Bool = fn(a, b) {
+    fd::subset_ints(a, b) && fd::subset_ints(b, a)
+};
+
+def non_reference_keys: Fn(Array(Array(Int)), Array(Array(Int))) -> Array(Array(Int)) = fn(keys, ref_only_keys) {
+    array::filter(keys, fn(k) {
+        !array::any(ref_only_keys, fn(rk) { same_int_set(k, rk) })
+    })
+};
+
+def surviving_private_on_project: Fn(Int, Bool, Array(Int), Array(Int), Array(Array(Int)), Array(Int), Array(fd::FdRule)) -> Array(Int) = fn(grain, sliced, keep_slots, private_slots, unique_keys, fixed_slots, fds) {
+    if grain == 0 && !sliced {
+        let known = fd::closure_with_fixed(keep_slots, fixed_slots, fds);
+        let whole_row = fd::determines_key(unique_keys, keep_slots, fixed_slots, fds);
+        array::filter(private_slots, fn(s) {
+            whole_row || fd::contains_int(known, s)
+        })
+    } else {
+        [].ty!(Array(Int))
+    }
+};
+
+def surviving_private_on_distinct: Fn(Int, Bool, Array(Int), Array(Int), Array(Int), Array(fd::FdRule)) -> Array(Int) = fn(grain, sliced, semantic_key, private_slots, fixed_slots, fds) {
+    if grain == 0 && !sliced {
+        let known = fd::closure_with_fixed(semantic_key, fixed_slots, fds);
+        array::filter(private_slots, fn(s) {
+            fd::contains_int(known, s)
+        })
+    } else {
+        [].ty!(Array(Int))
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 2. P35.2 Paired Reductions (prove_pair_reductions + emit_pair_sql)
+// ---------------------------------------------------------------------------
+
+type PairPick = struct {
+    from_right: Bool,
+    is_group: Bool,
+    slot: Int,
+    reduction: Int,
+    alias: String,
+};
+
+type GroupSlotMeta = struct {
+    slot: Int,
+    cap: Int,
+    cmp: Int,
+    enum_id: Int,
+    unit: Int,
+    sem_id: Int,
+};
+
+type PairInput = struct {
+    left_grain: Int,
+    left_sliced: Bool,
+    right_grain: Int,
+    right_sliced: Bool,
+    left_groups: Array(Int),
+    right_groups: Array(Int),
+    left_group_meta: Array(GroupSlotMeta),
+    right_group_meta: Array(GroupSlotMeta),
+    same_physical_key: Bool,
+    left_obs: Array(measure::Source),
+    right_obs: Array(measure::Source),
+    left_visible: Array(Int),
+    right_visible: Array(Int),
+    left_fixed: Array(Int),
+    right_fixed: Array(Int),
+    left_fds: Array(fd::FdRule),
+    right_fds: Array(fd::FdRule),
+    left_slot_caps: Array((Int, Int)),
+    right_slot_caps: Array((Int, Int)),
+    left_slot_stats: Array((Int, Int)),
+    right_slot_stats: Array((Int, Int)),
+    left_entity_key: Array(Int),
+    right_entity_key: Array(Int),
+    picks: Array(PairPick),
+};
+
+type PairProof = struct {
+    left_key_cmps: Array(Int),
+    picks: Array(PairPick),
+};
+
+def join_s: Fn(Array(String), String) -> String = fn(parts, sep) {
+    let f = array::fold(array::enumerate(parts), fmt::empty(), fn(acc, item) {
+        let acc1 = if item.0 == 0 { acc } else { fmt::write_str(acc, sep) };
+        fmt::write_str(acc1, item.1)
+    });
+    fmt::render(f)
+};
+
+def lookup_int_pair: Fn(Array((Int, Int)), Int, Int) -> Int = fn(pairs, key, default_val) {
+    match array::find(pairs, fn(p) { p.0 == key }) {
+        Some(p) => p.1,
+        None => default_val,
+    }
+};
+
+def distinct_strings: Fn(Array(String)) -> Bool = fn(xs) {
+    array::all(xs, fn(s) {
+        array::length(array::filter(xs, fn(c) { c == s })) == 1
+    })
+};
+
+def validate_group_meta: Fn(Array(Int), Array(GroupSlotMeta), Array(Int)) -> Result(Unit, String) = fn(groups, meta, visible) {
+    if array::length(meta) != array::length(groups) {
+        Err("pair_reductions group metadata length mismatch")
+    } else if !measure::distinct_ints(array::map(meta, fn(m) { m.slot })) {
+        Err("pair_reductions group keys must be distinct")
+    } else if !array::all(meta, fn(m) { fd::contains_int(visible, m.slot) }) {
+        Err("pair_reductions group key is not visible")
+    } else if !array::all(meta, fn(m) { capability::can_group(m.cap) }) {
+        Err("pair_reductions group key is not groupable")
+    } else if !array::all(meta, fn(m) { m.enum_id < 0 }) {
+        Err("pair_reductions does not support enum group keys")
+    } else if !array::all(meta, fn(m) { m.unit < 0 }) {
+        Err("pair_reductions does not support unit-bearing group keys")
+    } else if !array::all(meta, fn(m) { m.cmp == order::CMP_TEXT || m.cmp == order::CMP_INT }) {
+        Err("pair_reductions requires comparable text or integer group keys")
+    } else {
+        Ok(())
+    }
+};
+
+def check_alignment: Fn(Array(GroupSlotMeta), Array(GroupSlotMeta), Bool) -> Result(Unit, String) = fn(lm, rm, same_physical_key) {
+    let ok = array::all(array::enumerate(lm), fn(item) {
+        let i = item.0;
+        let l = item.1;
+        let r = rm[i];
+        l.cmp == r.cmp && ((l.sem_id >= 0 && l.sem_id == r.sem_id) || same_physical_key)
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err("pair_reductions requires matching population identities")
+    }
+};
+
+def check_source_complete_key: Fn(measure::Source) -> Result(Array(Int), String) = fn(src) {
+    if src.padded {
+        Err("pair_reductions requires unpadded observations")
+    } else if src.raw.contribution != measure::CONTRIB_AT_MOST_ONCE {
+        Err("pair_reductions requires at most one contribution per observation")
+    } else {
+        let skey = measure::source_key(src);
+        if array::length(skey) == array::length(src.raw.observation_key) && array::length(src.raw.observation_key) > 0 {
+            Ok(skey)
+        } else {
+            Err("pair_reductions requires complete visible original sample key")
+        }
+    }
+};
+
+def prove_one_pick: Fn(PairPick, Array(measure::Source), Array(Int), Array(Int), Array(Int), Array(fd::FdRule), Array((Int, Int)), Array((Int, Int))) -> Result(Unit, String) = fn(pick, obs, groups, visible, fixed, fds, slot_caps, slot_stats) {
+    if pick.is_group {
+        if fd::contains_int(groups, pick.slot) {
+            Ok(())
+        } else {
+            Err("pair_reductions group pick is not in side group keys")
+        }
+    } else if pick.reduction == capability::CAP_COUNT {
+        if pick.slot >= 0 {
+            Err("Count counts observation rows and takes no measure")
+        } else if array::length(obs) != 1 {
+            Err("pair_reductions requires a unique observation source for count")
+        } else {
+            let src = obs[0];
+            match check_source_complete_key(src) {
+                Err(msg) => Err(msg),
+                Ok(skey) => {
+                    let determined = fd::closure_with_fixed(array::concat([groups, skey]), fixed, fds);
+                    let req: measure::Request = {
+                        reduction: capability::CAP_COUNT,
+                        input: None.ty!(Option(Int)),
+                        group: groups,
+                    };
+                    match measure::prove_source(src, req, determined, capability::CAP_ADDITIVE_DEFAULT, capability::STAT_NONE) {
+                        Ok(_) => Ok(()),
+                        Err(msg) => Err(msg),
+                    }
+                },
+            }
+        }
+    } else if !fd::contains_int(visible, pick.slot) {
+        Err("pair_reductions measure slot is not visible")
+    } else {
+        let cands = array::filter(obs, fn(src) { measure::has_measure_slot(src, pick.slot) });
+        let n = array::length(cands);
+        if n == 0 {
+            Err("slot is not a declared measure")
+        } else if n > 1 {
+            Err("ambiguous measure evidence for slot")
+        } else {
+            let src = cands[0];
+            match check_source_complete_key(src) {
+                Err(msg) => Err(msg),
+                Ok(skey) => {
+                    let determined = fd::closure_with_fixed(array::concat([groups, skey]), fixed, fds);
+                    let cap = lookup_int_pair(slot_caps, pick.slot, capability::CAP_ALL_DEFAULT);
+                    let stat = lookup_int_pair(slot_stats, pick.slot, capability::STAT_NONE);
+                    let req: measure::Request = {
+                        reduction: pick.reduction,
+                        input: Some(pick.slot),
+                        group: groups,
+                    };
+                    match measure::prove_source(src, req, determined, cap, stat) {
+                        Ok(_) => Ok(()),
+                        Err(msg) => Err(msg),
+                    }
+                },
+            }
+        }
+    }
+};
+
+def prove_pair_reductions: Fn(PairInput) -> Result(PairProof, String) = fn(inp) {
+    if !(inp.left_grain == 0 && !inp.left_sliced && inp.right_grain == 0 && !inp.right_sliced) {
+        Err("pair_reductions requires unsliced detail observations on both sides")
+    } else if !(array::length(inp.left_groups) == array::length(inp.right_groups) && array::length(inp.left_groups) > 0) {
+        Err("pair_reductions requires non-empty aligned group keys")
+    } else {
+        match validate_group_meta(inp.left_groups, inp.left_group_meta, inp.left_visible) {
+            Err(msg) => Err(msg),
+            Ok(_) => match validate_group_meta(inp.right_groups, inp.right_group_meta, inp.right_visible) {
+                Err(msg) => Err(msg),
+                Ok(_) => {
+                    let left_id_ok = array::length(inp.left_entity_key) == 0 || same_int_set(inp.left_groups, inp.left_entity_key);
+                    let right_id_ok = array::length(inp.right_entity_key) == 0 || same_int_set(inp.right_groups, inp.right_entity_key);
+                    if !left_id_ok || !right_id_ok {
+                        Err("pair_reductions requires complete population identities")
+                    } else {
+                        match check_alignment(inp.left_group_meta, inp.right_group_meta, inp.same_physical_key) {
+                            Err(msg) => Err(msg),
+                            Ok(_) => {
+                                let aliases = array::map(inp.picks, fn(p) { p.alias });
+                                let has_left_red = array::any(inp.picks, fn(p) { !p.is_group && !p.from_right });
+                                let has_right_red = array::any(inp.picks, fn(p) { !p.is_group && p.from_right });
+                                if array::length(inp.picks) == 0 {
+                                    Err("pair_reductions requires at least one output pick")
+                                } else if !array::all(aliases, fn(a) { a != "" }) {
+                                    Err("pair_reductions requires non-empty output aliases")
+                                } else if !distinct_strings(aliases) {
+                                    Err("pair_reductions requires distinct output aliases")
+                                } else if !has_left_red || !has_right_red {
+                                    Err("pair_reductions requires a reduction from each population")
+                                } else {
+                                    let picks_res = array::fold(inp.picks, Ok(()).ty!(Result(Unit, String)), fn(acc, pick) {
+                                        match acc {
+                                            Err(msg) => Err(msg),
+                                            Ok(_) => if pick.from_right {
+                                                prove_one_pick(
+                                                    pick,
+                                                    inp.right_obs,
+                                                    inp.right_groups,
+                                                    inp.right_visible,
+                                                    inp.right_fixed,
+                                                    inp.right_fds,
+                                                    inp.right_slot_caps,
+                                                    inp.right_slot_stats,
+                                                )
+                                            } else {
+                                                prove_one_pick(
+                                                    pick,
+                                                    inp.left_obs,
+                                                    inp.left_groups,
+                                                    inp.left_visible,
+                                                    inp.left_fixed,
+                                                    inp.left_fds,
+                                                    inp.left_slot_caps,
+                                                    inp.left_slot_stats,
+                                                )
+                                            },
+                                        }
+                                    });
+                                    match picks_res {
+                                        Err(msg) => Err(msg),
+                                        Ok(_) => Ok({
+                                            left_key_cmps: array::map(inp.left_group_meta, fn(m) { m.cmp }),
+                                            picks: inp.picks,
+                                        }),
+                                    }
+                                }
+                            },
+                        }
+                    }
+                },
+            },
+        }
+    }
+};
+
+def emit_pair_sql: Fn(String, String, Array(String), Array(String), Array(Int), Array(String)) -> String = fn(left_sql, right_sql, left_key_cols, right_key_cols, key_cmps, select_exprs) {
+    let sel = join_s(select_exprs, ", ");
+    let on_parts = array::map(array::enumerate(key_cmps), fn(item) {
+        let i = item.0;
+        let cmp = item.1;
+        let col_suffix = if cmp == order::CMP_TEXT { " COLLATE BINARY" } else { "" };
+        let l = `lhs.\{left_key_cols[i]}\{col_suffix}`;
+        let r = `rhs.\{right_key_cols[i]}\{col_suffix}`;
+        `((\{l} = \{r}) OR (\{l} IS NULL AND \{r} IS NULL))`
+    });
+    let on_clause = join_s(on_parts, " AND ");
+    `SELECT \{sel} FROM (\{left_sql}) AS lhs INNER JOIN (\{right_sql}) AS rhs ON \{on_clause}`
+};
+
+pub use self::{
+    same_int_set,
+    non_reference_keys,
+    surviving_private_on_project,
+    surviving_private_on_distinct,
+    PairPick,
+    GroupSlotMeta,
+    PairInput,
+    PairProof,
+    join_s,
+    prove_pair_reductions,
+    emit_pair_sql,
+};

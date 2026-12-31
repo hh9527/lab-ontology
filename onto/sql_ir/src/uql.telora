@@ -1,0 +1,2343 @@
+use crate::util as util;
+use std::array as array;
+use std::string as string;
+use crate::query as qb;
+use crate::util as edsl;
+
+// occurrences collects positional ? bindings in SQL emission order.
+type RenderCtx = struct {
+    builder_bindings: Array(qb::Val),
+    occurrences: Array(qb::Val),
+    reserved_aliases: Array(String),
+    next_alias: Int,
+    epoch_columns: Array(String),
+    uuid_sources: Array((String, Array(String))),
+    column_refs: Array(qb::ColumnRef),
+};
+
+type Emitted = struct { sql: String, ctx: RenderCtx };
+
+def context: Fn(Array(String), Array(qb::Val)) -> RenderCtx = fn(reserved, bindings) {
+    {builder_bindings: bindings, occurrences: [], reserved_aliases: reserved, next_alias: 0, epoch_columns: [], uuid_sources: [], column_refs: []}
+};
+
+def is_uuid_ref: Fn(RenderCtx, qb::ColumnRef) -> Bool = fn(ctx, ref) {
+    array::any(ctx.uuid_sources, fn(entry) {
+        entry.0 == ref.source && array::any(entry.1, fn(col) { col == ref.column })
+    })
+};
+
+pub def internal_alias: Fn(RenderCtx) -> (String, RenderCtx) = fn(ctx) {
+    let candidate = `__q_\{ctx.next_alias}`;
+    let next: RenderCtx = {...ctx, next_alias: ctx.next_alias + 1};
+    if array::any(
+        ctx.reserved_aliases,
+        fn(name) {
+            name == candidate
+        }
+    ) {
+        internal_alias(next)
+    } else {
+        (candidate, {...next, reserved_aliases: array::push(next.reserved_aliases, candidate)})
+    }
+};
+
+// Re-render every occurrence in SQL order. Symbols remain named and only
+// AllocatedBind advances positional bindings, including inside nested calls.
+def emit_n: Fn(Array(qb::Expr), Int, RenderCtx) -> Arguments = fn(pattern, copies, ctx) {
+    array::fold(edsl::int_range(copies), {sql: [], ctx}.ty!(Arguments), fn(before, index) {
+        array::fold(pattern, before, fn(state, arg) {
+            let rendered = emit_expr(arg, state.ctx);
+            {sql: array::push(state.sql, rendered.sql), ctx: rendered.ctx}
+        })
+    })
+};
+
+pub def timestamp_bucket: Fn(qb::UtcBucketUnit, String) -> String = fn(unit, value) {
+    match unit {
+        qb::UtcBucketUnit::Year => fail!("UQL buckets support hour, day and month units only", unit),
+        qb::UtcBucketUnit::Quarter => fail!("UQL buckets support hour, day and month units only", unit),
+        qb::UtcBucketUnit::Week => fail!("UQL buckets support hour, day and month units only", unit),
+        qb::UtcBucketUnit::Hour => `time_floor(CAST(\{value} AS TIMESTAMP), 'PT1H')`,
+        qb::UtcBucketUnit::Day => `CAST(date_trunc('day', CAST(\{value} AS TIMESTAMP)) AS TIMESTAMP)`,
+        qb::UtcBucketUnit::Month => `CAST(date_trunc('month', CAST(\{value} AS TIMESTAMP)) AS TIMESTAMP)`,
+    }
+};
+
+def epoch_origin: String = "TIMESTAMP '1970-01-01 00:00:00'";
+
+def positive_remainder: Fn(String, Int) -> String = fn(value, width) {
+    `mod(mod(\{value}, \{width}) + \{width}, \{width})`
+};
+
+def epoch_days: Fn(String, String) -> String = fn(value, remainder) {
+    `CAST((\{value} - \{positive_remainder(remainder, 86400000)}) / 86400000 AS INTEGER)`
+};
+
+pub def instant_millis: Fn(String) -> String = fn(value) {
+    `date_diff('millisecond', CAST(\{value} AS TIMESTAMP), \{epoch_origin})`
+};
+
+def bucket_start_millis: Fn(String) -> String = fn(bucket) {
+    `(CAST(timestampdiff('SECOND', \{epoch_origin}, CAST(\{bucket} AS TIMESTAMP)) AS BIGINT) * 1000)`
+};
+
+def epoch_bucket: Fn(qb::UtcBucketUnit, String, String) -> String = fn(unit, value, remainder) {
+    match unit {
+        qb::UtcBucketUnit::Hour => `CAST((\{value} - \{positive_remainder(remainder, 3600000)}) AS BIGINT)`,
+        qb::UtcBucketUnit::Day => `CAST((\{value} - \{positive_remainder(remainder, 86400000)}) AS BIGINT)`,
+        qb::UtcBucketUnit::Month => bucket_start_millis(
+            `date_trunc('month', timestampadd('DAY', \{epoch_days(value, remainder)}, \{epoch_origin}))`
+        ),
+        _ => fail!("UQL buckets support hour, day and month units only", unit),
+    }
+};
+
+def guarded_epoch_bucket: Fn(qb::UtcBucketUnit, Array(String)) -> String = fn(unit, parts) {
+    let bucket = epoch_bucket(unit, parts[2], parts[3]);
+    `CASE WHEN \{parts[0]} >= -62135596800000 AND \{parts[1]} < 253402300800000 THEN \{bucket} ELSE NULL END`
+};
+
+pub def epoch_bucket_millis: Fn(qb::UtcBucketUnit, String) -> String = fn(unit, value) {
+    guarded_epoch_bucket(unit, [value, value, value, value])
+};
+
+// UQL temporal functions assume UTC execution; the zoned bucket is the one
+// exception and carries the timezone as a host-bound symbolic parameter.
+// EpochMillis restates value across the guard and arithmetic so every occurrence
+// emits its own positional `?`.
+def utc_bucket_sql: Fn(qb::UtcBucketSpec, qb::Expr, RenderCtx) -> Emitted = fn(spec, value, ctx) {
+    match spec.encoding {
+        qb::UtcBucketEncoding::DateTimeUtc => {
+            let rendered = emit_expr(value, ctx);
+            let sql = timestamp_bucket(spec.unit, rendered.sql);
+            {sql, ctx: rendered.ctx}
+        },
+        qb::UtcBucketEncoding::Date => do {
+            let rendered = emit_expr(value, ctx);
+            let sql = match spec.unit {
+                qb::UtcBucketUnit::Year => fail!("UQL buckets support hour, day and month units only", spec),
+                qb::UtcBucketUnit::Quarter => fail!("UQL buckets support hour, day and month units only", spec),
+                qb::UtcBucketUnit::Week => fail!("UQL buckets support hour, day and month units only", spec),
+                qb::UtcBucketUnit::Hour => fail!("UQL date buckets support day and month units only", spec),
+                qb::UtcBucketUnit::Day => `date_trunc('day', CAST(\{rendered.sql} AS TIMESTAMP))`,
+                qb::UtcBucketUnit::Month => `date_trunc('month', CAST(\{rendered.sql} AS TIMESTAMP))`,
+            };
+            {sql, ctx: rendered.ctx}
+        },
+        qb::UtcBucketEncoding::EpochMillis => do {
+            let parts = emit_n([value], 4, ctx);
+            {sql: guarded_epoch_bucket(spec.unit, parts.sql), ctx: parts.ctx}
+        },
+    }
+};
+
+def iso_clock: Fn(String) -> String = fn(timestamp) {
+    `replace(substr(CAST(\{timestamp} AS varchar), 1, 19), ' ', 'T')`
+};
+
+def utc_days_ago_sql: Fn(Array(qb::Expr), RenderCtx) -> Emitted = fn(args, ctx) {
+    let days = emit_n([args[1], args[0]], 1, ctx);
+    let shifted = `timestampadd('DAY', (0 - CAST(\{days.sql[0]} AS INTEGER)), CAST(\{days.sql[1]} AS TIMESTAMP))`;
+    {sql: `concat(\{iso_clock(shifted)}, 'Z')`,
+        ctx: days.ctx}
+};
+
+// Split at the UTC day boundary so both timestampadd counts fit INTEGER.
+def epoch_timestamp: Fn(String, String, String) -> String = fn(seconds, day, remainder) {
+    let second_of_day = `CAST(FLOOR(\{positive_remainder(seconds, 86400000)} / 1000.0) AS INTEGER)`;
+    `timestampadd('SECOND', \{second_of_day}, timestampadd('DAY', \{epoch_days(day, remainder)}, \{epoch_origin}))`
+};
+
+def epoch_millis_to_utc_sql: Fn(Array(qb::Expr), RenderCtx) -> Emitted = fn(args, ctx) {
+    let epoch = emit_n([args[0]], 4, ctx);
+    {sql:epoch_millis_sql(epoch.sql), ctx:epoch.ctx}
+};
+
+def epoch_millis_sql: Fn(Array(String)) -> String = fn(parts) {
+    let timestamp = epoch_timestamp(parts[0], parts[1], parts[2]);
+    let millis = `right(concat('000', CAST(\{positive_remainder(parts[3], 1000)} AS varchar)), 3)`;
+    `concat(\{iso_clock(timestamp)}, '.', \{millis}, 'Z')`
+};
+
+pub def epoch_millis_text: Fn(String) -> String = fn(value) {
+    epoch_millis_sql([value, value, value, value])
+};
+
+pub def zoned_bucket: Fn(qb::UtcBucketUnit, String, String) -> String = fn(unit, value, zone) {
+    let name = match unit {
+        qb::UtcBucketUnit::Year => fail!("UQL zoned buckets support hour, day and month units only", unit),
+        qb::UtcBucketUnit::Quarter => fail!("UQL zoned buckets support hour, day and month units only", unit),
+        qb::UtcBucketUnit::Week => fail!("UQL zoned buckets support hour, day and month units only", unit),
+        qb::UtcBucketUnit::Hour => "hour",
+        qb::UtcBucketUnit::Day => "day",
+        qb::UtcBucketUnit::Month => "month",
+    };
+    `date_trunc('\{name}', \{value}, \{zone})`
+};
+
+pub def zoned_bucket_millis: Fn(qb::UtcBucketUnit, String, String) -> String = fn(unit, value, zone) {
+    bucket_start_millis(zoned_bucket(unit, value, zone))
+};
+
+// The zoned bucket delegates calendar arithmetic to the engine's three-argument
+// date_trunc: the value keeps the same CAST the UTC buckets use (naive values
+// read as UTC) and the timezone renders after the value as the host-bound
+// symbolic parameter, so it never enters the occurrence-order bindings.  Epoch
+// millis members arrive wrapped in EpochMillisToUtc; the engine reads the raw
+// epoch-millis integer, so the combination renders the inner value directly.
+def zoned_time_bucket_sql: Fn(qb::UtcBucketUnit, Array(qb::Expr), RenderCtx) -> Emitted = fn(unit, args, ctx) {
+    let value = match args[0] {
+        qb::Expr::Scalar(inner) => match inner.function {
+            qb::ScalarFunction::EpochMillisToUtc => emit_expr(inner.args[0], ctx),
+            _ => do {
+                let rendered = emit_expr(args[0], ctx);
+                {sql: `CAST(\{rendered.sql} AS TIMESTAMP)`, ctx: rendered.ctx}
+            },
+        },
+        _ => do {
+            let rendered = emit_expr(args[0], ctx);
+            {sql: `CAST(\{rendered.sql} AS TIMESTAMP)`, ctx: rendered.ctx}
+        },
+    };
+    let zone = emit_expr(args[1], value.ctx);
+    {sql: zoned_bucket(unit, value.sql, zone.sql), ctx: zone.ctx}
+};
+
+def ordered_sql: Fn(String, qb::Ordering) -> String = fn(value, direction) {
+    match direction {
+        qb::Ordering::Asc => `\{value} ASC NULLS FIRST`,
+        qb::Ordering::Desc => `\{value} DESC NULLS LAST`,
+    }
+};
+
+// The outer cast receives only NULL or a digit string within the signed
+// BIGINT range. Re-emit the input for every placeholder in SQL order.
+def checked_parse_sql: Fn(qb::CheckedParseKind, qb::Expr, RenderCtx) -> Emitted = fn(kind, input, ctx) {
+    match kind {
+        qb::CheckedParseKind::NonNegativeInt => non_negative_int_sql(input, ctx),
+        qb::CheckedParseKind::NonNegativeDecimal => non_negative_decimal_sql(input, ctx),
+        qb::CheckedParseKind::NumberWithUnit(units) => number_with_unit_sql(units, input, ctx),
+    }
+};
+def non_negative_decimal_sql: Fn(qb::Expr, RenderCtx) -> Emitted = fn(input, ctx) {
+    let parts = emit_n([input], 3, ctx);
+    {sql: `CASE WHEN char_length(\{parts.sql[0]}) BETWEEN 1 AND 32 AND (\{parts.sql[1]} REGEXP '^[0-9]+([.][0-9]+){0,1}$') THEN CAST(\{parts.sql[2]} AS DOUBLE) END`, ctx: parts.ctx}
+};
+def number_with_unit_sql: Fn(Array(qb::UnitSuffixScale), qb::Expr, RenderCtx) -> Emitted = fn(units, input, ctx) {
+    let dec_trimmed = fn(e0: String, e1: String, e2: String) {
+        `CASE WHEN char_length(\{e0}) BETWEEN 1 AND 32 AND (\{e1} REGEXP '^[0-9]+([.][0-9]+){0,1}$') THEN CAST(\{e2} AS DOUBLE) END`
+    };
+    let built = array::fold(units, ([].ty!(Array(String)), ctx), fn(state, unit) {
+        let len = string::length(unit.suffix);
+        let escaped = string::replace(unit.suffix, "'", "''");
+        let p = emit_n([input], 9, state.1);
+        let num_a = `trim(substr(trim(\{p.sql[3]}), 1, char_length(trim(\{p.sql[4]})) - \{len}))`;
+        let num_b = `trim(substr(trim(\{p.sql[5]}), 1, char_length(trim(\{p.sql[6]})) - \{len}))`;
+        let num_c = `trim(substr(trim(\{p.sql[7]}), 1, char_length(trim(\{p.sql[8]})) - \{len}))`;
+        let parsed = dec_trimmed(num_a, num_b, num_c);
+        let scaled = if unit.scale == 1.0 { parsed } else { `((\{parsed}) * CAST(\{unit.scale} AS DOUBLE))` };
+        let arm = `WHEN char_length(trim(\{p.sql[0]})) > \{len} AND substr(trim(\{p.sql[1]}), char_length(trim(\{p.sql[2]})) - \{len - 1}, \{len}) = '\{escaped}' THEN \{scaled}`;
+        (array::push(state.0, arm), p.ctx)
+    });
+    let tail = emit_n([input], 3, built.1);
+    let fallback = dec_trimmed(`trim(\{tail.sql[0]})`, `trim(\{tail.sql[1]})`, `trim(\{tail.sql[2]})`);
+    let sql = if array::length(built.0) == 0 { fallback } else { `CASE \{util::join_strs(built.0, " ")} ELSE \{fallback} END` };
+    {sql, ctx: tail.ctx}
+};
+def non_negative_int_sql: Fn(qb::Expr, RenderCtx) -> Emitted = fn(input, ctx) {
+    let parts = emit_n([input], 26, ctx);
+    let digits = array::map(edsl::int_range(19), fn(index) {
+        `instr('0123456789', substr(concat(\{parts.sql[index + 1]}, '0000000000000000000'), \{index + 1}, 1)) > 0`
+    });
+    let check_digits = util::join_strs(digits, " AND ");
+    // The first 18 digits always fit. Check the remaining digit separately
+    // when the prefix equals the first 18 digits of BIGINT's maximum.
+    let in_range = `CAST(substr(\{parts.sql[22]}, 1, 18) AS BIGINT) < 922337203685477580 OR (CAST(substr(\{parts.sql[23]}, 1, 18) AS BIGINT) = 922337203685477580 AND instr('01234567', substr(\{parts.sql[24]}, 19, 1)) > 0)`;
+    {sql: `CAST(CASE WHEN char_length(\{parts.sql[0]}) BETWEEN 1 AND 19 AND \{check_digits} THEN CASE WHEN char_length(\{parts.sql[20]}) < 19 THEN \{parts.sql[21]} WHEN \{in_range} THEN \{parts.sql[25]} END END AS BIGINT)`, ctx: parts.ctx}
+};
+
+def scalar_sql: Fn(qb::ScalarFunction, Array(String)) -> String = fn(function, parts) {
+    match function {
+        qb::ScalarFunction::Substr => `substr(\{util::join_strs(parts, ", ")})`,
+        qb::ScalarFunction::Instr => `instr(\{parts[0]}, \{parts[1]})`,
+        // Predicate contexts require the collated expression parenthesized as a whole.
+        qb::ScalarFunction::BinaryText => `(\{parts[0]} COLLATE binary)`,
+        qb::ScalarFunction::CheckedParse(_) => fail!("CheckedParse requires occurrence-order rendering"),
+        qb::ScalarFunction::RegexMatch => `(\{parts[0]} REGEXP \{parts[1]})`,
+        qb::ScalarFunction::If => fail!("If requires occurrence-order rendering"),
+        qb::ScalarFunction::Add => `(\{parts[0]} + \{parts[1]})`,
+        qb::ScalarFunction::QuantityScale(factor) => qb::quantity_scale_sql(parts[0], factor, "DOUBLE"),
+        qb::ScalarFunction::Sub => `(\{parts[0]} - \{parts[1]})`,
+        qb::ScalarFunction::Div => `(\{parts[0]} / \{parts[1]})`,
+        // The engine's lower() folds ASCII A-Z only, matching the AST contract.
+        qb::ScalarFunction::Lower => `lower(\{parts[0]})`,
+        qb::ScalarFunction::Length => `char_length(\{parts[0]})`,
+        // The temporal functions restate or bind subexpressions, so they render
+        // through the occurrence-aware emitters in emit_expr, never through this
+        // string-combining path.
+        qb::ScalarFunction::UtcDaysAgo => fail!("UtcDaysAgo requires occurrence-order rendering"),
+        qb::ScalarFunction::UtcTimeBucket(_) => fail!("UtcTimeBucket requires occurrence-order rendering"),
+        qb::ScalarFunction::ZonedTimeBucket(_) => fail!("ZonedTimeBucket requires occurrence-order rendering"),
+        qb::ScalarFunction::EpochMillisToUtc => fail!("EpochMillisToUtc requires occurrence-order rendering"),
+        qb::ScalarFunction::Eq => `\{parts[0]} = \{parts[1]}`,
+        qb::ScalarFunction::Ne => `\{parts[0]} <> \{parts[1]}`,
+        qb::ScalarFunction::Lt => `\{parts[0]} < \{parts[1]}`,
+        qb::ScalarFunction::Le => `\{parts[0]} <= \{parts[1]}`,
+        qb::ScalarFunction::Gt => `\{parts[0]} > \{parts[1]}`,
+        qb::ScalarFunction::Ge => `\{parts[0]} >= \{parts[1]}`,
+        qb::ScalarFunction::And => `(\{parts[0]} AND \{parts[1]})`,
+        qb::ScalarFunction::Or => `(\{parts[0]} OR \{parts[1]})`,
+        qb::ScalarFunction::Not => `NOT (\{parts[0]})`,
+        qb::ScalarFunction::IsNotNull => `(\{parts[0]}) IS NOT NULL`,
+        qb::ScalarFunction::BoolConst(b) => if b { "1 = 1" } else { "1 = 0" },
+    }
+};
+
+type Arguments = struct {
+    sql: Array(String),
+    ctx: RenderCtx
+};
+
+// Only a literal NULL in the checked builder is known to be absent at render time.
+def bound_null: Fn(qb::Expr, RenderCtx) -> Bool = fn(expr, ctx) {
+    match expr {
+        qb::Expr::AllocatedBind(b) => b.index > 0 && b.index <= array::length(ctx.builder_bindings) &&
+            ctx.builder_bindings[b.index - 1] == qb::Val::None,
+        _ => False
+    }
+};
+
+def case_with_else: Fn(Array(String), Emitted) -> Emitted = fn(arms, fallback) {
+    if array::length(arms) == 0 {
+        fallback
+    } else {
+        {sql: `CASE \{util::join_strs(arms, " ")} ELSE \{fallback.sql} END`, ctx: fallback.ctx}
+    }
+};
+
+// Predicate syntax belongs in CASE guards. Keep UNKNOWN as NULL when the
+// enclosing expression needs a Boolean value, and bind each SQL occurrence.
+def is_two_valued_predicate: Fn(qb::Expr) -> Bool = fn(expr) {
+    match expr {
+        qb::Expr::Exists(_) => True,
+        qb::Expr::Scalar(call) => match call.function {
+            qb::ScalarFunction::BoolConst(_) => True,
+            qb::ScalarFunction::IsNotNull => True,
+            qb::ScalarFunction::Not => array::length(call.args) == 1 && is_two_valued_predicate(call.args[0]),
+            qb::ScalarFunction::And => array::length(call.args) == 2 &&
+                is_two_valued_predicate(call.args[0]) && is_two_valued_predicate(call.args[1]),
+            qb::ScalarFunction::Or => array::length(call.args) == 2 &&
+                is_two_valued_predicate(call.args[0]) && is_two_valued_predicate(call.args[1]),
+            _ => False,
+        },
+        _ => False,
+    }
+};
+
+def contains_exists: Fn(qb::Expr) -> Bool = fn(expr) {
+    match expr {
+        qb::Expr::Exists(_) => True,
+        qb::Expr::Scalar(call) => array::any(call.args, contains_exists),
+        _ => False,
+    }
+};
+
+def negate_for_exists: Fn(qb::Expr) -> qb::Expr = fn(expr) {
+    match expr {
+        qb::Expr::Scalar(call) => {
+            if call.function == qb::ScalarFunction::Not && array::length(call.args) == 1 {
+                call.args[0]
+            } else if call.function == qb::ScalarFunction::And && array::length(call.args) == 2 {
+                qb::scalar(qb::ScalarFunction::Or, [negate_for_exists(call.args[0]), negate_for_exists(call.args[1])])
+            } else if call.function == qb::ScalarFunction::Or && array::length(call.args) == 2 {
+                qb::scalar(qb::ScalarFunction::And, [negate_for_exists(call.args[0]), negate_for_exists(call.args[1])])
+            } else {
+                qb::scalar(qb::ScalarFunction::Not, [expr])
+            }
+        },
+        _ => qb::scalar(qb::ScalarFunction::Not, [expr]),
+    }
+};
+
+def emit_case_value: Fn(qb::Expr, RenderCtx) -> Emitted = fn(expr, ctx) {
+    match expr {
+        qb::Expr::Scalar(call) => match call.function {
+            qb::ScalarFunction::BoolConst(b) => {sql: if b { "TRUE" } else { "FALSE" }, ctx},
+            _ => if array::any([
+                qb::ScalarFunction::Eq, qb::ScalarFunction::Ne, qb::ScalarFunction::Lt,
+                qb::ScalarFunction::Le, qb::ScalarFunction::Gt, qb::ScalarFunction::Ge,
+                qb::ScalarFunction::And, qb::ScalarFunction::Or, qb::ScalarFunction::Not,
+                qb::ScalarFunction::IsNotNull, qb::ScalarFunction::RegexMatch
+            ], fn(op) { op == call.function }) { emit_boolean_value(expr, ctx) }
+            else { emit_expr(expr, ctx) },
+        },
+        qb::Expr::Exists(_) => emit_boolean_value(expr, ctx),
+        _ => emit_expr(expr, ctx),
+    }
+};
+
+def emit_boolean_value: Fn(qb::Expr, RenderCtx) -> Emitted = fn(expr, ctx) {
+    let fallback = fn() {
+        let positive = emit_expr(expr, ctx);
+        let negative = emit_expr(expr, positive.ctx);
+        {sql: `CASE WHEN (\{positive.sql}) THEN TRUE WHEN NOT (\{negative.sql}) THEN FALSE END`, ctx: negative.ctx}
+    };
+    if is_two_valued_predicate(expr) {
+        let emitted = emit_expr(expr, ctx);
+        {sql: `CASE WHEN (\{emitted.sql}) THEN TRUE ELSE FALSE END`, ctx: emitted.ctx}
+    } else if contains_exists(expr) {
+        match expr {
+            qb::Expr::Scalar(call) => {
+                if call.function == qb::ScalarFunction::Not && array::length(call.args) == 1 {
+                    match call.args[0] {
+                        qb::Expr::Scalar(inner) => if inner.function == qb::ScalarFunction::Not
+                            || inner.function == qb::ScalarFunction::And
+                            || inner.function == qb::ScalarFunction::Or {
+                            emit_case_value(negate_for_exists(call.args[0]), ctx)
+                        } else { fallback() },
+                        _ => fallback(),
+                    }
+                } else if call.function == qb::ScalarFunction::And && array::length(call.args) == 2 {
+                    if is_two_valued_predicate(call.args[0]) {
+                        let guard = emit_expr(call.args[0], ctx);
+                        let rest = emit_case_value(call.args[1], guard.ctx);
+                        {sql: `CASE WHEN (\{guard.sql}) THEN \{rest.sql} ELSE FALSE END`, ctx: rest.ctx}
+                    } else if is_two_valued_predicate(call.args[1]) {
+                        let guard = emit_expr(call.args[1], ctx);
+                        let rest = emit_case_value(call.args[0], guard.ctx);
+                        {sql: `CASE WHEN (\{guard.sql}) THEN \{rest.sql} ELSE FALSE END`, ctx: rest.ctx}
+                    } else { fallback() }
+                } else if call.function == qb::ScalarFunction::Or && array::length(call.args) == 2 {
+                    if is_two_valued_predicate(call.args[0]) {
+                        let guard = emit_expr(call.args[0], ctx);
+                        let rest = emit_case_value(call.args[1], guard.ctx);
+                        {sql: `CASE WHEN (\{guard.sql}) THEN TRUE ELSE \{rest.sql} END`, ctx: rest.ctx}
+                    } else if is_two_valued_predicate(call.args[1]) {
+                        let guard = emit_expr(call.args[1], ctx);
+                        let rest = emit_case_value(call.args[0], guard.ctx);
+                        {sql: `CASE WHEN (\{guard.sql}) THEN TRUE ELSE \{rest.sql} END`, ctx: rest.ctx}
+                    } else { fallback() }
+                } else { fallback() }
+            },
+            _ => fallback(),
+        }
+    } else {
+        fallback()
+    }
+};
+
+// Only the ELSE branch continues a searched CASE. Emit each arm before visiting
+// the next one so the bindings follow the SQL and the first match keeps priority.
+def emit_if: Fn(Array(qb::Expr), Arguments) -> Emitted = fn(args, state) {
+    let null_then = bound_null(args[1], state.ctx);
+    let null_else = bound_null(args[2], state.ctx);
+    let default_to_else = match args[0] {
+        qb::Expr::Scalar(test) => test.function == qb::ScalarFunction::IsNotNull && test.args == [args[1]],
+        _ => False
+    };
+    if null_then != null_else {
+        // Omit the NULL result arm for type inference. UNKNOWN takes the ELSE arm.
+        let value = if null_then { args[2] } else { args[1] };
+        let condition = emit_expr(args[0], state.ctx);
+        let result = emit_case_value(value, condition.ctx);
+        let guard = if null_then { `(CASE WHEN \{condition.sql} THEN FALSE ELSE TRUE END)` } else { condition.sql };
+        let arms = array::push(state.sql, `WHEN \{guard} THEN \{result.sql}`);
+        {sql: `CASE \{util::join_strs(arms, " ")} END`, ctx: result.ctx}
+    } else if default_to_else {
+        let left = emit_case_value(args[1], state.ctx);
+        let right = emit_case_value(args[2], left.ctx);
+        case_with_else(state.sql, {sql: `COALESCE(\{left.sql}, \{right.sql})`, ctx: right.ctx})
+    } else {
+        let condition = emit_expr(args[0], state.ctx);
+        let result = emit_case_value(args[1], condition.ctx);
+        let arms = array::push(state.sql, `WHEN \{condition.sql} THEN \{result.sql}`);
+        match args[2] {
+            qb::Expr::Scalar(tail) => if tail.function == qb::ScalarFunction::If {
+                emit_if(tail.args, {sql: arms, ctx: result.ctx})
+            } else {
+                case_with_else(arms, emit_case_value(args[2], result.ctx))
+            },
+            tail => case_with_else(arms, emit_case_value(tail, result.ctx)),
+        }
+    }
+};
+
+// OneQuery can treat an empty string comparison operand as NULL.
+def empty_string_inequality: Fn(qb::Expr, Array(qb::Val)) -> Option(qb::ColumnRef) = fn(expr, bindings) {
+    match expr {
+        qb::Expr::Scalar(call) => if call.function == qb::ScalarFunction::Ne && array::length(call.args) == 2 {
+            match (call.args[0], call.args[1]) {
+                (qb::Expr::Column(ref), qb::Expr::AllocatedBind(binding)) =>
+                    if array::get(bindings, binding.index - 1) == Some(qb::Val::String("")) { Some(ref) } else { None },
+                _ => None,
+            }
+        } else { None },
+        _ => None,
+    }
+};
+
+def take_outer_nonempty: Fn(qb::Expr, qb::Exists, Array(qb::Val)) -> Option((qb::ColumnRef, Option(qb::Expr))) =
+fn(expr, ex, bindings) {
+    match empty_string_inequality(expr, bindings) {
+        Some(ref) => if ref.source != ex.source.alias &&
+            array::all(ex.path, fn(join) { join.source.alias != ref.source }) &&
+            array::any(ex.pairs, fn(pair) { pair.left.source == ref.source }) {
+            Some((ref, None))
+        } else { None },
+        None => match expr {
+            qb::Expr::Scalar(call) => if call.function == qb::ScalarFunction::And && array::length(call.args) == 2 {
+                let left = call.args[0];
+                let right = call.args[1];
+                match take_outer_nonempty(left, ex, bindings) {
+                    Some((ref, rest)) => Some((ref, Some(match rest {
+                        Some(tail) => qb::scalar(qb::ScalarFunction::And, [tail, right]),
+                        None => right,
+                    }))),
+                    None => match take_outer_nonempty(right, ex, bindings) {
+                        Some((ref, rest)) => Some((ref, Some(match rest {
+                            Some(tail) => qb::scalar(qb::ScalarFunction::And, [left, tail]),
+                            None => left,
+                        }))),
+                        None => None,
+                    },
+                }
+            } else { None },
+            _ => None,
+        },
+    }
+};
+
+// OneQuery rejects OR-ed EXISTS branches sharing a non-equality correlation.
+// Factor out only a common outer-row guard from plain, positive EXISTS.
+def factor_exists_nonempty: Fn(qb::Expr, Array(qb::Val)) -> Option((qb::ColumnRef, qb::Expr)) = fn(expr, bindings) {
+    match expr {
+        qb::Expr::Exists(ex) => if ex.negated || ex.peer != None || ex.link != None ||
+            ex.alternatives != None || ex.grouping != [] || ex.having != [] {
+            None
+        } else {
+            match ex.filter {
+                Some(filter) => match take_outer_nonempty(filter, ex, bindings) {
+                    Some((ref, remainder)) => Some((ref, qb::Expr::Exists(ex <~ {filter: remainder}))),
+                    None => None,
+                },
+                None => None,
+            }
+        },
+        qb::Expr::Scalar(call) => if call.function == qb::ScalarFunction::Or && array::length(call.args) == 2 {
+            match (factor_exists_nonempty(call.args[0], bindings), factor_exists_nonempty(call.args[1], bindings)) {
+                (Some((left, l)), Some((right, r))) => if left == right {
+                    Some((left, qb::scalar(qb::ScalarFunction::Or, [l, r])))
+                } else { None },
+                _ => None,
+            }
+        } else { None },
+        _ => None,
+    }
+};
+
+pub def emit_expr: Fn(qb::Expr, RenderCtx) -> Emitted = fn(expr, ctx) {
+    match expr {
+        // Host-bound symbolic parameters stay in text order without adding occurrence bindings.
+        qb::Expr::Exists(ex) => render_exists(ex, ctx),
+        qb::Expr::Parameter(index) => if index >= 0 {
+            {sql: `:__dari_\{index}`, ctx}
+        } else {
+            fail!("invalid symbolic parameter", index)
+        },
+        qb::Expr::Column(ref) => if qb::is_sql_identifier(ref.source) && qb::is_sql_identifier(
+            ref.column
+        ) {
+            let ident = `\`\{ref.source}\`.\`\{ref.column}\``;
+            {sql: if is_uuid_ref(ctx, ref) { `CAST(\{ident} AS varchar)` } else { ident }, ctx}
+        } else {
+            fail!("invalid UQL column identifier", ref)
+        },
+        qb::Expr::AllocatedBind(binding) => if binding.index > 0 && binding.index <= array::length(
+            ctx.builder_bindings
+        ) {
+            {
+                sql: "?",
+                ctx: {...ctx, occurrences: array::push(ctx.occurrences, ctx.builder_bindings[binding.index - 1])}
+            }
+        } else {
+            fail!("binding handle is not registered in builder context", binding)
+        },
+        qb::Expr::Scalar(call) => match call.function {
+            qb::ScalarFunction::Ne => match empty_string_inequality(expr, ctx.builder_bindings) {
+                Some(ref) => {
+                    let column = emit_expr(qb::Expr::Column(ref), ctx);
+                    {sql: `length(\{column.sql}) > 0`, ctx: column.ctx}
+                },
+                None => {
+                    let args = emit_n(call.args, 1, ctx);
+                    {sql: scalar_sql(call.function, args.sql), ctx: args.ctx}
+                },
+            },
+            qb::ScalarFunction::Or => match factor_exists_nonempty(expr, ctx.builder_bindings) {
+                Some((ref, remainder)) => {
+                    let column = emit_expr(qb::Expr::Column(ref), ctx);
+                    let branches = emit_expr(remainder, column.ctx);
+                    // EXISTS is two-valued even when the outer column is NULL.
+                    {sql: `(\{column.sql} IS NOT NULL AND length(\{column.sql}) > 0 AND \{branches.sql})`, ctx: branches.ctx}
+                },
+                None => emit_or(expr, call.args, ctx),
+            },
+            qb::ScalarFunction::If => emit_if(call.args, {sql: [], ctx}),
+            qb::ScalarFunction::CheckedParse(kind) => checked_parse_sql(kind, call.args[0], ctx),
+            qb::ScalarFunction::UtcDaysAgo => utc_days_ago_sql(call.args, ctx),
+            qb::ScalarFunction::UtcTimeBucket(spec) => utc_bucket_sql(spec, call.args[0], ctx),
+            qb::ScalarFunction::EpochMillisToUtc => epoch_millis_to_utc_sql(call.args, ctx),
+            qb::ScalarFunction::ZonedTimeBucket(unit) => zoned_time_bucket_sql(unit, call.args, ctx),
+            _ => do {
+                let args = emit_n(call.args, 1, ctx);
+                {sql: scalar_sql(call.function, args.sql), ctx: args.ctx}
+            },
+        },
+    }
+};
+
+def emit_or: Fn(qb::Expr, Array(qb::Expr), RenderCtx) -> Emitted = fn(expr, operands, ctx) {
+    match qb::equality_set(expr) {
+        Some(set) => {
+            let column_input = match set.input { qb::Expr::Column(_) => True, _ => False };
+            let all_non_null_binds = array::all(set.values, fn(value) {
+                match value {
+                    qb::Expr::AllocatedBind(binding) => match array::get(ctx.builder_bindings, binding.index - 1) {
+                        Some(qb::Val::None) => False,
+                        Some(_) => True,
+                        None => False,
+                    },
+                    _ => False,
+                }
+            });
+            if column_input && array::length(set.values) > 1 && all_non_null_binds {
+                let input = emit_expr(set.input, ctx);
+                let values = render_exprs(set.values, input.ctx);
+                {sql: `\{input.sql} IN (\{values.sql})`, ctx: values.ctx}
+            } else {
+                let args = emit_n(operands, 1, ctx);
+                {sql: scalar_sql(qb::ScalarFunction::Or, args.sql), ctx: args.ctx}
+            }
+        },
+        None => do {
+            let args = emit_n(operands, 1, ctx);
+            {sql: scalar_sql(qb::ScalarFunction::Or, args.sql), ctx: args.ctx}
+        },
+    }
+};
+
+pub def render_expr_with_context: Fn(qb::Expr, qb::BuildCtx) -> qb::Query = fn(expr, builder) {
+    let emitted = emit_expr(expr, context([], builder.bindings) <~ {column_refs: expr_columns(expr)});
+    {sql: emitted.sql, bindings: emitted.ctx.occurrences}
+};
+
+def quoted: Fn(String) -> String = fn(identifier) {
+    if qb::is_sql_identifier(identifier) {
+        `\`\{identifier}\``
+    } else {
+        fail!("invalid UQL identifier", identifier)
+    }
+};
+
+// OneQuery rejects RFC3339 `YYYY-MM-DDTHH:MM:SS.sssZ` text as a datetime
+// literal; it accepts `YYYY-MM-DD HH:MM:SS` with second precision only.
+// Rendering itself never inlines time values (they always travel as
+// positional `?` bindings); hosts that must inline a literal on the submission
+// side convert the canonical model value with this helper instead.  Fractional
+// milliseconds are truncated (not rounded) and the `T`/`Z` marks are dropped.
+pub def datetime_literal: Fn(String) -> String = fn(value) {
+    let normalized = edsl::rfc3339_key(value);
+    let seconds = string::split(normalized, ".")[0];
+    string::replace(seconds, "T", " ")
+};
+
+def render_exprs: Fn(Array(qb::Expr), RenderCtx) -> Emitted = fn(exprs, ctx) {
+    let initial: Arguments = {sql: [], ctx};
+    let parts = array::fold(
+        exprs,
+        initial,
+        fn(state, expr) {
+            let value = emit_expr(expr, state.ctx);
+            {sql: array::push(state.sql, value.sql), ctx: value.ctx}
+        }
+    );
+    {sql: util::join_strs(parts.sql, ", "), ctx: parts.ctx}
+};
+
+def expr_columns: Fn(qb::Expr) -> Array(qb::ColumnRef) = fn(expr) {
+    match expr {
+        qb::Expr::Column(ref) => [ref],
+        qb::Expr::Scalar(call) => array::flat_map(call.args, expr_columns),
+        qb::Expr::Exists(ex) => exists_columns(ex),
+        _ => [],
+    }
+};
+
+def filter_columns: Fn(Option(qb::Expr)) -> Array(qb::ColumnRef) = fn(filter) {
+    match filter { Some(expr) => expr_columns(expr), None => [] }
+};
+
+def pair_columns: Fn(qb::ColumnEq) -> Array(qb::ColumnRef) = fn(pair) { [pair.left, pair.right] };
+
+def correlation_columns: Fn(Array(qb::ColumnEq), Option(Array(Array(qb::ColumnEq)))) -> Array(qb::ColumnRef) =
+fn(pairs, alternatives) {
+    match alternatives {
+        Some(branches) => array::flat_map(array::concat(branches), pair_columns),
+        None => array::flat_map(pairs, pair_columns)
+    }
+};
+
+def aggregate_columns: Fn(qb::AggregateCall) -> Array(qb::ColumnRef) = fn(call) {
+    let latest = match call.latest {
+        Some(order) => array::concat([[order.time], order.ties]),
+        None => []
+    };
+    array::concat([expr_columns(call.arg), filter_columns(call.filter), latest])
+};
+
+def having_columns: Fn(qb::Having) -> Array(qb::ColumnRef) = fn(item) {
+    let measure = match item.measure {
+        qb::HavingMeasure::Call(call) => aggregate_columns(call),
+        qb::HavingMeasure::Ref(_) => []
+    };
+    array::concat([measure, expr_columns(item.threshold)])
+};
+
+def join_columns: Fn(qb::JoinCondition) -> Array(qb::ColumnRef) = fn(condition) {
+    match condition {
+        qb::JoinCondition::Eq(pair) => pair_columns(pair),
+        qb::JoinCondition::Predicate(expr) => expr_columns(expr),
+        qb::JoinCondition::Exists(ex) => exists_columns(ex),
+        qb::JoinCondition::And(items) => array::flat_map(items, join_columns),
+        qb::JoinCondition::Or(items) => array::flat_map(items, join_columns),
+    }
+};
+
+// Only correlated references escape the local EXISTS scope. Sibling subqueries
+// can reuse an alias for different sources.
+def exists_columns: Fn(qb::Exists) -> Array(qb::ColumnRef) = fn(ex) {
+    let local = match ex.peer {
+        Some(peer) => [peer.origin.alias, peer.peer.alias],
+        None => match ex.link {
+            Some(link) => array::concat([[ex.source.alias, link.source.alias],
+                match link.tail { Some(tail) => [tail.source.alias], None => [] }]),
+            None => array::concat([[ex.source.alias], array::map(ex.path, fn(join) { join.source.alias })]),
+        },
+    };
+    array::filter(exists_body_columns(ex), fn(ref) {
+        !array::any(local, fn(alias) { alias == ref.source })
+    })
+};
+
+def exists_body_columns: Fn(qb::Exists) -> Array(qb::ColumnRef) = fn(ex) {
+    match ex.peer {
+        Some(peer) => array::concat([
+            array::flat_map([peer.branch_a.origin, peer.branch_a.peer, peer.branch_b.origin, peer.branch_b.peer], pair_columns),
+            filter_columns(peer.origin_filter), filter_columns(peer.peer_filter),
+        ]),
+        None => {
+            let pairs = correlation_columns(ex.pairs, ex.alternatives);
+            match ex.link {
+                Some(link) => array::concat([
+                    pairs, correlation_columns(link.pairs, link.alternatives), filter_columns(link.filter),
+                    match link.tail { Some(tail) => array::flat_map(tail.pairs, pair_columns), None => [] }
+                ]),
+                None => array::concat([
+                    pairs, array::flat_map(ex.path, fn(join) { join_columns(join.condition) }),
+                    filter_columns(ex.filter), array::flat_map(ex.grouping, expr_columns),
+                    array::flat_map(ex.having, having_columns),
+                ]),
+            }
+        }
+    }
+};
+
+def order_columns: Fn(qb::OrderBy) -> Array(qb::ColumnRef) = fn(item) {
+    match item.key {
+        qb::OrderKey::Expr(expr) => expr_columns(expr),
+        qb::OrderKey::Aggregate(call) => aggregate_columns(call),
+        qb::OrderKey::AggregateRef(_) => [],
+    }
+};
+
+def plan_columns: Fn(qb::Plan) -> Array(qb::ColumnRef) = fn(plan) {
+    let projection = array::flat_map(array::concat([plan.projection, plan.internal_measures]), fn(item) {
+        match item {
+            qb::SelectItem::Expr(expr) => expr_columns(expr),
+            qb::SelectItem::NamedExpr(named) => expr_columns(named.expr),
+            qb::SelectItem::Aggregate(call) => aggregate_columns(call),
+            qb::SelectItem::Computed(_) => [],
+        }
+    });
+    let partition = match plan.partition {
+        Some(pt) => array::concat([array::flat_map(pt.partition_by, expr_columns), array::flat_map(pt.order_by, order_columns)]),
+        None => []
+    };
+    array::concat([
+        projection, filter_columns(plan.filter), array::flat_map(plan.exists, exists_columns),
+        array::flat_map(plan.joins, fn(join) { join_columns(join.condition) }),
+        array::flat_map(plan.grouping, expr_columns), array::flat_map(plan.having, having_columns),
+        array::flat_map(plan.ordering, order_columns), partition,
+        array::map(plan.scalar_comparisons, fn(cmp) { cmp.outer }),
+        array::map(plan.ranked_key_comparisons, fn(cmp) { cmp.outer }),
+    ])
+};
+
+def unique_columns: Fn(Array(String)) -> Array(String) = fn(columns) {
+    array::fold(columns, [].ty!(Array(String)), fn(seen, column) {
+        if array::any(seen, fn(item) { item == column }) { seen } else { array::push(seen, column) }
+    })
+};
+
+def columns_of: Fn(Array(qb::ColumnRef), String) -> Array(String) = fn(refs, alias) {
+    unique_columns(array::flat_map(refs, fn(ref) { if ref.source == alias { [ref.column] } else { [] } }))
+};
+
+def render_source_table: Fn(qb::Source, Array(String), RenderCtx) -> Emitted = fn(source, columns, ctx) {
+    let scope_refs = filter_columns(source.scope);
+    let required = unique_columns(array::concat([columns, columns_of(scope_refs, source.alias)]));
+    let table = qb::source_table_projection(source, quoted, Some(required));
+    match source.scope {
+        None => {sql: table, ctx},
+        Some(expr) => {
+            let predicate = emit_expr(expr, ctx <~ {column_refs: scope_refs});
+            let projection = if columns == [] { "1" } else { util::join_strs(array::map(columns, quoted), ", ") };
+            {sql: `(SELECT \{projection} FROM \{table} AS \{quoted(source.alias)} WHERE \{predicate.sql})`,
+                ctx: predicate.ctx <~ {column_refs: ctx.column_refs}}
+        },
+    }
+};
+
+def render_source: Fn(qb::Source, RenderCtx) -> Emitted = fn(source, ctx) {
+    let columns = array::filter(columns_of(ctx.column_refs, source.alias), fn(column) {
+        !array::any(source.match_groups, fn(group) { group.marker == column })
+    });
+    let base_keys = array::flat_map(source.match_groups, fn(group) {
+        let identity = match group.identity {
+            Some(key) => if qb::match_group_needs_lookup(group) { [] } else { [key] },
+            None => [],
+        };
+        array::concat([array::map(group.pairs, fn(pair) { pair.0 }), identity])
+    });
+    let base = render_source_table(source, unique_columns(array::concat([columns, base_keys])), ctx);
+    let initial: Arguments = {sql: [], ctx: base.ctx};
+    let lookup_groups = array::filter(source.match_groups, qb::match_group_needs_lookup);
+    let lookups = array::fold(lookup_groups, initial, fn(state, group) {
+        let keys = array::map(group.pairs, fn(pair) { pair.1 });
+        let needed = match group.identity { Some(key) => array::push(keys, key), None => keys };
+        let lookup = render_source_table(source, unique_columns(needed), state.ctx);
+        {sql: array::push(state.sql, lookup.sql), ctx: lookup.ctx}
+    });
+    let table = qb::source_match_projection(source, base.sql, lookups.sql, quoted, "varchar", Some(columns));
+    {sql: `\{table} AS \{quoted(source.alias)}`, ctx: lookups.ctx}
+};
+
+def render_branch: Fn(qb::UnionBranch, RenderCtx) -> Emitted = fn(branch, ctx) {
+    let refs = array::concat([array::flat_map(branch.outputs, fn(item) { expr_columns(item.expr) }), filter_columns(branch.filter)]);
+    let initial: Arguments = {sql: [], ctx: ctx <~ {column_refs: refs}};
+    let items = array::fold(
+        branch.outputs,
+        initial,
+        fn(state, item) {
+            let value = emit_expr(item.expr, state.ctx);
+            {sql: array::push(state.sql, `\{value.sql} AS \{quoted(item.name)}`), ctx: value.ctx}
+        }
+    );
+    let source = render_source(branch.source, items.ctx);
+    let filtered: Emitted = match branch.filter {
+        Some(expr) => {
+            let value = emit_expr(expr, source.ctx);
+            {sql: ` WHERE \{value.sql}`, ctx: value.ctx}
+        },
+        None => {sql: "", ctx: source.ctx},
+    };
+    {
+        sql: `SELECT \{util::join_strs(items.sql, ", ")} FROM \{source.sql}\{filtered.sql}`,
+        ctx: filtered.ctx <~ {column_refs: ctx.column_refs}
+    }
+};
+
+def render_from: Fn(qb::Plan, RenderCtx) -> Emitted = fn(plan, ctx) {
+    match plan.derived {
+        None => render_source(plan.sources[0], ctx),
+        Some(derived) => {
+            let initial: Arguments = {sql: [], ctx};
+            let branches = array::fold(
+                derived.branches,
+                initial,
+                fn(state, branch) {
+                    let value = render_branch(branch, state.ctx);
+                    {sql: array::push(state.sql, value.sql), ctx: value.ctx}
+                }
+            );
+            {
+                sql: `(\{util::join_strs(branches.sql, " UNION ALL ")}) AS \{quoted(derived.alias)}`,
+                ctx: branches.ctx
+            }
+        },
+    }
+};
+
+def column_sql: Fn(qb::ColumnRef, RenderCtx) -> String = fn(ref, ctx) {
+    let ident = `\{quoted(ref.source)}.\{quoted(ref.column)}`;
+    if is_uuid_ref(ctx, ref) { `CAST(\{ident} AS varchar)` } else { ident }
+};
+
+def render_on: Fn(qb::JoinCondition, RenderCtx) -> Emitted = fn(condition, ctx) {
+    match condition {
+        qb::JoinCondition::Eq(eq) => {sql: `\{column_sql(eq.left, ctx)} = \{column_sql(eq.right, ctx)}`, ctx},
+        qb::JoinCondition::Predicate(expr) => emit_expr(expr, ctx),
+        qb::JoinCondition::Exists(ex) => render_exists(ex, ctx),
+        qb::JoinCondition::And(items) => {
+            let initial: Arguments = {sql: [], ctx};
+            let parts = array::fold(
+                items,
+                initial,
+                fn(state, item) {
+                    let value = render_on(item, state.ctx);
+                    {sql: array::push(state.sql, value.sql), ctx: value.ctx}
+                }
+            );
+            {sql: `(\{util::join_strs(parts.sql, " AND ")})`, ctx: parts.ctx}
+        },
+        qb::JoinCondition::Or(items) => {
+            let initial: Arguments = {sql: [], ctx};
+            let parts = array::fold(
+                items,
+                initial,
+                fn(state, item) {
+                    let value = render_on(item, state.ctx);
+                    {sql: array::push(state.sql, value.sql), ctx: value.ctx}
+                }
+            );
+            {sql: `(\{util::join_strs(parts.sql, " OR ")})`, ctx: parts.ctx}
+        },
+    }
+};
+
+def render_join: Fn(qb::Join, RenderCtx) -> Emitted = fn(join, ctx) {
+    let source = render_source(join.source, ctx);
+    let on = render_on(join.condition, source.ctx);
+    let kind = match join.kind {
+        qb::JoinKind::Inner => "INNER JOIN",
+        qb::JoinKind::Left => "LEFT JOIN",
+    };
+    {sql: `\{kind} \{source.sql} ON \{on.sql}`, ctx: on.ctx}
+};
+
+def aggregate: Fn(qb::AggregateCall, RenderCtx) -> Emitted = fn(call, ctx) {
+    if call.function == qb::AggregateFunction::Latest {
+        if call.filter != None {
+            fail!("Latest does not support aggregate-local filter; apply row filters before grouping")
+        } else { () };
+        let time = match call.latest {
+            Some(order) => order.time,
+            None => fail!("Latest ordering is required")
+        };
+        let arg = emit_expr(call.arg, ctx);
+        {
+            sql: `max(CASE WHEN \{quoted(time.source)}.\`__latest_row\` = 1 AND \{quoted(time.source)}.\{quoted(time.column)} IS NOT NULL THEN \{arg.sql} END)`,
+            ctx: arg.ctx
+        }
+    } else {
+        // The spec has no aggregate-level FILTER clause; the local predicate folds
+        // into a CASE without ELSE, and the closed aggregate set ignores its NULLs,
+        // which is exactly the FILTER semantics. The CASE text places the
+        // predicate before the aggregate argument, so the predicate renders first
+        // and every positional `?` is pushed in text order.
+        let distinct = if call.distinct {
+            "DISTINCT "
+        } else {
+            ""
+        };
+        let filtered: Emitted = match call.filter {
+            Some(expr) => {
+                let value = emit_expr(expr, ctx);
+                let arg = emit_expr(call.arg, value.ctx);
+                {sql: `CASE WHEN \{value.sql} THEN \{arg.sql} ELSE NULL END`, ctx: arg.ctx}
+            },
+            None => emit_expr(call.arg, ctx),
+        };
+        // OneQuery can yield NULL for ungrouped count(...) on an empty window;
+        // COALESCE keeps the non-null Int contract on the SQL side.
+        let call_sql = `\{qb::aggregate_name(call.function)}(\{distinct}\{filtered.sql})`;
+        if call.function == qb::AggregateFunction::Count {
+            {sql: `COALESCE(\{call_sql}, 0)`, ctx: filtered.ctx}
+        } else {
+            {sql: call_sql, ctx: filtered.ctx}
+        }
+    }
+};
+
+def measure: Fn(qb::Plan, String, RenderCtx) -> Emitted = fn(plan, name, ctx) {
+    let found = qb::computed_operand(plan, name);
+    match found {
+        Some(qb::SelectItem::Aggregate(call)) => aggregate(call, ctx),
+        Some(qb::SelectItem::Computed(ca)) => {
+            let left = measure(plan, ca.left, ctx);
+            let right = measure(plan, ca.right, left.ctx);
+            let op = match ca.op {
+                qb::ComputedOp::Add => "+",
+                qb::ComputedOp::Sub => "-"
+            };
+            {sql: `(\{left.sql} \{op} \{right.sql})`, ctx: right.ctx}
+        },
+        _ => fail!("UQL measure references an undeclared aggregate", name),
+    }
+};
+
+def projected_expr: Fn(qb::NamedExprItem, RenderCtx) -> Emitted = fn(named, ctx) {
+    if !array::any(ctx.epoch_columns, fn(name) { name == named.alias }) { emit_expr(named.expr, ctx) }
+    else {
+        match named.expr {
+            qb::Expr::Column(_) => {
+                let value = emit_expr(named.expr, ctx);
+                value <~ {sql: instant_millis(value.sql)}
+            },
+            qb::Expr::Scalar(call) => match call.function {
+                qb::ScalarFunction::UtcTimeBucket(spec) => {
+                    let value = call.args[0];
+                    let raw = match value {
+                        qb::Expr::Scalar(inner) => if inner.function == qb::ScalarFunction::EpochMillisToUtc {
+                            Some(inner.args[0])
+                        } else { None },
+                        _ => None
+                    };
+                    match raw {
+                        Some(epoch) => utc_bucket_sql(spec <~ {encoding: qb::UtcBucketEncoding::EpochMillis}, epoch, ctx),
+                        None => if spec.unit == qb::UtcBucketUnit::Month {
+                            let rendered = emit_expr(value, ctx);
+                            rendered <~ {sql: bucket_start_millis(timestamp_bucket(spec.unit, rendered.sql))}
+                        } else {
+                            let rendered = emit_expr(value, ctx);
+                            let seconds = if spec.unit == qb::UtcBucketUnit::Day { 86400 } else { 3600 };
+                            rendered <~ {sql: `CAST(FLOOR(CAST(UNIX_TIMESTAMP(\{rendered.sql}) AS DOUBLE) / \{seconds}) * \{seconds * 1000} AS BIGINT)`}
+                        }
+                    }
+                },
+                qb::ScalarFunction::ZonedTimeBucket(unit) => {
+                    let bucket = zoned_time_bucket_sql(unit, call.args, ctx);
+                    bucket <~ {sql: bucket_start_millis(bucket.sql)}
+                },
+                _ => emit_expr(named.expr, ctx),
+            },
+            _ => emit_expr(named.expr, ctx),
+        }
+    }
+};
+
+def grouping_or_order_expr: Fn(qb::Expr, qb::Plan, RenderCtx) -> Emitted = fn(expr, plan, ctx) {
+    let epoch_candidate = match expr {
+        qb::Expr::Column(_) => True,
+        qb::Expr::Scalar(call) => match call.function {
+            qb::ScalarFunction::UtcTimeBucket(_) => True,
+            qb::ScalarFunction::ZonedTimeBucket(_) => True,
+            _ => False,
+        },
+        _ => False,
+    };
+    let encoded = if epoch_candidate {
+        array::find(plan.projection, fn(item) {
+            match item {
+                qb::SelectItem::NamedExpr(named) => named.expr == expr &&
+                    array::any(ctx.epoch_columns, fn(name) { name == named.alias }),
+                _ => False,
+            }
+        })
+    } else { None };
+    match encoded {
+        Some(qb::SelectItem::NamedExpr(named)) => projected_expr(named, ctx),
+        _ => emit_expr(expr, ctx)
+    }
+};
+
+def select_item: Fn(qb::SelectItem, qb::Plan, RenderCtx) -> Emitted = fn(item, plan, ctx) {
+    match item {
+        qb::SelectItem::Expr(expr) => emit_expr(expr, ctx),
+        qb::SelectItem::NamedExpr(named) => {
+            let value = projected_expr(named, ctx);
+            {sql: `\{value.sql} AS \{quoted(named.alias)}`, ctx: value.ctx}
+        },
+        qb::SelectItem::Aggregate(call) => {
+            let value = aggregate(call, ctx);
+            {sql: `\{value.sql} AS \{quoted(call.alias)}`, ctx: value.ctx}
+        },
+        qb::SelectItem::Computed(ca) => {
+            let value = measure(plan, ca.alias, ctx);
+            {sql: `\{value.sql} AS \{quoted(ca.alias)}`, ctx: value.ctx}
+        },
+    }
+};
+
+def order_key: Fn(qb::OrderKey, qb::Plan, RenderCtx) -> Emitted = fn(key, plan, ctx) {
+    match key {
+        qb::OrderKey::Expr(expr) => grouping_or_order_expr(expr, plan, ctx),
+        qb::OrderKey::AggregateRef(ref) => measure(plan, ref.alias, ctx),
+        qb::OrderKey::Aggregate(call) => aggregate(call, ctx),
+    }
+};
+
+def order_item: Fn(qb::OrderBy, qb::Plan, RenderCtx) -> Emitted = fn(item, plan, ctx) {
+    let key = order_key(item.key, plan, ctx);
+    {sql: ordered_sql(key.sql, item.direction), ctx: key.ctx}
+};
+
+def having_item: Fn(qb::Having, qb::Plan, RenderCtx) -> Emitted = fn(item, plan, ctx) {
+    let value = match item.measure {
+        qb::HavingMeasure::Ref(ref) => measure(plan, ref.alias, ctx),
+        qb::HavingMeasure::Call(call) => aggregate(call, ctx),
+    };
+    let op = match item.op {
+        qb::HavingOp::Eq => "=",
+        qb::HavingOp::Ne => "<>",
+        qb::HavingOp::Lt => "<",
+        qb::HavingOp::Le => "<=",
+        qb::HavingOp::Gt => ">",
+        qb::HavingOp::Ge => ">=",
+    };
+    let threshold = emit_expr(item.threshold, value.ctx);
+    {sql: `\{value.sql} \{op} \{threshold.sql}`, ctx: threshold.ctx}
+};
+
+def pair_sql: Fn(qb::ColumnEq, RenderCtx) -> String = fn(pair, ctx) {
+    `\{column_sql(pair.left, ctx)} = \{column_sql(pair.right, ctx)}`
+};
+
+def correlations: Fn(qb::Exists, RenderCtx) -> String = fn(ex, ctx) {
+    match ex.alternatives {
+        Some(branches) => {
+            let sql = array::map(
+                branches,
+                fn(branch) {
+                    `(\{util::join_strs(array::map(branch, fn(pair) { pair_sql(pair, ctx) }), " AND ")})`
+                }
+            );
+            `(\{util::join_strs(sql, " OR ")})`
+        },
+        None => util::join_strs(array::map(ex.pairs, fn(pair) { pair_sql(pair, ctx) }), " AND "),
+    }
+};
+
+def exists_having: Fn(qb::Having, RenderCtx) -> Emitted = fn(item, ctx) {
+    match item.measure {
+        qb::HavingMeasure::Call(call) => {
+            let value = aggregate(call, ctx);
+            let op = match item.op {
+                qb::HavingOp::Eq => "=",
+                qb::HavingOp::Ne => "<>",
+                qb::HavingOp::Lt => "<",
+                qb::HavingOp::Le => "<=",
+                qb::HavingOp::Gt => ">",
+                qb::HavingOp::Ge => ">=",
+            };
+            let threshold = emit_expr(item.threshold, value.ctx);
+            {sql: `\{value.sql} \{op} \{threshold.sql}`, ctx: threshold.ctx}
+        },
+        qb::HavingMeasure::Ref(_) => fail!("EXISTS HAVING requires a direct aggregate", item),
+    }
+};
+
+def render_peer: Fn(qb::PeerCorr, RenderCtx) -> Emitted = fn(corr, ctx) {
+    let origin = render_source(corr.origin, ctx);
+    let peer = render_source(corr.peer, origin.ctx);
+    let first = `(\{pair_sql(corr.branch_a.origin, peer.ctx)} AND \{pair_sql(corr.branch_a.peer, peer.ctx)})`;
+    let second = `(\{pair_sql(corr.branch_b.origin, peer.ctx)} AND \{pair_sql(corr.branch_b.peer, peer.ctx)})`;
+    let exchange = if corr.exchange {
+        `(\{first} OR \{second})`
+    } else {
+        first
+    };
+    let distinct = if corr.distinct_keys {
+        ` AND \{column_sql(corr.branch_a.origin.right, peer.ctx)} <> \{column_sql(corr.branch_a.peer.right, peer.ctx)}`
+    } else {
+        ""
+    };
+    let origin_filter: Emitted = match corr.origin_filter {
+        Some(expr) => emit_expr(expr, peer.ctx),
+        None => {sql: "", ctx: peer.ctx},
+    };
+    let peer_filter: Emitted = match corr.peer_filter {
+        Some(expr) => emit_expr(expr, origin_filter.ctx),
+        None => {sql: "", ctx: origin_filter.ctx},
+    };
+    let origin_sql = if corr.origin_filter != None {
+        ` AND \{origin_filter.sql}`
+    } else {
+        ""
+    };
+    let peer_sql = if corr.peer_filter != None {
+        ` AND \{peer_filter.sql}`
+    } else {
+        ""
+    };
+    {
+        sql: `SELECT 1 FROM \{origin.sql}, \{peer.sql} WHERE \{exchange}\{distinct}\{origin_sql}\{peer_sql}`,
+        ctx: peer_filter.ctx
+    }
+};
+
+def render_link: Fn(qb::Exists, qb::ExistsLink, RenderCtx) -> Emitted = fn(ex, link, ctx) {
+    let hop = render_source(ex.source, ctx);
+    let next = render_source(link.source, hop.ctx);
+    let tail: Emitted = match link.tail {
+        Some(item) => {
+            let source = render_source(item.source, next.ctx);
+            {
+                sql: ` INNER JOIN \{source.sql} ON \{util::join_strs(array::map(item.pairs, fn(pair) { pair_sql(pair, source.ctx) }), " AND ")}`,
+                ctx: source.ctx
+            }
+        },
+        None => {sql: "", ctx: next.ctx},
+    };
+    let filtered: Emitted = match link.filter {
+        Some(expr) => emit_expr(expr, tail.ctx),
+        None => {sql: "", ctx: tail.ctx},
+    };
+    let on = match link.alternatives {
+        Some(branches) => `(\{util::join_strs(array::map(branches, fn(branch) {
+            `(\{util::join_strs(array::map(branch, fn(pair) { pair_sql(pair, filtered.ctx) }), " AND ")})`
+        }), " OR ")})`,
+        None => util::join_strs(array::map(link.pairs, fn(pair) { pair_sql(pair, filtered.ctx) }), " AND "),
+    };
+    let where_filter = if link.filter != None {
+        ` AND \{filtered.sql}`
+    } else {
+        ""
+    };
+    {
+        sql: `SELECT 1 FROM \{hop.sql} INNER JOIN \{next.sql} ON \{on}\{tail.sql} WHERE \{correlations(ex, filtered.ctx)}\{where_filter}`,
+        ctx: filtered.ctx
+    }
+};
+
+def render_exists_branch: Fn(qb::Exists, RenderCtx) -> Emitted = fn(ex, parent_ctx) {
+    let ctx = parent_ctx <~ {column_refs: exists_body_columns(ex)};
+    let prefix = if ex.negated {
+        "NOT EXISTS"
+    } else {
+        "EXISTS"
+    };
+    match ex.peer {
+        Some(corr) => {
+            let body = render_peer(corr, ctx);
+            {sql: `\{prefix} (\{body.sql})`, ctx: body.ctx}
+        },
+        None => match ex.link {
+            Some(link) => {
+                let body = render_link(ex, link, ctx);
+                {sql: `\{prefix} (\{body.sql})`, ctx: body.ctx}
+            },
+            None => {
+                let source = render_source(ex.source, ctx);
+                let initial_path: Arguments = {sql: [], ctx: source.ctx};
+                let path = array::fold(
+                    ex.path,
+                    initial_path,
+                    fn(state, join) {
+                        let rendered = render_join(join, state.ctx);
+                        {sql: array::push(state.sql, rendered.sql), ctx: rendered.ctx}
+                    }
+                );
+                let path_sql = if array::length(ex.path) > 0 {
+                    ` \{util::join_strs(path.sql, " ")}`
+                } else {
+                    ""
+                };
+                let filter: Emitted = match ex.filter {
+                    Some(expr) => emit_expr(expr, path.ctx),
+                    None => {sql: "", ctx: path.ctx},
+                };
+                let grouping = render_exprs(ex.grouping, filter.ctx);
+                let initial: Arguments = {sql: [], ctx: grouping.ctx};
+                let having = array::fold(
+                    ex.having,
+                    initial,
+                    fn(state, item) {
+                        let value = exists_having(item, state.ctx);
+                        {sql: array::push(state.sql, value.sql), ctx: value.ctx}
+                    }
+                );
+                let filter_sql = if ex.filter != None {
+                    ` AND \{filter.sql}`
+                } else {
+                    ""
+                };
+                let group_sql = if array::length(ex.grouping) > 0 {
+                    ` GROUP BY \{grouping.sql}`
+                } else {
+                    ""
+                };
+                let having_sql = if array::length(ex.having) > 0 {
+                    ` HAVING \{util::join_strs(having.sql, " AND ")}`
+                } else {
+                    ""
+                };
+                {
+                    sql: `\{prefix} (SELECT 1 FROM \{source.sql}\{path_sql} WHERE \{correlations(ex, having.ctx)}\{filter_sql}\{group_sql}\{having_sql})`,
+                    ctx: having.ctx
+                }
+            },
+        },
+    }
+};
+
+// OneQuery requires conjunctive equality correlations. Distribute a row
+// existence test over alternatives while retaining binding occurrence order.
+def render_exists: Fn(qb::Exists, RenderCtx) -> Emitted = fn(ex, ctx) {
+    let rendered: Emitted = match ex.alternatives {
+        None => render_exists_branch(ex, ctx),
+        Some(branches) => {
+            if ex.grouping != [] || ex.having != [] {
+                fail!("UQL does not support alternative correlations with grouped EXISTS")
+            } else { () };
+            let initial: Arguments = {sql: [], ctx};
+            let rendered = array::fold(branches, initial, fn(state, pairs) {
+                let branch = render_exists_branch(ex <~ {pairs, alternatives: None}, state.ctx);
+                {sql: array::push(state.sql, branch.sql), ctx: branch.ctx}
+            });
+            let separator = if ex.negated { " AND " } else { " OR " };
+            {sql: `(\{util::join_strs(rendered.sql, separator)})`, ctx: rendered.ctx}
+        },
+    };
+    rendered <~ {ctx: rendered.ctx <~ {column_refs: ctx.column_refs}}
+};
+
+def comparison_op: Fn(qb::ScalarFunction) -> String = fn(op) {
+    match op {
+        qb::ScalarFunction::Eq => "=",
+        qb::ScalarFunction::Ne => "<>",
+        qb::ScalarFunction::Lt => "<",
+        qb::ScalarFunction::Le => "<=",
+        qb::ScalarFunction::Gt => ">",
+        qb::ScalarFunction::Ge => ">=",
+        _ => fail!("invalid scalar comparison operator", op),
+    }
+};
+
+def render_scalar_comparison: Fn(qb::ScalarAggregateComparison, RenderCtx) -> Emitted = fn(cmp, ctx) {
+    let sq = cmp.inner;
+    let call: qb::AggregateCall = {
+        function: sq.function,
+        arg: sq.arg,
+        distinct: sq.distinct,
+        filter: sq.agg_filter,
+        alias: "__scalar_value",
+        latest: None,
+    };
+    let refs = array::concat([aggregate_columns(call), filter_columns(sq.filter),
+        array::flat_map(sq.joins, fn(join) { join_columns(join.condition) })]);
+    let value = aggregate(call, ctx <~ {column_refs: refs});
+    let source = render_source(sq.source, value.ctx);
+    let initial: Arguments = {sql: [], ctx: source.ctx};
+    let joins = array::fold(
+        sq.joins,
+        initial,
+        fn(state, join) {
+            let emitted = render_join(join, state.ctx);
+            {sql: array::push(state.sql, emitted.sql), ctx: emitted.ctx}
+        }
+    );
+    let filtered: Emitted = match sq.filter {
+        Some(expr) => emit_expr(expr, joins.ctx),
+        None => {sql: "", ctx: joins.ctx},
+    };
+    let join_sql = if array::length(sq.joins) > 0 {
+        ` \{util::join_strs(joins.sql, " ")}`
+    } else {
+        ""
+    };
+    let filter_sql = if sq.filter != None {
+        ` WHERE \{filtered.sql}`
+    } else {
+        ""
+    };
+    {
+        sql: `\{column_sql(cmp.outer, filtered.ctx)} \{comparison_op(cmp.op)} (SELECT \{value.sql} FROM \{source.sql}\{join_sql}\{filter_sql})`,
+        ctx: filtered.ctx <~ {column_refs: ctx.column_refs}
+    }
+};
+
+// Keys render in both SELECT and GROUP BY so bind-bearing keys emit one
+// positional `?` per occurrence.
+def render_ranked_comparison: Fn(qb::RankedKeyComparison, RenderCtx) -> Emitted = fn(cmp, ctx) {
+    let sq = cmp.inner;
+    let refs = array::concat([array::flat_map(sq.keys, expr_columns), aggregate_columns(sq.order),
+        filter_columns(sq.filter), array::flat_map(sq.joins, fn(join) { join_columns(join.condition) })]);
+    let key = render_exprs(sq.keys, ctx <~ {column_refs: refs});
+    let source = render_source(sq.source, key.ctx);
+    let initial: Arguments = {sql: [], ctx: source.ctx};
+    let joins = array::fold(
+        sq.joins,
+        initial,
+        fn(state, join) {
+            let emitted = render_join(join, state.ctx);
+            {sql: array::push(state.sql, emitted.sql), ctx: emitted.ctx}
+        }
+    );
+    let filtered: Emitted = match sq.filter {
+        Some(expr) => emit_expr(expr, joins.ctx),
+        None => {sql: "", ctx: joins.ctx},
+    };
+    let grouped = render_exprs(sq.keys, filtered.ctx);
+    let ordering = aggregate(sq.order, grouped.ctx);
+    let direction = ordered_sql(ordering.sql, sq.direction);
+    let join_sql = if array::length(sq.joins) > 0 {
+        ` \{util::join_strs(joins.sql, " ")}`
+    } else {
+        ""
+    };
+    let filter_sql = if sq.filter != None {
+        ` WHERE \{filtered.sql}`
+    } else {
+        ""
+    };
+    {
+        sql: `\{column_sql(cmp.outer, ordering.ctx)} \{comparison_op(cmp.op)} (SELECT \{key.sql} FROM \{source.sql}\{join_sql}\{filter_sql} GROUP BY \{grouped.sql} ORDER BY \{direction} LIMIT 1)`,
+        ctx: ordering.ctx <~ {column_refs: ctx.column_refs}
+    }
+};
+
+def canonical_ipv4_base: Fn(qb::Expr, Array(qb::Val)) -> Option(qb::Expr) = fn(expr, bindings) {
+    match expr {
+        qb::Expr::Scalar(view) => if view.function == qb::ScalarFunction::If {
+            match view.args[2] {
+                qb::Expr::AllocatedBind(missing) => if missing.index >= 3 && missing.index <= array::length(bindings) {
+                    let base = view.args[1];
+                    let first = missing.index - 2;
+                    let expected = edsl::canonical_ipv4_view(qb::build_context() <~ {next_binding: first}, base);
+                    if expr == expected.1 &&
+                        bindings[first - 1] == expected.0.bindings[0] &&
+                        bindings[first] == expected.0.bindings[1] &&
+                        bindings[first + 1] == expected.0.bindings[2] {
+                        Some(base)
+                    } else { None }
+                } else { None },
+                _ => None,
+            }
+        } else { None },
+        _ => None,
+    }
+};
+
+// Fold positive WHERE predicates with a validated concrete address.
+def ipv4_filter: Fn(qb::Expr, Array(qb::Val)) -> qb::Expr = fn(expr, bindings) {
+    match expr {
+        qb::Expr::Scalar(call) => if call.function == qb::ScalarFunction::And || call.function == qb::ScalarFunction::Or {
+            qb::scalar(call.function, array::map(call.args, fn(arg) { ipv4_filter(arg, bindings) }))
+        } else if call.function == qb::ScalarFunction::Eq {
+            match call.args[1] {
+                qb::Expr::AllocatedBind(address) => if address.index > 0 && address.index <= array::length(bindings) {
+                    match bindings[address.index - 1] {
+                        qb::Val::String(ip) => if edsl::canonical_ipv4(ip) {
+                            match canonical_ipv4_base(call.args[0], bindings) {
+                                Some(base) => qb::scalar(call.function, [base, call.args[1]]),
+                                None => expr,
+                            }
+                        } else { expr },
+                        _ => expr,
+                    }
+                } else { expr },
+                _ => expr,
+            }
+        } else { expr },
+        _ => expr,
+    }
+};
+
+def render_where: Fn(qb::Plan, RenderCtx) -> Emitted = fn(plan, ctx) {
+    let filtered: Emitted = match plan.filter {
+        Some(expr) => emit_expr(ipv4_filter(expr, ctx.builder_bindings), ctx),
+        None => {sql: "", ctx},
+    };
+    let initial: Arguments = {
+        sql: if plan.filter != None {
+            [filtered.sql]
+        } else {
+            []
+        },
+        ctx: filtered.ctx
+    };
+    let exists_terms = array::fold(
+        plan.exists,
+        initial <~ {sql: []},
+        fn(state, ex) {
+            let value = render_exists(ex, state.ctx);
+            {sql: array::push(state.sql, value.sql), ctx: value.ctx}
+        }
+    );
+    let scalar_terms = array::fold(
+        plan.scalar_comparisons,
+        exists_terms <~ {sql: array::concat([initial.sql, qb::existence_terms(plan.exists, exists_terms.sql)])},
+        fn(state, cmp) {
+            let value = render_scalar_comparison(cmp, state.ctx);
+            {sql: array::push(state.sql, value.sql), ctx: value.ctx}
+        }
+    );
+    let terms = array::fold(
+        plan.ranked_key_comparisons,
+        scalar_terms,
+        fn(state, cmp) {
+            let value = render_ranked_comparison(cmp, state.ctx);
+            {sql: array::push(state.sql, value.sql), ctx: value.ctx}
+        }
+    );
+    let sql = if array::length(terms.sql) > 0 {
+        ` WHERE \{util::join_strs(terms.sql, " AND ")}`
+    } else {
+        ""
+    };
+    {sql, ctx: terms.ctx}
+};
+
+def plan_aliases: Fn(qb::Plan) -> Array(String) = fn(plan) {
+    let derived_aliases = match plan.derived {
+        Some(derived) => array::concat(
+            [
+                [derived.alias],
+                array::map(
+                    derived.branches,
+                    fn(branch) {
+                        branch.source.alias
+                    }
+                )
+            ]
+        ),
+        None => [],
+    };
+    array::concat(
+        [
+            array::map(
+                plan.sources,
+                fn(source) {
+                    source.alias
+                }
+            ),
+            array::map(
+                plan.joins,
+                fn(join) {
+                    join.source.alias
+                }
+            ),
+            array::concat(
+                array::map(
+                    plan.projection,
+                    fn(item) {
+                        match item {
+                            qb::SelectItem::Expr(_) => [],
+                            qb::SelectItem::NamedExpr(named) => [named.alias],
+                            qb::SelectItem::Aggregate(call) => [call.alias],
+                            qb::SelectItem::Computed(ca) => [ca.alias],
+                        }
+                    }
+                )
+            ),
+            array::map(
+                plan.exists,
+                fn(ex) {
+                    ex.source.alias
+                }
+            ),
+            array::concat(
+                array::map(
+                    plan.scalar_comparisons,
+                    fn(cmp) {
+                        array::concat(
+                            [
+                                [cmp.inner.source.alias],
+                                array::map(
+                                    cmp.inner.joins,
+                                    fn(join) {
+                                        join.source.alias
+                                    }
+                                )
+                            ]
+                        )
+                    }
+                )
+            ),
+            array::concat(
+                array::map(
+                    plan.ranked_key_comparisons,
+                    fn(cmp) {
+                        array::concat(
+                            [
+                                [cmp.inner.source.alias],
+                                array::map(
+                                    cmp.inner.joins,
+                                    fn(join) {
+                                        join.source.alias
+                                    }
+                                )
+                            ]
+                        )
+                    }
+                )
+            ),
+            array::concat(
+                array::map(
+                    plan.exists,
+                    fn(ex) {
+                        match ex.peer {
+                            Some(corr) => [corr.peer.alias],
+                            None => match ex.link {
+                                Some(link) => match link.tail {
+                                    Some(tail) => [link.source.alias, tail.source.alias],
+                                    None => [link.source.alias],
+                                },
+                                None => array::map(
+                                    ex.path,
+                                    fn(join) {
+                                        join.source.alias
+                                    }
+                                ),
+                            },
+                        }
+                    }
+                )
+            ),
+            derived_aliases,
+        ]
+    )
+};
+
+type PartitionItem = struct {
+    sql: String,
+    alias: String,
+    ctx: RenderCtx
+};
+type ExprBinding = struct {
+    expr: qb::Expr,
+    alias: String
+};
+type PartitionItems = struct {
+    sql: Array(String),
+    aliases: Array(String),
+    expressions: Array(ExprBinding),
+    ctx: RenderCtx
+};
+
+def partition_item: Fn(qb::SelectItem, qb::Plan, RenderCtx) -> PartitionItem = fn(item, plan, ctx) {
+    match item {
+        qb::SelectItem::Expr(expr) => {
+            let emitted = emit_expr(expr, ctx);
+            let allocated = internal_alias(emitted.ctx);
+            {
+                sql: `\{emitted.sql} AS \{quoted(allocated.0)}`,
+                alias: allocated.0,
+                ctx: allocated.1
+            }
+        },
+        qb::SelectItem::NamedExpr(named) => {
+            let emitted = emit_expr(named.expr, ctx);
+            {
+                sql: `\{emitted.sql} AS \{quoted(named.alias)}`,
+                alias: named.alias,
+                ctx: emitted.ctx
+            }
+        },
+        qb::SelectItem::Aggregate(call) => {
+            let emitted = aggregate(call, ctx);
+            {
+                sql: `\{emitted.sql} AS \{quoted(call.alias)}`,
+                alias: call.alias,
+                ctx: emitted.ctx
+            }
+        },
+        qb::SelectItem::Computed(ca) => {
+            let emitted = measure(plan, ca.alias, ctx);
+            {
+                sql: `\{emitted.sql} AS \{quoted(ca.alias)}`,
+                alias: ca.alias,
+                ctx: emitted.ctx
+            }
+        },
+    }
+};
+
+def find_expression: Fn(qb::Expr, Array(ExprBinding)) -> Option(ExprBinding) = fn(expr, expressions) {
+    array::find(
+        expressions,
+        fn(item) {
+            item.expr == expr
+        }
+    )
+};
+
+type PartitionKeys = struct {
+    hidden: Array(String),
+    outer: Array(String),
+    expressions: Array(ExprBinding),
+    ctx: RenderCtx
+};
+
+def partition_key: Fn(qb::Expr, Int, PartitionKeys) -> PartitionKeys = fn(expr, index, state) {
+    match find_expression(expr, state.expressions) {
+        Some(found) => {
+            hidden: state.hidden,
+            outer: array::push(state.outer, found.alias),
+            expressions: state.expressions,
+            ctx: state.ctx
+        },
+        None => {
+            let emitted = emit_expr(expr, state.ctx);
+            {
+                hidden: array::push(state.hidden, `\{emitted.sql} AS \`__q_pk_\{index}\``),
+                outer: array::push(state.outer, `__q_pk_\{index}`),
+                expressions: state.expressions,
+                ctx: emitted.ctx
+            }
+        },
+    }
+};
+
+def partition_order_key: Fn(qb::OrderBy, Int, PartitionKeys) -> PartitionKeys = fn(item, index, state) {
+    match item.key {
+        qb::OrderKey::Expr(expr) => match find_expression(expr, state.expressions) {
+            Some(found) => {
+                hidden: state.hidden,
+                outer: array::push(state.outer, found.alias),
+                expressions: state.expressions,
+                ctx: state.ctx
+            },
+            None => {
+                let emitted = emit_expr(expr, state.ctx);
+                {
+                    hidden: array::push(state.hidden, `\{emitted.sql} AS \`__q_ok_\{index}\``),
+                    outer: array::push(state.outer, `__q_ok_\{index}`),
+                    expressions: state.expressions,
+                    ctx: emitted.ctx
+                }
+            },
+        },
+        qb::OrderKey::AggregateRef(ref) => {
+            {
+                hidden: state.hidden,
+                outer: array::push(state.outer, ref.alias),
+                expressions: state.expressions,
+                ctx: state.ctx
+            }
+        },
+        qb::OrderKey::Aggregate(_) => fail!(
+            "partition ordering requires a projected aggregate",
+            item
+        ),
+    }
+};
+
+def on_has_exists: Fn(qb::JoinCondition) -> Bool = fn(condition) {
+    match condition {
+        qb::JoinCondition::Exists(_) => True,
+        qb::JoinCondition::And(parts) => array::any(parts, on_has_exists),
+        qb::JoinCondition::Or(parts) => array::any(parts, on_has_exists),
+        _ => False,
+    }
+};
+
+def is_direct_column_of: Fn(qb::Expr, String) -> Bool = fn(expr, alias) {
+    match expr {
+        qb::Expr::Column(column) => column.source == alias,
+        _ => False,
+    }
+};
+
+// Prove the WHERE expression cannot be true on a NULL-extended row.
+def rejects_null_join_row: Fn(qb::Expr, String) -> Bool = fn(expr, alias) {
+    match expr {
+        qb::Expr::Scalar(call) => match call.function {
+            qb::ScalarFunction::And => array::any(call.args, fn(arg) { rejects_null_join_row(arg, alias) }),
+            qb::ScalarFunction::Or => array::all(call.args, fn(arg) { rejects_null_join_row(arg, alias) }),
+            qb::ScalarFunction::Eq => array::any(call.args, fn(arg) { is_direct_column_of(arg, alias) }),
+            qb::ScalarFunction::IsNotNull => is_direct_column_of(call.args[0], alias),
+            _ => False,
+        },
+        _ => False,
+    }
+};
+
+// Every alternative of a positive EXISTS must require the outer column.
+def exists_rejects_null_join_row: Fn(qb::Exists, String) -> Bool = fn(ex, alias) {
+    if ex.negated || ex.peer != None || ex.link != None || ex.path != [] ||
+        ex.grouping != [] || ex.having != [] {
+        False
+    } else {
+        let requires_alias = fn(pairs: Array(qb::ColumnEq)) {
+            array::any(pairs, fn(pair) {
+                pair.left.source == alias || pair.right.source == alias
+            })
+        };
+        match ex.alternatives {
+            None => requires_alias(ex.pairs),
+            Some(branches) => branches != [] && array::all(branches, requires_alias),
+        }
+    }
+};
+
+def filter_join: Fn(qb::Join, qb::Plan, Bool) -> qb::Join = fn(join, plan, projection_rejects_null) {
+    let alias = join.source.alias;
+    let predicate_rejects_null = match plan.filter {
+        Some(predicate) => rejects_null_join_row(predicate, alias),
+        None => False,
+    };
+    if join.kind == qb::JoinKind::Left && on_has_exists(join.condition) &&
+        (projection_rejects_null || predicate_rejects_null ||
+            array::any(plan.exists, fn(ex) { ex.any_group == None && exists_rejects_null_join_row(ex, alias) })) {
+        join <~ {kind: qb::JoinKind::Inner}
+    } else {
+        join
+    }
+};
+
+def emit_partitioned: Fn(qb::Plan, qb::PartitionedTopN, RenderCtx) -> Emitted = fn(plan, pt, ctx) {
+    let selected_initial: PartitionItems = {sql: [], aliases: [], expressions: [], ctx};
+    let selected = array::fold(
+        plan.projection,
+        selected_initial,
+        fn(state, item) {
+            let emitted = partition_item(item, plan, state.ctx);
+            let expressions = match item {
+                qb::SelectItem::Expr(expr) => array::push(
+                    state.expressions,
+                    {expr, alias: emitted.alias}
+                ),
+                qb::SelectItem::NamedExpr(named) => array::push(
+                    state.expressions,
+                    {expr: named.expr, alias: emitted.alias}
+                ),
+                _ => state.expressions,
+            };
+            {
+                sql: array::push(state.sql, emitted.sql),
+                aliases: array::push(state.aliases, emitted.alias),
+                expressions,
+                ctx: emitted.ctx
+            }
+        }
+    );
+    let key_initial: PartitionKeys = {
+        hidden: [],
+        outer: [],
+        expressions: selected.expressions,
+        ctx: selected.ctx
+    };
+    let partition = array::fold(
+        array::enumerate(pt.partition_by),
+        key_initial,
+        fn(state, pair) {
+            partition_key(pair.1, pair.0, state)
+        }
+    );
+    let order_initial: PartitionKeys = {
+        hidden: [],
+        outer: [],
+        expressions: partition.expressions,
+        ctx: partition.ctx
+    };
+    let ordered = array::fold(
+        array::enumerate(pt.order_by),
+        order_initial,
+        fn(state, pair) {
+            partition_order_key(pair.1, pair.0, state)
+        }
+    );
+    let window_partition = render_exprs(pt.partition_by, ordered.ctx);
+    let window_initial: Arguments = {sql: [], ctx: window_partition.ctx};
+    let window_order = array::fold(
+        pt.order_by,
+        window_initial,
+        fn(state, item) {
+            let rendered = order_key(item.key, plan, state.ctx);
+            {
+                sql: array::push(state.sql, ordered_sql(rendered.sql, item.direction)),
+                ctx: rendered.ctx
+            }
+        }
+    );
+    let count_partition = if pt.count_rows == Some(True) {
+        render_exprs(pt.partition_by, window_order.ctx)
+    } else { {sql: "", ctx: window_order.ctx}.ty!(Emitted) };
+    let source = render_from(plan, count_partition.ctx);
+    let join_initial: Arguments = {sql: [], ctx: source.ctx};
+    let joins = array::fold(
+        plan.joins,
+        join_initial,
+        fn(state, join) {
+            let rendered = render_join(filter_join(join, plan, False), state.ctx);
+            {sql: array::push(state.sql, rendered.sql), ctx: rendered.ctx}
+        }
+    );
+    let where_clause = render_where(plan, joins.ctx);
+    let grouping = render_exprs(plan.grouping, where_clause.ctx);
+    let having_initial: Arguments = {sql: [], ctx: grouping.ctx};
+    let having = array::fold(
+        plan.having,
+        having_initial,
+        fn(state, item) {
+            let rendered = having_item(item, plan, state.ctx);
+            {sql: array::push(state.sql, rendered.sql), ctx: rendered.ctx}
+        }
+    );
+    let take = emit_expr(pt.take, having.ctx);
+    let hidden = array::concat([partition.hidden, ordered.hidden]);
+    let count_columns = if pt.count_rows == Some(True) { [`count(*) OVER (PARTITION BY \{count_partition.sql}) AS __dari_partition_total`] } else { [] };
+    let row_number = `row_number() OVER (PARTITION BY \{window_partition.sql} ORDER BY \{util::join_strs(window_order.sql, ", ")}) AS \`__q_rn\``;
+    let inner_items = array::concat([selected.sql, hidden, array::concat([[row_number], count_columns])]);
+    let join_sql = if array::length(plan.joins) > 0 {
+        ` \{util::join_strs(joins.sql, " ")}`
+    } else {
+        ""
+    };
+    let group_sql = if array::length(plan.grouping) > 0 {
+        ` GROUP BY \{grouping.sql}`
+    } else {
+        ""
+    };
+    let having_sql = if array::length(plan.having) > 0 {
+        ` HAVING \{util::join_strs(having.sql, " AND ")}`
+    } else {
+        ""
+    };
+    let inner_sql = `SELECT \{util::join_strs(inner_items, ", ")} FROM \{source.sql}\{join_sql}\{where_clause.sql}\{group_sql}\{having_sql}`;
+    let outer_columns = array::map(
+        selected.aliases,
+        fn(name) {
+            `\`__q_partitioned\`.\{quoted(name)}`
+        }
+    );
+    let partition_order = array::map(
+        partition.outer,
+        fn(name) {
+            ordered_sql(`\`__q_partitioned\`.\{quoted(name)}`, qb::Ordering::Asc)
+        }
+    );
+    let ranked_order = array::map(
+        array::enumerate(pt.order_by),
+        fn(pair) {
+            ordered_sql(`\`__q_partitioned\`.\{quoted(ordered.outer[pair.0])}`, pair.1.direction)
+        }
+    );
+    let outer_order = util::join_strs(array::concat([partition_order, ranked_order]), ", ");
+    {
+        sql: `SELECT \{util::join_strs(array::concat([outer_columns, if pt.count_rows == Some(True) { ["__dari_partition_total", `count(*) OVER (PARTITION BY \{util::join_strs(array::map(partition.outer, quoted), ", ")}) AS __dari_partition_fetched`] } else { [] }]), ", ")} FROM (\{inner_sql}) AS \`__q_partitioned\` WHERE \`__q_partitioned\`.\`__q_rn\` <= \{take.sql} ORDER BY \{outer_order}`,
+        ctx: take.ctx
+    }
+};
+
+def emit_rows: Fn(qb::Plan, Bool, RenderCtx) -> Emitted = fn(raw, distinct, ctx) {
+    emit_rows_from(raw, distinct, ctx, None)
+};
+
+def emit_rows_from: Fn(qb::Plan, Bool, RenderCtx, Option(String)) -> Emitted = fn(
+    raw,
+    distinct,
+    parent_ctx,
+    override
+) {
+    let plan = if distinct {
+        qb::validate_distinct_plan(raw)
+    } else {
+        qb::validate_structure(raw)
+    };
+    let ctx = parent_ctx <~ {column_refs: plan_columns(plan)};
+    if override == None && array::length(qb::latest_calls(plan)) > 0 {
+        let stage = qb::latest_stage(plan);
+        let input = emit_rows(stage.input, False, ctx);
+        let partition = if array::length(stage.partition) == 0 {
+            ""
+        } else {
+            `PARTITION BY \{util::join_strs(array::map(stage.partition, quoted), ", ")} `
+        };
+        let orders = array::map(
+            array::enumerate(stage.order),
+            fn(pair) {
+                ordered_sql(
+                    quoted(pair.1),
+                    if pair.0 == 0 {
+                        qb::Ordering::Desc
+                    } else {
+                        qb::Ordering::Asc
+                    }
+                )
+            }
+        );
+        let source = `(SELECT \`__latest_input\`.*, row_number() OVER (\{partition}ORDER BY \{util::join_strs(orders, ", ")}) AS \`__latest_row\` FROM (\{input.sql}) AS \`__latest_input\`) AS \`__latest_stage\``;
+        emit_rows_from(stage.output, distinct, input.ctx, Some(source))
+    } else {
+        match plan.partition {
+            Some(pt) => emit_partitioned(plan, pt, ctx),
+            None => {
+                let select_initial: Arguments = {sql: [], ctx};
+                let selected = array::fold(
+                    plan.projection,
+                    select_initial,
+                    fn(state, item) {
+                        let value = select_item(item, plan, state.ctx);
+                        {sql: array::push(state.sql, value.sql), ctx: value.ctx}
+                    }
+                );
+                let source = match override {
+                    Some(sql) => {sql, ctx: selected.ctx}.ty!(Emitted),
+                    None => render_from(plan, selected.ctx)
+                };
+                let join_initial: Arguments = {sql: [], ctx: source.ctx};
+                let joins = array::fold(
+                    plan.joins,
+                    join_initial,
+                    fn(state, join) {
+                        let value = render_join(filter_join(join, plan, False), state.ctx);
+                        {sql: array::push(state.sql, value.sql), ctx: value.ctx}
+                    }
+                );
+                let where_clause = render_where(plan, joins.ctx);
+                let group_keys = array::fold(plan.grouping, {sql: [], ctx: where_clause.ctx}.ty!(Arguments), fn(state, expr) {
+                    let key = grouping_or_order_expr(expr, plan, state.ctx);
+                    {sql: array::push(state.sql, key.sql), ctx: key.ctx}
+                });
+                let grouping = {sql: util::join_strs(group_keys.sql, ", "), ctx: group_keys.ctx}.ty!(Emitted);
+                let having_initial: Arguments = {sql: [], ctx: grouping.ctx};
+                let having = array::fold(
+                    plan.having,
+                    having_initial,
+                    fn(state, item) {
+                        let value = having_item(item, plan, state.ctx);
+                        {sql: array::push(state.sql, value.sql), ctx: value.ctx}
+                    }
+                );
+                let ordering_initial: Arguments = {sql: [], ctx: having.ctx};
+                let ordering = array::fold(
+                    plan.ordering,
+                    ordering_initial,
+                    fn(state, item) {
+                        let value = order_item(item, plan, state.ctx);
+                        {sql: array::push(state.sql, value.sql), ctx: value.ctx}
+                    }
+                );
+                let prefix = if distinct {
+                    "SELECT DISTINCT"
+                } else {
+                    "SELECT"
+                };
+                let join_sql = if array::length(plan.joins) > 0 {
+                    ` \{util::join_strs(joins.sql, " ")}`
+                } else {
+                    ""
+                };
+                let where_sql = where_clause.sql;
+                let group_sql = if array::length(plan.grouping) > 0 {
+                    ` GROUP BY \{grouping.sql}`
+                } else {
+                    ""
+                };
+                let having_sql = if array::length(plan.having) > 0 {
+                    ` HAVING \{util::join_strs(having.sql, " AND ")}`
+                } else {
+                    ""
+                };
+                let order_sql = if array::length(plan.ordering) > 0 {
+                    ` ORDER BY \{util::join_strs(ordering.sql, ", ")}`
+                } else {
+                    ""
+                };
+                let body = `\{prefix} \{util::join_strs(selected.sql, ", ")} FROM \{source.sql}\{join_sql}\{where_sql}\{group_sql}\{having_sql}\{order_sql}`;
+                // A bare OFFSET is not a spec-listed form: it is fail-closed
+                // unless the selection take supplies the single-layer
+                // `LIMIT <take> OFFSET ?` shape.
+                match (plan.limit, plan.offset) {
+                    (None, None) => {sql: body, ctx: ordering.ctx},
+                    (Some(local), None) => {
+                        let limited = emit_expr(local, ordering.ctx);
+                        {sql: `\{body} LIMIT \{limited.sql}`, ctx: limited.ctx}
+                    },
+                    (Some(local), Some(shift)) => {
+                        let limited = emit_expr(local, ordering.ctx);
+                        let skipped = emit_expr(shift, limited.ctx);
+                        {
+                            sql: `\{body} LIMIT \{limited.sql} OFFSET \{skipped.sql}`,
+                            ctx: skipped.ctx
+                        }
+                    },
+                    (None, Some(_)) => fail!("UQL OFFSET requires an explicit inner LIMIT", plan),
+                }
+            },
+        }
+    }
+};
+
+def emit_set: Fn(qb::SetPlan, RenderCtx) -> Emitted = fn(set, ctx) {
+    let operands = qb::validate_set_operands(set.kind, set.operands);
+    let rendered = array::fold(
+        operands,
+        ([], ctx),
+        fn(state, plan) {
+            let part = emit_rows(plan, False, state.1);
+            (array::push(state.0, part.sql), part.ctx)
+        }
+    );
+    let op = qb::set_op_sql(set.kind);
+    {sql: util::join_strs(rendered.0, ` \{op} `), ctx: rendered.1}
+};
+
+def count_over: Fn(Emitted) -> Emitted = fn(inner) {
+    {sql: `SELECT count(1) FROM (\{inner.sql}) AS \`__q_count\``, ctx: inner.ctx}
+};
+
+def emit_joined_groups: Fn(qb::JoinedGroups, Bool, RenderCtx) -> Emitted = fn(joined, count, ctx) {
+    let left = emit_rows(joined.left, False, ctx);
+    let right = emit_rows(joined.right, False, left.ctx);
+    let outputs = array::map(
+        joined.outputs,
+        fn(item) {
+            let alias = match item.side {
+                qb::PairSide::Left => "__q_left",
+                qb::PairSide::Right => "__q_right"
+            };
+            `\{quoted(alias)}.\{quoted(item.column)} AS \{quoted(item.alias)}`
+        }
+    );
+    let keys = array::map(
+        joined.keys,
+        fn(name) {
+            `\`__q_left\`.\{quoted(name)} <=> \`__q_right\`.\{quoted(name)}`
+        }
+    );
+    let selected = if count {
+        "count(1)"
+    } else {
+        util::join_strs(outputs, ", ")
+    };
+    let ranking: (String, String, RenderCtx) = match joined.rank {
+        None => ("", "", right.ctx),
+        Some(rank) => do {
+            let left_measure = `\`__q_left\`.\{quoted(rank.left_measure)}`;
+            let right_measure = `\`__q_right\`.\{quoted(rank.right_measure)}`;
+            let a = if rank.first == qb::PairSide::Left {
+                left_measure
+            } else {
+                right_measure
+            };
+            let b = if rank.first == qb::PairSide::Left {
+                right_measure
+            } else {
+                left_measure
+            };
+            let first = `CAST(\{a} AS DOUBLE)`;
+            let second = `CAST(\{b} AS DOUBLE)`;
+            let expression = match rank.op {
+                qb::PairRankOp::Subtract => `(\{first} - \{second})`,
+                qb::PairRankOp::Ratio => `(\{first} / NULLIF(\{second}, 0))`,
+                qb::PairRankOp::GrowthRate => `((\{first} - \{second}) / NULLIF(\{second}, 0))`,
+            };
+            let guard = match rank.op {
+                qb::PairRankOp::Subtract => "",
+                qb::PairRankOp::Ratio => ` AND \{b} <> 0`,
+                qb::PairRankOp::GrowthRate => ` AND \{b} > 0`,
+            };
+            let eligibility = ` WHERE \{left_measure} IS NOT NULL AND \{right_measure} IS NOT NULL\{guard}`;
+            if count {
+                ("", eligibility, right.ctx)
+            } else {
+                let ties = array::map(
+                    joined.keys,
+                    fn(name) {
+                        ordered_sql(`\`__q_left\`.\{quoted(name)}`, qb::Ordering::Asc)
+                    }
+                );
+                let take = emit_expr(rank.take, right.ctx);
+                (
+                    `, \{expression} AS \`comparison_value\``,
+                    `\{eligibility} ORDER BY \{ordered_sql(`\`comparison_value\``, rank.direction)}, \{util::join_strs(ties, ", ")} LIMIT \{take.sql}`,
+                    take.ctx
+                )
+            }
+        },
+    };
+    {
+        sql: `SELECT \{selected}\{ranking.0} FROM (\{left.sql}) AS \`__q_left\` INNER JOIN (\{right.sql}) AS \`__q_right\` ON \{util::join_strs(keys, " AND ")}\{ranking.1}`,
+        ctx: ranking.2
+    }
+};
+
+def render_selection: Fn(Emitted, qb::ResultSelection, Option(Array(String)), Array((String, String))) -> Emitted = fn(
+    query,
+    selection,
+    columns,
+    typed_projection
+) {
+    let take = qb::public_take(selection.take);
+    let projected = if typed_projection != [] {
+        if !array::all(
+            typed_projection,
+            fn(pair) { qb::is_sql_identifier(pair.0) && qb::is_sql_identifier(pair.1) }
+        ) {
+            fail!("invalid typed projection column")
+        } else {
+            ()
+        };
+        util::join_strs(
+            array::map(
+                typed_projection,
+                fn(pair) {
+                    `\{quoted(pair.0)} AS \{quoted(pair.1)}`
+                }
+            ),
+            ", "
+        )
+    } else {
+        match columns {
+            Some(names) => util::join_strs(array::map(names, quoted), ", "),
+            None => "*",
+        }
+    };
+    let order_initial: Arguments = {sql: [], ctx: query.ctx};
+    let ordering = array::fold(
+        selection.order_by,
+        order_initial,
+        fn(state, item) {
+            let key = emit_expr(item.key, state.ctx);
+            {sql: array::push(state.sql, ordered_sql(key.sql, item.direction)), ctx: key.ctx}
+        }
+    );
+    let order_sql = if array::length(ordering.sql) > 0 {
+        ` ORDER BY \{util::join_strs(ordering.sql, ", ")}`
+    } else {
+        ""
+    };
+    {
+        sql: `SELECT \{projected} FROM (\{query.sql}) AS \`__q_result\`\{order_sql} LIMIT \{take}`,
+        ctx: ordering.ctx
+    }
+};
+
+def render_plan: Fn(qb::QueryAst, Array(String)) -> Emitted = fn(ast, epoch_columns) {
+    let raw = ast.plan;
+    let builder = ast.ctx;
+    let plan = qb::validate_query_plan(qb::validate_contextual_pagination(raw, builder));
+    let reserved = match plan {
+        qb::QueryPlan::Rows(rows) => plan_aliases(rows),
+        qb::QueryPlan::DistinctRows(rows) => plan_aliases(rows),
+        qb::QueryPlan::GroupCount(rows) => plan_aliases(rows),
+        qb::QueryPlan::SetRows(set) => array::flat_map(set.operands, plan_aliases),
+        qb::QueryPlan::SetCount(set) => array::flat_map(set.operands, plan_aliases),
+        qb::QueryPlan::JoinedGroups(joined) => array::concat(
+            [plan_aliases(joined.left), plan_aliases(joined.right)]
+        ),
+        qb::QueryPlan::JoinedGroupCount(joined) => array::concat(
+            [plan_aliases(joined.left), plan_aliases(joined.right)]
+        ),
+    };
+    let ctx = context(reserved, builder.bindings) <~ {epoch_columns, uuid_sources: qb::plan_uuid_sources(plan)};
+    match plan {
+        qb::QueryPlan::Rows(rows) => emit_rows_from(rows, False, ctx, None),
+        qb::QueryPlan::DistinctRows(rows) => emit_rows_from(rows, True, ctx, None),
+        qb::QueryPlan::GroupCount(rows) => count_over(emit_rows(rows, False, ctx)),
+        qb::QueryPlan::SetRows(set) => emit_set(set, ctx),
+        qb::QueryPlan::SetCount(set) => count_over(emit_set(set, ctx)),
+        qb::QueryPlan::JoinedGroups(joined) => emit_joined_groups(joined, False, ctx),
+        qb::QueryPlan::JoinedGroupCount(joined) => emit_joined_groups(joined, True, ctx),
+    }
+};
+
+def finish_query: Fn(Emitted, qb::QueryAst, Array((String, String))) -> qb::Query = fn(rendered, ast, typed_projection) {
+    let selected = match ast.selection {
+        Some(selection) => render_selection(rendered, selection, ast.output_columns, typed_projection),
+        None => rendered,
+    };
+    {sql: selected.sql, bindings: selected.ctx.occurrences}
+};
+
+pub def build_query: Fn(qb::QueryAst) -> qb::Query = fn(ast) {
+    finish_query(render_plan(ast, []), ast, [])
+};
+
+// Consumers discard NULL only after the leaf is evaluated. Restrict the
+// rewrite to a single join and projections that cannot mix its unmatched
+// rows with retained rows before that point.
+def rewrite_for_nonnull_projection: Fn(qb::QueryAst, Array(String), Bool) -> qb::QueryAst = fn(ast, columns, distinct_count) {
+    match ast.plan {
+        qb::QueryPlan::Rows(plan) => if columns != [] && array::length(plan.joins) == 1 &&
+            plan.limit == None && plan.offset == None && plan.partition == None && qb::latest_calls(plan) == [] &&
+            (!distinct_count || (ast.selection == None && plan.grouping == [] && plan.having == [])) {
+            let join = plan.joins[0];
+            let rejects = array::any(plan.projection, fn(item) {
+                match item {
+                    qb::SelectItem::NamedExpr(output) => array::any(columns, fn(name) { name == output.alias }) &&
+                        is_direct_column_of(output.expr, join.source.alias) &&
+                        (plan.grouping == [] || array::any(plan.grouping, fn(key) { key == output.expr })),
+                    _ => False,
+                }
+            });
+            if rejects { ast <~ {plan: qb::QueryPlan::Rows(plan <~ {joins: [filter_join(join, plan, True)]})} }
+            else { ast }
+        } else { ast },
+        _ => ast,
+    }
+};
+
+pub def rewrite_count_distinct_input: Fn(qb::QueryAst, String) -> qb::QueryAst = fn(ast, column) {
+    rewrite_for_nonnull_projection(ast, [column], True)
+};
+
+// Wrapper uses SELECT * so outer selection ordering keys remain reachable.
+pub def epoch_result_columns: Fn(qb::QueryAst, Array(String)) -> Array(String) = fn(ast, candidates) {
+    match ast.plan {
+        qb::QueryPlan::Rows(plan) => if plan.partition == None && qb::latest_calls(plan) == [] {
+            array::filter(candidates, fn(name) {
+                array::any(plan.projection, fn(item) {
+                    match item {
+                        qb::SelectItem::NamedExpr(named) => named.alias == name && (
+                            match named.expr {
+                                qb::Expr::Column(_) => True,
+                                qb::Expr::Scalar(call) => match call.function {
+                                    qb::ScalarFunction::UtcTimeBucket(spec) =>
+                                        (spec.unit == qb::UtcBucketUnit::Day || spec.unit == qb::UtcBucketUnit::Hour || spec.unit == qb::UtcBucketUnit::Month) &&
+                                        spec.encoding == qb::UtcBucketEncoding::DateTimeUtc,
+                                    qb::ScalarFunction::ZonedTimeBucket(unit) =>
+                                        unit == qb::UtcBucketUnit::Day || unit == qb::UtcBucketUnit::Hour || unit == qb::UtcBucketUnit::Month,
+                                    _ => False,
+                                },
+                                _ => False,
+                            }
+                        ),
+                        _ => False,
+                    }
+                })
+            })
+        } else { [] },
+        _ => [],
+    }
+};
+
+pub def build_query_epoch_projected: Fn(qb::QueryAst, Array(String), Array((String, String)), Array(String)) -> qb::Query = fn(ast, columns, typed_projection, epoch_columns) {
+    if columns == [] {
+        finish_query(render_plan(ast, epoch_columns), ast, typed_projection)
+    } else {
+        if !array::all(columns, qb::is_sql_identifier) {
+            fail!("invalid non-null projection column")
+        } else {
+            ()
+        };
+        let rendered = render_plan(rewrite_for_nonnull_projection(ast, columns, False), epoch_columns);
+        let condition = util::join_strs(
+            array::map(
+                columns,
+                fn(name) {
+                    `\`__dari_nonnull\`.\{quoted(name)} IS NOT NULL`
+                }
+            ),
+            " AND "
+        );
+        let wrapped: Emitted = {
+            sql: `SELECT * FROM (\{rendered.sql}) AS \`__dari_nonnull\` WHERE \{condition}`,
+            ctx: rendered.ctx
+        };
+        finish_query(wrapped, ast, typed_projection)
+    }
+};
+
+pub def build_query_projected: Fn(qb::QueryAst, Array(String), Array((String, String))) -> qb::Query = fn(ast, columns, typed_projection) {
+    build_query_epoch_projected(ast, columns, typed_projection, [])
+};
+
+pub def build_query_deny_none: Fn(qb::QueryAst, Array(String)) -> qb::Query = fn(ast, columns) {
+    build_query_projected(ast, columns, [])
+};

@@ -1,0 +1,797 @@
+// Localized Phase 9E proof & SQL tests (Red -> Green before 297-case regression).
+// Covers:
+//   1. SQL deduplication of repeated via OR branches
+//   2. Non-numeric codec wire values are SQL-quoted (e.g. 'NetworkElement')
+//   3. Distinct followed by ungrouped count() emits COUNT(DISTINCT col), never SELECT DISTINCT COUNT(*)
+//   4. Set-theoretic unionset subset membership (ACCESS_DEVICES <= ALL_DEVICES)
+//   5. M:N composite key + inner-join equality FD + FD-aware project_unique_keys minimization
+//   6. Grainless dataset allows declared avg/min/max while rejecting count/sum
+//   7. ScalarExpr::CaseWhen positive (Bool cond, matching branches) & negative (non-Bool cond / unit mismatch)
+//   8. compose_from_reduced allows sound second-stage count/max/avg while rejecting sliced relation
+//   9. lookup_identity positive (unique right key) & negative (non-unique right key)
+//  10. SqlPred::ScalarSubqueryCmp renders correlated scalar subquery
+//  11. reduce_many_cond_checked (count_if) emits SUM(CASE WHEN ... THEN 1 ELSE 0 END)
+//  12. Single-key priority relation (secondary_slot < 0) succeeds and emits clean single-key SQL
+
+use std::array as array;
+use std::string as string;
+use std::test::{ Test, should_ok };
+use onto::callback as callback;
+use onto::capability as capability;
+use onto::fd as fd;
+use onto::measure as measure;
+use onto::order as order;
+use onto::predicate as pred;
+use onto::proof as proof;
+use onto::reference as reference;
+use onto::scalar as scalar;
+use onto::sql as sql;
+use onto::table as table;
+
+def assert_true: Fn(Bool, String) -> Unit = fn(cond, msg) {
+    if cond { () } else { fail!(msg) }
+};
+
+def assert_false: Fn(Bool, String) -> Unit = fn(cond, msg) {
+    if cond { fail!(msg) } else { () }
+};
+
+def unwrap_ok: for(A) Fn(Result(A, String), String) -> A = fn(res, label) {
+    match res {
+        Ok(v) => v,
+        Err(e) => fail!(`\{label}: \{e}`),
+    }
+};
+
+def phase9e_model: Fn() -> table::StaticModel = fn() {
+    let base = table::empty_model();
+    let cap_all = capability::CAP_FILTER | capability::CAP_GROUP | capability::CAP_SORT;
+    let cap_kpi = capability::CAP_FILTER | capability::CAP_SORT | capability::CAP_MEAN | capability::CAP_MIN | capability::CAP_MAX;
+    base <~ {
+        strings: [
+            // 0..11 datasets
+            "NetDev", "net_dev", "SrvDev", "srv_dev", "Site", "site",
+            "Link", "link", "GrainlessKpi", "g_kpi", "ALL_DEV", "ACC_DEV",
+            // 12..19 fields
+            "id", "name", "site_a", "site_b", "status", "site_id", "site_name",
+            // 19..25 fields
+            "link_id", "a_id", "z_id", "res_id", "cpu", "device_id",
+            // 25..31 rels / enums
+            "NET_SITE_DISJ", "DEV_LINK_MN", "VIA_DUP_SITE", "StatusMap", "Normal", "NetworkElement",
+        ],
+        datasets: [
+            // ds 0: NetDev (0..4, key 0)
+            0, 1, table::DS_BASE, -1, 0, 1, 0, 5,
+            // ds 1: SrvDev (5..6, key 5)
+            2, 3, table::DS_BASE, -1, 1, 1, 5, 2,
+            // ds 2: Site (7..8, key 7)
+            4, 5, table::DS_BASE, -1, 2, 1, 7, 2,
+            // ds 3: Link (9..11, key 9)
+            6, 7, table::DS_BASE, -1, 3, 1, 9, 3,
+            // ds 4: GrainlessKpi (12..13, NO key!)
+            8, 9, table::DS_BASE, -1, 4, 0, 12, 2,
+            // ds 5: ALL_DEV (14, key 14)
+            10, 10, table::DS_UNIONSET, -1, 4, 1, 14, 1,
+            // ds 6: ACC_DEV (15, key 15) — subset of ALL_DEV's arms!
+            11, 11, table::DS_UNIONSET, -1, 5, 1, 15, 1,
+        ],
+        ds_pred_cb: [-1, -1, -1, -1, -1, -1, -1],
+        ds_req_trait: [-1, -1, -1, -1, -1, -1, -1],
+        unionset_arm_sql: [].ty!(Array(Int)),
+        ds_view_sql: [].ty!(Array(Int)),
+        dataset_keys: [0, 5, 7, 9, 14, 15],
+        fields: [
+            // NetDev (0..4)
+            0, 12, 12, table::TY_TEXT, 0, 0, // 0: id
+            0, 13, 13, table::TY_TEXT, 1, 0, // 1: name
+            0, 14, 14, table::TY_TEXT, 1, 0, // 2: site_a
+            0, 15, 15, table::TY_TEXT, 1, 0, // 3: site_b
+            0, 16, 16, table::TY_TEXT, 1, 0, // 4: status
+            // SrvDev (5..6)
+            1, 12, 12, table::TY_TEXT, 0, 0, // 5: id
+            1, 13, 13, table::TY_TEXT, 1, 0, // 6: name
+            // Site (7..8)
+            2, 17, 17, table::TY_TEXT, 0, 0, // 7: site_id
+            2, 18, 18, table::TY_TEXT, 0, 0, // 8: site_name
+            // Link (9..11)
+            3, 19, 19, table::TY_TEXT, 0, 0, // 9: link_id
+            3, 20, 20, table::TY_TEXT, 1, 0, // 10: a_id
+            3, 21, 21, table::TY_TEXT, 1, 0, // 11: z_id
+            // GrainlessKpi (12..13)
+            4, 22, 22, table::TY_TEXT, 0, 0, // 12: res_id
+            4, 23, 23, table::TY_FLOAT, 1, 0, // 13: cpu
+            // ALL_DEV (14)
+            5, 24, 12, table::TY_TEXT, 0, 0, // 14: device_id
+            // ACC_DEV (15)
+            6, 24, 12, table::TY_TEXT, 0, 0, // 15: device_id
+        ],
+        field_caps: [
+            cap_all, cap_all, cap_all, cap_all, cap_all,
+            cap_all, cap_all,
+            cap_all, cap_all,
+            cap_all, cap_all, cap_all,
+            cap_all, cap_kpi,
+            cap_all,
+            cap_all,
+        ],
+        field_unit: [
+            -1, -1, -1, -1, -1,
+            -1, -1,
+            -1, -1,
+            -1, -1, -1,
+            -1, measure::UNIT_PERCENT,
+            -1,
+            -1,
+        ],
+        field_injective: [
+            1, 1, 1, 1, 1,
+            1, 1,
+            1, 1,
+            1, 1, 1,
+            1, 0,
+            1,
+            1,
+        ],
+        field_enum_map: [
+            -1, -1, -1, -1, 0,
+            -1, -1,
+            -1, -1,
+            -1, -1, -1,
+            -1, -1,
+            -1,
+            -1,
+        ],
+        enum_maps: [28, 0, 1, 0],
+        enum_entries: [29, 30], // Normal -> "NetworkElement" (unquoted wire string!)
+        unionset_arms: [
+            5, 0, -1, 0, // ALL_DEV has NetDev
+            5, 1, -1, 0, // ALL_DEV has SrvDev
+            6, 0, -1, 0, // ACC_DEV has NetDev only (so ACC_DEV <= ALL_DEV)
+        ],
+        relations: [
+            // rel 0: DEV_LINK_MN (NetDev.id <-> Link.a_id, M:N, non-null inner join)
+            26, 0, 3, table::CARD_MANY_TO_MANY, 0, 1, 0,
+            // rel 1: NET_SITE_A (NetDev.site_a -> Site.site_id, M:1)
+            25, 0, 2, table::CARD_MANY_TO_ONE, 1, 1, 1,
+        ],
+        rel_join_pairs: [
+            0, 10,
+            2, 7,
+        ],
+        // via 0: duplicate identical branches -> SQL emitter must deduplicate!
+        rel_via_specs: [27, 0, 2, 0, 2],
+        rel_via_branches: [0, 1, 1, 1],
+        rel_via_hops: [
+            0, 1, 0, -1, -1,
+            0, 1, 0, -1, -1,
+        ],
+        ds_obs_unique: [1, 1, 1, 1, 0, 1, 1],
+    }
+};
+
+def test_cbs: Fn() -> callback::CallbackTable = fn() {
+    {
+        predicate_sql: fn(_id, _args) { Ok("1 = 1") },
+        codec_encode: fn(_id, v) {
+            if v == "Normal" { Ok("NetworkElement") } else { Ok(v) }
+        },
+        custom_guard: fn(_id, _args) { Ok(True) },
+    }
+};
+
+pub def test_sql_via_dedup_codec_quote_and_distinct_count: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9e_model());
+    // 1. Duplicate via branches deduplicated (no OR)
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let v = unwrap_ok(proof::associate_via_dir(sn.0, sn.1, 0, 0, True, False), "via dup");
+    let vsql = unwrap_ok(sql::emit_sql(v.0, v.1, test_cbs()), "via sql");
+    assert_false(string::contains(vsql, " OR "), `duplicate via OR must be deduplicated: \{vsql}`);
+    // 2. Non-numeric codec wire string quoted
+    let st_sid = match proof::find_slot_by_name(sn.0, sn.1, "status") { Some(x) => x, None => fail!("status") };
+    let fc = unwrap_ok(proof::filter_const(sn.0, sn.1, st_sid, "=", "Normal", 0), "filter Normal");
+    let fsql = unwrap_ok(sql::emit_sql(fc.0, fc.1, test_cbs()), "filter sql");
+    assert_true(string::contains(fsql, "'NetworkElement'"), `expected quoted codec wire string: \{fsql}`);
+    // 3. distinct() followed by count() on single projected column emits COUNT(DISTINCT ...), never SELECT DISTINCT COUNT(*)
+    let nm_sid = match proof::find_slot_by_name(sn.0, sn.1, "name") { Some(x) => x, None => fail!("name") };
+    let p = unwrap_ok(proof::project_aliased(sn.0, sn.1, [(nm_sid, "n")]), "project");
+    let d = unwrap_ok(proof::distinct(p.0, p.1), "distinct");
+    let c = unwrap_ok(proof::reduce(d.0, d.1, capability::CAP_COUNT, [].ty!(Array(Int)), None.ty!(Option(Int)), "cnt"), "count");
+    let csql = unwrap_ok(sql::emit_sql(c.0, c.1, test_cbs()), "count sql");
+    assert_false(string::contains(csql, "SELECT DISTINCT COUNT"), `must not emit SELECT DISTINCT COUNT: \{csql}`);
+    assert_true(string::contains(csql, "COUNT(DISTINCT"), `expected COUNT(DISTINCT: \{csql}`);
+});
+
+pub def test_unionset_subset_membership: Test = should_ok(fn() {
+    let m = phase9e_model();
+    assert_true(table::ds_is_member_of_ds(m, 6, 5), "ACC_DEV arms subset of ALL_DEV => ACC_DEV <= ALL_DEV");
+    assert_false(table::ds_is_member_of_ds(m, 5, 6), "ALL_DEV not subset of ACC_DEV");
+});
+
+pub def test_mn_composite_key_and_fd_projection: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9e_model());
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let joined = unwrap_ok(proof::associate_mode_dir(sn.0, sn.1, 0, False, False), "M:N join");
+    let jr = unwrap_ok(proof::rel_at(joined.0, joined.1), "rel_at");
+    assert_true(array::length(jr.features.unique_keys) > 0, "M:N join preserves composite key (id, link_id)");
+    // Inner join equality FD (NetDev.id <-> Link.a_id): projecting [a_id, link_id] still determines (id, link_id)!
+    let a_id = match proof::find_slot_by_name(joined.0, joined.1, "a_id") { Some(x) => x, None => fail!("a_id") };
+    let link_id = match proof::find_slot_by_name(joined.0, joined.1, "link_id") { Some(x) => x, None => fail!("link_id") };
+    let proj = unwrap_ok(proof::project_aliased(joined.0, joined.1, [(a_id, "a"), (link_id, "l")]), "project a_id, link_id");
+    let pr = unwrap_ok(proof::rel_at(proj.0, proj.1), "proj rel_at");
+    assert_true(array::length(pr.features.unique_keys) > 0, "FD-aware project must preserve composite key via inner-join equality FD");
+    // Left join must NOT emit equality FD (unmatched rows make right side NULL).
+    let ljoined = unwrap_ok(proof::associate_mode_dir(sn.0, sn.1, 0, True, False), "M:N left join");
+    let la_id = match proof::find_slot_by_name(ljoined.0, ljoined.1, "a_id") { Some(x) => x, None => fail!("la_id") };
+    let llink_id = match proof::find_slot_by_name(ljoined.0, ljoined.1, "link_id") { Some(x) => x, None => fail!("llink_id") };
+    let lproj = unwrap_ok(proof::project_aliased(ljoined.0, ljoined.1, [(la_id, "a"), (llink_id, "l")]), "left project");
+    let lpr = unwrap_ok(proof::rel_at(lproj.0, lproj.1), "left proj rel_at");
+    assert_true(array::length(lpr.features.unique_keys) == 0, "LEFT join must not claim equality FD key");
+});
+
+pub def test_grainless_dataset_stat_vs_count: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9e_model());
+    let sk = unwrap_ok(proof::scan(ctx0, 4), "scan GrainlessKpi");
+    let res_id = match proof::find_slot_by_name(sk.0, sk.1, "res_id") { Some(x) => x, None => fail!("res_id") };
+    let cpu = match proof::find_slot_by_name(sk.0, sk.1, "cpu") { Some(x) => x, None => fail!("cpu") };
+    // avg on declared allow(mean) measure succeeds even without grain(...)
+    assert_true(match proof::reduce_many(sk.0, sk.1, [res_id], [(res_id, "r")], [(capability::CAP_MEAN, Some(cpu), "m")]) {
+        Ok(_) => True, Err(_) => False,
+    }, "avg on grainless declared measure should succeed");
+    // count() on grainless dataset MUST stay rejected
+    assert_true(match proof::reduce_many(sk.0, sk.1, [res_id], [(res_id, "r")], [(capability::CAP_COUNT, None, "n")]) {
+        Err(_) => True, Ok(_) => False,
+    }, "count on grainless dataset must fail");
+});
+
+pub def test_scalar_case_when_and_lookup_identity: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9e_model());
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let id_s = match proof::find_slot_by_name(sn.0, sn.1, "id") { Some(x) => x, None => fail!("id") };
+    let nm_s = match proof::find_slot_by_name(sn.0, sn.1, "name") { Some(x) => x, None => fail!("name") };
+    // Valid case_when
+    let cond = scalar::ScalarExpr::Cmp((pred::Comparison::Eq, scalar::ScalarExpr::SlotRef(nm_s), scalar::ScalarExpr::LitStr("r1")));
+    let cw = scalar::ScalarExpr::CaseWhen((cond, scalar::ScalarExpr::LitStr("core"), scalar::ScalarExpr::LitStr("edge")));
+    let out_sid = proof::slot_count(sn.0);
+    let ps = unwrap_ok(proof::project_scalars(sn.0, sn.1, [("role", cw)], [id_s, out_sid]), "case_when ok");
+    let psql = unwrap_ok(sql::emit_sql(ps.0, ps.1, test_cbs()), "case_when sql");
+    assert_true(string::contains(psql, "CASE WHEN"), `expected CASE WHEN SQL: \{psql}`);
+    // Invalid non-Bool condition rejected
+    let bad_cw = scalar::ScalarExpr::CaseWhen((scalar::ScalarExpr::SlotRef(nm_s), scalar::ScalarExpr::LitStr("a"), scalar::ScalarExpr::LitStr("b")));
+    assert_true(match proof::project_scalars(sn.0, sn.1, [("bad", bad_cw)], [id_s, proof::slot_count(sn.0)]) {
+        Err(_) => True, Ok(_) => False,
+    }, "non-Bool case_when condition must fail");
+    // lookup_identity positive (unique Site.site_id) vs negative (non-unique Site.site_name)
+    let st = unwrap_ok(proof::scan(sn.0, 2), "scan Site");
+    let s_id = match proof::find_slot_by_name(st.0, st.1, "site_id") { Some(x) => x, None => fail!("site_id") };
+    let s_nm = match proof::find_slot_by_name(st.0, st.1, "site_name") { Some(x) => x, None => fail!("site_name") };
+    let site_a = match proof::find_slot_by_name(st.0, sn.1, "site_a") { Some(x) => x, None => fail!("site_a") };
+    let lk_ok = unwrap_ok(proof::lookup_identity(st.0, sn.1, st.1, site_a, s_id), "lookup_identity unique ok");
+    let lsql = unwrap_ok(sql::emit_sql(lk_ok.0, lk_ok.1, test_cbs()), "lookup sql");
+    assert_true(string::contains(lsql, "LEFT JOIN ("), `expected LEFT JOIN subquery SQL: \{lsql}`);
+    assert_true(match proof::lookup_identity(st.0, sn.1, st.1, site_a, s_nm) {
+        Err(_) => True, Ok(_) => False,
+    }, "lookup_identity on non-unique key must fail");
+});
+
+pub def test_compose_from_reduced_and_count_if: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9e_model());
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let id_s = match proof::find_slot_by_name(sn.0, sn.1, "id") { Some(x) => x, None => fail!("id") };
+    let nm_s = match proof::find_slot_by_name(sn.0, sn.1, "name") { Some(x) => x, None => fail!("name") };
+    // count_if
+    let r1 = match proof::reduce_many_cond_checked(
+        sn.0, sn.1, [id_s], [(id_s, "dev")],
+        [(capability::CAP_COUNT, None, "total")],
+        [(proof::SqlPred::ConstCmp((nm_s, "=", "r1", -1)), "is_r1")],
+    ) {
+        Ok(x) => x, Err(pe) => fail!(`count_if failed: \{pe.message}`),
+    };
+    let r1_sql = unwrap_ok(sql::emit_sql(r1.0, r1.1, test_cbs()), "count_if sql");
+    assert_true(string::contains(r1_sql, "SUM(CASE WHEN"), `expected SUM(CASE WHEN): \{r1_sql}`);
+    // Second-stage reduction over unsliced compose_from_reduced succeeds
+    let wrapped = unwrap_ok(proof::compose_from_reduced(r1.0, r1.1, []), "compose_from_reduced");
+    let r2 = match proof::reduce_many_checked(wrapped.0, wrapped.1, [].ty!(Array(Int)), [].ty!(Array((Int, String))), [(capability::CAP_COUNT, None, "n_groups")]) {
+        Ok(x) => x, Err(pe) => fail!(`second-stage count failed: \{pe.message}`),
+    };
+    let r2_sql = unwrap_ok(sql::emit_sql(r2.0, r2.1, test_cbs()), "second-stage sql");
+    assert_true(string::contains(r2_sql, "COUNT(*) AS \"n_groups\""), `expected second-stage COUNT(*): \{r2_sql}`);
+});
+
+pub def test_scalar_subquery_cmp_and_single_key_priority: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9e_model());
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let nm_s = match proof::find_slot_by_name(sn.0, sn.1, "name") { Some(x) => x, None => fail!("name") };
+    let sq = unwrap_ok(proof::scan(sn.0, 2), "scan Site");
+    let s_nm = match proof::find_slot_by_name(sq.0, sq.1, "site_name") { Some(x) => x, None => fail!("site_name") };
+    let f = unwrap_ok(proof::filter_pred(sq.0, sn.1, proof::SqlPred::ScalarSubqueryCmp((nm_s, "=", sq.1, s_nm))), "scalar subquery cmp");
+    let fsql = unwrap_ok(sql::emit_sql(f.0, f.1, test_cbs()), "subquery sql");
+    assert_true(string::contains(fsql, "(SELECT \"site_name\" FROM ("), `expected scalar subquery SQL: \{fsql}`);
+    // Single-key priority relation (secondary_slot = -1)
+    let st = unwrap_ok(proof::scan(ctx0, 2), "scan Site");
+    let site_id = match proof::find_slot_by_name(st.0, st.1, "site_id") { Some(x) => x, None => fail!("site_id") };
+    let net2 = unwrap_ok(proof::scan(st.0, 0), "scan NetDev");
+    let site_a = match proof::find_slot_by_name(net2.0, net2.1, "site_a") { Some(x) => x, None => fail!("site_a") };
+    let scopes: Array(reference::PrimaryScope) = [{ phys_table: "site", phys_col: "site_id", guard_sql: "" }];
+    let pr = unwrap_ok(
+        proof::associate_priority(net2.0, net2.1, st.1, site_a, site_id, -1, True, Some(scopes), True, False, True, [site_id]),
+        "single-key priority rel",
+    );
+    let pr_sql = unwrap_ok(sql::emit_sql(pr.0, pr.1, test_cbs()), "single-key prio sql");
+    assert_true(string::contains(pr_sql, "LEFT JOIN"), `expected clean single-key LEFT JOIN: \{pr_sql}`);
+    assert_false(string::contains(pr_sql, "__onto_secondary"), `single-key priority must omit secondary CTE: \{pr_sql}`);
+});
+
+pub def test_wave2_compose_reduced_avg_and_full_grain_sum: Test = should_ok(fn() {
+    let base = phase9e_model();
+    let cap_m = capability::CAP_FILTER | capability::CAP_SORT | capability::CAP_SUM | capability::CAP_MEAN | capability::CAP_MIN | capability::CAP_MAX;
+    // GrainlessKpi.cpu (fid 13) made multi-col additive (-2) on a keyed dataset (NetDev-like): reuse Link with composite grain
+    let m = base <~ {
+        field_caps: [
+            capability::CAP_ALL_DEFAULT, capability::CAP_ALL_DEFAULT, capability::CAP_ALL_DEFAULT, capability::CAP_ALL_DEFAULT, capability::CAP_ALL_DEFAULT,
+            capability::CAP_ALL_DEFAULT, capability::CAP_ALL_DEFAULT,
+            capability::CAP_ALL_DEFAULT, capability::CAP_ALL_DEFAULT,
+            capability::CAP_ALL_DEFAULT, capability::CAP_ALL_DEFAULT, capability::CAP_ALL_DEFAULT,
+            capability::CAP_ALL_DEFAULT, cap_m,
+            capability::CAP_ALL_DEFAULT,
+            capability::CAP_ALL_DEFAULT,
+        ],
+        field_additive_axis: [
+            -1, -1, -1, -1, -1,
+            -1, -1,
+            -1, -1,
+            -1, -1, -1,
+            -1, measure::ADDITIVE_AXIS_FULL_GRAIN,
+            -1,
+            -1,
+        ],
+        ds_obs_unique: [1, 1, 1, 1, 1, 1, 1],
+    };
+    let ctx0 = proof::new_ctx(m);
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let id_s = match proof::find_slot_by_name(sn.0, sn.1, "id") { Some(x) => x, None => fail!("id") };
+    let nm_s = match proof::find_slot_by_name(sn.0, sn.1, "name") { Some(x) => x, None => fail!("name") };
+    // Stage 1: count() per device
+    let r1 = match proof::reduce_many_checked(sn.0, sn.1, [id_s], [(id_s, "dev")], [(capability::CAP_COUNT, None, "cnt")]) {
+        Ok(x) => x, Err(pe) => fail!(`r1 failed: \{pe.message}`),
+    };
+    // Direct double-reduction without compose_from_reduced MUST still fail
+    assert_true(match proof::reduce_many_checked(r1.0, r1.1, [].ty!(Array(Int)), [].ty!(Array((Int, String))), [(capability::CAP_MEAN, None, "bad")]) {
+        Err(_) => True, Ok(_) => False,
+    }, "direct double reduction without compose_from_reduced must fail");
+    // Stage 2 via compose_from_reduced: avg() over grouped cnt column succeeds!
+    let w = unwrap_ok(proof::compose_from_reduced(r1.0, r1.1, [(proof::slot_count(sn.0), "cnt")]), "compose_from_reduced");
+    let wrel = unwrap_ok(proof::rel_at(w.0, w.1), "w rel");
+    let w_cnt = match array::get(wrel.features.visible_slots, 1) { Some(x) => x, None => fail!("w_cnt") };
+    let r2 = match proof::reduce_many_checked(w.0, w.1, [].ty!(Array(Int)), [].ty!(Array((Int, String))), [(capability::CAP_MEAN, Some(w_cnt), "avg_cnt")]) {
+        Ok(x) => x, Err(pe) => fail!(`second-stage avg failed: \{pe.message}`),
+    };
+    let r2_sql = unwrap_ok(sql::emit_sql(r2.0, r2.1, test_cbs()), "r2 sql");
+    assert_true(string::contains(r2_sql, "AVG("), `expected AVG in second-stage SQL: \{r2_sql}`);
+
+    // Full-grain additive sentinel (-2): sum fails when observation_key is empty, succeeds when key is non-empty!
+    let src_empty: measure::ObsFeatures = {
+        grain: measure::OBS_OBSERVATIONS,
+        observation_key: [].ty!(Array(Int)),
+        visible: [0],
+        fixed: [].ty!(Array(Int)),
+        contribution: measure::CONTRIB_AT_MOST_ONCE,
+        measures: [{ slot: 0, unit: measure::MeasureUnit::Named("BytesPerSecond"), cap_mask: cap_m, additive_axis: Some(measure::ADDITIVE_AXIS_FULL_GRAIN) }],
+    };
+    assert_true(match measure::try_prove(src_empty, { reduction: capability::CAP_SUM, input: Some(0), group: [].ty!(Array(Int)) }) {
+        Err(_) => True, Ok(_) => False,
+    }, "full-grain sum without observation_key must fail");
+    let src_keyed = src_empty <~ { observation_key: [1, 2], visible: [0, 1, 2] };
+    assert_true(match measure::try_prove(src_keyed, { reduction: capability::CAP_SUM, input: Some(0), group: [].ty!(Array(Int)) }) {
+        Ok(_) => True, Err(_) => False,
+    }, "full-grain sum with non-empty observation_key must succeed");
+    // Unset additive_axis (None) MUST still fail
+    let src_none = src_keyed <~ {
+        measures: [{ slot: 0, unit: measure::MeasureUnit::Named("BytesPerSecond"), cap_mask: cap_m, additive_axis: None.ty!(Option(Int)) }],
+    };
+    assert_true(match measure::try_prove(src_none, { reduction: capability::CAP_SUM, input: Some(0), group: [].ty!(Array(Int)) }) {
+        Err(_) => True, Ok(_) => False,
+    }, "sum with None additive_axis must fail");
+    let _ = nm_s;
+});
+
+pub def test_wave2_strmatch_units_and_wide_per_and_sql: Test = should_ok(fn() {
+    let base = phase9e_model();
+    let m = base <~ {
+        field_sem_id: [
+            0, -1, 1, -1, -1,
+            0, -1,
+            1, -1,
+            2, 0, 0,
+            -1, -1,
+            0,
+            0,
+        ],
+    };
+    let ctx0 = proof::new_ctx(m);
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let id_s = match proof::find_slot_by_name(sn.0, sn.1, "id") { Some(x) => x, None => fail!("id") };
+    let site_a_s = match proof::find_slot_by_name(sn.0, sn.1, "site_a") { Some(x) => x, None => fail!("site_a") };
+    let nm_s = match proof::find_slot_by_name(sn.0, sn.1, "name") { Some(x) => x, None => fail!("name") };
+    // 1. ScalarExpr::StrMatch + SlotRef(id) + DenyNone(SlotRef(site_a)) preserve sem_id and unique_keys!
+    let sm = scalar::ScalarExpr::StrMatch((nm_s, 1, "Core"));
+    let sr = scalar::ScalarExpr::SlotRef(id_s);
+    let dn = scalar::ScalarExpr::DenyNone(scalar::ScalarExpr::SlotRef(site_a_s));
+    let out_base = proof::slot_count(sn.0);
+    let ps = unwrap_ok(proof::project_scalars(sn.0, sn.1, [("is_core", sm), ("dev", sr), ("sa", dn)], [out_base, out_base + 1, out_base + 2]), "project_scalars");
+    let prel = unwrap_ok(proof::rel_at(ps.0, ps.1), "proj rel");
+    let out_fid_dev = proof::slot_field_id(ps.0, out_base + 1);
+    let out_fid_sa = proof::slot_field_id(ps.0, out_base + 2);
+    assert_true(table::field_sem_id_at(m, out_fid_dev) == 0, `expected SlotRef to preserve sem_id=0, got \{table::field_sem_id_at(m, out_fid_dev)}`);
+    assert_true(table::field_sem_id_at(m, out_fid_sa) == 1, `expected DenyNone(SlotRef) to preserve sem_id=1, got \{table::field_sem_id_at(m, out_fid_sa)}`);
+    assert_true(array::length(prel.features.unique_keys) > 0, "expected unique_keys preserved through SlotRef");
+    let psql = unwrap_ok(sql::emit_sql(ps.0, ps.1, test_cbs()), "strmatch sql");
+    assert_true(string::contains(psql, "LIKE 'Core%'"), `expected LIKE 'Core%' SQL: \{psql}`);
+    // 2. MegabytesPerSecond conversion scale
+    let conv = unwrap_ok(scalar::unit_conversion(measure::MeasureUnit::Named("BytesPerSecond"), measure::MeasureUnit::Named("MegabytesPerSecond")), "B/s -> MB/s");
+    assert_true(conv.numerator == 1 && conv.denominator == 1000000, `expected 1/1000000 scale, got \{conv.numerator}/\{conv.denominator}`);
+    // 3. wide_per positive (deterministic order) & negative (non-deterministic order)
+    let wp = unwrap_ok(proof::wide_per(sn.0, sn.1, [nm_s], [(id_s, True)], [(id_s, "id"), (nm_s, "name")], 2), "wide_per ok");
+    let wpsql = unwrap_ok(sql::emit_sql(wp.0, wp.1, test_cbs()), "wide_per sql");
+    assert_true(string::contains(wpsql, "ROW_NUMBER() OVER (PARTITION BY"), `expected ROW_NUMBER SQL: \{wpsql}`);
+    assert_true(string::contains(wpsql, "MAX(CASE WHEN __wp_rn = 1"), `expected MAX(CASE WHEN __wp_rn = 1): \{wpsql}`);
+    assert_true(match proof::wide_per(sn.0, sn.1, [nm_s], [(nm_s, True)], [(id_s, "id"), (nm_s, "name")], 2) {
+        Err(_) => True, Ok(_) => False,
+    }, "wide_per with non-deterministic order must fail");
+    // 4. OR disjunct deduplication check (reversed duplicate branches collapse!)
+    let collapsed = sql::dedup_or_parts(["((a = b OR c = d) OR (c = d OR a = b))"]);
+    assert_true(array::length(collapsed) == 2, `expected 2 unique disjuncts from reversed duplicates, got \{array::length(collapsed)}`);
+    // 5. bare_col_ident strips nested alias prefix (fixes D1-018 l.t0.id!)
+    assert_true(sql::bare_col_ident("t0.id") == "id", "expected bare_col_ident('t0.id') == 'id'");
+    assert_true(sql::bare_col_ident("id") == "id", "expected bare_col_ident('id') == 'id'");
+});
+
+pub def test_wave3_lookup_measure_fd_top1_and_replay_remap: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9e_model());
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let id_s = match proof::find_slot_by_name(sn.0, sn.1, "id") { Some(x) => x, None => fail!("id") };
+    let nm_s = match proof::find_slot_by_name(sn.0, sn.1, "name") { Some(x) => x, None => fail!("name") };
+    let sa_s = match proof::find_slot_by_name(sn.0, sn.1, "site_a") { Some(x) => x, None => fail!("site_a") };
+    // 1. reduce_many_checked preserves id -> name FD across group_by({ id, name })
+    let r1 = match proof::reduce_many_checked(sn.0, sn.1, [id_s, nm_s], [(id_s, "id"), (nm_s, "nm")], [(capability::CAP_COUNT, None, "cnt")]) {
+        Ok(x) => x, Err(pe) => fail!(`r1 failed: \{pe.message}`),
+    };
+    let r1_rel = unwrap_ok(proof::rel_at(r1.0, r1.1), "r1 rel");
+    assert_true(fd::determines_key(r1_rel.features.unique_keys, [id_s], r1_rel.features.fixed_slots, r1_rel.features.fds), "id alone must determine (id, nm) via preserved FD");
+    // 2. lookup_identity_mode(is_left = False) preserves right-side measure for 1:1 avg() and rejects M:1 fanout avg()
+    let r1_cnt = match array::get(r1_rel.features.visible_slots, 2) { Some(x) => x, None => fail!("r1_cnt") };
+    let sn2 = unwrap_ok(proof::scan(r1.0, 0), "scan NetDev 2");
+    let id2 = match proof::find_slot_by_name(sn2.0, sn2.1, "id") { Some(x) => x, None => fail!("id2") };
+    let sa2 = match proof::find_slot_by_name(sn2.0, sn2.1, "site_a") { Some(x) => x, None => fail!("sa2") };
+    let lk11 = unwrap_ok(proof::lookup_identity_mode(sn2.0, sn2.1, r1.1, id2, id_s, False), "1:1 lookup");
+    let lk11_sql = unwrap_ok(sql::emit_sql(lk11.0, lk11.1, test_cbs()), "1:1 sql");
+    assert_true(string::contains(lk11_sql, "INNER JOIN ("), `expected INNER JOIN for is_left=False: \{lk11_sql}`);
+    let lk11_rel = unwrap_ok(proof::rel_at(lk11.0, lk11.1), "lk11 rel");
+    let lk_cnt = match array::find(lk11_rel.features.visible_slots, fn(s) { s != id2 && s != sa2 && proof::slot_alias(lk11.0, s) > 0 && s == proof::slot_count(lk11.0) - 1 }) {
+        Some(s) => s, None => lk11_rel.features.visible_slots[array::length(lk11_rel.features.visible_slots) - 1],
+    };
+    assert_true(match proof::reduce_many_checked(lk11.0, lk11.1, [id2], [(id2, "d")], [(capability::CAP_MEAN, Some(lk_cnt), "m")]) {
+        Ok(_) => True, Err(_) => False,
+    }, "1:1 lookup_identity_mode must allow avg on right measure");
+    let _ = r1_cnt;
+    // M:1 fanout (left_slot = site_a is NOT unique on NetDev) must reject avg on right measure
+    let lk_m1 = unwrap_ok(proof::lookup_identity_mode(sn2.0, sn2.1, r1.1, sa2, id_s, False), "M:1 lookup");
+    let lk_m1_rel = unwrap_ok(proof::rel_at(lk_m1.0, lk_m1.1), "lk_m1 rel");
+    let lk_m1_cnt = lk_m1_rel.features.visible_slots[array::length(lk_m1_rel.features.visible_slots) - 1];
+    assert_true(match proof::reduce_many_checked(lk_m1.0, lk_m1.1, [].ty!(Array(Int)), [].ty!(Array((Int, String))), [(capability::CAP_MEAN, Some(lk_m1_cnt), "bad_m")]) {
+        Err(_) => True, Ok(_) => False,
+    }, "M:1 lookup_identity_mode must reject avg on fanned-out right measure");
+    // 3. top_per(..., 1) preserves observations for downstream count()
+    let tp1 = unwrap_ok(proof::top_per(sn.0, sn.1, [nm_s], [(id_s, True)], 1), "top_per 1");
+    let tp1_rel = unwrap_ok(proof::rel_at(tp1.0, tp1.1), "tp1 rel");
+    assert_true(array::length(tp1_rel.features.observations) > 0, "top_per(..., 1) must preserve observations");
+    // 4. WidePer SQL uses projected alias names (rate) instead of raw column name (status)
+    let pa = unwrap_ok(proof::project_aliased(sn.0, sn.1, [(id_s, "pid"), (nm_s, "pname")]), "proj aliased");
+    let wp = unwrap_ok(proof::wide_per(pa.0, pa.1, [id_s], [(nm_s, False)], [(id_s, "pid"), (nm_s, "pname")], 2), "wide_per aliased");
+    let wpsql = unwrap_ok(sql::emit_sql(wp.0, wp.1, test_cbs()), "wide_per aliased sql");
+    assert_true(string::contains(wpsql, "ORDER BY __wp_in.\"pname\""), `expected aliased ORDER BY __wp_in.pname: \{wpsql}`);
+});
+
+pub def test_impl_gaps_lookup_fd_keep_empty_and_fd_top_per: Test = should_ok(fn() {
+    // 1. lookup_identity_mode emits left_slot -> new_right_slots FD (fixes D2-024!)
+    let ctx0 = proof::new_ctx(phase9e_model());
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let id_s = match proof::find_slot_by_name(sn.0, sn.1, "id") { Some(x) => x, None => fail!("id") };
+    let sa_s = match proof::find_slot_by_name(sn.0, sn.1, "site_a") { Some(x) => x, None => fail!("site_a") };
+    let st = unwrap_ok(proof::scan(sn.0, 2), "scan Site");
+    let s_id = match proof::find_slot_by_name(st.0, st.1, "site_id") { Some(x) => x, None => fail!("site_id") };
+    let s_nm = match proof::find_slot_by_name(st.0, st.1, "site_name") { Some(x) => x, None => fail!("site_name") };
+    let lk = unwrap_ok(proof::lookup_identity_mode(st.0, sn.1, st.1, sa_s, s_id, True), "lookup Site");
+    let lk_rel = unwrap_ok(proof::rel_at(lk.0, lk.1), "lk rel");
+    let lk_snm = match array::find(lk_rel.features.visible_slots, fn(s) { proof::slot_field_id(lk.0, s) == proof::slot_field_id(st.0, s_nm) }) {
+        Some(s) => s, None => fail!("lk_snm"),
+    };
+    assert_true(
+        fd::determines_with_fixed([sa_s], lk_rel.features.fixed_slots, [lk_snm], lk_rel.features.fds),
+        "lookup_identity_mode must emit left_slot -> right_slots FD",
+    );
+    assert_true(match proof::reduce_many_checked(lk.0, lk.1, [id_s], [(id_s, "id"), (lk_snm, "site_name")], [(capability::CAP_COUNT, None, "n")]) {
+        Ok(_) => True, Err(_) => False,
+    }, "group_by(id) projecting lookup right col must pass via id -> site_a -> site_name");
+
+    // 2. project_scalars with keep_slots = [] succeeds after reduce_many_checked when replay allocates extra raw slots (fixes D6-008!)
+    let sk = unwrap_ok(proof::scan(ctx0, 4), "scan GrainlessKpi");
+    let res_id = match proof::find_slot_by_name(sk.0, sk.1, "res_id") { Some(x) => x, None => fail!("res_id") };
+    let cpu = match proof::find_slot_by_name(sk.0, sk.1, "cpu") { Some(x) => x, None => fail!("cpu") };
+    let red = match proof::reduce_many_checked(sk.0, sk.1, [res_id], [(res_id, "r")], [(capability::CAP_MEAN, Some(cpu), "m")]) {
+        Ok(x) => x, Err(pe) => fail!(`red failed: \{pe.message}`),
+    };
+    let red_rel = unwrap_ok(proof::rel_at(red.0, red.1), "red rel");
+    let m_sid = red_rel.features.visible_slots[1];
+    assert_true(match proof::project_scalars(red.0, red.1, [
+        ("r", scalar::ScalarExpr::SlotRef(res_id)),
+        ("m2", scalar::ScalarExpr::Mul((scalar::ScalarExpr::SlotRef(m_sid), scalar::ScalarExpr::LitInt(2)))),
+    ], [].ty!(Array(Int))) {
+        Ok(_) => True, Err(_) => False,
+    }, "project_scalars with keep_slots=[] must track allocated slots cleanly under replay");
+
+    // 3. Unkeyed dataset with FD device -> name: top_per({device}, desc(cpu), 1, asc(ts)) passes (D1-025),
+    //    while top_per({device}, desc(ts), 1, asc(device)) rejects (D6-009)!
+    let cap_all = capability::CAP_FILTER | capability::CAP_GROUP | capability::CAP_SORT;
+    let m_unkeyed = (table::empty_model()) <~ {
+        strings: ["UnkCpu", "unk_cpu", "device", "name", "ts", "cpu"],
+        datasets: [0, 1, table::DS_BASE, -1, 0, 0, 0, 4],
+        ds_pred_cb: [-1],
+        ds_req_trait: [-1],
+        unionset_arm_sql: [].ty!(Array(Int)),
+        ds_view_sql: [].ty!(Array(Int)),
+        fields: [
+            0, 2, 2, table::TY_TEXT, 0, 0, // 0: device
+            0, 3, 3, table::TY_TEXT, 0, 0, // 1: name
+            0, 4, 4, table::TY_TEXT, 0, 0, // 2: ts
+            0, 5, 5, table::TY_FLOAT, 0, 0, // 3: cpu
+        ],
+        field_caps: [cap_all, cap_all, cap_all, cap_all],
+        fds: [0, 0, 1, 1, 1],
+        fd_fields: [0, 1], // FD: device -> name
+        ds_obs_unique: [0],
+    };
+    let uctx = proof::new_ctx(m_unkeyed);
+    let us = unwrap_ok(proof::scan(uctx, 0), "scan UnkCpu");
+    let udev = match proof::find_slot_by_name(us.0, us.1, "device") { Some(x) => x, None => fail!("udev") };
+    let uts = match proof::find_slot_by_name(us.0, us.1, "ts") { Some(x) => x, None => fail!("uts") };
+    let ucpu = match proof::find_slot_by_name(us.0, us.1, "cpu") { Some(x) => x, None => fail!("ucpu") };
+    assert_true(match proof::top_per(us.0, us.1, [udev], [(ucpu, False), (uts, True)], 1) {
+        Ok(_) => True, Err(_) => False,
+    }, "D1-025 pattern: {device, cpu, ts} + (device -> name) determines all visible columns");
+    assert_true(match proof::top_per(us.0, us.1, [udev], [(uts, False), (udev, True)], 1) {
+        Err(_) => True, Ok(_) => False,
+    }, "D6-009 pattern: {device, ts} does not determine cpu and must reject");
+});
+
+pub def test_priority_ref_followed_by_filter_and_count_sql: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9e_model());
+    let st = unwrap_ok(proof::scan(ctx0, 2), "scan Site");
+    let site_id = match proof::find_slot_by_name(st.0, st.1, "site_id") { Some(x) => x, None => fail!("site_id") };
+    let site_nm = match proof::find_slot_by_name(st.0, st.1, "site_name") { Some(x) => x, None => fail!("site_name") };
+    let net = unwrap_ok(proof::scan(st.0, 0), "scan NetDev");
+    let net_name = match proof::find_slot_by_name(net.0, net.1, "name") { Some(x) => x, None => fail!("name") };
+    let site_a = match proof::find_slot_by_name(net.0, net.1, "site_a") { Some(x) => x, None => fail!("site_a") };
+    let scopes: Array(reference::PrimaryScope) = [{ phys_table: "site", phys_col: "site_id", guard_sql: "" }];
+    let pr = unwrap_ok(
+        proof::associate_priority(net.0, net.1, st.1, site_a, site_id, site_nm, True, Some(scopes), True, False, False, [site_id, site_nm]),
+        "priority rel",
+    );
+    let pr_rel = unwrap_ok(proof::rel_at(pr.0, pr.1), "pr rel");
+    let r_snm = match array::find(pr_rel.features.visible_slots, fn(s) { proof::slot_field_id(pr.0, s) == proof::slot_field_id(st.0, site_nm) }) {
+        Some(s) => s, None => fail!("r_snm"),
+    };
+    let flt = unwrap_ok(proof::filter_const(pr.0, pr.1, r_snm, "=", "HQ", -1), "filter right site_name");
+    let cnt = unwrap_ok(proof::group_count(flt.0, flt.1, [].ty!(Array(Int)), "cnt"), "count after priority");
+    let sql_s = unwrap_ok(sql::emit_sql(cnt.0, cnt.1, test_cbs()), "priority filter count sql");
+    assert_true(string::contains(sql_s, "priority_references AS r"), `expected forward priority_references join: \{sql_s}`);
+    assert_true(string::contains(sql_s, "WHERE t0.\"site_name\" = 'HQ'"), `expected trailing WHERE: \{sql_s}`);
+    assert_true(string::contains(sql_s, "COUNT(*) AS \"cnt\""), `expected trailing COUNT(*): \{sql_s}`);
+    let _ = net_name;
+});
+
+pub def test_resolve_ref_colliding_column_followed_by_filter_and_count_sql: Test = should_ok(fn() {
+    let cap_all = capability::CAP_FILTER | capability::CAP_GROUP | capability::CAP_SORT;
+    let m = (table::empty_model()) <~ {
+        strings: ["Dev", "dev", "id", "name", "site_id", "Site", "site", "NAME", "alt_id"],
+        datasets: [
+            0, 1, table::DS_BASE, -1, 0, 1, 0, 3,
+            5, 6, table::DS_BASE, -1, 1, 1, 3, 2,
+        ],
+        dataset_keys: [0, 3],
+        ds_pred_cb: [-1, -1],
+        ds_req_trait: [-1, -1],
+        unionset_arm_sql: [].ty!(Array(Int)),
+        ds_view_sql: [].ty!(Array(Int)),
+        fields: [
+            0, 2, 2, table::TY_TEXT, 1, 0, // 0: Dev.id
+            0, 3, 3, table::TY_TEXT, 0, 0, // 1: Dev.name
+            0, 4, 4, table::TY_TEXT, 0, 0, // 2: Dev.site_id
+            1, 4, 4, table::TY_TEXT, 1, 0, // 3: Site.site_id
+            1, 7, 7, table::TY_TEXT, 0, 0, // 4: Site.NAME (case-insensitive collision with Dev.name!)
+        ],
+        field_caps: [cap_all, cap_all, cap_all, cap_all, cap_all],
+        ds_obs_unique: [1, 1],
+    };
+    let ctx0 = proof::new_ctx(m);
+    let d = unwrap_ok(proof::scan(ctx0, 0), "scan Dev");
+    let d_sid = match proof::find_slot_by_name(d.0, d.1, "site_id") { Some(x) => x, None => fail!("d.site_id") };
+    let s = unwrap_ok(proof::scan(d.0, 1), "scan Site");
+    let s_id = match proof::find_slot_by_name(s.0, s.1, "site_id") { Some(x) => x, None => fail!("s.site_id") };
+    let s_nm = match proof::find_slot_by_name(s.0, s.1, "NAME") { Some(x) => x, None => fail!("s.NAME") };
+    let rr = unwrap_ok(
+        proof::resolve_reference(
+            s.0, d.1, s.1,
+            [[(d_sid, s_id, True)], [(d_sid, s_nm, False)]],
+            [s_id, s_nm],
+        ),
+        "resolve_reference colliding NAME",
+    );
+    let rr_rel = unwrap_ok(proof::rel_at(rr.0, rr.1), "rr rel");
+    let r_nm_fid = proof::slot_field_id(s.0, s_nm);
+    let r_nm = match array::find(rr_rel.features.visible_slots, fn(sl) { proof::slot_field_id(rr.0, sl) == r_nm_fid }) {
+        Some(sl) => sl, None => fail!("r_nm"),
+    };
+    let flt = unwrap_ok(proof::filter_const(rr.0, rr.1, r_nm, "=", "HQ", -1), "filter colliding right NAME");
+    let cnt = unwrap_ok(proof::group_count(flt.0, flt.1, [].ty!(Array(Int)), "cnt"), "count after resolve_reference");
+    let sql_s = unwrap_ok(sql::emit_sql(cnt.0, cnt.1, test_cbs()), "resolve colliding sql");
+    assert_true(string::contains(sql_s, "WITH match_targets AS ("), `expected WITH match_targets: \{sql_s}`);
+    assert_true(string::contains(sql_s, `r."NAME" AS __onto_c\{r_nm}`), `expected disambiguated AS __onto_c\{r_nm}: \{sql_s}`);
+    assert_true(string::contains(sql_s, `WHERE t0.__onto_c\{r_nm} = 'HQ'`), `expected WHERE on t0.__onto_c\{r_nm}: \{sql_s}`);
+    assert_true(string::contains(sql_s, "COUNT(*) AS \"cnt\""), `expected trailing COUNT(*): \{sql_s}`);
+});
+
+pub def test_sql_keyword_quoting_post_agg_wrap_and_aliases: Test = should_ok(fn() {
+    let m_sem = phase9e_model() <~ {
+        field_sem_id: [0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+    };
+    let ctx0 = proof::new_ctx(m_sem);
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let id_s = match proof::find_slot_by_name(sn.0, sn.1, "id") { Some(x) => x, None => fail!("id") };
+    let nm_s = match proof::find_slot_by_name(sn.0, sn.1, "name") { Some(x) => x, None => fail!("name") };
+
+    // 1. SQL keyword quoting on reserved aliases (while normal names stay unquoted)
+    let pa = unwrap_ok(proof::project_aliased(sn.0, sn.1, [
+        (id_s, "order"),
+        (nm_s, "group"),
+    ]), "project_aliased keywords");
+    let pa_sql = unwrap_ok(sql::emit_sql(pa.0, pa.1, test_cbs()), "pa sql");
+    assert_true(string::contains(pa_sql, "AS \"order\""), `expected quoted "order": \{pa_sql}`);
+    assert_true(string::contains(pa_sql, "AS \"group\""), `expected quoted "group": \{pa_sql}`);
+
+    let gc_kw = unwrap_ok(proof::group_count(sn.0, sn.1, [id_s], "select"), "group_count keyword");
+    let gc_kw_sql = unwrap_ok(sql::emit_sql(gc_kw.0, gc_kw.1, test_cbs()), "gc_kw sql");
+    assert_true(string::contains(gc_kw_sql, "COUNT(*) AS \"select\""), `expected quoted "select": \{gc_kw_sql}`);
+
+    // 2. Post-aggregation filter wraps into subquery (never WHERE n > 5 GROUP BY)
+    let gc = unwrap_ok(proof::group_count(sn.0, sn.1, [id_s], "n"), "group_count n");
+    let gc_rel = unwrap_ok(proof::rel_at(gc.0, gc.1), "gc rel");
+    let n_sid = gc_rel.features.visible_slots[1];
+    let flt_agg = unwrap_ok(proof::filter_const(gc.0, gc.1, n_sid, ">", "5", -1), "filter on count");
+    let agg_sql = unwrap_ok(sql::emit_sql(flt_agg.0, flt_agg.1, test_cbs()), "post-agg sql");
+    assert_true(string::contains(agg_sql, "FROM (SELECT "), `expected wrapped subquery: \{agg_sql}`);
+    assert_true(string::contains(agg_sql, ") AS t0 WHERE t0.\"n\" > 5"), `expected outer WHERE t0.n > 5: \{agg_sql}`);
+
+    // 3. ProjectAliased -> FilterExists uses alias name (never peer.t0.id)
+    let right_pa = unwrap_ok(proof::project_aliased(sn.0, sn.1, [(id_s, "dev_key")]), "right project_aliased");
+    let ex = unwrap_ok(proof::filter_exists(right_pa.0, sn.1, id_s, right_pa.1, id_s, True), "filter_exists aliased");
+    let ex_sql = unwrap_ok(sql::emit_sql(ex.0, ex.1, test_cbs()), "filter_exists sql");
+    assert_true(string::contains(ex_sql, "peer.\"dev_key\""), `expected peer.dev_key: \{ex_sql}`);
+    assert_false(string::contains(ex_sql, "peer.t0."), `must not emit peer.t0.: \{ex_sql}`);
+
+    // 4. FilterConst with "?" emits unquoted bind placeholder ?
+    let f_q = unwrap_ok(proof::filter_const(sn.0, sn.1, nm_s, "<", "?", -1), "filter ?");
+    let f_q_sql = unwrap_ok(sql::emit_sql(f_q.0, f_q.1, test_cbs()), "filter ? sql");
+    assert_true(string::contains(f_q_sql, "WHERE t0.\"name\" < ?"), `expected unquoted ?: \{f_q_sql}`);
+    assert_false(string::contains(f_q_sql, "'?'"), `must not quote '?': \{f_q_sql}`);
+});
+
+pub def test_alias_scoping_from_query_and_ds_view_sql: Test = should_ok(fn() {
+    let base_m = phase9e_model();
+    let v_str_id = array::length(base_m.strings);
+    let view_sql = "SELECT _b.id AS id, _b.name AS name FROM net_dev AS _b";
+    let m = base_m <~ {
+        strings: array::push(base_m.strings, view_sql),
+        datasets: array::init(array::length(base_m.datasets), fn(i) {
+            // Change ds 6 (idx 6*8 + 2 = 50) to DS_SUBSET of ds 5 (idx 51 = 5)
+            if i == 50 { table::DS_SUBSET } else if i == 51 { 5 } else { base_m.datasets[i] }
+        }),
+        ds_pred_cb: [-1, -1, -1, -1, -1, -1, 0],
+        ds_view_sql: [-1, -1, -1, -1, -1, -1, v_str_id],
+    };
+    let ctx0 = proof::new_ctx(m);
+
+    // 1. ProjectAliased keeps synth_aliases qualified (no bare alias leak into same-level COUNT(DISTINCT ...))
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let id_s = match proof::find_slot_by_name(sn.0, sn.1, "id") { Some(x) => x, None => fail!("id") };
+    let nm_s = match proof::find_slot_by_name(sn.0, sn.1, "name") { Some(x) => x, None => fail!("name") };
+    let pa = unwrap_ok(proof::project_aliased(sn.0, sn.1, [(id_s, "dev_key"), (nm_s, "dev_name")]), "pa");
+    let proj_same = unwrap_ok(proof::project(pa.0, pa.1, [id_s, nm_s]), "same-level project after pa");
+    let ps_sql = unwrap_ok(sql::emit_sql(proj_same.0, proj_same.1, test_cbs()), "same-level proj sql");
+    assert_true(string::contains(ps_sql, "SELECT t0.\"id\", t0.\"name\" FROM \"net_dev\" AS t0"), `expected qualified t0.id/t0.name, not bare alias: \{ps_sql}`);
+
+    // 2. FromQuery over ProjectAliased resolves output column via out_aliases (t0."dev_key", not t0."id")
+    let fq = unwrap_ok(proof::compose_from(pa.0, pa.1, [(id_s, "id"), (nm_s, "name")]), "compose_from pa");
+    let fq_rel = unwrap_ok(proof::rel_at(fq.0, fq.1), "fq rel");
+    let fq_id = fq_rel.features.visible_slots[0];
+    let fq_cnt = unwrap_ok(proof::group_count(fq.0, fq.1, [fq_id], "n"), "group_count over fq");
+    let fq_sql = unwrap_ok(sql::emit_sql(fq_cnt.0, fq_cnt.1, test_cbs()), "fq sql");
+    assert_true(string::contains(fq_sql, "t0.\"dev_key\""), `expected t0.dev_key from out_aliases: \{fq_sql}`);
+    assert_false(string::contains(fq_sql, "GROUP BY t0.\"id\""), `must not emit stale raw t0.id: \{fq_sql}`);
+
+    // 3. DS_UNIONSET / DS_SUBSET with ds_view_sql expands to (<view_sql>) AS t0 with no fake implements(
+    let vs = unwrap_ok(proof::scan(ctx0, 6), "scan DS_SUBSET with view_sql");
+    let vs_sql = unwrap_ok(sql::emit_sql(vs.0, vs.1, test_cbs()), "view scan sql");
+    assert_true(string::contains(vs_sql, `FROM (\{view_sql}) AS t0`), `expected expanded view_sql: \{vs_sql}`);
+    assert_false(string::contains(vs_sql, "implements("), `must not emit implements(: \{vs_sql}`);
+});
+
+pub def test_collapsed_alias_and_via_boundary_col_disambiguation: Test = should_ok(fn() {
+    let cap_all = capability::CAP_FILTER | capability::CAP_GROUP | capability::CAP_SORT;
+    let m = (table::empty_model()) <~ {
+        strings: [
+            "Alarm", "alarm", "Dev", "dev", "Tenant", "tenant", "Site", "site",
+            "csn", "ref_id", "tenant_id", "id", "sn", "site_ref", "t_id", "s_id",
+            "DEV_TENANT", "DEV_SITE", "DEV_SITE_VIA",
+        ],
+        datasets: [
+            0, 1, table::DS_BASE, -1, 0, 1, 0, 3, // ds 0: Alarm (0..2)
+            2, 3, table::DS_BASE, -1, 1, 1, 3, 4, // ds 1: Dev (3..6)
+            4, 5, table::DS_BASE, -1, 2, 1, 7, 1, // ds 2: Tenant (7)
+            6, 7, table::DS_BASE, -1, 3, 1, 8, 1, // ds 3: Site (8)
+        ],
+        dataset_keys: [0, 3, 7, 8],
+        ds_pred_cb: [-1, -1, -1, -1],
+        ds_req_trait: [-1, -1, -1, -1],
+        unionset_arm_sql: [].ty!(Array(Int)),
+        ds_view_sql: [].ty!(Array(Int)),
+        fields: [
+            0, 8,  8,  table::TY_TEXT, 0, 0, // 0: Alarm.csn
+            0, 9,  9,  table::TY_TEXT, 1, 0, // 1: Alarm.ref_id
+            0, 10, 10, table::TY_TEXT, 1, 0, // 2: Alarm.tenant_id (collides with Dev.tenant_id!)
+            1, 11, 11, table::TY_TEXT, 0, 0, // 3: Dev.id
+            1, 12, 12, table::TY_TEXT, 1, 0, // 4: Dev.sn
+            1, 10, 10, table::TY_TEXT, 1, 0, // 5: Dev.tenant_id (via boundary col!)
+            1, 13, 13, table::TY_TEXT, 1, 0, // 6: Dev.site_ref (via boundary col!)
+            2, 14, 14, table::TY_TEXT, 0, 0, // 7: Tenant.t_id
+            3, 15, 15, table::TY_TEXT, 0, 0, // 8: Site.s_id
+        ],
+        field_caps: [cap_all, cap_all, cap_all, cap_all, cap_all, cap_all, cap_all, cap_all, cap_all],
+        ds_obs_unique: [1, 1, 1, 1],
+        relations: [
+            16, 1, 2, table::CARD_MANY_TO_ONE, 0, 1, 1, // rel 0: Dev.tenant_id -> Tenant.t_id
+            17, 1, 3, table::CARD_MANY_TO_ONE, 1, 1, 1, // rel 1: Dev.site_ref -> Site.s_id
+        ],
+        rel_join_pairs: [5, 7, 6, 8],
+        rel_pred_cb: [-1, -1],
+        rel_via_specs: [
+            18, 1, 3, 0, 1, // via 0: Dev -> Site via rel 1
+            16, 1, 2, 1, 1, // via 1: Dev -> Tenant via rel 0
+        ],
+        rel_via_branches: [0, 1, 1, 1],
+        rel_via_hops: [0, 1, 0, -1, -1, 0, 0, 0, -1, -1],
+    };
+    let ctx0 = proof::new_ctx(m);
+    let a = unwrap_ok(proof::scan(ctx0, 0), "scan Alarm");
+    let d = unwrap_ok(proof::scan(a.0, 1), "scan Dev");
+    let a_ref = match proof::find_slot_by_name(d.0, a.1, "ref_id") { Some(x) => x, None => fail!("a.ref_id") };
+    let d_id = match proof::find_slot_by_name(d.0, d.1, "id") { Some(x) => x, None => fail!("d.id") };
+    let d_sn = match proof::find_slot_by_name(d.0, d.1, "sn") { Some(x) => x, None => fail!("d.sn") };
+    let d_tid = match proof::find_slot_by_name(d.0, d.1, "tenant_id") { Some(x) => x, None => fail!("d.tenant_id") };
+    let scopes: Array(reference::PrimaryScope) = [{ phys_table: "dev", phys_col: "id", guard_sql: "" }];
+    let pr = unwrap_ok(
+        proof::associate_priority(d.0, a.1, d.1, a_ref, d_id, d_sn, True, Some(scopes), True, False, True, [d_id]),
+        "associate_priority",
+    );
+    // Now ViaAssoc Tenant (colliding boundary col tenant_id!) and Site on collapsed alias 1!
+    let _ = d_tid;
+    let vt = unwrap_ok(proof::associate_via_dir(pr.0, pr.1, 1, 1, False, False), "via_assoc tenant on collapsed alias 1");
+    let va = unwrap_ok(proof::associate_via_dir(vt.0, vt.1, 1, 0, True, False), "via_assoc site on collapsed alias 1");
+    let sql_s = unwrap_ok(sql::emit_sql(va.0, va.1, test_cbs()), "collapsed via sql");
+    // Must carry r."site_ref" out of the CTE and rewrite alias 1 -> t0 (never t1."site_ref")!
+    assert_true(string::contains(sql_s, "r.\"site_ref\""), `expected carried r.site_ref: \{sql_s}`);
+    assert_true(string::contains(sql_s, "t0.\"site_ref\" = t3.\"s_id\""), `expected rewritten t0.site_ref = t3.s_id: \{sql_s}`);
+    assert_false(string::contains(sql_s, "t1.\"site_ref\""), `must not leak collapsed t1.site_ref: \{sql_s}`);
+    // Colliding boundary col tenant_id is disambiguated to __onto_a1_tenant_id (unquoted internal temp)!
+    assert_true(string::contains(sql_s, "r.\"tenant_id\" AS __onto_a1_tenant_id"), `expected disambiguated r.tenant_id AS __onto_a1_tenant_id: \{sql_s}`);
+    assert_true(string::contains(sql_s, "t0.__onto_a1_tenant_id = t2.\"t_id\""), `expected rewritten t0.__onto_a1_tenant_id = t2.t_id: \{sql_s}`);
+});

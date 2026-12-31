@@ -1,0 +1,1601 @@
+// Pure scalar type, dimensional unit, presence proof, and SQL expression module.
+// Strictly localized: pure scalar/unit/predicate data and pure functions only.
+
+use std::array as array;
+use std::fmt as fmt;
+use std::string as string;
+use onto::capability as capability;
+use onto::fd as fd;
+use onto::measure as measure;
+use onto::order as order;
+use onto::predicate as pred;
+
+// Time encoding tags.
+def TIME_NONE: Int = -1;
+def TIME_EPOCH_MS: Int = 0;
+def TIME_UTC_RFC3339_MS: Int = 1;
+
+// Instant and duration limits (milliseconds).
+def INSTANT_LIMIT: Int = 8640000000000000;
+def EXACT_MILLIS_LIMIT: Int = 9007199254740991;
+def UTC_CALENDAR_START: Int = -62135596800000;
+def UTC_CALENDAR_END: Int = 253402300800000;
+def RFC3339_WIRE_START: Int = -62167219200000;
+
+// Dimensional family tags.
+def FAM_UNKNOWN: Int = -1;
+def FAM_SCALAR: Int = 0;
+def FAM_RATIO: Int = 1;
+def FAM_DATA_SIZE: Int = 2;
+def FAM_DATA_RATE: Int = 3;
+def FAM_PACKET_RATE: Int = 4;
+def FAM_TIME: Int = 5;
+def FAM_POWER: Int = 6;
+def FAM_POWER_LEVEL: Int = 7;
+def FAM_TEMPERATURE: Int = 8;
+
+// Logical scalar types.
+type Logical = enum {
+    Text,
+    Int,
+    Real,
+    Bool,
+    Enum(String),
+    Instant,
+    Duration,
+};
+
+// Null policy tags.
+def NULL_DEFAULT: Int = 0;
+def NULL_DENY: Int = 1;
+def NULL_ALLOW: Int = 2;
+
+// UTC bucket kinds.
+def BUCKET_HOUR: Int = 0;
+def BUCKET_DAY: Int = 1;
+
+// Non-reduction capability bits (filter, group, sort).
+def NON_RED_MASK: Int = capability::CAP_FILTER + capability::CAP_GROUP + capability::CAP_SORT;
+
+// Rational conversion factor.
+type Scale = struct {
+    numerator: Int,
+    denominator: Int,
+};
+
+// Typed metadata for a scalar field/expression.
+type ScalarField = struct {
+    logical: Logical,
+    time_enc: Int,
+    unit: Option(measure::MeasureUnit),
+    nullable: Bool,
+    known_null: Bool,
+    cap_mask: Int,
+    stat: Int,
+    cmp: Int,
+};
+
+// Statically known scalar constant values.
+type KnownVal = enum {
+    IntVal(Int),
+    StrVal(String),
+    BoolVal(Bool),
+    InstantMs(Int),
+};
+
+// Pure scalar expression AST.
+type ScalarExpr = enum {
+    SlotRef(Int),
+    ClockNow(Int),
+    LitInt(Int),
+    LitReal(String),
+    LitStr(String),
+    LitBool(Bool),
+    Convert((ScalarExpr, measure::MeasureUnit)),
+    Add((ScalarExpr, ScalarExpr)),
+    Sub((ScalarExpr, ScalarExpr)),
+    Mul((ScalarExpr, ScalarExpr)),
+    Div((ScalarExpr, ScalarExpr)),
+    FixedBucket((ScalarExpr, Int, ScalarExpr, Option(Int))),
+    UtcBucket((Int, ScalarExpr)),
+    Cmp((pred::Comparison, ScalarExpr, ScalarExpr)),
+    IsSome(ScalarExpr),
+    IsNone(ScalarExpr),
+    Not(ScalarExpr),
+    And((ScalarExpr, ScalarExpr)),
+    Or((ScalarExpr, ScalarExpr)),
+    Coalesce((ScalarExpr, ScalarExpr)),
+    CaseWhen((ScalarExpr, ScalarExpr, ScalarExpr)),
+    StrMatch((Int, Int, String)),
+    DenyNone(ScalarExpr),
+    AllowNone(ScalarExpr),
+};
+
+// Type-checked and proof-annotated scalar output.
+type ScalarOutput = struct {
+    slot: Int,
+    field: ScalarField,
+    present: pred::Predicate,
+    predicate: Option(pred::Predicate),
+    deps: Array(Int),
+    clocks: Array(Int),
+    deterministic: Bool,
+    injective: Bool,
+    measure_origin: Option(Int),
+    null_policy: Int,
+    requirements: Array(pred::Predicate),
+};
+
+// Relative dynamic time window anchored to a clock slot.
+type DynamicRange = struct {
+    clock_slot: Int,
+    milliseconds: Int,
+};
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+def fmt_cat: Fn(Array(String)) -> String = fn(parts) {
+    fmt::render(array::fold(parts, fmt::empty(), fn(acc, part) {
+        fmt::write_str(acc, part)
+    }))
+};
+
+def non_reduction_caps: Fn(Int) -> Int = fn(mask) {
+    capability::intersect_caps(mask, NON_RED_MASK)
+};
+
+def is_numeric: Fn(Logical) -> Bool = fn(logical) {
+    logical == Logical::Int || logical == Logical::Real
+};
+
+def abs_int: Fn(Int) -> Int = fn(x) {
+    if x < 0 { 0 - x } else { x }
+};
+
+def gcd_step: Fn(Int, Int) -> Int = fn(a, b) {
+    if b == 0 { a } else { gcd_step(b, a % b) }
+};
+
+def conjoin_pred: Fn(pred::Predicate, pred::Predicate) -> pred::Predicate = fn(a, b) {
+    match (a, b) {
+        (pred::Predicate::Constant(pred::Truth::True), _) => b,
+        (_, pred::Predicate::Constant(pred::Truth::True)) => a,
+        (pred::Predicate::Constant(pred::Truth::False), _) => pred::Predicate::Constant(pred::Truth::False),
+        (_, pred::Predicate::Constant(pred::Truth::False)) => pred::Predicate::Constant(pred::Truth::False),
+        _ => pred::Predicate::And((a, b)),
+    }
+};
+
+def disjoin_pred: Fn(pred::Predicate, pred::Predicate) -> pred::Predicate = fn(a, b) {
+    match (a, b) {
+        (pred::Predicate::Constant(pred::Truth::True), _) => pred::Predicate::Constant(pred::Truth::True),
+        (_, pred::Predicate::Constant(pred::Truth::True)) => pred::Predicate::Constant(pred::Truth::True),
+        (pred::Predicate::Constant(pred::Truth::False), _) => b,
+        (_, pred::Predicate::Constant(pred::Truth::False)) => a,
+        _ => pred::Predicate::Or((a, b)),
+    }
+};
+
+def negate_pred: Fn(pred::Predicate) -> pred::Predicate = fn(p) {
+    match p {
+        pred::Predicate::Constant(pred::Truth::True) => pred::Predicate::Constant(pred::Truth::False),
+        pred::Predicate::Constant(pred::Truth::False) => pred::Predicate::Constant(pred::Truth::True),
+        pred::Predicate::Constant(pred::Truth::Unknown) => pred::Predicate::Constant(pred::Truth::Unknown),
+        pred::Predicate::Not(inner) => inner,
+        _ => pred::Predicate::Not(p),
+    }
+};
+
+def is_const_bool: Fn(Option(pred::Predicate), pred::Truth) -> Bool = fn(opt_p, expected) {
+    match opt_p {
+        Some(pred::Predicate::Constant(t)) => t == expected,
+        _ => False,
+    }
+};
+
+def unit_tie_key: Fn(measure::MeasureUnit) -> String = fn(u) {
+    match u {
+        measure::MeasureUnit::Watts => "Watts",
+        measure::MeasureUnit::Kilowatts => "Kilowatts",
+        measure::MeasureUnit::Percent => "Percent",
+        measure::MeasureUnit::Ratio => "Ratio",
+        measure::MeasureUnit::Count => "Count",
+        measure::MeasureUnit::Milliseconds => "Milliseconds",
+        measure::MeasureUnit::Named(s) => s,
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 3. Dimensional Units & Rational Conversions
+// ---------------------------------------------------------------------------
+
+def unit_family_scale: Fn(measure::MeasureUnit) -> (Int, Int) = fn(u) {
+    match u {
+        measure::MeasureUnit::Watts => (FAM_POWER, 1),
+        measure::MeasureUnit::Kilowatts => (FAM_POWER, 1000),
+        measure::MeasureUnit::Percent => (FAM_RATIO, 1),
+        measure::MeasureUnit::Ratio => (FAM_RATIO, 100),
+        measure::MeasureUnit::Count => (FAM_SCALAR, 1),
+        measure::MeasureUnit::Milliseconds => (FAM_TIME, 1),
+        measure::MeasureUnit::Named(s) => match s {
+            "KB" => (FAM_DATA_SIZE, 1000),
+            "Kilobytes" => (FAM_DATA_SIZE, 1000),
+            "MB" => (FAM_DATA_SIZE, 1000000),
+            "Megabytes" => (FAM_DATA_SIZE, 1000000),
+            "GB" => (FAM_DATA_SIZE, 1000000000),
+            "Bytes" => (FAM_DATA_SIZE, 1),
+            "KiB" => (FAM_DATA_SIZE, 1024),
+            "MiB" => (FAM_DATA_SIZE, 1048576),
+            "Seconds" => (FAM_TIME, 1000),
+            "Minutes" => (FAM_TIME, 60000),
+            "Hours" => (FAM_TIME, 3600000),
+            "Days" => (FAM_TIME, 86400000),
+            "Dbm" => (FAM_POWER_LEVEL, 1),
+            "DecibelMilliwatts" => (FAM_POWER_LEVEL, 1),
+            "DegreesCelsius" => (FAM_TEMPERATURE, 1),
+            "BitsPerSecond" => (FAM_DATA_RATE, 1),
+            "KilobitsPerSecond" => (FAM_DATA_RATE, 1000),
+            "MegabitsPerSecond" => (FAM_DATA_RATE, 1000000),
+            "GigabitsPerSecond" => (FAM_DATA_RATE, 1000000000),
+            "BytesPerSecond" => (FAM_DATA_RATE, 8),
+            "KilobytesPerSecond" => (FAM_DATA_RATE, 8000),
+            "MegabytesPerSecond" => (FAM_DATA_RATE, 8000000),
+            "GigabytesPerSecond" => (FAM_DATA_RATE, 8000000000),
+            "PacketsPerSecond" => (FAM_PACKET_RATE, 1),
+            "Unitless" => (FAM_SCALAR, 1),
+            _ => (FAM_UNKNOWN, 0),
+        },
+    }
+};
+
+def gcd_int: Fn(Int, Int) -> Int = fn(a, b) {
+    let x = abs_int(a);
+    let y = abs_int(b);
+    if x == 0 && y == 0 {
+        1
+    } else {
+        gcd_step(x, y)
+    }
+};
+
+def unit_conversion: Fn(measure::MeasureUnit, measure::MeasureUnit) -> Result(Scale, String) =
+    fn(from_u, to_u) {
+        if from_u == to_u {
+            Ok({ numerator: 1, denominator: 1 })
+        } else {
+            let fs1 = unit_family_scale(from_u);
+            let fs2 = unit_family_scale(to_u);
+            if fs1.0 == FAM_UNKNOWN || fs2.0 == FAM_UNKNOWN || fs1.1 <= 0 || fs2.1 <= 0 {
+                Err("units have no declared conversion scale")
+            } else if fs1.0 != fs2.0 {
+                Err("incompatible dimensional families")
+            } else {
+                let g = gcd_int(fs1.1, fs2.1);
+                Ok({ numerator: fs1.1 / g, denominator: fs2.1 / g })
+            }
+        }
+    };
+
+def coarser_unit: Fn(measure::MeasureUnit, measure::MeasureUnit) -> Result(measure::MeasureUnit, String) =
+    fn(a, b) {
+        if a == b {
+            Ok(a)
+        } else {
+            match unit_conversion(a, b) {
+                Err(e) => Err(e),
+                Ok(_) => {
+                    let s1 = unit_family_scale(a).1;
+                    let s2 = unit_family_scale(b).1;
+                    if s1 > s2 {
+                        Ok(a)
+                    } else if s2 > s1 {
+                        Ok(b)
+                    } else if unit_tie_key(a) <= unit_tie_key(b) {
+                        Ok(a)
+                    } else {
+                        Ok(b)
+                    }
+                },
+            }
+        }
+    };
+
+// ---------------------------------------------------------------------------
+// 4. Strict Presence & Scalar Type/Proof Evaluator
+// ---------------------------------------------------------------------------
+
+def strict_presence: Fn(Array(pred::Predicate), Bool) -> pred::Predicate = fn(parts, may_fail) {
+    let base = array::fold(parts, pred::Predicate::Constant(pred::Truth::True), fn(acc, p) {
+        conjoin_pred(acc, p)
+    });
+    if may_fail {
+        conjoin_pred(base, pred::Predicate::Opaque)
+    } else {
+        base
+    }
+};
+
+def fixed_bucket_total: Fn(ScalarField, Option(Int), Option(Int), Int, Option(Int)) -> Bool =
+    fn(val_field, val_known_ms, origin_known_ms, width_ms, count) {
+        if width_ms <= 0 || width_ms > EXACT_MILLIS_LIMIT {
+            False
+        } else {
+            let count_ok = match count {
+                None => True,
+                Some(sz) => sz > 0 && sz <= EXACT_MILLIS_LIMIT / width_ms,
+            };
+            if !count_ok {
+                False
+            } else {
+                let instant_bounds = match val_known_ms {
+                    Some(k) => Some((k, k)),
+                    None => if val_field.time_enc == TIME_UTC_RFC3339_MS {
+                        Some((RFC3339_WIRE_START, UTC_CALENDAR_END - 1))
+                    } else {
+                        None.ty!(Option((Int, Int)))
+                    },
+                };
+                match instant_bounds {
+                    None => False,
+                    Some(lohi) => {
+                        let low = lohi.0;
+                        let high = lohi.1;
+                        match origin_known_ms {
+                            Some(base) => {
+                                let rem = (((low - base) % width_ms) + width_ms) % width_ms;
+                                let start = low - rem;
+                                let covers = match count {
+                                    None => True,
+                                    Some(sz) => low >= base && high < base + width_ms * sz,
+                                };
+                                covers && start >= (0 - INSTANT_LIMIT) && high <= INSTANT_LIMIT
+                            },
+                            None => {
+                                let start = low - (width_ms - 1);
+                                let unbounded = match count {
+                                    None => True,
+                                    Some(_) => False,
+                                };
+                                unbounded && start >= (0 - INSTANT_LIMIT) && high <= INSTANT_LIMIT
+                            },
+                        }
+                    },
+                }
+            }
+        }
+    };
+
+def expr_known_ms: Fn(ScalarExpr) -> Option(Int) = fn(expr) {
+    match expr {
+        ScalarExpr::LitInt(n) => Some(n),
+        _ => None.ty!(Option(Int)),
+    }
+};
+
+def expr_pred_operand: Fn(
+    ScalarExpr,
+    Fn(Int) -> Option((ScalarField, pred::Slot, Option(ScalarOutput))),
+) -> Option(pred::Operand) = fn(expr, lookup) {
+    match expr {
+        ScalarExpr::SlotRef(sid) => match lookup(sid) {
+            Some(entry) => Some(pred::Operand::Slot(entry.1)),
+            None => None.ty!(Option(pred::Operand)),
+        },
+        ScalarExpr::LitInt(n) => Some(pred::Operand::Value(("int", `\{n}`))),
+        ScalarExpr::LitStr(s) => Some(pred::Operand::Value(("text", s))),
+        ScalarExpr::LitBool(b) => Some(pred::Operand::Value(("bool", if b { "1" } else { "0" }))),
+        _ => None.ty!(Option(pred::Operand)),
+    }
+};
+
+def same_base_logical: Fn(Logical, Logical) -> Bool = fn(a, b) {
+    if is_numeric(a) && is_numeric(b) {
+        True
+    } else {
+        a == b
+    }
+};
+
+def eval_arith_unit: Fn(
+    Bool,
+    Bool,
+    Option(measure::MeasureUnit),
+    Option(measure::MeasureUnit),
+) -> Result(Option(measure::MeasureUnit), String) = fn(is_mul, is_div, lu, ru) {
+    if is_mul {
+        match (lu, ru) {
+            (Some(_), Some(_)) => Err("multiplication requires at least one unitless operand"),
+            (Some(u), None) => Ok(Some(u)),
+            (None, Some(u)) => Ok(Some(u)),
+            (None, None) => Ok(None.ty!(Option(measure::MeasureUnit))),
+        }
+    } else if is_div {
+        match (lu, ru) {
+            (Some(a), Some(b)) => if a == b {
+                Ok(None.ty!(Option(measure::MeasureUnit)))
+            } else {
+                Err("division requires identical units or a unitless divisor")
+            },
+            (Some(a), None) => Ok(Some(a)),
+            (None, None) => Ok(None.ty!(Option(measure::MeasureUnit))),
+            (None, Some(_)) => Err("division requires identical units or a unitless divisor"),
+        }
+    } else if lu != ru {
+        Err("addition and subtraction require identical units; apply convert explicitly")
+    } else {
+        Ok(lu)
+    }
+};
+
+def combine_arith: Fn(
+    Bool,
+    Bool,
+    ScalarOutput,
+    ScalarOutput,
+) -> Result(ScalarOutput, String) = fn(is_mul, is_div, l, r) {
+    if !is_numeric(l.field.logical) || !is_numeric(r.field.logical) {
+        Err("arithmetic requires numeric operands")
+    } else {
+        match eval_arith_unit(is_mul, is_div, l.field.unit, r.field.unit) {
+            Err(e) => Err(e),
+            Ok(out_unit) => {
+                let out_logical = if !is_div && l.field.logical == Logical::Int && r.field.logical == Logical::Int {
+                    Logical::Int
+                } else {
+                    Logical::Real
+                };
+                let out_cmp = if out_logical == Logical::Int {
+                    order::CMP_INT
+                } else {
+                    order::CMP_REAL
+                };
+                let cap_mask = capability::intersect_caps(
+                    non_reduction_caps(l.field.cap_mask),
+                    non_reduction_caps(r.field.cap_mask),
+                );
+                Ok({
+                    slot: -1,
+                    field: {
+                        logical: out_logical,
+                        time_enc: TIME_NONE,
+                        unit: out_unit,
+                        nullable: True,
+                        known_null: False,
+                        cap_mask: cap_mask,
+                        stat: capability::STAT_NONE,
+                        cmp: out_cmp,
+                    },
+                    present: strict_presence([l.present, r.present], True),
+                    predicate: None.ty!(Option(pred::Predicate)),
+                    deps: fd::concat_unique(l.deps, r.deps),
+                    clocks: fd::concat_unique(l.clocks, r.clocks),
+                    deterministic: l.deterministic && r.deterministic,
+                    injective: False,
+                    measure_origin: None.ty!(Option(Int)),
+                    null_policy: NULL_DEFAULT,
+                    requirements: array::concat([l.requirements, r.requirements]),
+                })
+            },
+        }
+    }
+};
+
+def combine_bool_bin: Fn(
+    Bool,
+    ScalarOutput,
+    ScalarOutput,
+) -> Result(ScalarOutput, String) = fn(is_and, a, b) {
+    if a.field.logical != Logical::Bool || b.field.logical != Logical::Bool {
+        Err("logical operator requires Bool operands")
+    } else if a.requirements != [].ty!(Array(pred::Predicate)) || b.requirements != [].ty!(Array(pred::Predicate)) {
+        Err("logical operator branches cannot contain deny_none requirements")
+    } else {
+        let pa = match a.predicate {
+            Some(p) => p,
+            None => pred::Predicate::Opaque,
+        };
+        let pb = match b.predicate {
+            Some(p) => p,
+            None => pred::Predicate::Opaque,
+        };
+        let out_pred = if is_and {
+            conjoin_pred(pa, pb)
+        } else {
+            disjoin_pred(pa, pb)
+        };
+        let short_circuit_present = if is_and {
+            is_const_bool(a.predicate, pred::Truth::False) || is_const_bool(b.predicate, pred::Truth::False)
+        } else {
+            is_const_bool(a.predicate, pred::Truth::True) || is_const_bool(b.predicate, pred::Truth::True)
+        };
+        let out_present = if (!a.field.nullable && !b.field.nullable) || short_circuit_present {
+            pred::Predicate::Constant(pred::Truth::True)
+        } else {
+            let both = conjoin_pred(a.present, b.present);
+            let a_decides = conjoin_pred(a.present, if is_and { negate_pred(pa) } else { pa });
+            let b_decides = conjoin_pred(b.present, if is_and { negate_pred(pb) } else { pb });
+            disjoin_pred(both, disjoin_pred(a_decides, b_decides))
+        };
+        let out_nullable = match out_present {
+            pred::Predicate::Constant(pred::Truth::True) => False,
+            _ => a.field.nullable || b.field.nullable,
+        };
+        let cap_mask = capability::intersect_caps(
+            non_reduction_caps(a.field.cap_mask),
+            non_reduction_caps(b.field.cap_mask),
+        );
+        Ok({
+            slot: -1,
+            field: {
+                logical: Logical::Bool,
+                time_enc: TIME_NONE,
+                unit: None.ty!(Option(measure::MeasureUnit)),
+                nullable: out_nullable,
+                known_null: False,
+                cap_mask: cap_mask,
+                stat: capability::STAT_NONE,
+                cmp: order::CMP_INT,
+            },
+            present: out_present,
+            predicate: Some(out_pred),
+            deps: fd::concat_unique(a.deps, b.deps),
+            clocks: fd::concat_unique(a.clocks, b.clocks),
+            deterministic: a.deterministic && b.deterministic,
+            injective: False,
+            measure_origin: None.ty!(Option(Int)),
+            null_policy: NULL_DEFAULT,
+            requirements: [].ty!(Array(pred::Predicate)),
+        })
+    }
+};
+
+def eval_scalar: Fn(
+    ScalarExpr,
+    Fn(Int) -> Option((ScalarField, pred::Slot, Option(ScalarOutput))),
+) -> Result(ScalarOutput, String) = fn(expr, lookup) {
+    match expr {
+        ScalarExpr::SlotRef(sid) => match lookup(sid) {
+            None => Err(`unknown scalar slot \{sid}`),
+            Some(entry) => {
+                let field = entry.0;
+                let desc = entry.1;
+                let prev_opt = entry.2;
+                let base_present = if field.nullable {
+                    pred::Predicate::IsNotNull(pred::Operand::Slot(desc))
+                } else {
+                    pred::Predicate::Constant(pred::Truth::True)
+                };
+                match prev_opt {
+                    None => Ok({
+                        slot: sid,
+                        field: field,
+                        present: base_present,
+                        predicate: None.ty!(Option(pred::Predicate)),
+                        deps: [sid],
+                        clocks: [].ty!(Array(Int)),
+                        deterministic: True,
+                        injective: desc.injective,
+                        measure_origin: match field.unit {
+                            Some(_) => Some(sid),
+                            None => None.ty!(Option(Int)),
+                        },
+                        null_policy: NULL_DEFAULT,
+                        requirements: [].ty!(Array(pred::Predicate)),
+                    }),
+                    Some(prev_out) => {
+                        let present = if field.nullable {
+                            conjoin_pred(base_present, prev_out.present)
+                        } else {
+                            base_present
+                        };
+                        let predicate = if field.logical == Logical::Bool {
+                            prev_out.predicate
+                        } else {
+                            None.ty!(Option(pred::Predicate))
+                        };
+                        Ok({
+                            slot: sid,
+                            field: field,
+                            present: present,
+                            predicate: predicate,
+                            deps: [sid],
+                            clocks: prev_out.clocks,
+                            deterministic: prev_out.deterministic,
+                            injective: prev_out.injective,
+                            measure_origin: prev_out.measure_origin,
+                            null_policy: NULL_DEFAULT,
+                            requirements: [].ty!(Array(pred::Predicate)),
+                        })
+                    },
+                }
+            },
+        },
+        ScalarExpr::ClockNow(clock_id) => Ok({
+            slot: -1,
+            field: {
+                logical: Logical::Instant,
+                time_enc: TIME_EPOCH_MS,
+                unit: None.ty!(Option(measure::MeasureUnit)),
+                nullable: False,
+                known_null: False,
+                cap_mask: capability::CAP_ALL_DEFAULT,
+                stat: capability::STAT_NONE,
+                cmp: order::CMP_INT,
+            },
+            present: pred::Predicate::Constant(pred::Truth::True),
+            predicate: None.ty!(Option(pred::Predicate)),
+            deps: [].ty!(Array(Int)),
+            clocks: [clock_id],
+            deterministic: True,
+            injective: True,
+            measure_origin: None.ty!(Option(Int)),
+            null_policy: NULL_DEFAULT,
+            requirements: [].ty!(Array(pred::Predicate)),
+        }),
+        ScalarExpr::LitInt(_) => Ok({
+            slot: -1,
+            field: {
+                logical: Logical::Int,
+                time_enc: TIME_NONE,
+                unit: None.ty!(Option(measure::MeasureUnit)),
+                nullable: False,
+                known_null: False,
+                cap_mask: capability::CAP_ALL_DEFAULT,
+                stat: capability::STAT_NONE,
+                cmp: order::CMP_INT,
+            },
+            present: pred::Predicate::Constant(pred::Truth::True),
+            predicate: None.ty!(Option(pred::Predicate)),
+            deps: [].ty!(Array(Int)),
+            clocks: [].ty!(Array(Int)),
+            deterministic: True,
+            injective: True,
+            measure_origin: None.ty!(Option(Int)),
+            null_policy: NULL_DEFAULT,
+            requirements: [].ty!(Array(pred::Predicate)),
+        }),
+        ScalarExpr::LitReal(_) => Ok({
+            slot: -1,
+            field: {
+                logical: Logical::Real,
+                time_enc: TIME_NONE,
+                unit: None.ty!(Option(measure::MeasureUnit)),
+                nullable: False,
+                known_null: False,
+                cap_mask: capability::CAP_ALL_DEFAULT,
+                stat: capability::STAT_NONE,
+                cmp: order::CMP_REAL,
+            },
+            present: pred::Predicate::Constant(pred::Truth::True),
+            predicate: None.ty!(Option(pred::Predicate)),
+            deps: [].ty!(Array(Int)),
+            clocks: [].ty!(Array(Int)),
+            deterministic: True,
+            injective: False,
+            measure_origin: None.ty!(Option(Int)),
+            null_policy: NULL_DEFAULT,
+            requirements: [].ty!(Array(pred::Predicate)),
+        }),
+        ScalarExpr::LitStr(_) => Ok({
+            slot: -1,
+            field: {
+                logical: Logical::Text,
+                time_enc: TIME_NONE,
+                unit: None.ty!(Option(measure::MeasureUnit)),
+                nullable: False,
+                known_null: False,
+                cap_mask: capability::CAP_ALL_DEFAULT,
+                stat: capability::STAT_NONE,
+                cmp: order::CMP_TEXT,
+            },
+            present: pred::Predicate::Constant(pred::Truth::True),
+            predicate: None.ty!(Option(pred::Predicate)),
+            deps: [].ty!(Array(Int)),
+            clocks: [].ty!(Array(Int)),
+            deterministic: True,
+            injective: True,
+            measure_origin: None.ty!(Option(Int)),
+            null_policy: NULL_DEFAULT,
+            requirements: [].ty!(Array(pred::Predicate)),
+        }),
+        ScalarExpr::LitBool(b) => Ok({
+            slot: -1,
+            field: {
+                logical: Logical::Bool,
+                time_enc: TIME_NONE,
+                unit: None.ty!(Option(measure::MeasureUnit)),
+                nullable: False,
+                known_null: False,
+                cap_mask: capability::CAP_ALL_DEFAULT,
+                stat: capability::STAT_NONE,
+                cmp: order::CMP_INT,
+            },
+            present: pred::Predicate::Constant(pred::Truth::True),
+            predicate: Some(pred::Predicate::Constant(if b { pred::Truth::True } else { pred::Truth::False })),
+            deps: [].ty!(Array(Int)),
+            clocks: [].ty!(Array(Int)),
+            deterministic: True,
+            injective: True,
+            measure_origin: None.ty!(Option(Int)),
+            null_policy: NULL_DEFAULT,
+            requirements: [].ty!(Array(pred::Predicate)),
+        }),
+        ScalarExpr::Convert((inner_expr, target)) => match eval_scalar(inner_expr, lookup) {
+            Err(e) => Err(e),
+            Ok(inner) => {
+                if !is_numeric(inner.field.logical) {
+                    Err("unit conversion requires a numeric operand")
+                } else {
+                    match inner.field.unit {
+                        None => Err("unit conversion requires a declared source unit"),
+                        Some(from_u) => {
+                            if from_u == target {
+                                Ok(inner)
+                            } else {
+                                match unit_conversion(from_u, target) {
+                                    Err(e) => Err(e),
+                                    Ok(_) => Ok({
+                                        slot: -1,
+                                        field: {
+                                            logical: Logical::Real,
+                                            time_enc: TIME_NONE,
+                                            unit: Some(target),
+                                            nullable: True,
+                                            known_null: False,
+                                            cap_mask: inner.field.cap_mask,
+                                            stat: inner.field.stat,
+                                            cmp: order::CMP_REAL,
+                                        },
+                                        present: strict_presence([inner.present], True),
+                                        predicate: None.ty!(Option(pred::Predicate)),
+                                        deps: inner.deps,
+                                        clocks: inner.clocks,
+                                        deterministic: inner.deterministic,
+                                        injective: False,
+                                        measure_origin: inner.measure_origin,
+                                        null_policy: NULL_DEFAULT,
+                                        requirements: inner.requirements,
+                                    }),
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+        },
+        ScalarExpr::Add((le, re)) => match (eval_scalar(le, lookup), eval_scalar(re, lookup)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(l), Ok(r)) => combine_arith(False, False, l, r),
+        },
+        ScalarExpr::Sub((le, re)) => match (eval_scalar(le, lookup), eval_scalar(re, lookup)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(l), Ok(r)) => combine_arith(False, False, l, r),
+        },
+        ScalarExpr::Mul((le, re)) => match (eval_scalar(le, lookup), eval_scalar(re, lookup)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(l), Ok(r)) => combine_arith(True, False, l, r),
+        },
+        ScalarExpr::Div((le, re)) => match (eval_scalar(le, lookup), eval_scalar(re, lookup)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(l), Ok(r)) => combine_arith(False, True, l, r),
+        },
+        ScalarExpr::FixedBucket((val_expr, width_ms, origin_expr, count)) => {
+            match (eval_scalar(val_expr, lookup), eval_scalar(origin_expr, lookup)) {
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+                (Ok(val), Ok(origin)) => {
+                    if val.field.logical != Logical::Instant || origin.field.logical != Logical::Instant {
+                        Err("fixed_bucket requires Instant value and origin operands")
+                    } else if origin.deps != [].ty!(Array(Int)) || origin.requirements != [].ty!(Array(pred::Predicate)) {
+                        Err("fixed_bucket origin must be constant across rows with no null requirements")
+                    } else if width_ms <= 0 || width_ms > EXACT_MILLIS_LIMIT {
+                        Err("fixed_bucket width_ms must be within 1..EXACT_MILLIS_LIMIT")
+                    } else {
+                        let count_ok = match count {
+                            None => True,
+                            Some(c) => c > 0 && c <= EXACT_MILLIS_LIMIT / width_ms,
+                        };
+                        if !count_ok {
+                            Err("fixed_bucket count must be positive and fit within EXACT_MILLIS_LIMIT")
+                        } else {
+                            let total = fixed_bucket_total(
+                                val.field,
+                                expr_known_ms(val_expr),
+                                expr_known_ms(origin_expr),
+                                width_ms,
+                                count,
+                            ) && !val.field.nullable && !origin.field.nullable;
+                            let cap_mask = capability::intersect_caps(
+                                non_reduction_caps(val.field.cap_mask),
+                                non_reduction_caps(origin.field.cap_mask),
+                            );
+                            Ok({
+                                slot: -1,
+                                field: {
+                                    logical: Logical::Instant,
+                                    time_enc: TIME_EPOCH_MS,
+                                    unit: None.ty!(Option(measure::MeasureUnit)),
+                                    nullable: !total,
+                                    known_null: False,
+                                    cap_mask: cap_mask,
+                                    stat: capability::STAT_NONE,
+                                    cmp: order::CMP_INT,
+                                },
+                                present: strict_presence([val.present, origin.present], !total),
+                                predicate: None.ty!(Option(pred::Predicate)),
+                                deps: fd::concat_unique(val.deps, origin.deps),
+                                clocks: fd::concat_unique(val.clocks, origin.clocks),
+                                deterministic: val.deterministic && origin.deterministic,
+                                injective: False,
+                                measure_origin: None.ty!(Option(Int)),
+                                null_policy: NULL_DEFAULT,
+                                requirements: array::concat([val.requirements, origin.requirements]),
+                            })
+                        }
+                    }
+                },
+            }
+        },
+        ScalarExpr::UtcBucket((kind, val_expr)) => {
+            if kind != BUCKET_HOUR && kind != BUCKET_DAY {
+                Err("unknown UTC bucket kind")
+            } else {
+                match eval_scalar(val_expr, lookup) {
+                    Err(e) => Err(e),
+                    Ok(val) => {
+                        if val.field.logical != Logical::Instant {
+                            Err("utc_bucket requires an Instant operand")
+                        } else if val.field.time_enc != TIME_UTC_RFC3339_MS && val.field.time_enc != TIME_EPOCH_MS {
+                            Err("utc_bucket requires a known instant time encoding")
+                        } else {
+                            let total = val.field.time_enc == TIME_UTC_RFC3339_MS && !val.field.nullable;
+                            let out_cmp = if val.field.time_enc == TIME_UTC_RFC3339_MS {
+                                order::CMP_TEXT
+                            } else {
+                                order::CMP_INT
+                            };
+                            Ok({
+                                slot: -1,
+                                field: {
+                                    logical: Logical::Instant,
+                                    time_enc: val.field.time_enc,
+                                    unit: None.ty!(Option(measure::MeasureUnit)),
+                                    nullable: !total,
+                                    known_null: False,
+                                    cap_mask: non_reduction_caps(val.field.cap_mask),
+                                    stat: capability::STAT_NONE,
+                                    cmp: out_cmp,
+                                },
+                                present: strict_presence([val.present], !total),
+                                predicate: None.ty!(Option(pred::Predicate)),
+                                deps: val.deps,
+                                clocks: val.clocks,
+                                deterministic: val.deterministic,
+                                injective: False,
+                                measure_origin: None.ty!(Option(Int)),
+                                null_policy: NULL_DEFAULT,
+                                requirements: val.requirements,
+                            })
+                        }
+                    },
+                }
+            }
+        },
+        ScalarExpr::Cmp((op, le, re)) => match (eval_scalar(le, lookup), eval_scalar(re, lookup)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(l), Ok(r)) => {
+                if !same_base_logical(l.field.logical, r.field.logical) {
+                    Err("comparison operands have incompatible logical types")
+                } else if l.field.logical == Logical::Instant && l.field.time_enc != r.field.time_enc {
+                    Err("comparison of instants requires matching time encodings")
+                } else {
+                    let unit_check = if is_numeric(l.field.logical) {
+                        match (l.field.unit, r.field.unit) {
+                            (Some(lu), Some(ru)) => {
+                                if lu == ru {
+                                    Ok(False)
+                                } else {
+                                    match coarser_unit(lu, ru) {
+                                        Ok(_) => Ok(True),
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                            },
+                            (None, None) => Ok(False),
+                            _ => Err("cannot compare unitful and unitless values"),
+                        }
+                    } else {
+                        Ok(False)
+                    };
+                    match unit_check {
+                        Err(e) => Err(e),
+                        Ok(may_fail_norm) => {
+                            let present = strict_presence([l.present, r.present], may_fail_norm);
+                            let out_pred = if l.field.logical == Logical::Instant || may_fail_norm {
+                                // Instant comparisons prove non-null presence only; never leak equal/FD facts.
+                                conjoin_pred(present, pred::Predicate::Opaque)
+                            } else {
+                                match (expr_pred_operand(le, lookup), expr_pred_operand(re, lookup)) {
+                                    (Some(ol), Some(or)) => pred::Predicate::Compare((op, ol, or)),
+                                    _ => conjoin_pred(present, pred::Predicate::Opaque),
+                                }
+                            };
+                            let cap_mask = capability::intersect_caps(
+                                non_reduction_caps(l.field.cap_mask),
+                                non_reduction_caps(r.field.cap_mask),
+                            );
+                            Ok({
+                                slot: -1,
+                                field: {
+                                    logical: Logical::Bool,
+                                    time_enc: TIME_NONE,
+                                    unit: None.ty!(Option(measure::MeasureUnit)),
+                                    nullable: l.field.nullable || r.field.nullable || may_fail_norm,
+                                    known_null: False,
+                                    cap_mask: cap_mask,
+                                    stat: capability::STAT_NONE,
+                                    cmp: order::CMP_INT,
+                                },
+                                present: present,
+                                predicate: Some(out_pred),
+                                deps: fd::concat_unique(l.deps, r.deps),
+                                clocks: fd::concat_unique(l.clocks, r.clocks),
+                                deterministic: l.deterministic && r.deterministic,
+                                injective: False,
+                                measure_origin: None.ty!(Option(Int)),
+                                null_policy: NULL_DEFAULT,
+                                requirements: array::concat([l.requirements, r.requirements]),
+                            })
+                        },
+                    }
+                }
+            },
+        },
+        ScalarExpr::IsSome(inner_expr) => match eval_scalar(inner_expr, lookup) {
+            Err(e) => Err(e),
+            Ok(inner) => Ok({
+                slot: -1,
+                field: {
+                    logical: Logical::Bool,
+                    time_enc: TIME_NONE,
+                    unit: None.ty!(Option(measure::MeasureUnit)),
+                    nullable: False,
+                    known_null: False,
+                    cap_mask: non_reduction_caps(inner.field.cap_mask),
+                    stat: capability::STAT_NONE,
+                    cmp: order::CMP_INT,
+                },
+                present: pred::Predicate::Constant(pred::Truth::True),
+                predicate: Some(inner.present),
+                deps: inner.deps,
+                clocks: inner.clocks,
+                deterministic: inner.deterministic,
+                injective: False,
+                measure_origin: None.ty!(Option(Int)),
+                null_policy: NULL_DEFAULT,
+                requirements: inner.requirements,
+            }),
+        },
+        ScalarExpr::IsNone(inner_expr) => match eval_scalar(inner_expr, lookup) {
+            Err(e) => Err(e),
+            Ok(inner) => Ok({
+                slot: -1,
+                field: {
+                    logical: Logical::Bool,
+                    time_enc: TIME_NONE,
+                    unit: None.ty!(Option(measure::MeasureUnit)),
+                    nullable: False,
+                    known_null: False,
+                    cap_mask: non_reduction_caps(inner.field.cap_mask),
+                    stat: capability::STAT_NONE,
+                    cmp: order::CMP_INT,
+                },
+                present: pred::Predicate::Constant(pred::Truth::True),
+                predicate: Some(negate_pred(inner.present)),
+                deps: inner.deps,
+                clocks: inner.clocks,
+                deterministic: inner.deterministic,
+                injective: False,
+                measure_origin: None.ty!(Option(Int)),
+                null_policy: NULL_DEFAULT,
+                requirements: inner.requirements,
+            }),
+        },
+        ScalarExpr::Not(inner_expr) => match eval_scalar(inner_expr, lookup) {
+            Err(e) => Err(e),
+            Ok(inner) => {
+                if inner.field.logical != Logical::Bool {
+                    Err("NOT requires a Bool operand")
+                } else {
+                    Ok({
+                        slot: -1,
+                        field: {
+                            logical: Logical::Bool,
+                            time_enc: TIME_NONE,
+                            unit: None.ty!(Option(measure::MeasureUnit)),
+                            nullable: inner.field.nullable,
+                            known_null: inner.field.known_null,
+                            cap_mask: non_reduction_caps(inner.field.cap_mask),
+                            stat: capability::STAT_NONE,
+                            cmp: order::CMP_INT,
+                        },
+                        present: inner.present,
+                        predicate: match inner.predicate {
+                            Some(p) => Some(negate_pred(p)),
+                            None => None.ty!(Option(pred::Predicate)),
+                        },
+                        deps: inner.deps,
+                        clocks: inner.clocks,
+                        deterministic: inner.deterministic,
+                        injective: False,
+                        measure_origin: None.ty!(Option(Int)),
+                        null_policy: NULL_DEFAULT,
+                        requirements: inner.requirements,
+                    })
+                }
+            },
+        },
+        ScalarExpr::And((ae, be)) => match (eval_scalar(ae, lookup), eval_scalar(be, lookup)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(a), Ok(b)) => combine_bool_bin(True, a, b),
+        },
+        ScalarExpr::Or((ae, be)) => match (eval_scalar(ae, lookup), eval_scalar(be, lookup)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(a), Ok(b)) => combine_bool_bin(False, a, b),
+        },
+        ScalarExpr::Coalesce((ae, be)) => match (eval_scalar(ae, lookup), eval_scalar(be, lookup)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(a), Ok(b)) => {
+                if a.requirements != [].ty!(Array(pred::Predicate)) || b.requirements != [].ty!(Array(pred::Predicate)) {
+                    Err("coalesce branches cannot contain deny_none requirements")
+                } else if !same_base_logical(a.field.logical, b.field.logical) {
+                    Err("coalesce operands have incompatible logical types")
+                } else if a.field.logical == Logical::Instant && a.field.time_enc != b.field.time_enc {
+                    Err("coalesce operands must have matching time encodings")
+                } else if a.field.unit != b.field.unit {
+                    Err("coalesce operands must have matching units")
+                } else {
+                    let out_logical = if is_numeric(a.field.logical) {
+                        if a.field.logical == Logical::Int && b.field.logical == Logical::Int {
+                            Logical::Int
+                        } else {
+                            Logical::Real
+                        }
+                    } else {
+                        a.field.logical
+                    };
+                    let out_cmp = if out_logical == Logical::Real {
+                        order::CMP_REAL
+                    } else {
+                        a.field.cmp
+                    };
+                    let out_pred = if out_logical == Logical::Bool {
+                        match (a.predicate, b.predicate) {
+                            (Some(pa), Some(pb)) => Some(disjoin_pred(
+                                conjoin_pred(a.present, pa),
+                                conjoin_pred(negate_pred(a.present), conjoin_pred(b.present, pb)),
+                            )),
+                            _ => None.ty!(Option(pred::Predicate)),
+                        }
+                    } else {
+                        None.ty!(Option(pred::Predicate))
+                    };
+                    let cap_mask = capability::intersect_caps(
+                        non_reduction_caps(a.field.cap_mask),
+                        non_reduction_caps(b.field.cap_mask),
+                    );
+                    Ok({
+                        slot: -1,
+                        field: {
+                            logical: out_logical,
+                            time_enc: a.field.time_enc,
+                            unit: a.field.unit,
+                            nullable: a.field.nullable && b.field.nullable,
+                            known_null: a.field.known_null && b.field.known_null,
+                            cap_mask: cap_mask,
+                            stat: capability::intersect_stat(a.field.stat, b.field.stat),
+                            cmp: out_cmp,
+                        },
+                        present: disjoin_pred(a.present, b.present),
+                        predicate: out_pred,
+                        deps: fd::concat_unique(a.deps, b.deps),
+                        clocks: fd::concat_unique(a.clocks, b.clocks),
+                        deterministic: a.deterministic && b.deterministic,
+                        injective: False,
+                        measure_origin: None.ty!(Option(Int)),
+                        null_policy: NULL_DEFAULT,
+                        requirements: [].ty!(Array(pred::Predicate)),
+                    })
+                }
+            },
+        },
+        ScalarExpr::CaseWhen((cond_expr, then_expr, else_expr)) => match (
+            eval_scalar(cond_expr, lookup),
+            eval_scalar(then_expr, lookup),
+            eval_scalar(else_expr, lookup),
+        ) {
+            (Err(e), _, _) => Err(e),
+            (_, Err(e), _) => Err(e),
+            (_, _, Err(e)) => Err(e),
+            (Ok(c), Ok(t), Ok(e)) => {
+                if c.field.logical != Logical::Bool {
+                    Err("case_when condition must be Bool")
+                } else if t.field.logical != e.field.logical && !(is_numeric(t.field.logical) && is_numeric(e.field.logical)) {
+                    Err("case_when branches must have compatible logical types")
+                } else if t.field.unit != e.field.unit {
+                    Err("case_when branches must have matching units")
+                } else {
+                    let out_logical = if is_numeric(t.field.logical) {
+                        if t.field.logical == Logical::Int && e.field.logical == Logical::Int {
+                            Logical::Int
+                        } else {
+                            Logical::Real
+                        }
+                    } else {
+                        t.field.logical
+                    };
+                    let out_cmp = if out_logical == Logical::Real { order::CMP_REAL } else { t.field.cmp };
+                    let cap_mask = capability::intersect_caps(
+                        non_reduction_caps(t.field.cap_mask),
+                        non_reduction_caps(e.field.cap_mask),
+                    );
+                    Ok({
+                        slot: -1,
+                        field: {
+                            logical: out_logical,
+                            time_enc: t.field.time_enc,
+                            unit: t.field.unit,
+                            nullable: t.field.nullable || e.field.nullable,
+                            known_null: t.field.known_null && e.field.known_null,
+                            cap_mask: cap_mask,
+                            stat: capability::intersect_stat(t.field.stat, e.field.stat),
+                            cmp: out_cmp,
+                        },
+                        present: disjoin_pred(
+                            conjoin_pred(c.present, t.present),
+                            conjoin_pred(c.present, e.present),
+                        ),
+                        predicate: None.ty!(Option(pred::Predicate)),
+                        deps: fd::concat_unique(c.deps, fd::concat_unique(t.deps, e.deps)),
+                        clocks: fd::concat_unique(c.clocks, fd::concat_unique(t.clocks, e.clocks)),
+                        deterministic: c.deterministic && t.deterministic && e.deterministic,
+                        injective: False,
+                        measure_origin: None.ty!(Option(Int)),
+                        null_policy: NULL_DEFAULT,
+                        requirements: array::concat([c.requirements, t.requirements, e.requirements]),
+                    })
+                }
+            },
+        },
+        ScalarExpr::StrMatch((sid, _kind, _needle)) => match lookup(sid) {
+            None => Err(`unknown slot \{sid} in string match`),
+            Some(entry) => {
+                let sf = entry.0;
+                if !capability::can_filter(sf.cap_mask) {
+                    Err("string match requires a filterable field")
+                } else {
+                    Ok({
+                        slot: -1,
+                        field: {
+                            logical: Logical::Bool,
+                            time_enc: TIME_NONE,
+                            unit: None.ty!(Option(measure::MeasureUnit)),
+                            nullable: sf.nullable,
+                            known_null: sf.known_null,
+                            cap_mask: capability::CAP_FILTER | capability::CAP_GROUP | capability::CAP_SORT,
+                            stat: capability::STAT_NONE,
+                            cmp: order::CMP_INT,
+                        },
+                        present: if sf.nullable { pred::Predicate::Opaque } else { pred::Predicate::Constant(pred::Truth::True) },
+                        predicate: None.ty!(Option(pred::Predicate)),
+                        deps: [sid],
+                        clocks: [].ty!(Array(Int)),
+                        deterministic: True,
+                        injective: False,
+                        measure_origin: None.ty!(Option(Int)),
+                        null_policy: NULL_DEFAULT,
+                        requirements: [].ty!(Array(pred::Predicate)),
+                    })
+                }
+            },
+        },
+        ScalarExpr::DenyNone(inner_expr) => match eval_scalar(inner_expr, lookup) {
+            Err(e) => Err(e),
+            Ok(inner) => {
+                if inner.null_policy != NULL_DEFAULT {
+                    Err("deny_none cannot wrap an expression with an existing null policy")
+                } else if !inner.field.nullable {
+                    Err("deny_none requires a nullable expression")
+                } else {
+                    Ok(inner <~ {
+                        field: inner.field <~ { nullable: False },
+                        present: pred::Predicate::Constant(pred::Truth::True),
+                        null_policy: NULL_DENY,
+                        requirements: array::push(inner.requirements, inner.present),
+                    })
+                }
+            },
+        },
+        ScalarExpr::AllowNone(inner_expr) => match eval_scalar(inner_expr, lookup) {
+            Err(e) => Err(e),
+            Ok(inner) => {
+                if inner.null_policy != NULL_DEFAULT {
+                    Err("allow_none cannot wrap an expression with an existing null policy")
+                } else {
+                    Ok(inner <~ {
+                        field: inner.field <~ { nullable: True },
+                        null_policy: NULL_ALLOW,
+                    })
+                }
+            },
+        },
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 5. Dynamic Range Proof
+// ---------------------------------------------------------------------------
+
+def prove_in_range: Fn(ScalarField, DynamicRange) -> Result(Int, String) = fn(field, range) {
+    let enc_ok = (field.time_enc == TIME_EPOCH_MS && field.cmp == order::CMP_INT)
+        || (field.time_enc == TIME_UTC_RFC3339_MS && field.cmp == order::CMP_TEXT);
+    if field.logical != Logical::Instant {
+        Err("in_range requires an Instant field")
+    } else if field.unit != None.ty!(Option(measure::MeasureUnit)) {
+        Err("in_range requires a unitless Instant field")
+    } else if !capability::can_filter(field.cap_mask) {
+        Err("in_range requires a filterable field")
+    } else if !enc_ok {
+        Err("in_range instant time encoding does not match comparator")
+    } else if range.clock_slot < 0 || range.clock_slot > EXACT_MILLIS_LIMIT {
+        Err("in_range clock_slot out of range")
+    } else if range.milliseconds < 0 || range.milliseconds > EXACT_MILLIS_LIMIT {
+        Err("in_range milliseconds out of range")
+    } else if range.milliseconds == 0 {
+        Ok(pred::EFFECT_EMPTY)
+    } else {
+        Ok(pred::EFFECT_RESTRICT)
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 6. Deterministic SQLite Scalar Expression Emitter (pure std::fmt)
+// ---------------------------------------------------------------------------
+
+def cmp_op_sql: Fn(pred::Comparison) -> String = fn(op) {
+    match op {
+        pred::Comparison::Eq => "=",
+        pred::Comparison::Ne => "<>",
+        pred::Comparison::Lt => "<",
+        pred::Comparison::Lte => "<=",
+        pred::Comparison::Gt => ">",
+        pred::Comparison::Gte => ">=",
+    }
+};
+
+def is_bool_expr_with_slots: Fn(ScalarExpr, Array(Int)) -> Bool = fn(expr, slot_bools) {
+    match expr {
+        ScalarExpr::SlotRef(sid) => fd::contains_int(slot_bools, sid),
+        ScalarExpr::LitBool(_) => True,
+        ScalarExpr::Cmp(_) => True,
+        ScalarExpr::IsSome(_) => True,
+        ScalarExpr::IsNone(_) => True,
+        ScalarExpr::Not(_) => True,
+        ScalarExpr::And(_) => True,
+        ScalarExpr::Or(_) => True,
+        ScalarExpr::StrMatch(_) => True,
+        ScalarExpr::CaseWhen((_, t, e)) => is_bool_expr_with_slots(t, slot_bools) && is_bool_expr_with_slots(e, slot_bools),
+        ScalarExpr::AllowNone(inner) => is_bool_expr_with_slots(inner, slot_bools),
+        ScalarExpr::DenyNone(inner) => is_bool_expr_with_slots(inner, slot_bools),
+        _ => False,
+    }
+};
+
+def is_bool_expr: Fn(ScalarExpr) -> Bool = fn(expr) {
+    is_bool_expr_with_slots(expr, [].ty!(Array(Int)))
+};
+
+def lookup_time_enc: Fn(Array((Int, Int)), Int) -> Int = fn(slot_time_enc, sid) {
+    match array::find(slot_time_enc, fn(p) { p.0 == sid }) {
+        Some(p) => p.1,
+        None => TIME_NONE,
+    }
+};
+
+def infer_expr_unit: Fn(ScalarExpr, Array(measure::MeasureUnit)) -> Option(measure::MeasureUnit) =
+    fn(expr, slot_units) {
+        match expr {
+            ScalarExpr::SlotRef(sid) => array::get(slot_units, sid),
+            ScalarExpr::Convert((_, target)) => Some(target),
+            ScalarExpr::Add((l, _)) => infer_expr_unit(l, slot_units),
+            ScalarExpr::Sub((l, _)) => infer_expr_unit(l, slot_units),
+            ScalarExpr::Mul((l, r)) => match infer_expr_unit(l, slot_units) {
+                Some(u) => Some(u),
+                None => infer_expr_unit(r, slot_units),
+            },
+            ScalarExpr::Div((l, r)) => match (infer_expr_unit(l, slot_units), infer_expr_unit(r, slot_units)) {
+                (Some(a), Some(b)) => if a == b { None.ty!(Option(measure::MeasureUnit)) } else { Some(a) },
+                (Some(a), None) => Some(a),
+                _ => None.ty!(Option(measure::MeasureUnit)),
+            },
+            ScalarExpr::Coalesce((l, r)) => match infer_expr_unit(l, slot_units) {
+            Some(u) => Some(u),
+            None => infer_expr_unit(r, slot_units),
+        },
+        ScalarExpr::CaseWhen((_, t, e)) => match infer_expr_unit(t, slot_units) {
+            Some(u) => Some(u),
+            None => infer_expr_unit(e, slot_units),
+        },
+            ScalarExpr::DenyNone(inner) => infer_expr_unit(inner, slot_units),
+            ScalarExpr::AllowNone(inner) => infer_expr_unit(inner, slot_units),
+            _ => None.ty!(Option(measure::MeasureUnit)),
+        }
+    };
+
+def emit_utc_bucket_sql: Fn(Int, String, Int) -> Result(String, String) =
+    fn(kind, val_sql, time_enc) {
+        if kind != BUCKET_HOUR && kind != BUCKET_DAY {
+            Err("unknown UTC bucket kind")
+        } else if time_enc == TIME_UTC_RFC3339_MS {
+            let pattern = if kind == BUCKET_HOUR {
+                "'%Y-%m-%dT%H:00:00.000Z'"
+            } else {
+                "'%Y-%m-%dT00:00:00.000Z'"
+            };
+            Ok(fmt_cat(["strftime(", pattern, ", ", val_sql, ")"]))
+        } else if time_enc == TIME_EPOCH_MS {
+            let w = if kind == BUCKET_HOUR { 3600000 } else { 86400000 };
+            let ws = `\{w}`;
+            let rem = fmt_cat(["((", val_sql, ") % ", ws, ")"]);
+            Ok(fmt_cat([
+                "checked_millis((CASE WHEN (", val_sql, ") IS NULL THEN NULL WHEN ",
+                rem, " < 0 THEN (", val_sql, ") - (", rem, " + ", ws, ") ELSE (",
+                val_sql, ") - ", rem, " END))",
+            ]))
+        } else {
+            Err("utc_bucket requires a known instant time encoding")
+        }
+    };
+
+def emit_scalar_sql_ctx: Fn(
+    ScalarExpr,
+    Fn(Int) -> Result(String, String),
+    Array(measure::MeasureUnit),
+    Array((Int, Int)),
+    Array(Int),
+) -> Result(String, String) = fn(expr, slot_sql, slot_units, slot_time_enc, slot_bools) {
+    match expr {
+        ScalarExpr::SlotRef(sid) => (slot_sql)(sid),
+        ScalarExpr::ClockNow(_) => Ok("CAST(? AS INTEGER)"),
+        ScalarExpr::LitInt(n) => Ok(`\{n}`),
+        ScalarExpr::LitReal(s) => Ok(s),
+        ScalarExpr::LitStr(s) => Ok(fmt_cat(["'", string::replace(s, "'", "''"), "'"])),
+        ScalarExpr::LitBool(b) => Ok(if b { "1" } else { "0" }),
+        ScalarExpr::Convert((inner, target)) => match emit_scalar_sql_ctx(inner, slot_sql, slot_units, slot_time_enc, slot_bools) {
+            Err(e) => Err(e),
+            Ok(inner_sql) => match infer_expr_unit(inner, slot_units) {
+                None => Err("cannot emit unit conversion without source unit"),
+                Some(from_u) => {
+                    if from_u == target {
+                        Ok(inner_sql)
+                    } else {
+                        match unit_conversion(from_u, target) {
+                            Err(e) => Err(e),
+                            Ok(scale) => Ok(fmt_cat([
+                                "checked_real((", inner_sql, " * (CAST(",
+                                `\{scale.numerator}`, " AS REAL) / ", `\{scale.denominator}`,
+                                ")))",
+                            ])),
+                        }
+                    }
+                },
+            },
+        },
+        ScalarExpr::Add((l, r)) => match (emit_scalar_sql_ctx(l, slot_sql, slot_units, slot_time_enc, slot_bools), emit_scalar_sql_ctx(r, slot_sql, slot_units, slot_time_enc, slot_bools)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(ls), Ok(rs)) => Ok(fmt_cat(["(", ls, " + ", rs, ")"])),
+        },
+        ScalarExpr::Sub((l, r)) => match (emit_scalar_sql_ctx(l, slot_sql, slot_units, slot_time_enc, slot_bools), emit_scalar_sql_ctx(r, slot_sql, slot_units, slot_time_enc, slot_bools)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(ls), Ok(rs)) => Ok(fmt_cat(["(", ls, " - ", rs, ")"])),
+        },
+        ScalarExpr::Mul((l, r)) => match (emit_scalar_sql_ctx(l, slot_sql, slot_units, slot_time_enc, slot_bools), emit_scalar_sql_ctx(r, slot_sql, slot_units, slot_time_enc, slot_bools)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(ls), Ok(rs)) => Ok(fmt_cat(["(", ls, " * ", rs, ")"])),
+        },
+        ScalarExpr::Div((l, r)) => match (emit_scalar_sql_ctx(l, slot_sql, slot_units, slot_time_enc, slot_bools), emit_scalar_sql_ctx(r, slot_sql, slot_units, slot_time_enc, slot_bools)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(ls), Ok(rs)) => Ok(fmt_cat([
+                "(CASE WHEN (", rs, ") = 0 THEN NULL ELSE (", ls, " * 1.0) / (", rs, ") END)",
+            ])),
+        },
+        ScalarExpr::FixedBucket((val, width_ms, origin, count)) => {
+            if width_ms <= 0 || width_ms > EXACT_MILLIS_LIMIT {
+                Err("fixed_bucket width_ms out of range")
+            } else {
+                let count_ok = match count {
+                    None => True,
+                    Some(c) => c > 0 && c <= EXACT_MILLIS_LIMIT / width_ms,
+                };
+                if !count_ok {
+                    Err("fixed_bucket count out of range")
+                } else {
+                    match (emit_scalar_sql_ctx(val, slot_sql, slot_units, slot_time_enc, slot_bools), emit_scalar_sql_ctx(origin, slot_sql, slot_units, slot_time_enc, slot_bools)) {
+                        (Err(e), _) => Err(e),
+                        (_, Err(e)) => Err(e),
+                        (Ok(vs), Ok(os)) => {
+                            let ws = `\{width_ms}`;
+                            let rem = fmt_cat(["(((", vs, ") - (", os, ")) % ", ws, ")"]);
+                            let range_clause = match count {
+                                None => "",
+                                Some(c) => fmt_cat([
+                                    " WHEN (", vs, ") < (", os, ") OR (", vs, ") >= ((",
+                                    os, ") + ", `\{width_ms * c}`, ") THEN NULL",
+                                ]),
+                            };
+                            Ok(fmt_cat([
+                                "checked_millis((CASE WHEN (", vs, ") IS NULL OR (", os, ") IS NULL THEN NULL",
+                                range_clause,
+                                " WHEN ", rem, " < 0 THEN (", vs, ") - (", rem, " + ", ws,
+                                ") ELSE (", vs, ") - ", rem, " END))",
+                            ]))
+                        },
+                    }
+                }
+            }
+        },
+        ScalarExpr::UtcBucket((kind, val)) => match emit_scalar_sql_ctx(val, slot_sql, slot_units, slot_time_enc, slot_bools) {
+            Err(e) => Err(e),
+            Ok(vs) => {
+                let enc = match val {
+                    ScalarExpr::SlotRef(sid) => {
+                        let se = lookup_time_enc(slot_time_enc, sid);
+                        if se == TIME_NONE { TIME_UTC_RFC3339_MS } else { se }
+                    },
+                    ScalarExpr::ClockNow(_) => TIME_EPOCH_MS,
+                    ScalarExpr::FixedBucket(_) => TIME_EPOCH_MS,
+                    _ => TIME_UTC_RFC3339_MS,
+                };
+                emit_utc_bucket_sql(kind, vs, enc)
+            },
+        },
+        ScalarExpr::Cmp((op, l, r)) => match (emit_scalar_sql_ctx(l, slot_sql, slot_units, slot_time_enc, slot_bools), emit_scalar_sql_ctx(r, slot_sql, slot_units, slot_time_enc, slot_bools)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(ls), Ok(rs)) => Ok(fmt_cat(["(", ls, " ", cmp_op_sql(op), " ", rs, ")"])),
+        },
+        ScalarExpr::IsSome(inner) => match emit_scalar_sql_ctx(inner, slot_sql, slot_units, slot_time_enc, slot_bools) {
+            Err(e) => Err(e),
+            Ok(s) => Ok(fmt_cat(["((", s, ") IS NOT NULL)"])),
+        },
+        ScalarExpr::IsNone(inner) => match emit_scalar_sql_ctx(inner, slot_sql, slot_units, slot_time_enc, slot_bools) {
+            Err(e) => Err(e),
+            Ok(s) => Ok(fmt_cat(["((", s, ") IS NULL)"])),
+        },
+        ScalarExpr::Not(inner) => match emit_scalar_sql_ctx(inner, slot_sql, slot_units, slot_time_enc, slot_bools) {
+            Err(e) => Err(e),
+            Ok(s) => Ok(fmt_cat(["(NOT (", s, "))"])),
+        },
+        ScalarExpr::And((l, r)) => match (emit_scalar_sql_ctx(l, slot_sql, slot_units, slot_time_enc, slot_bools), emit_scalar_sql_ctx(r, slot_sql, slot_units, slot_time_enc, slot_bools)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(ls), Ok(rs)) => Ok(fmt_cat(["((", ls, ") AND (", rs, "))"])),
+        },
+        ScalarExpr::Or((l, r)) => match (emit_scalar_sql_ctx(l, slot_sql, slot_units, slot_time_enc, slot_bools), emit_scalar_sql_ctx(r, slot_sql, slot_units, slot_time_enc, slot_bools)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(ls), Ok(rs)) => Ok(fmt_cat(["((", ls, ") OR (", rs, "))"])),
+        },
+        ScalarExpr::Coalesce((l, r)) => match (emit_scalar_sql_ctx(l, slot_sql, slot_units, slot_time_enc, slot_bools), emit_scalar_sql_ctx(r, slot_sql, slot_units, slot_time_enc, slot_bools)) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            (Ok(ls), Ok(rs)) => Ok(fmt_cat(["COALESCE(", ls, ", ", rs, ")"])),
+        },
+        ScalarExpr::CaseWhen((c, t, e)) => match (
+            emit_scalar_sql_ctx(c, slot_sql, slot_units, slot_time_enc, slot_bools),
+            emit_scalar_sql_ctx(t, slot_sql, slot_units, slot_time_enc, slot_bools),
+            emit_scalar_sql_ctx(e, slot_sql, slot_units, slot_time_enc, slot_bools),
+        ) {
+            (Err(err), _, _) => Err(err),
+            (_, Err(err), _) => Err(err),
+            (_, _, Err(err)) => Err(err),
+            (Ok(cs), Ok(ts), Ok(es)) => Ok(fmt_cat(["(CASE WHEN ", cs, " THEN ", ts, " ELSE ", es, " END)"])),
+        },
+        ScalarExpr::StrMatch((sid, kind, needle)) => match slot_sql(sid) {
+            Err(err) => Err(err),
+            Ok(col) => {
+                let esc_pat = string::replace(
+                    string::replace(
+                        string::replace(needle, "'", "''"),
+                        "%", "\\%",
+                    ),
+                    "_", "\\_",
+                );
+                let pat = if kind == 1 || kind == 3 {
+                    fmt_cat(["'", esc_pat, "%'"])
+                } else if kind == 2 {
+                    fmt_cat(["'%", esc_pat, "'"])
+                } else {
+                    fmt_cat(["'%", esc_pat, "%'"])
+                };
+                let kw = if kind == 3 { " LIKE " } else { " LIKE " };
+                Ok(fmt_cat(["(", col, kw, pat, " ESCAPE '\\')"]))
+            },
+        },
+        ScalarExpr::DenyNone(inner) => emit_scalar_sql_ctx(inner, slot_sql, slot_units, slot_time_enc, slot_bools),
+        ScalarExpr::AllowNone(inner) => match emit_scalar_sql_ctx(inner, slot_sql, slot_units, slot_time_enc, slot_bools) {
+            Err(e) => Err(e),
+            Ok(s) => if is_bool_expr_with_slots(inner, slot_bools) {
+                Ok(fmt_cat(["(", s, " IS NOT 0)"]))
+            } else {
+                Ok(s)
+            },
+        },
+    }
+};
+
+def emit_scalar_sql: Fn(
+    ScalarExpr,
+    Fn(Int) -> Result(String, String),
+    Array(measure::MeasureUnit),
+) -> Result(String, String) = fn(expr, slot_sql, slot_units) {
+    emit_scalar_sql_ctx(expr, slot_sql, slot_units, [].ty!(Array((Int, Int))), [].ty!(Array(Int)))
+};
+
+pub use self::{
+    TIME_NONE,
+    TIME_EPOCH_MS,
+    TIME_UTC_RFC3339_MS,
+    INSTANT_LIMIT,
+    EXACT_MILLIS_LIMIT,
+    UTC_CALENDAR_START,
+    UTC_CALENDAR_END,
+    RFC3339_WIRE_START,
+    FAM_UNKNOWN,
+    FAM_SCALAR,
+    FAM_RATIO,
+    FAM_DATA_SIZE,
+    FAM_DATA_RATE,
+    FAM_PACKET_RATE,
+    FAM_TIME,
+    FAM_POWER,
+    FAM_POWER_LEVEL,
+    FAM_TEMPERATURE,
+    Logical,
+    NULL_DEFAULT,
+    NULL_DENY,
+    NULL_ALLOW,
+    BUCKET_HOUR,
+    BUCKET_DAY,
+    Scale,
+    ScalarField,
+    KnownVal,
+    ScalarExpr,
+    ScalarOutput,
+    DynamicRange,
+    unit_family_scale,
+    gcd_int,
+    unit_conversion,
+    coarser_unit,
+    strict_presence,
+    fixed_bucket_total,
+    eval_scalar,
+    prove_in_range,
+    emit_utc_bucket_sql,
+    emit_scalar_sql_ctx,
+    emit_scalar_sql,
+};

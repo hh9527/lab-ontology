@@ -1,0 +1,762 @@
+// Pure 3-valued SQL logic abstract interpreter and narrow derived-fact bus.
+// Ported from next-onto's predicate_facts module over onto::fd and onto::bounds.
+
+use std::array as array;
+use onto::fd as fd;
+use onto::bounds as bounds;
+
+// A slot belongs to the current relation. Each ID has one descriptor per analysis.
+// Its domain identifies SQL comparison semantics, including encoding and collation.
+// A canonical value compares equal in SQL exactly when its representation agrees
+// within that domain.
+type Slot = struct { id: Int, domain: String, nullable: Bool, injective: Bool };
+type Parameter = struct { id: Int, domain: String, nullable: Bool };
+type Operand = enum { Slot(Slot), Value((String, String)), Parameter(Parameter), Null };
+type Comparison = enum { Eq, Ne, Lt, Lte, Gt, Gte };
+type Truth = enum { True, False, Unknown };
+type Predicate = enum {
+    Compare((Comparison, Operand, Operand)),
+    NullSafeEq((Operand, Operand)),
+    IsNull(Operand),
+    IsNotNull(Operand),
+    In((Slot, Array(Operand))),
+    Not(Predicate),
+    And((Predicate, Predicate)),
+    Or((Predicate, Predicate)),
+    Constant(Truth),
+    Opaque,
+};
+type Values = enum { Any, Only(Array(String)), Except(Array(String)) };
+type DomainFact = struct { slot: Slot, allows_null: Bool, values: Values };
+
+// Value comparisons are separate from functional dependencies. A bijective
+// dependency alone says nothing about which value a different slot contains.
+type ValuePair = struct { first: Int, second: Int };
+type Facts = struct {
+    possible: Bool,
+    domains: Array(DomainFact),
+    fds: Array(fd::FdRule),
+    equal: Array(ValuePair),
+    different: Array(ValuePair),
+    fixed_by_param: Array(Int),
+};
+type Outcomes = struct {
+    when_true: Facts,
+    when_false: Facts,
+    when_unknown: Facts,
+    when_true_alts: Array(Facts),
+    when_false_alts: Array(Facts),
+    when_unknown_alts: Array(Facts),
+};
+
+def EFFECT_EMPTY: Int = 0;
+def EFFECT_TOTAL: Int = 1;
+def EFFECT_RESTRICT: Int = 2;
+
+type DerivedFilterFacts = struct {
+    effect: Int,
+    present_slots: Array(Int),
+    missing_slots: Array(Int),
+    fixed_slots: Array(Int),
+    eq_fds: Array(fd::FdRule),
+    facts: Facts,
+};
+
+def unconstrained: Facts = {
+    possible: True,
+    domains: [].ty!(Array(DomainFact)),
+    fds: [].ty!(Array(fd::FdRule)),
+    equal: [].ty!(Array(ValuePair)),
+    different: [].ty!(Array(ValuePair)),
+    fixed_by_param: [].ty!(Array(Int)),
+};
+
+def impossible: Facts = unconstrained <~ { possible: False };
+def MAX_OUTCOME_ALTS: Int = 8;
+
+def alts_of: Fn(Facts) -> Array(Facts) = fn(f) {
+    if f.possible { [f] } else { [].ty!(Array(Facts)) }
+};
+
+def join_alts: Fn(Array(Facts)) -> Facts = fn(xs) {
+    array::fold(xs, impossible, fn(acc, item) { either(acc, item) })
+};
+
+def merge_alts: Fn(Array(Facts), Array(Facts)) -> Array(Facts) = fn(a, b) {
+    let combined = array::concat([
+        array::filter(a, fn(x) { x.possible }),
+        array::filter(b, fn(x) { x.possible }),
+    ]);
+    if array::length(combined) > MAX_OUTCOME_ALTS {
+        let collapsed = join_alts(combined);
+        if collapsed.possible { [collapsed] } else { [].ty!(Array(Facts)) }
+    } else {
+        combined
+    }
+};
+
+def mk_outcomes: Fn(Array(Facts), Array(Facts), Array(Facts)) -> Outcomes = fn(t_alts, f_alts, u_alts) {
+    let ts = merge_alts(t_alts, [].ty!(Array(Facts)));
+    let fs = merge_alts(f_alts, [].ty!(Array(Facts)));
+    let us = merge_alts(u_alts, [].ty!(Array(Facts)));
+    {
+        when_true: join_alts(ts),
+        when_false: join_alts(fs),
+        when_unknown: join_alts(us),
+        when_true_alts: ts,
+        when_false_alts: fs,
+        when_unknown_alts: us,
+    }
+};
+
+def opaque: Outcomes = mk_outcomes([unconstrained], [unconstrained], [unconstrained]);
+
+def member: Fn(Array(String), String) -> Bool = fn(items, value) {
+    array::any(items, fn(item) { item == value })
+};
+
+def union_strings: Fn(Array(String), Array(String)) -> Array(String) = fn(left, right) {
+    array::fold(right, left, fn(items, value) {
+        if member(items, value) { items } else { array::push(items, value) }
+    })
+};
+
+def intersect_strings: Fn(Array(String), Array(String)) -> Array(String) = fn(left, right) {
+    array::filter(left, fn(value) { member(right, value) })
+};
+
+def diff_strings: Fn(Array(String), Array(String)) -> Array(String) = fn(left, right) {
+    array::filter(left, fn(value) { !member(right, value) })
+};
+
+def intersect_values: Fn(Values, Values) -> Values = fn(left, right) {
+    match (left, right) {
+        (Values::Any, _) => right,
+        (_, Values::Any) => left,
+        (Values::Only(a), Values::Only(b)) => Values::Only(intersect_strings(a, b)),
+        (Values::Except(a), Values::Except(b)) => Values::Except(union_strings(a, b)),
+        (Values::Only(a), Values::Except(b)) => Values::Only(diff_strings(a, b)),
+        (Values::Except(a), Values::Only(b)) => Values::Only(diff_strings(b, a)),
+    }
+};
+
+def exclude: Fn(Array(String)) -> Values = fn(values) {
+    if values == [].ty!(Array(String)) { Values::Any } else { Values::Except(values) }
+};
+
+def union_values: Fn(Values, Values) -> Values = fn(left, right) {
+    match (left, right) {
+        (Values::Any, _) => Values::Any,
+        (_, Values::Any) => Values::Any,
+        (Values::Only(a), Values::Only(b)) => Values::Only(union_strings(a, b)),
+        (Values::Except(a), Values::Except(b)) => exclude(intersect_strings(a, b)),
+        (Values::Only(a), Values::Except(b)) => exclude(diff_strings(b, a)),
+        (Values::Except(a), Values::Only(b)) => exclude(diff_strings(a, b)),
+    }
+};
+
+def domain_at: Fn(Facts, Int) -> Option(DomainFact) = fn(facts, id) {
+    array::find(facts.domains, fn(fact) { fact.slot.id == id })
+};
+
+def constrain: Fn(Facts, DomainFact) -> Facts = fn(facts, incoming) {
+    if !facts.possible {
+        impossible
+    } else {
+        let previous = domain_at(facts, incoming.slot.id);
+        let remaining = array::filter(facts.domains, fn(fact) { fact.slot.id != incoming.slot.id });
+        let empty_strs = [].ty!(Array(String));
+        match previous {
+            Some(old) => if old.slot != incoming.slot {
+                // Conflicting binding metadata cannot establish a fact.
+                let has_slot = fn(pair: ValuePair) {
+                    pair.first == incoming.slot.id || pair.second == incoming.slot.id
+                };
+                facts <~ {
+                    domains: remaining,
+                    fds: [].ty!(Array(fd::FdRule)),
+                    equal: array::filter(facts.equal, fn(pair) { !has_slot(pair) }),
+                    different: array::filter(facts.different, fn(pair) { !has_slot(pair) }),
+                }
+            } else {
+                let values = intersect_values(old.values, incoming.values);
+                let allows_null = old.allows_null && incoming.allows_null;
+                if !allows_null && values == Values::Only(empty_strs) {
+                    impossible
+                } else {
+                    facts <~ {
+                        domains: array::push(remaining, incoming <~ { values: values, allows_null: allows_null }),
+                    }
+                }
+            },
+            None => if !incoming.allows_null && incoming.values == Values::Only(empty_strs) {
+                impossible
+            } else {
+                facts <~ { domains: array::push(facts.domains, incoming) }
+            },
+        }
+    }
+};
+
+def add_pairs: Fn(Array(ValuePair), Array(ValuePair)) -> Array(ValuePair) = fn(left, right) {
+    array::fold(right, left, fn(items, pair) {
+        if array::any(items, fn(item) { item == pair }) { items } else { array::push(items, pair) }
+    })
+};
+
+def peer_domains: Fn(Facts, ValuePair) -> Option((DomainFact, DomainFact)) = fn(facts, pair) {
+    match (domain_at(facts, pair.first), domain_at(facts, pair.second)) {
+        (Some(a), Some(b)) => if a.slot.domain == b.slot.domain && a.slot.injective && b.slot.injective {
+            Some((a, b))
+        } else {
+            None.ty!(Option((DomainFact, DomainFact)))
+        },
+        _ => None.ty!(Option((DomainFact, DomainFact))),
+    }
+};
+
+def equality_groups: Fn(Array(ValuePair)) -> Array(Array(Int)) = fn(equal) {
+    array::fold(equal, [].ty!(Array(Array(Int))), fn(groups, pair) {
+        let left = array::find(groups, fn(group) { fd::contains_int(group, pair.first) });
+        let right = array::find(groups, fn(group) { fd::contains_int(group, pair.second) });
+        let same_group = match (left, right) {
+            (Some(l), Some(r)) => l == r,
+            _ => False,
+        };
+        if same_group {
+            groups
+        } else {
+            let remaining = array::filter(groups, fn(group) { Some(group) != left && Some(group) != right });
+            let a = match left { Some(group) => group, None => [pair.first] };
+            let b = match right { Some(group) => group, None => [pair.second] };
+            array::push(remaining, array::concat([a, b]))
+        }
+    })
+};
+
+def constrain_group: Fn(Facts, Array(Int)) -> Facts = fn(facts, slots) {
+    let domains = array::filter(facts.domains, fn(fact) { fd::contains_int(slots, fact.slot.id) });
+    let common = array::fold(domains, Values::Any, fn(values, fact) { intersect_values(values, fact.values) });
+    if common == Values::Only([].ty!(Array(String))) {
+        impossible
+    } else {
+        array::fold(domains, facts, fn(state, fact) {
+            constrain(state, fact <~ { values: common, allows_null: False })
+        })
+    }
+};
+
+def close_values: Fn(Facts) -> Facts = fn(facts) {
+    let empty_pairs = [].ty!(Array(ValuePair));
+    if !facts.possible || (facts.equal == empty_pairs && facts.different == empty_pairs) {
+        facts
+    } else {
+        // Remove comparisons whose slot descriptors were invalidated.
+        let valid = fn(pair: ValuePair) {
+            match peer_domains(facts, pair) {
+                Some(_) => True,
+                None => False,
+            }
+        };
+        let equal = array::filter(facts.equal, valid);
+        let different = array::filter(facts.different, valid);
+        let groups = equality_groups(equal);
+        let result = array::fold(groups, facts <~ { equal: equal, different: different }, constrain_group);
+        let contradicted = !result.possible || array::any(different, fn(pair) {
+            let same_eq_group = array::any(groups, fn(group) {
+                fd::contains_int(group, pair.first) && fd::contains_int(group, pair.second)
+            });
+            let same_singleton = match peer_domains(result, pair) {
+                Some((a, b)) => match (a.values, b.values) {
+                    (Values::Only(x), Values::Only(y)) => x == y && array::length(x) == 1,
+                    _ => False,
+                },
+                None => False,
+            };
+            same_eq_group || same_singleton
+        });
+        if contradicted { impossible } else { result }
+    }
+};
+
+def conjoin: Fn(Facts, Facts) -> Facts = fn(left, right) {
+    if !left.possible || !right.possible {
+        impossible
+    } else {
+        let fds = fd::add_unique_rules(left.fds, right.fds);
+        let equal = add_pairs(left.equal, right.equal);
+        let different = add_pairs(left.different, right.different);
+        let fixed_by_param = fd::concat_unique(left.fixed_by_param, right.fixed_by_param);
+        close_values(array::fold(right.domains, left <~ { fds: fds, equal: equal, different: different, fixed_by_param: fixed_by_param }, constrain))
+    }
+};
+
+def either: Fn(Facts, Facts) -> Facts = fn(left, right) {
+    if !left.possible {
+        right
+    } else if !right.possible {
+        left
+    } else {
+        let domains = array::flat_map(left.domains, fn(a) {
+            match domain_at(right, a.slot.id) {
+                Some(b) => if a.slot == b.slot {
+                    let values = union_values(a.values, b.values);
+                    let allows_null = a.allows_null || b.allows_null;
+                    if values == Values::Any && allows_null == a.slot.nullable {
+                        [].ty!(Array(DomainFact))
+                    } else {
+                        [a <~ { allows_null: allows_null, values: values }]
+                    }
+                } else {
+                    [].ty!(Array(DomainFact))
+                },
+                None => [].ty!(Array(DomainFact)),
+            }
+        });
+        let fds = array::filter(left.fds, fn(dep) {
+            array::any(right.fds, fn(item) { fd::same_rule(item, dep) })
+        });
+        let both = fn(pair: ValuePair, pairs: Array(ValuePair)) {
+            array::any(pairs, fn(item) { item == pair })
+        };
+        {
+            possible: True,
+            domains: domains,
+            fds: fds,
+            equal: array::filter(left.equal, fn(pair) { both(pair, right.equal) }),
+            different: array::filter(left.different, fn(pair) { both(pair, right.different) }),
+            fixed_by_param: array::filter(left.fixed_by_param, fn(id) { fd::contains_int(right.fixed_by_param, id) }),
+        }
+    }
+};
+
+def condition: Fn(Operand, Bool) -> Facts = fn(operand, is_null) {
+    match operand {
+        Operand::Null => if is_null { unconstrained } else { impossible },
+        Operand::Value(_) => if is_null { impossible } else { unconstrained },
+        Operand::Parameter(p) => if is_null && !p.nullable { impossible } else { unconstrained },
+        Operand::Slot(slot) => if is_null && !slot.nullable {
+            impossible
+        } else {
+            constrain(unconstrained, {
+                slot: slot,
+                allows_null: is_null,
+                values: if is_null { Values::Only([].ty!(Array(String))) } else { Values::Any },
+            })
+        },
+    }
+};
+
+def literal: Fn(Slot, String, String, Facts, Bool) -> Facts = fn(slot, domain, value, base, is_equal) {
+    if slot.domain != domain || !slot.injective {
+        base
+    } else {
+        constrain(base, {
+            slot: slot,
+            allows_null: False,
+            values: if is_equal { Values::Only([value]) } else { Values::Except([value]) },
+        })
+    }
+};
+
+def equality: Fn(Operand, Operand, Facts) -> (Facts, Facts) = fn(left, right, base) {
+    if !base.possible {
+        (impossible, impossible)
+    } else {
+        match (left, right) {
+            (Operand::Slot(a), Operand::Slot(b)) =>
+                if a.id == b.id && a == b && a.injective {
+                    (base, impossible)
+                } else if a.id != b.id && a.domain == b.domain && a.injective && b.injective {
+                    let pair = if a.id < b.id {
+                        { first: a.id, second: b.id }
+                    } else {
+                        { first: b.id, second: a.id }
+                    };
+                    let new_fds = [
+                        { lhs: [a.id], rhs: [b.id] },
+                        { lhs: [b.id], rhs: [a.id] },
+                    ];
+                    let yes = base <~ {
+                        fds: fd::add_unique_rules(base.fds, new_fds),
+                        equal: add_pairs(base.equal, [pair]),
+                    };
+                    let no = base <~ {
+                        different: add_pairs(base.different, [pair]),
+                    };
+                    (yes, no)
+                } else {
+                    (base, base)
+                },
+            (Operand::Slot(slot), Operand::Value((domain, value))) =>
+                (literal(slot, domain, value, base, True), literal(slot, domain, value, base, False)),
+            (Operand::Value((domain, value)), Operand::Slot(slot)) =>
+                (literal(slot, domain, value, base, True), literal(slot, domain, value, base, False)),
+            (Operand::Slot(s), Operand::Parameter(p)) =>
+                if s.injective && s.domain == p.domain && !p.nullable {
+                    (base <~ { fixed_by_param: fd::push_unique(base.fixed_by_param, s.id) }, base)
+                } else {
+                    (base, base)
+                },
+            (Operand::Parameter(p), Operand::Slot(s)) =>
+                if s.injective && s.domain == p.domain && !p.nullable {
+                    (base <~ { fixed_by_param: fd::push_unique(base.fixed_by_param, s.id) }, base)
+                } else {
+                    (base, base)
+                },
+            (Operand::Value((a, x)), Operand::Value((b, y))) =>
+                if a != b {
+                    (base, base)
+                } else if x == y {
+                    (base, impossible)
+                } else {
+                    (impossible, base)
+                },
+            _ => (base, base),
+        }
+    }
+};
+
+def compare: Fn(Comparison, Operand, Operand) -> Outcomes = fn(operator, left, right) {
+    let defined = conjoin(condition(left, False), condition(right, False));
+    let unknown = either(condition(left, True), condition(right, True));
+    let branches = match operator {
+        Comparison::Eq => equality(left, right, defined),
+        Comparison::Ne => {
+            let flipped = equality(left, right, defined);
+            (flipped.1, flipped.0)
+        },
+        // The binder has established SQL strictness. No generic collation or
+        // order is implied by canonical equality representations.
+        _ => (defined, defined),
+    };
+    mk_outcomes(alts_of(branches.0), alts_of(branches.1), alts_of(unknown))
+};
+
+def null_safe_eq: Fn(Operand, Operand) -> Outcomes = fn(left, right) {
+    match (left, right) {
+        (Operand::Slot(a), Operand::Null) => mk_outcomes(
+            alts_of(condition(Operand::Slot(a), True)),
+            alts_of(condition(Operand::Slot(a), False)),
+            [].ty!(Array(Facts)),
+        ),
+        (Operand::Null, Operand::Slot(a)) => mk_outcomes(
+            alts_of(condition(Operand::Slot(a), True)),
+            alts_of(condition(Operand::Slot(a), False)),
+            [].ty!(Array(Facts)),
+        ),
+        (Operand::Null, Operand::Null) => mk_outcomes([unconstrained], [].ty!(Array(Facts)), [].ty!(Array(Facts))),
+        (Operand::Null, Operand::Value(_)) => mk_outcomes([].ty!(Array(Facts)), [unconstrained], [].ty!(Array(Facts))),
+        (Operand::Value(_), Operand::Null) => mk_outcomes([].ty!(Array(Facts)), [unconstrained], [].ty!(Array(Facts))),
+        (Operand::Slot(s), Operand::Value((dom, v))) => {
+            let wf = if s.domain == dom && s.injective {
+                constrain(unconstrained, { slot: s, allows_null: s.nullable, values: Values::Except([v]) })
+            } else {
+                unconstrained
+            };
+            mk_outcomes(
+                alts_of(literal(s, dom, v, condition(Operand::Slot(s), False), True)),
+                alts_of(wf),
+                [].ty!(Array(Facts)),
+            )
+        },
+        (Operand::Value((dom, v)), Operand::Slot(s)) => {
+            let wf = if s.domain == dom && s.injective {
+                constrain(unconstrained, { slot: s, allows_null: s.nullable, values: Values::Except([v]) })
+            } else {
+                unconstrained
+            };
+            mk_outcomes(
+                alts_of(literal(s, dom, v, condition(Operand::Slot(s), False), True)),
+                alts_of(wf),
+                [].ty!(Array(Facts)),
+            )
+        },
+        (Operand::Slot(a), Operand::Slot(b)) =>
+            if a == b {
+                mk_outcomes([unconstrained], [].ty!(Array(Facts)), [].ty!(Array(Facts)))
+            } else if a.id != b.id && a.domain == b.domain && a.injective && b.injective {
+                let both_null = conjoin(condition(Operand::Slot(a), True), condition(Operand::Slot(b), True));
+                let eq_def = equality(
+                    Operand::Slot(a),
+                    Operand::Slot(b),
+                    conjoin(condition(Operand::Slot(a), False), condition(Operand::Slot(b), False)),
+                );
+                let bidir_fds = [
+                    { lhs: [a.id], rhs: [b.id] },
+                    { lhs: [b.id], rhs: [a.id] },
+                ];
+                let a_null_b_nn = conjoin(condition(Operand::Slot(a), True), condition(Operand::Slot(b), False));
+                let a_nn_b_null = conjoin(condition(Operand::Slot(a), False), condition(Operand::Slot(b), True));
+                mk_outcomes(
+                    merge_alts(alts_of(eq_def.0), alts_of(both_null <~ { fds: bidir_fds })),
+                    merge_alts(alts_of(eq_def.1), merge_alts(alts_of(a_null_b_nn), alts_of(a_nn_b_null))),
+                    [].ty!(Array(Facts)),
+                )
+            } else {
+                mk_outcomes(
+                    merge_alts(
+                        alts_of(conjoin(condition(left, False), condition(right, False))),
+                        alts_of(conjoin(condition(left, True), condition(right, True))),
+                    ),
+                    [unconstrained],
+                    [].ty!(Array(Facts)),
+                )
+            },
+        (Operand::Value((a, x)), Operand::Value((b, y))) =>
+            if a != b {
+                mk_outcomes([unconstrained], [unconstrained], [].ty!(Array(Facts)))
+            } else if x == y {
+                mk_outcomes([unconstrained], [].ty!(Array(Facts)), [].ty!(Array(Facts)))
+            } else {
+                mk_outcomes([].ty!(Array(Facts)), [unconstrained], [].ty!(Array(Facts)))
+            },
+        _ => mk_outcomes([unconstrained], [unconstrained], [].ty!(Array(Facts))),
+    }
+};
+
+def outcome: Fn(Outcomes, Truth) -> Facts = fn(result, truth) {
+    match truth {
+        Truth::True => result.when_true,
+        Truth::False => result.when_false,
+        Truth::Unknown => result.when_unknown,
+    }
+};
+
+def combine_truth: Fn(Bool, Truth, Truth) -> Truth = fn(is_and, left, right) {
+    let decisive = if is_and { Truth::False } else { Truth::True };
+    if left == decisive || right == decisive {
+        decisive
+    } else if left == Truth::Unknown || right == Truth::Unknown {
+        Truth::Unknown
+    } else {
+        left
+    }
+};
+
+def outcome_alts: Fn(Outcomes, Truth) -> Array(Facts) = fn(result, truth) {
+    match truth {
+        Truth::True => result.when_true_alts,
+        Truth::False => result.when_false_alts,
+        Truth::Unknown => result.when_unknown_alts,
+    }
+};
+
+def conjoin_alts: Fn(Array(Facts), Array(Facts)) -> Array(Facts) = fn(left_alts, right_alts) {
+    array::fold(left_alts, [].ty!(Array(Facts)), fn(acc, la) {
+        array::fold(right_alts, acc, fn(inner, ra) {
+            merge_alts(inner, alts_of(conjoin(la, ra)))
+        })
+    })
+};
+
+def combine: Fn(Bool, Outcomes, Outcomes) -> Outcomes = fn(is_and, left, right) {
+    let truths = [Truth::True, Truth::False, Truth::Unknown];
+    let init_empty = [].ty!(Array(Facts));
+    let combined = array::fold(truths, (init_empty, init_empty, init_empty), fn(outer_acc, a) {
+        array::fold(truths, outer_acc, fn(acc, b) {
+            let facts_alts = conjoin_alts(outcome_alts(left, a), outcome_alts(right, b));
+            match combine_truth(is_and, a, b) {
+                Truth::True => (merge_alts(acc.0, facts_alts), acc.1, acc.2),
+                Truth::False => (acc.0, merge_alts(acc.1, facts_alts), acc.2),
+                Truth::Unknown => (acc.0, acc.1, merge_alts(acc.2, facts_alts)),
+            }
+        })
+    });
+    mk_outcomes(combined.0, combined.1, combined.2)
+};
+
+def negate: Fn(Outcomes) -> Outcomes = fn(input) {
+    mk_outcomes(input.when_false_alts, input.when_true_alts, input.when_unknown_alts)
+};
+
+def membership: Fn(Slot, Array(Operand)) -> Outcomes = fn(slot, items) {
+    let init = mk_outcomes([].ty!(Array(Facts)), [unconstrained], [].ty!(Array(Facts)));
+    array::fold(items, init, fn(result, item) {
+        combine(False, result, compare(Comparison::Eq, Operand::Slot(slot), item))
+    })
+};
+
+// Charge each predicate node and each IN item. An unvisited subtree may have
+// any SQL truth value. Bound the maximum even when the caller supplies more fuel.
+def walk: Fn(Predicate, Int) -> (Outcomes, Int) = fn(predicate, fuel) {
+    if fuel <= 0 {
+        (opaque, 0)
+    } else {
+        let budget = fuel - 1;
+        match predicate {
+            Predicate::Compare((op, left, right)) => (compare(op, left, right), budget),
+            Predicate::NullSafeEq((l, r)) => (null_safe_eq(l, r), budget),
+            Predicate::IsNull(value) => (
+                mk_outcomes(
+                    alts_of(condition(value, True)),
+                    alts_of(condition(value, False)),
+                    [].ty!(Array(Facts)),
+                ),
+                budget,
+            ),
+            Predicate::IsNotNull(value) => (
+                mk_outcomes(
+                    alts_of(condition(value, False)),
+                    alts_of(condition(value, True)),
+                    [].ty!(Array(Facts)),
+                ),
+                budget,
+            ),
+            Predicate::In((slot, items)) => if array::length(items) > budget {
+                (opaque, 0)
+            } else {
+                (membership(slot, items), budget - array::length(items))
+            },
+            Predicate::Not(inner) => {
+                let r = walk(inner, budget);
+                (negate(r.0), r.1)
+            },
+            Predicate::And((left, right)) => {
+                let a = walk(left, budget);
+                let b = walk(right, a.1);
+                (combine(True, a.0, b.0), b.1)
+            },
+            Predicate::Or((left, right)) => {
+                let a = walk(left, budget);
+                let b = walk(right, a.1);
+                (combine(False, a.0, b.0), b.1)
+            },
+            Predicate::Constant(truth) => (
+                mk_outcomes(
+                    if truth == Truth::True { [unconstrained] } else { [].ty!(Array(Facts)) },
+                    if truth == Truth::False { [unconstrained] } else { [].ty!(Array(Facts)) },
+                    if truth == Truth::Unknown { [unconstrained] } else { [].ty!(Array(Facts)) },
+                ),
+                budget,
+            ),
+            Predicate::Opaque => (opaque, budget),
+        }
+    }
+};
+
+def analyze: Fn(Predicate, Int) -> Outcomes = fn(predicate, budget) {
+    walk(predicate, if budget > 128 { 128 } else { budget }).0
+};
+
+// Apply current relation facts to each outcome alternative before inspecting feasibility.
+def restrict: Fn(Outcomes, Facts) -> Outcomes = fn(outcomes, context) {
+    let apply_ctx = fn(alts: Array(Facts)) {
+        conjoin_alts(alts_of(context), alts)
+    };
+    mk_outcomes(
+        apply_ctx(outcomes.when_true_alts),
+        apply_ctx(outcomes.when_false_alts),
+        apply_ctx(outcomes.when_unknown_alts),
+    )
+};
+
+def is_singleton_values: Fn(Values) -> Bool = fn(values) {
+    match values {
+        Values::Only(vs) => array::length(vs) == 1,
+        _ => False,
+    }
+};
+
+def derive_filter_facts: Fn(Outcomes) -> DerivedFilterFacts = fn(outcomes) {
+    if !outcomes.when_true.possible {
+        {
+            effect: EFFECT_EMPTY,
+            present_slots: [].ty!(Array(Int)),
+            missing_slots: [].ty!(Array(Int)),
+            fixed_slots: [].ty!(Array(Int)),
+            eq_fds: [].ty!(Array(fd::FdRule)),
+            facts: impossible,
+        }
+    } else {
+        let wt = outcomes.when_true;
+        let empty_strs = [].ty!(Array(String));
+        let present_slots = array::fold(wt.domains, [].ty!(Array(Int)), fn(acc, d) {
+            if !d.allows_null { array::push(acc, d.slot.id) } else { acc }
+        });
+        let missing_slots = array::fold(wt.domains, [].ty!(Array(Int)), fn(acc, d) {
+            if d.allows_null && d.values == Values::Only(empty_strs) {
+                array::push(acc, d.slot.id)
+            } else {
+                acc
+            }
+        });
+        let fixed_slots = array::fold(wt.domains, [].ty!(Array(Int)), fn(acc, d) {
+            if !d.allows_null && d.slot.injective && is_singleton_values(d.values) {
+                array::push(acc, d.slot.id)
+            } else {
+                acc
+            }
+        });
+        let effect = if !outcomes.when_false.possible && !outcomes.when_unknown.possible {
+            EFFECT_TOTAL
+        } else {
+            EFFECT_RESTRICT
+        };
+        {
+            effect: effect,
+            present_slots: present_slots,
+            missing_slots: missing_slots,
+            fixed_slots: fd::concat_unique(fixed_slots, wt.fixed_by_param),
+            eq_fds: wt.fds,
+            facts: wt,
+        }
+    }
+};
+
+def predicate_key_upper: Fn(Array(Array(Int)), Array(Int), Array(fd::FdRule), Array(DomainFact)) -> Option(Int) = fn(keys, fixed, fds, domains) {
+    if fd::determines_key(keys, [].ty!(Array(Int)), fixed, fds) {
+        Some(1)
+    } else {
+        let finite = array::fold(domains, [].ty!(Array((Int, Int))), fn(acc, fact) {
+            match fact.values {
+                Values::Only(vs) => {
+                    let count = array::length(vs);
+                    if count == 0 && fact.allows_null {
+                        array::push(acc, (fact.slot.id, 1))
+                    } else if fact.slot.injective && count > 0 {
+                        let card = count + (if fact.allows_null { 1 } else { 0 });
+                        array::push(acc, (fact.slot.id, card))
+                    } else {
+                        acc
+                    }
+                },
+                _ => acc,
+            }
+        });
+        let individual = array::fold(finite, None.ty!(Option(Int)), fn(acc, item) {
+            if fd::determines_key(keys, [item.0], fixed, fds) {
+                bounds::min_upper(acc, Some(item.1))
+            } else {
+                acc
+            }
+        });
+        let all_slots = array::map(finite, fn(item) { item.0 });
+        if finite != [].ty!(Array((Int, Int))) && fd::determines_key(keys, all_slots, fixed, fds) {
+            let minimal = array::fold(finite, finite, fn(kept, item) {
+                let without = array::filter(kept, fn(other) { other.0 != item.0 });
+                let without_slots = array::map(without, fn(other) { other.0 });
+                if fd::determines_key(keys, without_slots, fixed, fds) {
+                    without
+                } else {
+                    kept
+                }
+            });
+            let product = array::fold(minimal, Some(1), fn(acc, item) {
+                bounds::mul_upper(acc, Some(item.1))
+            });
+            bounds::min_upper(individual, product)
+        } else {
+            individual
+        }
+    }
+};
+
+pub use self::{
+    Slot, Parameter, Operand, Comparison, Truth, Predicate,
+    Values, DomainFact, ValuePair, Facts, Outcomes,
+    EFFECT_EMPTY, EFFECT_TOTAL, EFFECT_RESTRICT, DerivedFilterFacts,
+    unconstrained, impossible, conjoin, either, equality, close_values,
+    compare, null_safe_eq, combine, negate, membership, walk, analyze, restrict,
+    derive_filter_facts, predicate_key_upper,
+};

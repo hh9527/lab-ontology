@@ -1,0 +1,3480 @@
+// Deterministic SQLite SQL template & emitter over proven onto PlanNodes.
+// `emit_sql_template` is pure and closure-free so it exports cleanly via @meta::abi_export;
+// callers (including ontoc's quote!-emitted EMIT_SQL) substitute predicates & codecs via CallbackTable.
+
+use std::array as array;
+use std::fmt as fmt;
+use std::meta as meta;
+use std::string as string;
+use onto::table as table;
+use onto::capability as capability;
+use onto::callback as callback;
+use onto::fd as fd;
+use onto::measure as measure;
+use onto::order as order;
+use onto::pivot as pivot;
+use onto::predicate as pred;
+use onto::reference as reference;
+use onto::pair as pair;
+use onto::scalar as scalar;
+use onto::proof as proof;
+use sql_ir::{ Dialect, render };
+use sql_ir::query as qb;
+
+type SqlTemplate = struct {
+    sql: String,
+    pred_reqs: Array((Int, String)),
+    codec_reqs: Array((Int, String)),
+};
+
+type SqlQuery = struct {
+    from_sql: String,
+    joins: Array(String),
+    wheres: Array(String),
+    select_exprs: Array(String),
+    group_bys: Array(String),
+    order_bys: Array(String),
+    distinct: Bool,
+    limit: Option(Int),
+    offset: Option(Int),
+    has_agg: Bool,
+    has_scalar_proj: Bool,
+    narrowed_arm_ds: Int,
+    pred_reqs: Array((Int, String)),
+    codec_reqs: Array((Int, String)),
+    synth_aliases: Array((Int, String)),
+    out_aliases: Array((Int, String)),
+    collapsed_alias_max: Int,
+    collapsed_extra_cols: Array((Int, String, String)),
+    raw_sql: Option(String),
+};
+
+def empty_query: Fn() -> SqlQuery = fn() {
+    {
+        from_sql: "",
+        joins: [].ty!(Array(String)),
+        wheres: [].ty!(Array(String)),
+        select_exprs: [].ty!(Array(String)),
+        group_bys: [].ty!(Array(String)),
+        order_bys: [].ty!(Array(String)),
+        distinct: False,
+        limit: None,
+        offset: None,
+        has_agg: False,
+        has_scalar_proj: False,
+        narrowed_arm_ds: -1,
+        pred_reqs: [].ty!(Array((Int, String))),
+        codec_reqs: [].ty!(Array((Int, String))),
+        synth_aliases: [].ty!(Array((Int, String))),
+        out_aliases: [].ty!(Array((Int, String))),
+        collapsed_alias_max: -1,
+        collapsed_extra_cols: [].ty!(Array((Int, String, String))),
+        raw_sql: None.ty!(Option(String)),
+    }
+};
+
+def ascii_lower_upper_byte: Fn(Int) -> String = fn(b) {
+    if b == 65 { "a" } else if b == 66 { "b" } else if b == 67 { "c" }
+    else if b == 68 { "d" } else if b == 69 { "e" } else if b == 70 { "f" }
+    else if b == 71 { "g" } else if b == 72 { "h" } else if b == 73 { "i" }
+    else if b == 74 { "j" } else if b == 75 { "k" } else if b == 76 { "l" }
+    else if b == 77 { "m" } else if b == 78 { "n" } else if b == 79 { "o" }
+    else if b == 80 { "p" } else if b == 81 { "q" } else if b == 82 { "r" }
+    else if b == 83 { "s" } else if b == 84 { "t" } else if b == 85 { "u" }
+    else if b == 86 { "v" } else if b == 87 { "w" } else if b == 88 { "x" }
+    else if b == 89 { "y" } else { "z" }
+};
+
+def ascii_lower_loop: Fn(String, Int, Int, Int, Bool, fmt::Fmt) -> Option(String) =
+    fn(s, i, n, run_start, changed, acc) {
+        if i >= n {
+            if !changed {
+                None
+            } else if run_start < n {
+                match string::slice_bytes(s, run_start, n) {
+                    Some(seg) => Some(fmt::render(fmt::write_str(acc, seg))),
+                    None => Some(fmt::render(acc)),
+                }
+            } else {
+                Some(fmt::render(acc))
+            }
+        } else {
+            let b = string::byte_at(s, i);
+            if b >= 65 && b <= 90 {
+                let acc1 = if run_start < i {
+                    match string::slice_bytes(s, run_start, i) {
+                        Some(seg) => fmt::write_str(acc, seg),
+                        None => acc,
+                    }
+                } else {
+                    acc
+                };
+                ascii_lower_loop(s, i + 1, n, i + 1, True, fmt::write_str(acc1, ascii_lower_upper_byte(b)))
+            } else {
+                ascii_lower_loop(s, i + 1, n, run_start, changed, acc)
+            }
+        }
+    };
+
+def ascii_lower: Fn(String) -> String = fn(s) {
+    match ascii_lower_loop(s, 0, string::byte_len(s), 0, False, fmt::empty()) {
+        Some(low) => low,
+        None => s,
+    }
+};
+
+def is_plain_ident_loop: Fn(String, Int, Int) -> Bool = fn(s, i, n) {
+    if i >= n {
+        True
+    } else {
+        let b = string::byte_at(s, i);
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || (i > 0 && b >= 48 && b <= 57);
+        if ok { is_plain_ident_loop(s, i + 1, n) } else { False }
+    }
+};
+
+def is_plain_ident: Fn(String) -> Bool = fn(s) {
+    let n = string::byte_len(s);
+    n > 0 && is_plain_ident_loop(s, 0, n)
+};
+
+def is_internal_temp_ident: Fn(String) -> Bool = fn(s) {
+    is_plain_ident(s) && (string::starts_with(s, "__onto_") || string::starts_with(s, "__wp_"))
+};
+
+def quote_sql_ident: Fn(String) -> String = fn(s) {
+    let n = string::byte_len(s);
+    if n == 0 {
+        "\"\""
+    } else if n >= 2 && string::byte_at(s, 0) == 34 && string::byte_at(s, n - 1) == 34 {
+        s
+    } else if is_internal_temp_ident(s) {
+        s
+    } else {
+        let escaped = string::replace(s, "\"", "\"\"");
+        `"\{escaped}"`
+    }
+};
+
+def unquote_sql_ident: Fn(String) -> String = fn(s) {
+    let n = string::byte_len(s);
+    if n >= 2 && string::byte_at(s, 0) == 34 && string::byte_at(s, n - 1) == 34 {
+        match string::slice_bytes(s, 1, n - 1) {
+            Some(inner) => string::replace(inner, "\"\"", "\""),
+            None => s,
+        }
+    } else {
+        s
+    }
+};
+
+def upsert_synth_alias: Fn(Array((Int, String)), Int, String) -> Array((Int, String)) =
+    fn(aliases, sid, name) {
+        let filtered = array::filter(aliases, fn(p) { p.0 != sid });
+        array::push(filtered, (sid, name))
+    };
+
+def unwrap_raw_sql: Fn(SqlQuery) -> SqlQuery = fn(q_in) {
+    match q_in.raw_sql {
+        Some(raw) => {
+            let base_synths = array::map(q_in.synth_aliases, fn(p) { (p.0, `t0.\{quote_sql_ident(bare_col_ident(p.1))}`) });
+            let full_synths = array::fold(q_in.out_aliases, base_synths, fn(acc, p) {
+                upsert_synth_alias(acc, p.0, `t0.\{quote_sql_ident(bare_col_ident(p.1))}`)
+            });
+            empty_query() <~ {
+                from_sql: `(\{raw}) AS t0`,
+                pred_reqs: q_in.pred_reqs,
+                codec_reqs: q_in.codec_reqs,
+                synth_aliases: full_synths,
+                out_aliases: q_in.out_aliases,
+                collapsed_alias_max: q_in.collapsed_alias_max,
+                collapsed_extra_cols: q_in.collapsed_extra_cols,
+            }
+        },
+        None => q_in,
+    }
+};
+
+def collapsed_col_map_for: Fn(SqlQuery, Int) -> Array((String, String)) =
+    fn(q, orig_alias_idx) {
+        if orig_alias_idx <= q.collapsed_alias_max {
+            array::flat_map(q.collapsed_extra_cols, fn(t) {
+                if t.0 == orig_alias_idx { [(t.1, t.2)] } else { [].ty!(Array((String, String))) }
+            })
+        } else {
+            [].ty!(Array((String, String)))
+        }
+    };
+
+def dedup_join_select: Fn(
+    proof::ProofCtx,
+    Array((Int, String)),
+    Array((Int, String)),
+    Array((Int, String)),
+    Array((Int, String)),
+    Array(Int),
+    Array((Int, Int)),
+    Int,
+    Array(String),
+) -> (Array(String), Array((Int, String)), Array((Int, String, String))) = fn(ctx, l_out, l_aliases, r_out, r_aliases, l_vis, rmap, r_alias_idx, r_extra_cols) {
+    let push_col = fn(acc: (Array(String), Array(String), Array((Int, String))), side: String, q_out: Array((Int, String)), q_aliases: Array((Int, String)), src_sid: Int, out_sid: Int) {
+        match slot_output_col_name(ctx, q_out, q_aliases, src_sid) {
+            Err(_) => acc,
+            Ok(cn_raw) => {
+                let cn = bare_col_ident(cn_raw);
+                let qcn = quote_sql_ident(cn);
+                let lc = ascii_lower(cn);
+                if !array::any(acc.1, fn(seen) { seen == lc }) {
+                    (
+                        array::push(acc.0, `\{side}.\{qcn}`),
+                        array::push(acc.1, lc),
+                        array::push(acc.2, (out_sid, qcn)),
+                    )
+                } else {
+                    let out_nm = `__onto_c\{out_sid}`;
+                    (
+                        array::push(acc.0, `\{side}.\{qcn} AS \{out_nm}`),
+                        array::push(acc.1, ascii_lower(out_nm)),
+                        array::push(acc.2, (out_sid, out_nm)),
+                    )
+                }
+            },
+        }
+    };
+    let acc0 = ([].ty!(Array(String)), [].ty!(Array(String)), [].ty!(Array((Int, String))));
+    let acc1 = array::fold(l_vis, acc0, fn(acc, sid) {
+        push_col(acc, "l", l_out, l_aliases, sid, sid)
+    });
+    let acc2 = array::fold(rmap, acc1, fn(acc, pair) {
+        push_col(acc, "r", r_out, r_aliases, pair.0, pair.1)
+    });
+    let acc3 = array::fold(r_extra_cols, (acc2.0, acc2.1, [].ty!(Array((Int, String, String)))), fn(acc, ec) {
+        let lc = ascii_lower(ec);
+        let qec = quote_sql_ident(ec);
+        if !array::any(acc.1, fn(seen) { seen == lc }) {
+            (array::push(acc.0, `r.\{qec}`), array::push(acc.1, lc), acc.2)
+        } else {
+            let out_nm = `__onto_a\{r_alias_idx}_\{ec}`;
+            let qout = quote_sql_ident(out_nm);
+            (
+                array::push(acc.0, `r.\{qec} AS \{qout}`),
+                array::push(acc.1, ascii_lower(out_nm)),
+                array::push(acc.2, (r_alias_idx, lc, out_nm)),
+            )
+        }
+    });
+    (acc3.0, acc2.2, acc3.2)
+};
+
+def sql_escape_str: Fn(String) -> String = fn(s) {
+    let escaped = string::replace(s, "'", "''");
+    `'\{escaped}'`
+};
+
+def join_strs: Fn(Array(String), String) -> String = fn(xs, sep) {
+    let f = array::fold(array::enumerate(xs), fmt::empty(), fn(acc, p) {
+        let acc1 = if p.0 == 0 { acc } else { fmt::write_str(acc, sep) };
+        fmt::write_str(acc1, p.1)
+    });
+    fmt::render(f)
+};
+
+def push_pred_req: Fn(SqlQuery, Int, String) -> (SqlQuery, String) = fn(q, cb_id, alias) {
+    let idx = array::length(q.pred_reqs);
+    let placeholder = `__ONTO_PRED_\{idx}__`;
+    (q <~ { pred_reqs: array::push(q.pred_reqs, (cb_id, alias)) }, placeholder)
+};
+
+def push_codec_req: Fn(SqlQuery, Int, String) -> (SqlQuery, String) = fn(q, cb_id, logical) {
+    let idx = array::length(q.codec_reqs);
+    let placeholder = `__ONTO_CODEC_\{idx}__`;
+    (q <~ { codec_reqs: array::push(q.codec_reqs, (cb_id, logical)) }, placeholder)
+};
+
+def slot_ref: Fn(proof::ProofCtx, Int) -> Result(String, String) = fn(ctx, sid) {
+    let fid = proof::slot_field_id(ctx, sid);
+    let alias_idx = proof::slot_alias(ctx, sid);
+    if fid < 0 || alias_idx < 0 {
+        Err(`cannot render synthetic slot \{sid} as a column reference`)
+    } else {
+        let col = table::field_col(ctx.model, fid);
+        if string::contains(col, "$a.") {
+            Ok(string::replace(col, "$a.", `t\{alias_idx}.`))
+        } else {
+            Ok(`t\{alias_idx}.\{quote_sql_ident(col)}`)
+        }
+    }
+};
+
+def slot_ref_synth: Fn(proof::ProofCtx, Array((Int, String)), Int) -> Result(String, String) =
+    fn(ctx, synth_aliases, sid) {
+        match array::find(synth_aliases, fn(p) { p.0 == sid }) {
+            Some(p) => Ok(p.1),
+            None => slot_ref(ctx, sid),
+        }
+    };
+
+def slot_refs_all: Fn(proof::ProofCtx, Array(Int)) -> Result(Array(String), String) = fn(ctx, sids) {
+    array::fold(sids, Ok([].ty!(Array(String))), fn(acc, sid) {
+        match acc {
+            Err(e) => Err(e),
+            Ok(out) => match slot_ref(ctx, sid) {
+                Ok(r) => Ok(array::push(out, r)),
+                Err(e) => Err(e),
+            },
+        }
+    })
+};
+
+def slot_refs_all_synth: Fn(proof::ProofCtx, Array((Int, String)), Array(Int)) -> Result(Array(String), String) =
+    fn(ctx, synth_aliases, sids) {
+        array::fold(sids, Ok([].ty!(Array(String))), fn(acc, sid) {
+            match acc {
+                Err(e) => Err(e),
+                Ok(out) => match slot_ref_synth(ctx, synth_aliases, sid) {
+                    Ok(r) => Ok(array::push(out, r)),
+                    Err(e) => Err(e),
+                },
+            }
+        })
+    };
+
+def unionset_subquery_filtered: Fn(table::StaticModel, Int, Option(Array(Int))) -> Result(String, String) =
+    fn(model, ds_id, active_arms) {
+        let all_arms = table::unionset_arm_list_with_sql(model, ds_id);
+        let arms = match active_arms {
+            None => all_arms,
+            Some(idxs) => array::fold(idxs, [].ty!(Array((Int, Int, Int, String))), fn(acc, idx) {
+                match array::get(all_arms, idx) {
+                    Some(a) => array::push(acc, a),
+                    None => acc,
+                }
+            }),
+        };
+        if array::length(arms) == 0 {
+            Err(`unionset '\{table::ds_name(model, ds_id)}' has no surviving arms`)
+        } else {
+            let shared_fids = table::ds_field_ids(model, ds_id);
+            let parts = array::fold(array::enumerate(arms), Ok([].ty!(Array(String))), fn(acc, p) {
+                match acc {
+                    Err(e) => Err(e),
+                    Ok(out) => {
+                        let arm_ds = p.1.0;
+                        let merge = p.1.2;
+                        let pre_sql = p.1.3;
+                        let stmt = if pre_sql != "" {
+                            pre_sql
+                        } else {
+                            let cols = array::map(shared_fids, fn(fid) { quote_sql_ident(table::field_col(model, fid)) });
+                            let col_list = if array::length(cols) > 0 { join_strs(cols, ", ") } else { "*" };
+                            `SELECT \{col_list} FROM \{quote_sql_ident(table::ds_sql_table(model, arm_ds))}`
+                        };
+                        let kw = if merge == table::MERGE_DISTINCT { " UNION " } else { " UNION ALL " };
+                        let item = if p.0 == 0 { stmt } else { `\{kw}\{stmt}` };
+                        Ok(array::push(out, item))
+                    },
+                }
+            });
+            match parts {
+                Err(e) => Err(e),
+                Ok(xs) => Ok(`(\{join_strs(xs, "")}) AS t0`),
+            }
+        }
+    };
+
+def format_wire_lit: Fn(Int, String) -> String = fn(cmp, wire) {
+    if cmp == order::CMP_INT {
+        wire
+    } else if string::byte_len(wire) >= 2 && string::byte_at(wire, 0) == 39 && string::byte_at(wire, string::byte_len(wire) - 1) == 39 {
+        wire
+    } else {
+        sql_escape_str(wire)
+    }
+};
+
+def cmp_col_ref: Fn(proof::ProofCtx, Int, String) -> String = fn(ctx, sid, col) {
+    let fid = proof::slot_field_id(ctx, sid);
+    if fid >= 0 && table::field_cmp_at(ctx.model, fid) == order::CMP_TEXT {
+        `\{col} COLLATE BINARY`
+    } else {
+        col
+    }
+};
+
+def render_order_cert: Fn(String, order::OrderCert) -> Option(String) = fn(col, cert) {
+    if cert.effect == order::EFFECT_CONSTANT {
+        None
+    } else if cert.effect == order::EFFECT_PRESERVED || cert.effect == order::EFFECT_REVERSED {
+        let phys_dir = if (cert.direction == order::DIR_ASC) != (cert.effect == order::EFFECT_REVERSED) {
+            "ASC"
+        } else {
+            "DESC"
+        };
+        let nulls_s = if cert.nulls == order::NULLS_FIRST { "FIRST" } else { "LAST" };
+        Some(`\{col} \{phys_dir} NULLS \{nulls_s}`)
+    } else {
+        let n_levels = array::length(cert.active_levels);
+        let when_clauses = array::map(array::enumerate(cert.active_levels), fn(lp) {
+            let wires = array::flat_map(lp.1, fn(c) {
+                array::map(c.wires, fn(w) { format_wire_lit(cert.comparison, w) })
+            });
+            `WHEN \{col} IN (\{join_strs(wires, ", ")}) THEN \{lp.0}`
+        });
+        let unk_clauses = if cert.filtered {
+            [].ty!(Array(String))
+        } else {
+            let unk_rank = if cert.nulls == order::NULLS_FIRST { -1 } else { n_levels + 1 };
+            if cert.row_ties && cert.comparison == order::CMP_TEXT {
+                [`WHEN \{col} IS NULL OR \{col} = '' THEN \{unk_rank}`]
+            } else {
+                [`WHEN \{col} IS NULL THEN \{unk_rank}`]
+            }
+        };
+        let all_whens = array::concat([when_clauses, unk_clauses]);
+        Some(`CASE \{join_strs(all_whens, " ")} ELSE \{n_levels} END ASC`)
+    }
+};
+
+def shift_placeholders: Fn(String, Int, Int, Int, Int) -> String =
+    fn(s, pred_off, pred_cnt, codec_off, codec_cnt) {
+        let p_idxs = array::init(pred_cnt, fn(i) { pred_cnt - 1 - i });
+        let s1 = array::fold(p_idxs, s, fn(cur, i) {
+            string::replace(cur, `__ONTO_PRED_\{i}__`, `__ONTO_PRED_\{i + pred_off}__`)
+        });
+        let c_idxs = array::init(codec_cnt, fn(i) { codec_cnt - 1 - i });
+        array::fold(c_idxs, s1, fn(cur, i) {
+            string::replace(cur, `__ONTO_CODEC_\{i}__`, `__ONTO_CODEC_\{i + codec_off}__`)
+        })
+    };
+
+def find_unquoted_dot: Fn(String, Int, Int) -> Int = fn(s, i, n) {
+    if i >= n {
+        -1
+    } else {
+        let b = string::byte_at(s, i);
+        if b == 34 {
+            -1
+        } else if b == 46 {
+            i
+        } else {
+            find_unquoted_dot(s, i + 1, n)
+        }
+    }
+};
+
+def bare_col_ident: Fn(String) -> String = fn(cn) {
+    let n = string::byte_len(cn);
+    let dot = find_unquoted_dot(cn, 0, n);
+    let raw = if dot >= 0 && dot + 1 < n {
+        match string::slice_bytes(cn, dot + 1, n) {
+            Some(tail) => tail,
+            None => cn,
+        }
+    } else {
+        cn
+    };
+    unquote_sql_ident(raw)
+};
+
+def slot_output_col_name: Fn(proof::ProofCtx, Array((Int, String)), Array((Int, String)), Int) -> Result(String, String) =
+    fn(ctx, out_aliases, synth_aliases, sid) {
+        match array::find(out_aliases, fn(p) { p.0 == sid }) {
+            Some(p) => Ok(quote_sql_ident(bare_col_ident(p.1))),
+            None => match array::find(synth_aliases, fn(p) { p.0 == sid }) {
+                Some(p) => Ok(quote_sql_ident(bare_col_ident(p.1))),
+                None => {
+                    let fid = proof::slot_field_id(ctx, sid);
+                    if fid >= 0 {
+                        let col = table::field_col(ctx.model, fid);
+                        if string::contains(col, "$a.") {
+                            Ok(quote_sql_ident(table::field_name(ctx.model, fid)))
+                        } else {
+                            Ok(quote_sql_ident(col))
+                        }
+                    } else {
+                        Err(`cannot resolve output column name for slot \{sid}`)
+                    }
+                },
+            },
+        }
+    };
+
+def render_sql_pred: Fn(proof::ProofCtx, SqlQuery, proof::SqlPred) -> Result((SqlQuery, String), String) =
+    fn(ctx, q, expr) {
+        match expr {
+            proof::SqlPred::SlotCmp(t) => match (slot_ref_synth(ctx, q.synth_aliases, t.0), slot_ref_synth(ctx, q.synth_aliases, t.2)) {
+                (Ok(lc), Ok(rc)) => Ok((q, `(\{lc} \{t.1} \{rc})`)),
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+            },
+            proof::SqlPred::NullSafeEq(p) => match (slot_ref_synth(ctx, q.synth_aliases, p.0), slot_ref_synth(ctx, q.synth_aliases, p.1)) {
+                (Ok(lc), Ok(rc)) => {
+                    let lcc = cmp_col_ref(ctx, p.0, lc);
+                    let rcc = cmp_col_ref(ctx, p.1, rc);
+                    Ok((q, `((\{lcc} = \{rcc}) OR (\{lcc} IS NULL AND \{rcc} IS NULL))`))
+                },
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+            },
+            proof::SqlPred::ConstCmp(t) => match slot_ref_synth(ctx, q.synth_aliases, t.0) {
+                Err(e) => Err(e),
+                Ok(col) => if t.3 >= 0 {
+                    let req = push_codec_req(q, t.3, t.2);
+                    Ok((req.0, `(\{col} \{t.1} \{req.1})`))
+                } else {
+                    let fid = proof::slot_field_id(ctx, t.0);
+                    let is_num = fid < 0 || table::field_type(ctx.model, fid) == table::TY_INT || table::field_type(ctx.model, fid) == table::TY_FLOAT;
+                    let lit = if t.2 == "?" {
+                        "?"
+                    } else {
+                        match string::parse@[Int](t.2) {
+                            Ok(_) => if is_num { t.2 } else { sql_escape_str(t.2) },
+                            Err(_) => sql_escape_str(t.2),
+                        }
+                    };
+                    Ok((q, `(\{col} \{t.1} \{lit})`))
+                },
+            },
+            proof::SqlPred::NullSafeConst(t) => match slot_ref_synth(ctx, q.synth_aliases, t.0) {
+                Err(e) => Err(e),
+                Ok(col) => if t.2 >= 0 {
+                    let req = push_codec_req(q, t.2, t.1);
+                    Ok((req.0, `(\{col} IS \{req.1})`))
+                } else {
+                    Ok((q, `(\{col} IS \{sql_escape_str(t.1)})`))
+                },
+            },
+            proof::SqlPred::IsNull(sid) => match slot_ref_synth(ctx, q.synth_aliases, sid) {
+                Err(e) => Err(e),
+                Ok(col) => Ok((q, `(\{col} IS NULL)`)),
+            },
+            proof::SqlPred::IsNotNull(sid) => match slot_ref_synth(ctx, q.synth_aliases, sid) {
+                Err(e) => Err(e),
+                Ok(col) => Ok((q, `(\{col} IS NOT NULL)`)),
+            },
+            proof::SqlPred::InList(t) => match slot_ref_synth(ctx, q.synth_aliases, t.0) {
+                Err(e) => Err(e),
+                Ok(col) => if array::length(t.1) == 0 {
+                    Ok((q, "(1 = 0)"))
+                } else {
+                    let packed = array::fold(t.1, (q, [].ty!(Array(String))), fn(st, v) {
+                        if t.2 >= 0 {
+                            let req = push_codec_req(st.0, t.2, v);
+                            (req.0, array::push(st.1, req.1))
+                        } else {
+                            (st.0, array::push(st.1, sql_escape_str(v)))
+                        }
+                    });
+                    Ok((packed.0, `(\{col} IN (\{join_strs(packed.1, ", ")}))`))
+                },
+            },
+            proof::SqlPred::StrMatch(t) => match slot_ref_synth(ctx, q.synth_aliases, t.0) {
+                Err(e) => Err(e),
+                Ok(col) => {
+                    let pat = string::replace(string::replace(string::replace(t.2, "\\", "\\\\"), "%", "\\%"), "_", "\\_");
+                    let wrapped = if t.1 == 1 {
+                        `\{pat}%`
+                    } else if t.1 == 2 {
+                        `%\{pat}`
+                    } else {
+                        `%\{pat}%`
+                    };
+                    Ok((q, `(\{col} LIKE \{sql_escape_str(wrapped)} ESCAPE '\\')`))
+                },
+            },
+            proof::SqlPred::InSubnet(t) => match slot_ref_synth(ctx, q.synth_aliases, t.0) {
+                Err(e) => Err(e),
+                Ok(col) => Ok((q, `(onto_in_subnet(\{col}, \{sql_escape_str(t.1)}) = 1)`)),
+            },
+            proof::SqlPred::ScalarSubqueryCmp(t) => match (
+                slot_ref_synth(ctx, q.synth_aliases, t.0),
+                build_query(ctx, t.2, -1, None.ty!(Option(Array(Int)))),
+                emit_sql_template(ctx, t.2),
+            ) {
+                (Ok(lcol), Ok(rq), Ok(rtmpl)) => match slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, t.3) {
+                    Err(e) => Err(e),
+                    Ok(rcol) => {
+                        let shifted = shift_placeholders(
+                            rtmpl.sql,
+                            array::length(q.pred_reqs),
+                            array::length(rtmpl.pred_reqs),
+                            array::length(q.codec_reqs),
+                            array::length(rtmpl.codec_reqs),
+                        );
+                        let nq = q <~ {
+                            pred_reqs: array::concat([q.pred_reqs, rtmpl.pred_reqs]),
+                            codec_reqs: array::concat([q.codec_reqs, rtmpl.codec_reqs]),
+                        };
+                        Ok((nq, `(\{lcol} \{t.1} (SELECT \{rcol} FROM (\{shifted}) AS _sq))`))
+                    },
+                },
+                (Err(e), _, _) => Err(e),
+                (_, Err(e), _) => Err(e),
+                (_, _, Err(e)) => Err(e),
+            },
+            proof::SqlPred::Not(inner) => match render_sql_pred(ctx, q, inner) {
+                Err(e) => Err(e),
+                Ok(res) => Ok((res.0, `(NOT \{res.1})`)),
+            },
+            proof::SqlPred::And(pair_e) => match render_sql_pred(ctx, q, pair_e.0) {
+                Err(e) => Err(e),
+                Ok(r0) => match render_sql_pred(ctx, r0.0, pair_e.1) {
+                    Err(e) => Err(e),
+                    Ok(r1) => Ok((r1.0, `(\{r0.1} AND \{r1.1})`)),
+                },
+            },
+            proof::SqlPred::Or(pair_e) => match render_sql_pred(ctx, q, pair_e.0) {
+                Err(e) => Err(e),
+                Ok(r0) => match render_sql_pred(ctx, r0.0, pair_e.1) {
+                    Err(e) => Err(e),
+                    Ok(r1) => Ok((r1.0, `(\{r0.1} OR \{r1.1})`)),
+                },
+            },
+        }
+    };
+
+def agg_fn_name: Fn(Int) -> String = fn(red_bit) {
+    if red_bit == capability::CAP_SUM { "SUM" }
+    else if red_bit == capability::CAP_MEAN { "AVG" }
+    else if red_bit == capability::CAP_MIN { "MIN" }
+    else if red_bit == capability::CAP_MAX { "MAX" }
+    else { "COUNT" }
+};
+
+def unionset_subquery: Fn(table::StaticModel, Int) -> Result(String, String) = fn(model, ds_id) {
+    unionset_subquery_filtered(model, ds_id, None.ty!(Option(Array(Int))))
+};
+
+def collect_req_nonnull_slots: Fn(pred::Predicate) -> Array(Int) = fn(p) {
+    match p {
+        pred::Predicate::IsNotNull(pred::Operand::Slot(s)) => [s.id],
+        pred::Predicate::And(pair) => fd::concat_unique(
+            collect_req_nonnull_slots(pair.0),
+            collect_req_nonnull_slots(pair.1),
+        ),
+        _ => [].ty!(Array(Int)),
+    }
+};
+
+def expr_has_deny_none: Fn(scalar::ScalarExpr) -> Bool = fn(expr) {
+    match expr {
+        scalar::ScalarExpr::DenyNone(_) => True,
+        scalar::ScalarExpr::AllowNone(inner) => expr_has_deny_none(inner),
+        scalar::ScalarExpr::Convert(p) => expr_has_deny_none(p.0),
+        scalar::ScalarExpr::Add(p) => expr_has_deny_none(p.0) || expr_has_deny_none(p.1),
+        scalar::ScalarExpr::Sub(p) => expr_has_deny_none(p.0) || expr_has_deny_none(p.1),
+        scalar::ScalarExpr::Mul(p) => expr_has_deny_none(p.0) || expr_has_deny_none(p.1),
+        scalar::ScalarExpr::Div(p) => expr_has_deny_none(p.0) || expr_has_deny_none(p.1),
+        scalar::ScalarExpr::FixedBucket(t) => expr_has_deny_none(t.0) || expr_has_deny_none(t.2),
+        scalar::ScalarExpr::UtcBucket(p) => expr_has_deny_none(p.1),
+        scalar::ScalarExpr::Cmp(t) => expr_has_deny_none(t.1) || expr_has_deny_none(t.2),
+        scalar::ScalarExpr::IsSome(inner) => expr_has_deny_none(inner),
+        scalar::ScalarExpr::IsNone(inner) => expr_has_deny_none(inner),
+        scalar::ScalarExpr::Not(inner) => expr_has_deny_none(inner),
+        scalar::ScalarExpr::And(p) => expr_has_deny_none(p.0) || expr_has_deny_none(p.1),
+        scalar::ScalarExpr::Or(p) => expr_has_deny_none(p.0) || expr_has_deny_none(p.1),
+        scalar::ScalarExpr::Coalesce(p) => expr_has_deny_none(p.0) || expr_has_deny_none(p.1),
+        scalar::ScalarExpr::CaseWhen(t) => expr_has_deny_none(t.0) || expr_has_deny_none(t.1) || expr_has_deny_none(t.2),
+        scalar::ScalarExpr::StrMatch(_) => False,
+        _ => False,
+    }
+};
+
+def resolve_owner_trait_col: Fn(table::StaticModel, Int, Int, Int) -> String =
+    fn(model, owner_ds, actual_ds, owner_fid) {
+        let tf_name = table::field_name(model, owner_fid);
+        let req_tid = table::ds_req_trait_at(model, owner_ds);
+        if req_tid >= 0 {
+            let impl_ds = if table::find_trait_impl(model, actual_ds, req_tid) != None {
+                actual_ds
+            } else if table::ds_kind(model, actual_ds) == table::DS_SUBSET && table::ds_parent(model, actual_ds) >= 0 {
+                table::ds_parent(model, actual_ds)
+            } else {
+                actual_ds
+            };
+            match table::find_trait_field_idx_by_name(model, req_tid, tf_name) {
+                Some(tf_idx) => match table::find_trait_field_id(model, impl_ds, req_tid, tf_idx) {
+                    Some(mapped_fid) => table::field_col(model, mapped_fid),
+                    None => if table::field_owner(model, owner_fid) == actual_ds {
+                        table::field_col(model, owner_fid)
+                    } else {
+                        ""
+                    },
+                },
+                None => table::field_col(model, owner_fid),
+            }
+        } else {
+            table::field_col(model, owner_fid)
+        }
+    };
+
+def qual_col_expr_mapped: Fn(String, String, Array((String, String))) -> String = fn(alias, col, col_map) {
+    if string::contains(col, "$a.") {
+        `(\{string::replace(col, "$a.", `\{alias}.`)})`
+    } else {
+        let lc = ascii_lower(col);
+        let eff = match array::find(col_map, fn(p) { p.0 == lc }) {
+            Some(p) => p.1,
+            None => col,
+        };
+        `\{alias}.\{quote_sql_ident(eff)}`
+    }
+};
+
+def qual_col_expr: Fn(String, String) -> String = fn(alias, col) {
+    qual_col_expr_mapped(alias, col, [].ty!(Array((String, String))))
+};
+
+def emit_prim_edge_pred: Fn(table::StaticModel, SqlQuery, Int, Int, Bool, Int, Int, String, String, Array((String, String))) -> Result((SqlQuery, String), String) =
+    fn(model, q, rkind, rid, is_rev, src_ds, tgt_ds, src_alias, tgt_alias, src_col_map) {
+        if rkind == 0 {
+            let pairs = table::rel_join_pair_list(model, rid);
+            let conds = array::map(pairs, fn(jp) {
+                let lfid = if is_rev { jp.1 } else { jp.0 };
+                let rfid = if is_rev { jp.0 } else { jp.1 };
+                let lc = table::field_col(model, lfid);
+                let rc = table::field_col(model, rfid);
+                `\{qual_col_expr_mapped(src_alias, lc, src_col_map)} = \{qual_col_expr(tgt_alias, rc)}`
+            });
+            let pred_cb = table::rel_pred_cb_id(model, rid);
+            if pred_cb >= 0 {
+                let pair_tag = if is_rev { `\{tgt_alias}|\{src_alias}` } else { `\{src_alias}|\{tgt_alias}` };
+                let pr = push_pred_req(q, pred_cb, pair_tag);
+                Ok((pr.0, `(\{join_strs(conds, " AND ")} AND (\{pr.1}))`))
+            } else {
+                Ok((q, if array::length(conds) == 1 { conds[0] } else { `(\{join_strs(conds, " AND ")})` }))
+            }
+        } else if rkind == 1 {
+            let to_ds = table::rel_priority_to_ds(model, rid);
+            let scalar_fid = table::rel_priority_scalar_fid(model, rid);
+            let primary_fid = table::rel_priority_primary_fid(model, rid);
+            let secondary_fid = table::rel_priority_secondary_fid(model, rid);
+            let eim = table::rel_priority_empty_as_missing(model, rid);
+            let sc_col = table::field_col(model, scalar_fid);
+            let sc_alias = if is_rev { tgt_alias } else { src_alias };
+            let sc_map = if is_rev { [].ty!(Array((String, String))) } else { src_col_map };
+            let ow_alias = if is_rev { src_alias } else { tgt_alias };
+            let ow_map = if is_rev { src_col_map } else { [].ty!(Array((String, String))) };
+            let ow_actual_ds = if is_rev { src_ds } else { tgt_ds };
+            let p_col = resolve_owner_trait_col(model, to_ds, ow_actual_ds, primary_fid);
+            let s_col = if secondary_fid >= 0 {
+                resolve_owner_trait_col(model, to_ds, ow_actual_ds, secondary_fid)
+            } else {
+                ""
+            };
+            let sc_ref = qual_col_expr_mapped(sc_alias, sc_col, sc_map);
+            let guard_empty = if eim { `\{sc_ref} IS NOT NULL AND \{sc_ref} <> ''` } else { `\{sc_ref} IS NOT NULL` };
+            let p_eq = `\{sc_ref} = \{qual_col_expr_mapped(ow_alias, p_col, ow_map)}`;
+            if s_col == "" {
+                Ok((q, `(\{guard_empty} AND \{p_eq})`))
+            } else {
+                let s_eq = `\{sc_ref} = \{qual_col_expr_mapped(ow_alias, s_col, ow_map)}`;
+                let raw_scopes = table::rel_priority_primary_scopes(model, rid);
+                if array::length(raw_scopes) == 0 {
+                    Ok((q, `(\{guard_empty} AND (\{p_eq} OR \{s_eq}))`))
+                } else {
+                    let miss_clauses = array::map(raw_scopes, fn(sc) {
+                        `NOT EXISTS (SELECT 1 FROM \{quote_sql_ident(sc.0)} AS _p WHERE _p.\{quote_sql_ident(sc.1)} = \{sc_ref})`
+                    });
+                    Ok((q, `(\{guard_empty} AND (\{p_eq} OR (\{join_strs(miss_clauses, " AND ")} AND \{s_eq})))`))
+                }
+            }
+        } else if rkind == 2 {
+            let branches = table::rel_disj_branch_pairs(model, rid);
+            let conds = array::map(branches, fn(bp) {
+                let lfid = if is_rev { bp.1 } else { bp.0 };
+                let rfid = if is_rev { bp.0 } else { bp.1 };
+                `\{qual_col_expr_mapped(src_alias, table::field_col(model, lfid), src_col_map)} = \{qual_col_expr(tgt_alias, table::field_col(model, rfid))}`
+            });
+            Ok((q, if array::length(conds) == 1 { conds[0] } else { `(\{join_strs(conds, " OR ")})` }))
+        } else {
+            Err(`unsupported primitive edge kind \{rkind} in SQL emitter`)
+        }
+    };
+
+def emit_via_hops_chain: Fn(
+    table::StaticModel, SqlQuery, Array((Int, Int, Bool, Int, Int)), Int, Int, String, String, Int, Int, Array((String, String))
+) -> Result((SqlQuery, String), String) =
+    fn(model, q, hops, hi, n, cur_alias, tgt_alias, src_ds, tgt_ds, cur_col_map) {
+        let h = hops[hi];
+        let hk = h.0;
+        let hr = h.1;
+        let hrev = h.2;
+        let within_ds = h.3;
+        let pred_cb = h.4;
+        if hi == n - 1 {
+            match emit_prim_edge_pred(model, q, hk, hr, hrev, src_ds, tgt_ds, cur_alias, tgt_alias, cur_col_map) {
+                Err(e) => Err(e),
+                Ok((q1, cond)) => {
+                    let q_w = if within_ds >= 0 && table::ds_view_sql_at(model, within_ds) == "" && table::ds_pred_cb_id(model, within_ds) >= 0 {
+                        let pr = push_pred_req(q1, table::ds_pred_cb_id(model, within_ds), tgt_alias);
+                        (pr.0, `(\{cond} AND (\{pr.1}))`)
+                    } else {
+                        (q1, cond)
+                    };
+                    if pred_cb >= 0 {
+                        let pr2 = push_pred_req(q_w.0, pred_cb, tgt_alias);
+                        Ok((pr2.0, `(\{q_w.1} AND (\{pr2.1}))`))
+                    } else {
+                        Ok(q_w)
+                    }
+                },
+            }
+        } else {
+            let mid_alias = `_m\{hi}`;
+            let mid_ds = match table::rel_via_branches_of(model, 0) {
+                _ => {
+                    let ep = if hk == 0 {
+                        if hrev { table::rel_from_ds(model, hr) } else { table::rel_to_ds(model, hr) }
+                    } else if hk == 1 {
+                        if hrev { table::rel_priority_from_ds(model, hr) } else { table::rel_priority_to_ds(model, hr) }
+                    } else {
+                        if hrev { table::rel_disj_from_ds(model, hr) } else { table::rel_disj_to_ds(model, hr) }
+                    };
+                    ep
+                },
+            };
+            match emit_target_table_sql(model, mid_ds, mid_alias) {
+                Err(e) => Err(e),
+                Ok(mid_from) => match emit_prim_edge_pred(model, q, hk, hr, hrev, src_ds, mid_ds, cur_alias, mid_alias, cur_col_map) {
+                    Err(e) => Err(e),
+                    Ok((q1, head_cond)) => {
+                        let q_w = if within_ds >= 0 && table::ds_view_sql_at(model, within_ds) == "" && table::ds_pred_cb_id(model, within_ds) >= 0 {
+                            let pr = push_pred_req(q1, table::ds_pred_cb_id(model, within_ds), mid_alias);
+                            (pr.0, `(\{head_cond} AND (\{pr.1}))`)
+                        } else {
+                            (q1, head_cond)
+                        };
+                        let q_p = if pred_cb >= 0 {
+                            let pr2 = push_pred_req(q_w.0, pred_cb, mid_alias);
+                            (pr2.0, `(\{q_w.1} AND (\{pr2.1}))`)
+                        } else {
+                            q_w
+                        };
+                        match emit_via_hops_chain(model, q_p.0, hops, hi + 1, n, mid_alias, tgt_alias, mid_ds, tgt_ds, [].ty!(Array((String, String)))) {
+                            Err(e) => Err(e),
+                            Ok((q2, tail_cond)) => Ok((q2, `EXISTS (SELECT 1 FROM \{mid_from} WHERE \{q_p.1} AND \{tail_cond})`)),
+                        }
+                    },
+                },
+            }
+        }
+    };
+
+def paren_depth_balanced_outer: Fn(String, Int, Int, Int) -> Bool = fn(s, i, n, depth) {
+    if i >= n {
+        depth == 0
+    } else {
+        let b = string::byte_at(s, i);
+        let nd = if b == 40 { depth + 1 } else if b == 41 { depth - 1 } else { depth };
+        if i > 0 && i < n - 1 && nd == 0 {
+            False
+        } else if nd < 0 {
+            False
+        } else {
+            paren_depth_balanced_outer(s, i + 1, n, nd)
+        }
+    }
+};
+
+def slice_or: Fn(String, Int, Int, String) -> String = fn(s, a, b, fb) {
+    match string::slice_bytes(s, a, b) {
+        Some(sub) => sub,
+        None => fb,
+    }
+};
+
+def strip_outer_parens: Fn(String) -> String = fn(raw) {
+    let n = string::byte_len(raw);
+    if n >= 2 && string::byte_at(raw, 0) == 40 && string::byte_at(raw, n - 1) == 41 && paren_depth_balanced_outer(raw, 0, n, 0) {
+        strip_outer_parens(slice_or(raw, 1, n - 1, raw))
+    } else {
+        raw
+    }
+};
+
+def split_top_level_or_loop: Fn(String, Int, Int, Int, Int, Array(String)) -> Array(String) =
+    fn(s, i, n, start, depth, acc) {
+        if i >= n {
+            if start < n {
+                array::push(acc, slice_or(s, start, n, ""))
+            } else {
+                acc
+            }
+        } else {
+            let b = string::byte_at(s, i);
+            let is_or = depth == 0 && i + 4 <= n
+                && b == 32 && string::byte_at(s, i + 1) == 79
+                && string::byte_at(s, i + 2) == 82 && string::byte_at(s, i + 3) == 32;
+            if is_or {
+                let piece = slice_or(s, start, i, "");
+                split_top_level_or_loop(s, i + 4, n, i + 4, 0, array::push(acc, piece))
+            } else {
+                let nd = if b == 40 { depth + 1 } else if b == 41 { depth - 1 } else { depth };
+                split_top_level_or_loop(s, i + 1, n, start, nd, acc)
+            }
+        }
+    };
+
+def flatten_or_disjuncts: Fn(String) -> Array(String) = fn(raw) {
+    let s = strip_outer_parens(raw);
+    let n = string::byte_len(s);
+    let parts = split_top_level_or_loop(s, 0, n, 0, 0, [].ty!(Array(String)));
+    if array::length(parts) <= 1 {
+        [s]
+    } else {
+        array::flat_map(parts, fn(p) { flatten_or_disjuncts(p) })
+    }
+};
+
+def dedup_or_parts: Fn(Array(String)) -> Array(String) = fn(parts) {
+    let flat = array::flat_map(parts, fn(p) { flatten_or_disjuncts(p) });
+    array::fold(flat, [].ty!(Array(String)), fn(acc, item) {
+        if array::any(acc, fn(prev) { prev == item }) {
+            acc
+        } else {
+            array::push(acc, item)
+        }
+    })
+};
+
+def emit_edge_match_pred: Fn(
+    table::StaticModel, SqlQuery, Int, Int, Bool, Array(Int), Int, Int, String, String, Array((String, String))
+) -> Result((SqlQuery, String), String) =
+    fn(model, q, rkind, rid, is_rev, reachable_branches, src_ds, tgt_ds, src_alias, tgt_alias, src_col_map) {
+        if rkind == 0 || rkind == 1 || rkind == 2 {
+            emit_prim_edge_pred(model, q, rkind, rid, is_rev, src_ds, tgt_ds, src_alias, tgt_alias, src_col_map)
+        } else if rkind == 3 {
+            let all_brs = table::rel_via_branches_of(model, rid);
+            let br_idxs = if array::length(reachable_branches) > 0 {
+                reachable_branches
+            } else {
+                array::init(array::length(all_brs), fn(i) { i })
+            };
+            let folded = array::fold(br_idxs, Ok((q, [].ty!(Array(String)))), fn(acc, bi) {
+                match acc {
+                    Err(e) => Err(e),
+                    Ok((cq, parts)) => match array::get(all_brs, bi) {
+                        None => Ok((cq, parts)),
+                        Some(raw_hops) => {
+                            let n_hops = array::length(raw_hops);
+                            let hops = if is_rev {
+                                array::init(n_hops, fn(i) {
+                                    let h = raw_hops[n_hops - 1 - i];
+                                    (h.0, h.1, !h.2, h.3, h.4)
+                                })
+                            } else {
+                                raw_hops
+                            };
+                            match emit_via_hops_chain(model, cq, hops, 0, n_hops, src_alias, tgt_alias, src_ds, tgt_ds, src_col_map) {
+                                Err(e) => Err(e),
+                                Ok((nq, p)) => if array::any(parts, fn(x) { x == p }) {
+                                    Ok((nq, parts))
+                                } else {
+                                    Ok((nq, array::push(parts, p)))
+                                },
+                            }
+                        },
+                    },
+                }
+            });
+            match folded {
+                Err(e) => Err(e),
+                Ok((fq, parts)) => {
+                    let dedup = dedup_or_parts(parts);
+                    if array::length(dedup) == 0 {
+                        Ok((fq, "1 = 0"))
+                    } else if array::length(dedup) == 1 {
+                        Ok((fq, dedup[0]))
+                    } else {
+                        Ok((fq, `(\{join_strs(dedup, " OR ")})`))
+                    }
+                },
+            }
+        } else {
+            Err(`unsupported edge kind \{rkind} in SQL emitter`)
+        }
+    };
+
+def emit_target_table_sql: Fn(table::StaticModel, Int, String) -> Result(String, String) =
+    fn(model, tgt_ds, alias) {
+        let view_sql = table::ds_view_sql_at(model, tgt_ds);
+        if view_sql != "" {
+            Ok(`(\{view_sql}) AS \{alias}`)
+        } else if table::ds_kind(model, tgt_ds) == table::DS_UNIONSET {
+            match unionset_subquery_filtered(model, tgt_ds, None.ty!(Option(Array(Int)))) {
+                Err(e) => Err(e),
+                Ok(sub) => Ok(string::replace(sub, ") AS t0", `) AS \{alias}`)),
+            }
+        } else {
+            Ok(`\{quote_sql_ident(table::ds_sql_table(model, tgt_ds))} AS \{alias}`)
+        }
+    };
+
+def wrap_query_for_stage: Fn(proof::ProofCtx, Int, SqlQuery, Bool, Bool) -> Result(SqlQuery, String) =
+    fn(ctx, parent_rel, q_in, wrap_agg, wrap_scalar) {
+        let q = unwrap_raw_sql(q_in);
+        if (wrap_agg && q.has_agg) || (wrap_scalar && q.has_scalar_proj) {
+            match (proof::rel_at(ctx, parent_rel), emit_sql_template(ctx, parent_rel)) {
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+                (Ok(prel), Ok(inner)) => {
+                    let base_synths = array::map(q.synth_aliases, fn(p) {
+                        (p.0, `t0.\{quote_sql_ident(bare_col_ident(p.1))}`)
+                    });
+                    let with_out = array::fold(q.out_aliases, base_synths, fn(acc, p) {
+                        upsert_synth_alias(acc, p.0, `t0.\{quote_sql_ident(bare_col_ident(p.1))}`)
+                    });
+                    let full_aliases = array::fold(prel.features.visible_slots, with_out, fn(acc, sid) {
+                        if array::any(acc, fn(p) { p.0 == sid }) {
+                            acc
+                        } else {
+                            match slot_output_col_name(ctx, q.out_aliases, q.synth_aliases, sid) {
+                                Ok(cn) => array::push(acc, (sid, `t0.\{quote_sql_ident(bare_col_ident(cn))}`)),
+                                Err(_) => acc,
+                            }
+                        }
+                    });
+                    let full_out = array::fold(prel.features.visible_slots, q.out_aliases, fn(acc, sid) {
+                        if array::any(acc, fn(p) { p.0 == sid }) {
+                            acc
+                        } else {
+                            match slot_output_col_name(ctx, q.out_aliases, q.synth_aliases, sid) {
+                                Ok(cn) => array::push(acc, (sid, bare_col_ident(cn))),
+                                Err(_) => acc,
+                            }
+                        }
+                    });
+                    Ok(empty_query() <~ {
+                        from_sql: `(\{inner.sql}) AS t0`,
+                        pred_reqs: inner.pred_reqs,
+                        codec_reqs: inner.codec_reqs,
+                        synth_aliases: full_aliases,
+                        out_aliases: full_out,
+                        collapsed_alias_max: array::length(prel.features.alias_ds) - 1,
+                        collapsed_extra_cols: q.collapsed_extra_cols,
+                    })
+                },
+            }
+        } else {
+            Ok(q)
+        }
+    };
+
+def build_query: Fn(proof::ProofCtx, Int, Int, Option(Array(Int))) -> Result(SqlQuery, String) =
+    fn(ctx, rel_id, narrowed_arm_ds, active_arms_in) {
+        match proof::rel_at(ctx, rel_id) {
+            Err(e) => Err(e),
+            Ok(rel) => {
+                let eff_arms = match active_arms_in {
+                    Some(_) => active_arms_in,
+                    None => rel.features.active_arms,
+                };
+                match rel.plan {
+                proof::PlanNode::Scan(ds_id) => {
+                    let kind = table::ds_kind(ctx.model, ds_id);
+                    if narrowed_arm_ds >= 0 {
+                        let q = empty_query();
+                        Ok(q <~ {
+                            from_sql: `\{quote_sql_ident(table::ds_sql_table(ctx.model, narrowed_arm_ds))} AS t0`,
+                            narrowed_arm_ds: narrowed_arm_ds,
+                        })
+                    } else if kind == table::DS_SUBSET {
+                        let view_sql = table::ds_view_sql_at(ctx.model, ds_id);
+                        if view_sql != "" {
+                            Ok(empty_query() <~ { from_sql: `(\{view_sql}) AS t0` })
+                        } else {
+                            let parent_ds = table::ds_parent(ctx.model, ds_id);
+                            let pred_cb = table::ds_pred_cb_id(ctx.model, ds_id);
+                            let q0 = empty_query() <~ {
+                                from_sql: `\{quote_sql_ident(table::ds_sql_table(ctx.model, parent_ds))} AS t0`,
+                            };
+                            if pred_cb >= 0 {
+                                let req = push_pred_req(q0, pred_cb, "t0");
+                                Ok(req.0 <~ { wheres: [req.1] })
+                            } else {
+                                Ok(q0)
+                            }
+                        }
+                    } else if kind == table::DS_UNIONSET {
+                        match unionset_subquery_filtered(ctx.model, ds_id, eff_arms) {
+                            Err(e) => Err(e),
+                            Ok(sub) => {
+                                let q = empty_query();
+                                Ok(q <~ { from_sql: sub })
+                            },
+                        }
+                    } else {
+                        let q = empty_query();
+                        Ok(q <~ { from_sql: `\{quote_sql_ident(table::ds_sql_table(ctx.model, ds_id))} AS t0` })
+                    }
+                },
+                proof::PlanNode::FromQuery(info) => {
+                    let up_rel_id = info.0;
+                    let triples = info.1;
+                    match (build_query(ctx, up_rel_id, -1, None.ty!(Option(Array(Int)))), emit_sql_template(ctx, up_rel_id)) {
+                        (Err(e), _) => Err(e),
+                        (_, Err(e)) => Err(e),
+                        (Ok(up_q), Ok(up_tmpl)) => {
+                            let s_aliases = array::map(triples, fn(tr) {
+                                let col_q = match slot_output_col_name(ctx, up_q.out_aliases, up_q.synth_aliases, tr.0) {
+                                    Ok(cn) => cn,
+                                    Err(_) => quote_sql_ident(tr.2),
+                                };
+                                (tr.1, `t0.\{col_q}`)
+                            });
+                            let o_aliases = array::map(triples, fn(tr) {
+                                let col_q = match slot_output_col_name(ctx, up_q.out_aliases, up_q.synth_aliases, tr.0) {
+                                    Ok(cn) => cn,
+                                    Err(_) => quote_sql_ident(tr.2),
+                                };
+                                (tr.1, bare_col_ident(col_q))
+                            });
+                            let q0 = empty_query();
+                            Ok(q0 <~ {
+                                from_sql: `(\{up_tmpl.sql}) AS t0`,
+                                pred_reqs: up_tmpl.pred_reqs,
+                                codec_reqs: up_tmpl.codec_reqs,
+                                synth_aliases: s_aliases,
+                                out_aliases: o_aliases,
+                            })
+                        },
+                    }
+                },
+                proof::PlanNode::LookupIdentity(info) => {
+                    let left_rel = info.0;
+                    let right_rel = info.1;
+                    let lsid = info.2;
+                    let rsid = info.3;
+                    let rmap = info.4;
+                    let is_left = info.5;
+                    match (
+                        build_query(ctx, left_rel, narrowed_arm_ds, eff_arms),
+                        build_query(ctx, right_rel, -1, None.ty!(Option(Array(Int)))),
+                        emit_sql_template(ctx, right_rel),
+                        proof::rel_at(ctx, left_rel),
+                    ) {
+                        (Ok(lq), Ok(rq), Ok(rtmpl), Ok(lrel)) => match (
+                            slot_ref_synth(ctx, lq.synth_aliases, lsid),
+                            slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, rsid),
+                        ) {
+                            (Ok(lcol), Ok(rcol_raw)) => {
+                                let rcol = quote_sql_ident(bare_col_ident(rcol_raw));
+                                let r_alias_idx = array::length(lrel.features.alias_ds);
+                                let r_alias = `t\{r_alias_idx}`;
+                                let shifted = shift_placeholders(
+                                    rtmpl.sql,
+                                    array::length(lq.pred_reqs),
+                                    array::length(rtmpl.pred_reqs),
+                                    array::length(lq.codec_reqs),
+                                    array::length(rtmpl.codec_reqs),
+                                );
+                                let jkw = if is_left { "LEFT JOIN" } else { "INNER JOIN" };
+                                let join_clause = `\{jkw} (\{shifted}) AS \{r_alias} ON \{lcol} = \{r_alias}.\{rcol}`;
+                                let r_aliases = array::flat_map(rmap, fn(pair) {
+                                    match slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, pair.0) {
+                                        Ok(cn) => [(pair.1, `\{r_alias}.\{quote_sql_ident(bare_col_ident(cn))}`)],
+                                        Err(_) => [].ty!(Array((Int, String))),
+                                    }
+                                });
+                                Ok(lq <~ {
+                                    joins: array::push(lq.joins, join_clause),
+                                    pred_reqs: array::concat([lq.pred_reqs, rtmpl.pred_reqs]),
+                                    codec_reqs: array::concat([lq.codec_reqs, rtmpl.codec_reqs]),
+                                    synth_aliases: array::concat([lq.synth_aliases, r_aliases]),
+                                })
+                            },
+                            (Err(e), _) => Err(e),
+                            (_, Err(e)) => Err(e),
+                        },
+                        (Err(e), _, _, _) => Err(e),
+                        (_, Err(e), _, _) => Err(e),
+                        (_, _, Err(e), _) => Err(e),
+                        (_, _, _, Err(e)) => Err(e),
+                    }
+                },
+                proof::PlanNode::AssociatePriority(info) => {
+                    let left_rel = info.0;
+                    let right_rel = info.1;
+                    let bind = info.2;
+                    let pick_right = info.3;
+                    let rmap = info.4;
+                    match (proof::rel_at(ctx, left_rel), proof::rel_at(ctx, right_rel), build_query(ctx, left_rel, narrowed_arm_ds, None.ty!(Option(Array(Int)))), emit_sql_template(ctx, left_rel), build_query(ctx, right_rel, -1, None.ty!(Option(Array(Int)))), emit_sql_template(ctx, right_rel)) {
+                        (Ok(lrel), Ok(rrel), Ok(lq), Ok(ltmpl), Ok(rq), Ok(rtmpl)) => {
+                            let s_col_res = slot_output_col_name(ctx, if bind.reverse { rq.out_aliases } else { lq.out_aliases }, if bind.reverse { rq.synth_aliases } else { lq.synth_aliases }, bind.scalar_slot);
+                            let p_col_res = slot_output_col_name(ctx, if bind.reverse { lq.out_aliases } else { rq.out_aliases }, if bind.reverse { lq.synth_aliases } else { rq.synth_aliases }, bind.primary_slot);
+                            let c_col_res = if bind.secondary_slot < 0 {
+                                Ok("")
+                            } else {
+                                slot_output_col_name(ctx, if bind.reverse { lq.out_aliases } else { rq.out_aliases }, if bind.reverse { lq.synth_aliases } else { rq.synth_aliases }, bind.secondary_slot)
+                            };
+                            match (s_col_res, p_col_res, c_col_res) {
+                                (Ok(scol_raw), Ok(pcol_raw), Ok(ccol_raw)) => {
+                                    let scol = quote_sql_ident(bare_col_ident(scol_raw));
+                                    let pcol = quote_sql_ident(bare_col_ident(pcol_raw));
+                                    let ccol = if ccol_raw == "" { "" } else { quote_sql_ident(bare_col_ident(ccol_raw)) };
+                                    let r_alias_idx = array::length(lrel.features.alias_ds);
+                                    let r_extra = table::ds_via_boundary_cols(ctx.model, rrel.features.active_ds);
+                                    let sel_and_aliases = dedup_join_select(ctx, lq.out_aliases, lq.synth_aliases, rq.out_aliases, rq.synth_aliases, lrel.features.visible_slots, rmap, r_alias_idx, r_extra);
+                                    let sel_cols = sel_and_aliases.0;
+                                    let r_shifted = shift_placeholders(
+                                        rtmpl.sql,
+                                        array::length(ltmpl.pred_reqs),
+                                        array::length(rtmpl.pred_reqs),
+                                        array::length(ltmpl.codec_reqs),
+                                        array::length(rtmpl.codec_reqs),
+                                    );
+                                    let body = reference::emit_priority_ref_sql(bind, ltmpl.sql, r_shifted, scol, pcol, ccol, sel_cols);
+                                    let q0 = empty_query();
+                                    Ok(q0 <~ {
+                                        raw_sql: Some(body),
+                                        pred_reqs: array::concat([ltmpl.pred_reqs, rtmpl.pred_reqs]),
+                                        codec_reqs: array::concat([ltmpl.codec_reqs, rtmpl.codec_reqs]),
+                                        synth_aliases: sel_and_aliases.1,
+                                        out_aliases: sel_and_aliases.1,
+                                        collapsed_alias_max: r_alias_idx,
+                                        collapsed_extra_cols: array::concat([lq.collapsed_extra_cols, sel_and_aliases.2]),
+                                    })
+                                },
+                                (Err(e), _, _) => Err(e),
+                                (_, Err(e), _) => Err(e),
+                                (_, _, Err(e)) => Err(e),
+                            }
+                        },
+                        (Err(e), _, _, _, _, _) => Err(e),
+                        (_, Err(e), _, _, _, _) => Err(e),
+                        (_, _, Err(e), _, _, _) => Err(e),
+                        (_, _, _, Err(e), _, _) => Err(e),
+                        (_, _, _, _, Err(e), _) => Err(e),
+                        (_, _, _, _, _, Err(e)) => Err(e),
+                    }
+                },
+                proof::PlanNode::ResolveRef(info) => {
+                    let left_rel = info.0;
+                    let right_rel = info.1;
+                    let cert = info.2;
+                    let pick_right = info.3;
+                    let rmap = info.4;
+                    match (proof::rel_at(ctx, left_rel), proof::rel_at(ctx, right_rel), build_query(ctx, left_rel, narrowed_arm_ds, None.ty!(Option(Array(Int)))), emit_sql_template(ctx, left_rel), build_query(ctx, right_rel, -1, None.ty!(Option(Array(Int)))), emit_sql_template(ctx, right_rel)) {
+                        (Ok(lrel), Ok(rrel), Ok(lq), Ok(ltmpl), Ok(rq), Ok(rtmpl)) => {
+                            let r_alias_idx = array::length(lrel.features.alias_ds);
+                            let r_extra = table::ds_via_boundary_cols(ctx.model, rrel.features.active_ds);
+                            let sel_and_aliases = dedup_join_select(ctx, lq.out_aliases, lq.synth_aliases, rq.out_aliases, rq.synth_aliases, lrel.features.visible_slots, rmap, r_alias_idx, r_extra);
+                            let sel_cols = sel_and_aliases.0;
+                            let r_shifted = shift_placeholders(
+                                rtmpl.sql,
+                                array::length(ltmpl.pred_reqs),
+                                array::length(rtmpl.pred_reqs),
+                                array::length(ltmpl.codec_reqs),
+                                array::length(rtmpl.codec_reqs),
+                            );
+                            let body = reference::emit_resolve_sql(cert, ltmpl.sql, r_shifted, sel_cols);
+                            let q0 = empty_query();
+                            Ok(q0 <~ {
+                                raw_sql: Some(body),
+                                pred_reqs: array::concat([ltmpl.pred_reqs, rtmpl.pred_reqs]),
+                                codec_reqs: array::concat([ltmpl.codec_reqs, rtmpl.codec_reqs]),
+                                synth_aliases: sel_and_aliases.1,
+                                out_aliases: sel_and_aliases.1,
+                                collapsed_alias_max: r_alias_idx,
+                                collapsed_extra_cols: array::concat([lq.collapsed_extra_cols, sel_and_aliases.2]),
+                            })
+                        },
+                        (Err(e), _, _, _, _, _) => Err(e),
+                        (_, Err(e), _, _, _, _) => Err(e),
+                        (_, _, Err(e), _, _, _) => Err(e),
+                        (_, _, _, Err(e), _, _) => Err(e),
+                        (_, _, _, _, Err(e), _) => Err(e),
+                        (_, _, _, _, _, Err(e)) => Err(e),
+                    }
+                },
+                proof::PlanNode::Narrow(info) => {
+                    let parent_rel = info.0;
+                    let arm_ds = info.2;
+                    let guard_cb = info.3;
+                    let next_arm = if arm_ds >= 0 && table::ds_kind(ctx.model, arm_ds) != table::DS_UNIONSET {
+                        arm_ds
+                    } else {
+                        narrowed_arm_ds
+                    };
+                    match build_query(ctx, parent_rel, next_arm, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => {
+                            let q = unwrap_raw_sql(q_in);
+                            if guard_cb >= 0 {
+                                let req = push_pred_req(q, guard_cb, "t0");
+                                Ok(req.0 <~ { wheres: array::push(req.0.wheres, req.1) })
+                            } else {
+                                Ok(q)
+                            }
+                        },
+                    }
+                },
+                proof::PlanNode::FilterNonNull(info) => {
+                    match build_query(ctx, info.0, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => match wrap_query_for_stage(ctx, info.0, q_in, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q) => match slot_ref_synth(ctx, q.synth_aliases, info.1) {
+                                Err(e) => Err(e),
+                                Ok(col) => Ok(q <~ { wheres: array::push(q.wheres, `\{col} IS NOT NULL`) }),
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::FilterNull(info) => {
+                    match build_query(ctx, info.0, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => match wrap_query_for_stage(ctx, info.0, q_in, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q) => match slot_ref_synth(ctx, q.synth_aliases, info.1) {
+                                Err(e) => Err(e),
+                                Ok(col) => Ok(q <~ { wheres: array::push(q.wheres, `\{col} IS NULL`) }),
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::FilterSlotCmp(info) => {
+                    match build_query(ctx, info.0, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => match wrap_query_for_stage(ctx, info.0, q_in, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q) => match (slot_ref_synth(ctx, q.synth_aliases, info.1), slot_ref_synth(ctx, q.synth_aliases, info.3)) {
+                                (Ok(lc), Ok(rc)) => Ok(q <~ { wheres: array::push(q.wheres, `\{lc} \{info.2} \{rc}`) }),
+                                (Err(e), _) => Err(e),
+                                (_, Err(e)) => Err(e),
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::FilterPred(info) => {
+                    match build_query(ctx, info.0, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => match wrap_query_for_stage(ctx, info.0, q_in, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q) => match render_sql_pred(ctx, q, info.1) {
+                                Err(e) => Err(e),
+                                Ok(res) => Ok(res.0 <~ { wheres: array::push(res.0.wheres, res.1) }),
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::PairReductions(info) => {
+                    let left_rel = info.0;
+                    let right_rel = info.1;
+                    let l_groups = info.2;
+                    let r_groups = info.3;
+                    let pp = info.4;
+                    let out_meta = info.5;
+                    match (build_query(ctx, left_rel, -1, None.ty!(Option(Array(Int)))), emit_sql_template(ctx, left_rel), build_query(ctx, right_rel, -1, None.ty!(Option(Array(Int)))), emit_sql_template(ctx, right_rel)) {
+                        (Ok(lq), Ok(ltmpl), Ok(rq), Ok(rtmpl)) => {
+                            let l_kcols = array::map(array::enumerate(l_groups), fn(ep) { `k\{ep.0}` });
+                            let r_kcols = array::map(array::enumerate(r_groups), fn(ep) { `k\{ep.0}` });
+                            let l_ksels = array::fold(array::enumerate(l_groups), Ok([].ty!(Array(String))), fn(acc, ep) {
+                                match acc {
+                                    Err(e) => Err(e),
+                                    Ok(out) => match slot_output_col_name(ctx, lq.out_aliases, lq.synth_aliases, ep.1) {
+                                        Err(e) => Err(e),
+                                        Ok(cn) => Ok(array::push(out, `src.\{cn} AS k\{ep.0}`)),
+                                    },
+                                }
+                            });
+                            let r_ksels = array::fold(array::enumerate(r_groups), Ok([].ty!(Array(String))), fn(acc, ep) {
+                                match acc {
+                                    Err(e) => Err(e),
+                                    Ok(out) => match slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, ep.1) {
+                                        Err(e) => Err(e),
+                                        Ok(cn) => Ok(array::push(out, `src.\{cn} AS k\{ep.0}`)),
+                                    },
+                                }
+                            });
+                            let r_shifted = shift_placeholders(
+                                rtmpl.sql,
+                                array::length(ltmpl.pred_reqs),
+                                array::length(rtmpl.pred_reqs),
+                                array::length(ltmpl.codec_reqs),
+                                array::length(rtmpl.codec_reqs),
+                            );
+                            let build_aggs = fn(is_right: Bool, sq: SqlQuery) {
+                                let picks_side = array::filter(out_meta, fn(m) { m.2 == is_right && !m.3 });
+                                array::fold(picks_side, Ok([].ty!(Array(String))), fn(acc, m) {
+                                    match acc {
+                                        Err(e) => Err(e),
+                                        Ok(out) => {
+                                            let fn_nm = agg_fn_name(m.5);
+                                            if m.5 == capability::CAP_COUNT && m.4 < 0 {
+                                                Ok(array::push(out, `COUNT(*) AS \{quote_sql_ident(m.1)}`))
+                                            } else {
+                                                match slot_output_col_name(ctx, sq.out_aliases, sq.synth_aliases, m.4) {
+                                                    Err(e) => Err(e),
+                                                    Ok(cn) => Ok(array::push(out, `\{fn_nm}(src.\{cn}) AS \{quote_sql_ident(m.1)}`)),
+                                                }
+                                            }
+                                        },
+                                    }
+                                })
+                            };
+                            match (l_ksels, r_ksels, build_aggs(False, lq), build_aggs(True, rq)) {
+                                (Ok(lks), Ok(rks), Ok(lags), Ok(rags)) => {
+                                    let l_sql = `SELECT \{join_strs(array::concat([lks, lags]), ", ")} FROM (\{ltmpl.sql}) AS src GROUP BY \{join_strs(l_kcols, ", ")}`;
+                                    let r_sql = `SELECT \{join_strs(array::concat([rks, rags]), ", ")} FROM (\{r_shifted}) AS src GROUP BY \{join_strs(r_kcols, ", ")}`;
+                                    let sel_exprs = array::map(out_meta, fn(m) {
+                                        let side = if m.2 { "rhs" } else { "lhs" };
+                                        if m.3 {
+                                            let grp_list = if m.2 { r_groups } else { l_groups };
+                                            let kidx = match array::find(array::enumerate(grp_list), fn(ep) { ep.1 == m.4 }) {
+                                                Some(ep) => ep.0,
+                                                None => 0,
+                                            };
+                                            `\{side}.k\{kidx} AS \{quote_sql_ident(m.1)}`
+                                        } else {
+                                            `\{side}.\{quote_sql_ident(m.1)} AS \{quote_sql_ident(m.1)}`
+                                        }
+                                    });
+                                    let body = pair::emit_pair_sql(l_sql, r_sql, l_kcols, r_kcols, pp.left_key_cmps, sel_exprs);
+                                    let aliases = array::map(out_meta, fn(m) { (m.0, m.1) });
+                                    let q0 = empty_query();
+                                    Ok(q0 <~ {
+                                        raw_sql: Some(body),
+                                        pred_reqs: array::concat([ltmpl.pred_reqs, rtmpl.pred_reqs]),
+                                        codec_reqs: array::concat([ltmpl.codec_reqs, rtmpl.codec_reqs]),
+                                        synth_aliases: aliases,
+                                        out_aliases: aliases,
+                                    })
+                                },
+                                (Err(e), _, _, _) => Err(e),
+                                (_, Err(e), _, _) => Err(e),
+                                (_, _, Err(e), _) => Err(e),
+                                (_, _, _, Err(e)) => Err(e),
+                            }
+                        },
+                        (Err(e), _, _, _) => Err(e),
+                        (_, Err(e), _, _) => Err(e),
+                        (_, _, Err(e), _) => Err(e),
+                        (_, _, _, Err(e)) => Err(e),
+                    }
+                },
+                proof::PlanNode::FilterConst(info) => {
+                    let parent_rel = info.0;
+                    let sid = info.1;
+                    let op = info.2;
+                    let raw_val = info.3;
+                    let codec_cb = info.4;
+                    match build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => match wrap_query_for_stage(ctx, parent_rel, q_in, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q) => match slot_ref_synth(ctx, q.synth_aliases, sid) {
+                                Err(e) => Err(e),
+                                Ok(col) => if codec_cb >= 0 {
+                                    let req = push_codec_req(q, codec_cb, raw_val);
+                                    Ok(req.0 <~ { wheres: array::push(req.0.wheres, `\{col} \{op} \{req.1}`) })
+                                } else {
+                                    let fid = proof::slot_field_id(ctx, sid);
+                                    let is_num_ty = fid < 0
+                                        || table::field_type(ctx.model, fid) == table::TY_INT
+                                        || table::field_type(ctx.model, fid) == table::TY_FLOAT;
+                                    let val_sql = if raw_val == "?" {
+                                        "?"
+                                    } else {
+                                        match string::parse@[Int](raw_val) {
+                                            Ok(_) => if is_num_ty { raw_val } else { sql_escape_str(raw_val) },
+                                            Err(_) => sql_escape_str(raw_val),
+                                        }
+                                    };
+                                    Ok(q <~ { wheres: array::push(q.wheres, `\{col} \{op} \{val_sql}`) })
+                                },
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::FilterIn(info) => {
+                    let parent_rel = info.0;
+                    let sid = info.1;
+                    let vals = info.2;
+                    let codec_cb = info.3;
+                    match build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => match wrap_query_for_stage(ctx, parent_rel, q_in, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q) => match slot_ref_synth(ctx, q.synth_aliases, sid) {
+                                Err(e) => Err(e),
+                                Ok(col) => if array::length(vals) == 0 {
+                                    Ok(q <~ { wheres: array::push(q.wheres, "1 = 0") })
+                                } else {
+                                    let acc0 = (q, [].ty!(Array(String)));
+                                    let packed = array::fold(vals, acc0, fn(st, v) {
+                                        if codec_cb >= 0 {
+                                            let req = push_codec_req(st.0, codec_cb, v);
+                                            (req.0, array::push(st.1, req.1))
+                                        } else {
+                                            (st.0, array::push(st.1, sql_escape_str(v)))
+                                        }
+                                    });
+                                    let clause = `\{col} IN (\{join_strs(packed.1, ", ")})`;
+                                    Ok(packed.0 <~ { wheres: array::push(packed.0.wheres, clause) })
+                                },
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::Associate(info) => {
+                    let parent_rel = info.0;
+                    let rel_spec_id = info.1;
+                    let right_alias = info.2;
+                    let join_pairs = info.3;
+                    let is_left = info.4;
+                    match build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => {
+                            let was_wrapped = q_in.raw_sql != None || q_in.has_agg || q_in.has_scalar_proj;
+                            match wrap_query_for_stage(ctx, parent_rel, q_in, True, True) {
+                                Err(e) => Err(e),
+                                Ok(q) => {
+                                    let conds_res = array::fold(join_pairs, Ok([].ty!(Array(String))), fn(acc, jp) {
+                                        match acc {
+                                            Err(e) => Err(e),
+                                            Ok(out) => match (slot_ref_synth(ctx, q.synth_aliases, jp.0), slot_ref(ctx, jp.1)) {
+                                                (Ok(lc), Ok(rc)) => Ok(array::push(out, `\{lc} = \{rc}`)),
+                                                (Err(e), _) => Err(e),
+                                                (_, Err(e)) => Err(e),
+                                            },
+                                        }
+                                    });
+                                    match conds_res {
+                                        Err(e) => Err(e),
+                                        Ok(conds) => {
+                                            let join_kw = if is_left { "LEFT JOIN" } else { "INNER JOIN" };
+                                            let actual_right_ds = match array::get(join_pairs, 0) {
+                                                Some(jp0) => {
+                                                    let ods = proof::slot_origin_ds(ctx, jp0.1);
+                                                    if ods >= 0 { ods } else { table::rel_to_ds(ctx.model, rel_spec_id) }
+                                                },
+                                                None => table::rel_to_ds(ctx.model, rel_spec_id),
+                                            };
+                                            let right_alias_s = `t\{right_alias}`;
+                                            match emit_target_table_sql(ctx.model, actual_right_ds, right_alias_s) {
+                                                Err(e) => Err(e),
+                                                Ok(right_tbl_sql) => {
+                                                    let sub_pred_cb = if table::ds_kind(ctx.model, actual_right_ds) == table::DS_SUBSET && table::ds_view_sql_at(ctx.model, actual_right_ds) == "" {
+                                                        table::ds_pred_cb_id(ctx.model, actual_right_ds)
+                                                    } else {
+                                                        -1
+                                                    };
+                                                    let (q_sub, conds_sub) = if sub_pred_cb >= 0 {
+                                                        let sr = push_pred_req(q, sub_pred_cb, right_alias_s);
+                                                        (sr.0, array::push(conds, `(\{sr.1})`))
+                                                    } else {
+                                                        (q, conds)
+                                                    };
+                                                    let pred_cb = table::rel_pred_cb_id(ctx.model, rel_spec_id);
+                                                    if pred_cb >= 0 {
+                                                        let raw_left_alias = match array::get(join_pairs, 0) {
+                                                            Some(jp0) => proof::slot_alias(ctx, jp0.0),
+                                                            None => 0,
+                                                        };
+                                                        let left_alias = if raw_left_alias <= q.collapsed_alias_max {
+                                                            0
+                                                        } else {
+                                                            raw_left_alias
+                                                        };
+                                                        let is_rev = actual_right_ds == table::rel_from_ds(ctx.model, rel_spec_id)
+                                                            && actual_right_ds != table::rel_to_ds(ctx.model, rel_spec_id);
+                                                        let pair_tag = if is_rev {
+                                                            `t\{right_alias}|t\{left_alias}`
+                                                        } else {
+                                                            `t\{left_alias}|t\{right_alias}`
+                                                        };
+                                                        let pr = push_pred_req(q_sub, pred_cb, pair_tag);
+                                                        let clause = `\{join_kw} \{right_tbl_sql} ON \{join_strs(conds_sub, " AND ")} AND (\{pr.1})`;
+                                                        Ok(pr.0 <~ { joins: array::push(pr.0.joins, clause) })
+                                                    } else {
+                                                        let clause = `\{join_kw} \{right_tbl_sql} ON \{join_strs(conds_sub, " AND ")}`;
+                                                        Ok(q_sub <~ { joins: array::push(q_sub.joins, clause) })
+                                                    }
+                                                },
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+                proof::PlanNode::Project(info) => {
+                    match build_query(ctx, info.0, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => match wrap_query_for_stage(ctx, info.0, q_in, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q) => match array::fold(info.1, Ok([].ty!(Array(String))), fn(acc, sid) {
+                                match acc {
+                                    Err(e) => Err(e),
+                                    Ok(out) => match slot_ref_synth(ctx, q.synth_aliases, sid) {
+                                        Ok(r) => Ok(array::push(out, r)),
+                                        Err(e) => Err(e),
+                                    },
+                                }
+                            }) {
+                                Err(e) => Err(e),
+                                Ok(cols) => Ok(q <~ { select_exprs: cols }),
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::ProjectAliased(info) => {
+                    match build_query(ctx, info.0, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => match wrap_query_for_stage(ctx, info.0, q_in, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q) => {
+                                let cols_res = array::fold(info.1, Ok(([].ty!(Array(String)), q.out_aliases)), fn(acc, pair) {
+                                    match acc {
+                                        Err(e) => Err(e),
+                                        Ok(st) => match slot_ref_synth(ctx, q.synth_aliases, pair.0) {
+                                            Ok(r) => {
+                                                let qa = quote_sql_ident(pair.1);
+                                                Ok((array::push(st.0, `\{r} AS \{qa}`), upsert_synth_alias(st.1, pair.0, qa)))
+                                            },
+                                            Err(e) => Err(e),
+                                        },
+                                    }
+                                });
+                                match cols_res {
+                                    Err(e) => Err(e),
+                                    Ok(res) => Ok(q <~ { select_exprs: res.0, out_aliases: res.1 }),
+                                }
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::Distinct(info) => {
+                    let parent_rel = info.0;
+                    let no_op = info.1;
+                    let wrap_subquery = info.2;
+                    if no_op {
+                        build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms)
+                    } else if wrap_subquery {
+                        match (build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms), emit_sql_template(ctx, parent_rel)) {
+                            (Err(e), _) => Err(e),
+                            (_, Err(e)) => Err(e),
+                            (Ok(inner_q), Ok(inner)) => {
+                                let base_synths = array::map(inner_q.synth_aliases, fn(p) {
+                                    (p.0, `distinct_input.\{quote_sql_ident(bare_col_ident(p.1))}`)
+                                });
+                                let full_synths = array::fold(inner_q.out_aliases, base_synths, fn(acc, p) {
+                                    upsert_synth_alias(acc, p.0, `distinct_input.\{quote_sql_ident(bare_col_ident(p.1))}`)
+                                });
+                                let q0 = empty_query();
+                                Ok(q0 <~ {
+                                    from_sql: `(\{inner.sql}) AS distinct_input`,
+                                    select_exprs: ["*"],
+                                    distinct: True,
+                                    narrowed_arm_ds: narrowed_arm_ds,
+                                    pred_reqs: inner.pred_reqs,
+                                    codec_reqs: inner.codec_reqs,
+                                    synth_aliases: full_synths,
+                                    out_aliases: inner_q.out_aliases,
+                                })
+                            },
+                        }
+                    } else {
+                        match build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms) {
+                            Err(e) => Err(e),
+                            Ok(q_in) => match wrap_query_for_stage(ctx, parent_rel, q_in, True, True) {
+                                Err(e) => Err(e),
+                                Ok(q) => Ok(q <~ { distinct: True }),
+                            },
+                        }
+                    }
+                },
+                proof::PlanNode::FilterExists(info) => {
+                    let left_rel = info.0;
+                    let lsid = info.1;
+                    let right_rel = info.2;
+                    let rsid = info.3;
+                    let positive = info.4;
+                    let is_pruned_empty = match rel.features.active_arms {
+                        Some(xs) => array::length(xs) == 0,
+                        None => False,
+                    };
+                    if is_pruned_empty {
+                        let q0 = empty_query();
+                        Ok(q0 <~ {
+                            from_sql: "",
+                            select_exprs: ["NULL"],
+                            wheres: ["0"],
+                        })
+                    } else {
+                        match (build_query(ctx, left_rel, narrowed_arm_ds, eff_arms), build_query(ctx, right_rel, -1, None.ty!(Option(Array(Int)))), emit_sql_template(ctx, right_rel)) {
+                            (Ok(lq_in), Ok(rq), Ok(rtmpl)) => match wrap_query_for_stage(ctx, left_rel, lq_in, True, True) {
+                                Err(e) => Err(e),
+                                Ok(lq) => match (slot_ref_synth(ctx, lq.synth_aliases, lsid), slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, rsid)) {
+                                    (Ok(lcol), Ok(rcol)) => {
+                                        let shifted = shift_placeholders(
+                                            rtmpl.sql,
+                                            array::length(lq.pred_reqs),
+                                            array::length(rtmpl.pred_reqs),
+                                            array::length(lq.codec_reqs),
+                                            array::length(rtmpl.codec_reqs),
+                                        );
+                                        let kw = if positive { "EXISTS" } else { "NOT EXISTS" };
+                                        let clause = `\{kw} (SELECT 1 FROM (\{shifted}) AS peer WHERE \{cmp_col_ref(ctx, lsid, lcol)} = peer.\{quote_sql_ident(bare_col_ident(rcol))})`;
+                                        Ok(lq <~ {
+                                            wheres: array::push(lq.wheres, clause),
+                                            pred_reqs: array::concat([lq.pred_reqs, rtmpl.pred_reqs]),
+                                            codec_reqs: array::concat([lq.codec_reqs, rtmpl.codec_reqs]),
+                                        })
+                                    },
+                                    (Err(e), _) => Err(e),
+                                    (_, Err(e)) => Err(e),
+                                },
+                            },
+                            (Err(e), _, _) => Err(e),
+                            (_, Err(e), _) => Err(e),
+                            (_, _, Err(e)) => Err(e),
+                        }
+                    }
+                },
+                proof::PlanNode::ViaAssoc(info) => {
+                    let parent_rel = info.0;
+                    let src_alias_idx = info.1;
+                    let via_id = info.2;
+                    let right_alias_idx = info.3;
+                    let is_left = info.4;
+                    let is_rev = info.5;
+                    let reachable_brs = info.6;
+                    match (proof::rel_at(ctx, parent_rel), build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms)) {
+                        (Ok(prel), Ok(q_in)) => {
+                            match wrap_query_for_stage(ctx, parent_rel, q_in, True, True) {
+                                Err(e) => Err(e),
+                                Ok(q) => {
+                                    let src_ds = table::int_at(prel.features.alias_ds, src_alias_idx, -1);
+                                    let tgt_ds = if is_rev { table::rel_via_from_ds(ctx.model, via_id) } else { table::rel_via_to_ds(ctx.model, via_id) };
+                                    let right_alias = `t\{right_alias_idx}`;
+                                    let src_alias = if src_alias_idx <= q.collapsed_alias_max { "t0" } else { `t\{src_alias_idx}` };
+                                    let src_col_map = collapsed_col_map_for(q, src_alias_idx);
+                                    match (
+                                        emit_target_table_sql(ctx.model, tgt_ds, right_alias),
+                                        emit_edge_match_pred(ctx.model, q, 3, via_id, is_rev, reachable_brs, src_ds, tgt_ds, src_alias, right_alias, src_col_map),
+                                    ) {
+                                        (Ok(tbl_sql), Ok((q1, cond))) => {
+                                            let join_kw = if is_left { "LEFT JOIN" } else { "INNER JOIN" };
+                                            let t_pred_cb = if table::ds_view_sql_at(ctx.model, tgt_ds) == "" {
+                                                table::ds_pred_cb_id(ctx.model, tgt_ds)
+                                            } else {
+                                                -1
+                                            };
+                                            let q_final = if t_pred_cb >= 0 {
+                                                let pr = push_pred_req(q1, t_pred_cb, right_alias);
+                                                (pr.0, `(\{cond} AND (\{pr.1}))`)
+                                            } else {
+                                                (q1, cond)
+                                            };
+                                            let clause = `\{join_kw} \{tbl_sql} ON \{q_final.1}`;
+                                            Ok(q_final.0 <~ { joins: array::push(q_final.0.joins, clause) })
+                                        },
+                                        (Err(e), _) => Err(e),
+                                        (_, Err(e)) => Err(e),
+                                    }
+                                },
+                            }
+                        },
+                        (Err(e), _) => Err(e),
+                        (_, Err(e)) => Err(e),
+                    }
+                },
+                proof::PlanNode::FilterEdgeExists(info) => {
+                    let left_rel = info.0;
+                    let src_alias_idx = info.1;
+                    let rkind = info.2;
+                    let rid = info.3;
+                    let is_rev = info.4;
+                    let right_rel = info.5;
+                    let positive = info.6;
+                    let reachable_brs = info.7;
+                    match (proof::rel_at(ctx, left_rel), proof::rel_at(ctx, right_rel), build_query(ctx, left_rel, narrowed_arm_ds, eff_arms), build_query(ctx, right_rel, -1, None.ty!(Option(Array(Int))))) {
+                        (Ok(lrel), Ok(rrel), Ok(lq_in), Ok(rq)) => {
+                            match wrap_query_for_stage(ctx, left_rel, lq_in, True, True) {
+                                Err(e) => Err(e),
+                                Ok(lq) => {
+                                    let src_ds = table::int_at(lrel.features.alias_ds, src_alias_idx, -1);
+                                    let tgt_ds = rrel.features.active_ds;
+                                    let src_alias = if src_alias_idx <= lq.collapsed_alias_max { "t0" } else { `t\{src_alias_idx}` };
+                                    let src_col_map = collapsed_col_map_for(lq, src_alias_idx);
+                                    let sub_alias = "_esub";
+                                    let p_off = array::length(lq.pred_reqs);
+                                    let p_len = array::length(rq.pred_reqs);
+                                    let c_off = array::length(lq.codec_reqs);
+                                    let c_len = array::length(rq.codec_reqs);
+                                    let shifted_from = shift_placeholders(
+                                        string::replace(rq.from_sql, "AS t0", `AS \{sub_alias}`),
+                                        p_off, p_len, c_off, c_len,
+                                    );
+                                    let shifted_wheres = array::map(rq.wheres, fn(w) {
+                                        shift_placeholders(
+                                            string::replace(w, "t0.", `\{sub_alias}.`),
+                                            p_off, p_len, c_off, c_len,
+                                        )
+                                    });
+                                    let lq1 = lq <~ {
+                                        pred_reqs: array::concat([lq.pred_reqs, array::map(rq.pred_reqs, fn(pr) { (pr.0, string::replace(pr.1, "t0", sub_alias)) })]),
+                                        codec_reqs: array::concat([lq.codec_reqs, rq.codec_reqs]),
+                                    };
+                                    match emit_edge_match_pred(ctx.model, lq1, rkind, rid, is_rev, reachable_brs, src_ds, tgt_ds, src_alias, sub_alias, src_col_map) {
+                                        Err(e) => Err(e),
+                                        Ok((lq2, econd)) => {
+                                            let all_conds = array::concat([[econd], shifted_wheres]);
+                                            let kw = if positive { "EXISTS" } else { "NOT EXISTS" };
+                                            let clause = `\{kw} (SELECT 1 FROM \{shifted_from} WHERE \{join_strs(all_conds, " AND ")})`;
+                                            Ok(lq2 <~ { wheres: array::push(lq2.wheres, clause) })
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                        (Err(e), _, _, _) => Err(e),
+                        (_, Err(e), _, _) => Err(e),
+                        (_, _, Err(e), _) => Err(e),
+                        (_, _, _, Err(e)) => Err(e),
+                    }
+                },
+                proof::PlanNode::FilterRelExists(info) => {
+                    let left_rel = info.0;
+                    let right_rel = info.1;
+                    let rel_pred_cb = info.2;
+                    let join_pairs = info.3;
+                    let positive = info.4;
+                    match (build_query(ctx, left_rel, narrowed_arm_ds, eff_arms), build_query(ctx, right_rel, -1, None.ty!(Option(Array(Int)))), emit_sql_template(ctx, right_rel)) {
+                        (Ok(lq_in), Ok(rq), Ok(rtmpl)) => {
+                            let was_wrapped = lq_in.raw_sql != None || lq_in.has_agg || lq_in.has_scalar_proj;
+                            match wrap_query_for_stage(ctx, left_rel, lq_in, True, True) {
+                                Err(e) => Err(e),
+                                Ok(lq) => {
+                                    let conds_res = array::fold(join_pairs, Ok([].ty!(Array(String))), fn(acc, jp) {
+                                        match acc {
+                                            Err(e) => Err(e),
+                                            Ok(out) => match (slot_ref_synth(ctx, lq.synth_aliases, jp.0), slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, jp.1)) {
+                                                (Ok(lcol), Ok(rcol)) => Ok(array::push(out, `\{cmp_col_ref(ctx, jp.0, lcol)} = _sub.\{quote_sql_ident(bare_col_ident(rcol))}`)),
+                                                (Err(e), _) => Err(e),
+                                                (_, Err(e)) => Err(e),
+                                            },
+                                        }
+                                    });
+                                    match conds_res {
+                                        Err(e) => Err(e),
+                                        Ok(conds) => {
+                                            let shifted = shift_placeholders(
+                                                rtmpl.sql,
+                                                array::length(lq.pred_reqs),
+                                                array::length(rtmpl.pred_reqs),
+                                                array::length(lq.codec_reqs),
+                                                array::length(rtmpl.codec_reqs),
+                                            );
+                                            let lq1 = lq <~ {
+                                                pred_reqs: array::concat([lq.pred_reqs, rtmpl.pred_reqs]),
+                                                codec_reqs: array::concat([lq.codec_reqs, rtmpl.codec_reqs]),
+                                            };
+                                            let pair_guard = if rel_pred_cb >= 0 {
+                                                let raw_left_alias = match array::get(join_pairs, 0) {
+                                                    Some(jp0) => proof::slot_alias(ctx, jp0.0),
+                                                    None => 0,
+                                                };
+                                                let left_alias = if raw_left_alias <= lq.collapsed_alias_max {
+                                                    0
+                                                } else {
+                                                    raw_left_alias
+                                                };
+                                                let pr = push_pred_req(lq1, rel_pred_cb, `t\{left_alias}|_sub`);
+                                                (pr.0, array::push(conds, `(\{pr.1})`))
+                                            } else {
+                                                (lq1, conds)
+                                            };
+                                            let kw = if positive { "EXISTS" } else { "NOT EXISTS" };
+                                            let clause = `\{kw} (SELECT 1 FROM (\{shifted}) AS _sub WHERE \{join_strs(pair_guard.1, " AND ")})`;
+                                            Ok(pair_guard.0 <~ { wheres: array::push(pair_guard.0.wheres, clause) })
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                        (Err(e), _, _) => Err(e),
+                        (_, Err(e), _) => Err(e),
+                        (_, _, Err(e)) => Err(e),
+                    }
+                },
+                proof::PlanNode::FilterMember(info) => {
+                    let parent_rel = info.0;
+                    let is_pruned_empty = match rel.features.active_arms {
+                        Some(xs) => array::length(xs) == 0,
+                        None => False,
+                    };
+                    if is_pruned_empty {
+                        let q0 = empty_query();
+                        Ok(q0 <~ {
+                            from_sql: "",
+                            select_exprs: ["NULL"],
+                            wheres: ["0"],
+                        })
+                    } else {
+                        build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms)
+                    }
+                },
+                proof::PlanNode::TopPer(info) => {
+                    let parent_rel = info.0;
+                    let part_slots = info.1;
+                    let ord_specs = info.2;
+                    let limit = info.3;
+                    match (build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms), emit_sql_template(ctx, parent_rel)) {
+                        (Ok(inner_q), Ok(inner_tmpl)) => {
+                            let part_res = array::fold(part_slots, Ok([].ty!(Array(String))), fn(acc, sid) {
+                                match acc {
+                                    Err(e) => Err(e),
+                                    Ok(out) => match slot_output_col_name(ctx, inner_q.out_aliases, inner_q.synth_aliases, sid) {
+                                        Err(e) => Err(e),
+                                        Ok(cn) => Ok(array::push(out, cmp_col_ref(ctx, sid, `rank_input.\{quote_sql_ident(bare_col_ident(cn))}`))),
+                                    },
+                                }
+                            });
+                            let ord_res = array::fold(ord_specs, Ok([].ty!(Array(String))), fn(acc, sp) {
+                                match acc {
+                                    Err(e) => Err(e),
+                                    Ok(out) => match slot_output_col_name(ctx, inner_q.out_aliases, inner_q.synth_aliases, sp.0) {
+                                        Err(e) => Err(e),
+                                        Ok(cn) => {
+                                            let dir = if sp.1 { "ASC" } else { "DESC" };
+                                            Ok(array::push(out, `\{cmp_col_ref(ctx, sp.0, `rank_input.\{quote_sql_ident(bare_col_ident(cn))}`)} \{dir}`))
+                                        },
+                                    },
+                                }
+                            });
+                            match (part_res, ord_res) {
+                                (Ok(pcols), Ok(ocols)) => {
+                                    let q0 = empty_query();
+                                    let sub = `(SELECT rank_input.*, ROW_NUMBER() OVER (PARTITION BY \{join_strs(pcols, ", ")} ORDER BY \{join_strs(ocols, ", ")}) AS __onto_rank FROM (\{inner_tmpl.sql}) AS rank_input) AS ranked`;
+                                    let out_s = array::fold(rel.features.visible_slots, [].ty!(Array((Int, String))), fn(acc, sid) {
+                                        match slot_output_col_name(ctx, inner_q.out_aliases, inner_q.synth_aliases, sid) {
+                                            Ok(cn) => array::push(acc, (sid, `ranked.\{quote_sql_ident(bare_col_ident(cn))}`)),
+                                            Err(_) => acc,
+                                        }
+                                    });
+                                    let out_o = array::fold(rel.features.visible_slots, [].ty!(Array((Int, String))), fn(acc, sid) {
+                                        match slot_output_col_name(ctx, inner_q.out_aliases, inner_q.synth_aliases, sid) {
+                                            Ok(cn) => array::push(acc, (sid, bare_col_ident(cn))),
+                                            Err(_) => acc,
+                                        }
+                                    });
+                                    Ok(q0 <~ {
+                                        from_sql: sub,
+                                        select_exprs: ["*"],
+                                        wheres: [`__onto_rank <= \{limit}`],
+                                        narrowed_arm_ds: narrowed_arm_ds,
+                                        pred_reqs: inner_tmpl.pred_reqs,
+                                        codec_reqs: inner_tmpl.codec_reqs,
+                                        synth_aliases: out_s,
+                                        out_aliases: out_o,
+                                    })
+                                },
+                                (Err(e), _) => Err(e),
+                                (_, Err(e)) => Err(e),
+                            }
+                        },
+                        (Err(e), _) => Err(e),
+                        (_, Err(e)) => Err(e),
+                    }
+                },
+                proof::PlanNode::WidePer(info) => {
+                    let parent_rel = info.0;
+                    let part_slots = info.1;
+                    let ord_specs = info.2;
+                    let k = info.3;
+                    let out_specs = info.4;
+                    match (build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms), emit_sql_template(ctx, parent_rel)) {
+                        (Ok(inner_q), Ok(inner_tmpl)) => {
+                            let part_res = array::fold(part_slots, Ok([].ty!(Array((Int, String)))), fn(acc, sid) {
+                                match acc {
+                                    Err(e) => Err(e),
+                                    Ok(out) => match slot_output_col_name(ctx, inner_q.out_aliases, inner_q.synth_aliases, sid) {
+                                        Err(e) => Err(e),
+                                        Ok(cn) => Ok(array::push(out, (sid, quote_sql_ident(bare_col_ident(cn))))),
+                                    },
+                                }
+                            });
+                            let ord_res = array::fold(ord_specs, Ok([].ty!(Array(String))), fn(acc, sp) {
+                                match acc {
+                                    Err(e) => Err(e),
+                                    Ok(out) => match slot_output_col_name(ctx, inner_q.out_aliases, inner_q.synth_aliases, sp.0) {
+                                        Err(e) => Err(e),
+                                        Ok(cn) => {
+                                            let dir = if sp.1 { "ASC" } else { "DESC" };
+                                            Ok(array::push(out, `\{cmp_col_ref(ctx, sp.0, `__wp_in.\{quote_sql_ident(bare_col_ident(cn))}`)} \{dir}`))
+                                        },
+                                    },
+                                }
+                            });
+                            match (part_res, ord_res) {
+                                (Ok(pcols), Ok(ocols)) => {
+                                    let part_in_cols = array::map(pcols, fn(p) { cmp_col_ref(ctx, p.0, `__wp_in.\{p.1}`) });
+                                    let part_sel_cols = array::map(pcols, fn(p) { `__wp_ranked.\{p.1} AS \{p.1}` });
+                                    let part_grp_cols = array::map(pcols, fn(p) { `__wp_ranked.\{p.1}` });
+                                    let part_len = array::length(pcols);
+                                    let num_cols = if k > 0 { array::length(out_specs) / k } else { 0 };
+                                    let wide_sels = array::flat_map(array::enumerate(out_specs), fn(ep) {
+                                        let r = if num_cols > 0 { (ep.0 / num_cols) + 1 } else { 1 };
+                                        let src_sid = ep.1.0;
+                                        let out_alias = ep.1.2;
+                                        match slot_output_col_name(ctx, inner_q.out_aliases, inner_q.synth_aliases, src_sid) {
+                                            Ok(cn) => [`MAX(CASE WHEN __wp_rn = \{r} THEN __wp_ranked.\{quote_sql_ident(bare_col_ident(cn))} END) AS \{quote_sql_ident(out_alias)}`],
+                                            Err(_) => [].ty!(Array(String)),
+                                        }
+                                    });
+                                    let synth_part = array::map(pcols, fn(p) { (p.0, p.1) });
+                                    let synth_wide = array::map(out_specs, fn(t) { (t.1, quote_sql_ident(t.2)) });
+                                    let out_part = array::map(pcols, fn(p) { (p.0, bare_col_ident(p.1)) });
+                                    let out_wide = array::map(out_specs, fn(t) { (t.1, bare_col_ident(t.2)) });
+                                    let sub = `(SELECT __wp_in.*, ROW_NUMBER() OVER (PARTITION BY \{join_strs(part_in_cols, ", ")} ORDER BY \{join_strs(ocols, ", ")}) AS __wp_rn FROM (\{inner_tmpl.sql}) AS __wp_in) AS __wp_ranked`;
+                                    let _ = part_len;
+                                    let q0 = empty_query();
+                                    Ok(q0 <~ {
+                                        from_sql: sub,
+                                        select_exprs: array::concat([part_sel_cols, wide_sels]),
+                                        wheres: [`__wp_rn <= \{k}`],
+                                        group_bys: part_grp_cols,
+                                        has_agg: True,
+                                        narrowed_arm_ds: narrowed_arm_ds,
+                                        pred_reqs: inner_tmpl.pred_reqs,
+                                        codec_reqs: inner_tmpl.codec_reqs,
+                                        synth_aliases: array::concat([synth_part, synth_wide]),
+                                        out_aliases: array::concat([out_part, out_wide]),
+                                    })
+                                },
+                                (Err(e), _) => Err(e),
+                                (_, Err(e)) => Err(e),
+                            }
+                        },
+                        (Err(e), _) => Err(e),
+                        (_, Err(e)) => Err(e),
+                    }
+                },
+                proof::PlanNode::GroupSum(info) => {
+                    let parent_rel = info.0;
+                    let group_slots = info.1;
+                    let measure_slot = info.2;
+                    let sum_slot = info.3;
+                    let out_alias = quote_sql_ident(info.4);
+                    match build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => match wrap_query_for_stage(ctx, parent_rel, q_in, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q) => match (slot_refs_all_synth(ctx, q.synth_aliases, group_slots), slot_ref_synth(ctx, q.synth_aliases, measure_slot)) {
+                                (Ok(gcols), Ok(mcol)) => {
+                                    let sum_expr = `SUM(\{mcol}) AS \{out_alias}`;
+                                    Ok(q <~ {
+                                        select_exprs: array::push(gcols, sum_expr),
+                                        group_bys: gcols,
+                                        has_agg: True,
+                                        synth_aliases: upsert_synth_alias(q.synth_aliases, sum_slot, out_alias),
+                                        out_aliases: upsert_synth_alias(q.out_aliases, sum_slot, out_alias),
+                                    })
+                                },
+                                (Err(e), _) => Err(e),
+                                (_, Err(e)) => Err(e),
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::GroupCount(info) => {
+                    let parent_rel = info.0;
+                    let group_slots = info.1;
+                    let cnt_slot = info.2;
+                    let out_alias = quote_sql_ident(info.3);
+                    match build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_raw) => match wrap_query_for_stage(ctx, parent_rel, q_raw, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q_in) => match slot_refs_all_synth(ctx, q_in.synth_aliases, group_slots) {
+                                Err(e) => Err(e),
+                                Ok(gcols) => {
+                                    let q = if q_in.distinct && array::length(gcols) == 0 {
+                                        let sel = if array::length(q_in.select_exprs) > 0 { join_strs(q_in.select_exprs, ", ") } else { "*" };
+                                        let s0 = if q_in.from_sql == "" { `SELECT DISTINCT \{sel}` } else { `SELECT DISTINCT \{sel} FROM \{q_in.from_sql}` };
+                                        let s1 = if array::length(q_in.joins) > 0 { `\{s0} \{join_strs(q_in.joins, " ")}` } else { s0 };
+                                        let s2 = if array::length(q_in.wheres) > 0 { `\{s1} WHERE \{join_strs(q_in.wheres, " AND ")}` } else { s1 };
+                                        empty_query() <~ {
+                                            from_sql: `(\{s2}) AS _d`,
+                                            pred_reqs: q_in.pred_reqs,
+                                            codec_reqs: q_in.codec_reqs,
+                                        }
+                                    } else {
+                                        q_in
+                                    };
+                                    let cnt_expr = `COUNT(*) AS \{out_alias}`;
+                                    Ok(q <~ {
+                                        select_exprs: array::push(gcols, cnt_expr),
+                                        group_bys: gcols,
+                                        distinct: if array::length(gcols) == 0 { False } else { q.distinct },
+                                        has_agg: True,
+                                        synth_aliases: upsert_synth_alias(q.synth_aliases, cnt_slot, out_alias),
+                                        out_aliases: upsert_synth_alias(q.out_aliases, cnt_slot, out_alias),
+                                    })
+                                },
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::Reduce(info) => {
+                    let parent_rel = info.0;
+                    let red_bit = info.1;
+                    let group_slots = info.2;
+                    let opt_msid = info.3;
+                    let out_slot = info.4;
+                    let out_alias = quote_sql_ident(info.5);
+                    match build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_raw) => match wrap_query_for_stage(ctx, parent_rel, q_raw, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q_in) => match slot_refs_all_synth(ctx, q_in.synth_aliases, group_slots) {
+                                Err(e) => Err(e),
+                                Ok(gcols) => {
+                                    let is_distinct_count_one = q_in.distinct
+                                    && array::length(gcols) == 0
+                                    && red_bit == capability::CAP_COUNT
+                                    && opt_msid == None
+                                    && array::length(q_in.select_exprs) == 1;
+                                let agg_expr_res = if is_distinct_count_one {
+                                    let raw_sel = q_in.select_exprs[0];
+                                    let inner_expr = match array::get(string::split(raw_sel, " AS "), 0) {
+                                        Some(lhs) => lhs,
+                                        None => raw_sel,
+                                    };
+                                    Ok(`COUNT(DISTINCT \{inner_expr}) AS \{out_alias}`)
+                                } else {
+                                    match opt_msid {
+                                        None => Ok(`COUNT(*) AS \{out_alias}`),
+                                        Some(msid) => match slot_ref_synth(ctx, q_in.synth_aliases, msid) {
+                                            Err(e) => Err(e),
+                                            Ok(mcol) => {
+                                                let fn_nm = if red_bit == capability::CAP_SUM { "SUM" }
+                                                    else if red_bit == capability::CAP_MEAN { "AVG" }
+                                                    else if red_bit == capability::CAP_MIN { "MIN" }
+                                                    else if red_bit == capability::CAP_MAX { "MAX" }
+                                                    else { "COUNT" };
+                                                Ok(`\{fn_nm}(\{mcol}) AS \{out_alias}`)
+                                            },
+                                        },
+                                    }
+                                };
+                                let q = if q_in.distinct && array::length(gcols) == 0 && !is_distinct_count_one && opt_msid == None {
+                                    let sel = if array::length(q_in.select_exprs) > 0 { join_strs(q_in.select_exprs, ", ") } else { "*" };
+                                    let s0 = if q_in.from_sql == "" { `SELECT DISTINCT \{sel}` } else { `SELECT DISTINCT \{sel} FROM \{q_in.from_sql}` };
+                                    let s1 = if array::length(q_in.joins) > 0 { `\{s0} \{join_strs(q_in.joins, " ")}` } else { s0 };
+                                    let s2 = if array::length(q_in.wheres) > 0 { `\{s1} WHERE \{join_strs(q_in.wheres, " AND ")}` } else { s1 };
+                                    empty_query() <~ {
+                                        from_sql: `(\{s2}) AS _d`,
+                                        pred_reqs: q_in.pred_reqs,
+                                        codec_reqs: q_in.codec_reqs,
+                                    }
+                                } else {
+                                    q_in
+                                };
+                                match agg_expr_res {
+                                    Err(e) => Err(e),
+                                    Ok(agg_expr) => Ok(q <~ {
+                                        select_exprs: array::push(gcols, agg_expr),
+                                        group_bys: gcols,
+                                        distinct: if array::length(gcols) == 0 { False } else { q.distinct },
+                                        has_agg: True,
+                                        synth_aliases: upsert_synth_alias(q.synth_aliases, out_slot, out_alias),
+                                        out_aliases: upsert_synth_alias(q.out_aliases, out_slot, out_alias),
+                                    }),
+                                }
+                            },
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::ReduceMany(info) => {
+                    let parent_rel = info.0;
+                    let group_slots = info.1;
+                    let keep_fd_slots = info.2;
+                    let agg_specs = info.3;
+                    match build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => match wrap_query_for_stage(ctx, parent_rel, q_in, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q) => {
+                            let grp_res = slot_refs_all_synth(ctx, q.synth_aliases, group_slots);
+                            let keep_res = if array::length(keep_fd_slots) > 0 {
+                                array::fold(keep_fd_slots, Ok(([].ty!(Array(String)), [].ty!(Array(String)), q.out_aliases)), fn(acc, kp) {
+                                    match acc {
+                                        Err(e) => Err(e),
+                                        Ok(st) => match slot_ref_synth(ctx, q.synth_aliases, kp.0) {
+                                            Err(e) => Err(e),
+                                            Ok(col) => {
+                                                let qk = quote_sql_ident(kp.1);
+                                                Ok((
+                                                    array::push(st.0, `\{col} AS \{qk}`),
+                                                    array::push(st.1, col),
+                                                    upsert_synth_alias(st.2, kp.0, qk),
+                                                ))
+                                            },
+                                        },
+                                    }
+                                })
+                            } else {
+                                match grp_res {
+                                    Err(e) => Err(e),
+                                    Ok(gcols) => Ok((gcols, gcols, q.out_aliases)),
+                                }
+                            };
+                            match (grp_res, keep_res) {
+                                (Err(e), _) => Err(e),
+                                (_, Err(e)) => Err(e),
+                                (Ok(gcols), Ok(kst)) => {
+                                    let all_gcols = array::fold(kst.1, gcols, fn(acc, c) {
+                                        if array::any(acc, fn(x) { x == c }) { acc } else { array::push(acc, c) }
+                                    });
+                                    let agg_res = array::fold(agg_specs, Ok(([].ty!(Array(String)), q.synth_aliases, kst.2)), fn(acc, asp) {
+                                        match acc {
+                                            Err(e) => Err(e),
+                                            Ok(ast) => {
+                                                let red_bit = asp.0;
+                                                let opt_msid = asp.1;
+                                                let out_slot = asp.2;
+                                                let out_alias = quote_sql_ident(asp.3);
+                                                let ex_res = match opt_msid {
+                                                    None => Ok(`COUNT(*) AS \{out_alias}`),
+                                                    Some(msid) => match slot_ref_synth(ctx, q.synth_aliases, msid) {
+                                                        Err(e) => Err(e),
+                                                        Ok(mcol) => if red_bit == proof::AGG_COUNT_DISTINCT {
+                                                            Ok(`COUNT(DISTINCT \{mcol}) AS \{out_alias}`)
+                                                        } else {
+                                                            Ok(`\{agg_fn_name(red_bit)}(\{mcol}) AS \{out_alias}`)
+                                                        },
+                                                    },
+                                                };
+                                                match ex_res {
+                                                    Err(e) => Err(e),
+                                                    Ok(ex) => Ok((
+                                                        array::push(ast.0, ex),
+                                                        upsert_synth_alias(ast.1, out_slot, out_alias),
+                                                        upsert_synth_alias(ast.2, out_slot, out_alias),
+                                                    )),
+                                                }
+                                            },
+                                        }
+                                    });
+                                    match agg_res {
+                                        Err(e) => Err(e),
+                                        Ok(ar) => Ok(q <~ {
+                                            select_exprs: array::concat([kst.0, ar.0]),
+                                            group_bys: all_gcols,
+                                            distinct: if array::length(all_gcols) == 0 { False } else { q.distinct },
+                                            has_agg: True,
+                                            synth_aliases: ar.1,
+                                            out_aliases: ar.2,
+                                        }),
+                                    }
+                                },
+                            }
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::ReduceManyCond(info) => {
+                    let parent_rel = info.0;
+                    let group_slots = info.1;
+                    let keep_fd_slots = info.2;
+                    let agg_specs = info.3;
+                    let cond_specs = info.4;
+                    match build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => match wrap_query_for_stage(ctx, parent_rel, q_in, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q0) => {
+                            let grp_res = slot_refs_all_synth(ctx, q0.synth_aliases, group_slots);
+                            let keep_res = if array::length(keep_fd_slots) > 0 {
+                                array::fold(keep_fd_slots, Ok(([].ty!(Array(String)), [].ty!(Array(String)), q0.out_aliases)), fn(acc, kp) {
+                                    match acc {
+                                        Err(e) => Err(e),
+                                        Ok(kst) => match slot_ref_synth(ctx, q0.synth_aliases, kp.0) {
+                                            Err(e) => Err(e),
+                                            Ok(col_ref) => {
+                                                let qk = quote_sql_ident(kp.1);
+                                                Ok((
+                                                    array::push(kst.0, `\{col_ref} AS \{qk}`),
+                                                    array::push(kst.1, col_ref),
+                                                    upsert_synth_alias(kst.2, kp.0, qk),
+                                                ))
+                                            },
+                                        },
+                                    }
+                                })
+                            } else {
+                                match grp_res {
+                                    Err(e) => Err(e),
+                                    Ok(gcols) => Ok((gcols, gcols, q0.out_aliases)),
+                                }
+                            };
+                            match (grp_res, keep_res) {
+                                (Err(e), _) => Err(e),
+                                (_, Err(e)) => Err(e),
+                                (Ok(gcols), Ok(kst)) => {
+                                    let all_gcols = array::fold(kst.1, gcols, fn(acc, c) {
+                                        if array::any(acc, fn(x) { x == c }) { acc } else { array::push(acc, c) }
+                                    });
+                                    let agg_res = array::fold(agg_specs, Ok(([].ty!(Array(String)), q0.synth_aliases, kst.2)), fn(acc, asp) {
+                                        match acc {
+                                            Err(e) => Err(e),
+                                            Ok(ast) => {
+                                                let red_bit = asp.0;
+                                                let opt_msid = asp.1;
+                                                let out_slot = asp.2;
+                                                let out_alias = quote_sql_ident(asp.3);
+                                                let ex_res = match opt_msid {
+                                                    None => Ok(`COUNT(*) AS \{out_alias}`),
+                                                    Some(msid) => match slot_ref_synth(ctx, q0.synth_aliases, msid) {
+                                                        Err(e) => Err(e),
+                                                        Ok(mcol) => if red_bit == proof::AGG_COUNT_DISTINCT {
+                                                            Ok(`COUNT(DISTINCT \{mcol}) AS \{out_alias}`)
+                                                        } else {
+                                                            Ok(`\{agg_fn_name(red_bit)}(\{mcol}) AS \{out_alias}`)
+                                                        },
+                                                    },
+                                                };
+                                                match ex_res {
+                                                    Err(e) => Err(e),
+                                                    Ok(ex) => Ok((
+                                                        array::push(ast.0, ex),
+                                                        upsert_synth_alias(ast.1, out_slot, out_alias),
+                                                        upsert_synth_alias(ast.2, out_slot, out_alias),
+                                                    )),
+                                                }
+                                            },
+                                        }
+                                    });
+                                    match agg_res {
+                                        Err(e) => Err(e),
+                                        Ok(ar) => {
+                                            let cond_res = array::fold(cond_specs, Ok((q0, ar.0, ar.1, ar.2)), fn(acc, csp) {
+                                                match acc {
+                                                    Err(e) => Err(e),
+                                                    Ok(cst) => match render_sql_pred(ctx, cst.0, csp.0) {
+                                                        Err(e) => Err(e),
+                                                        Ok((nq, psql)) => {
+                                                            let qc = quote_sql_ident(csp.2);
+                                                            let ex = `SUM(CASE WHEN \{psql} THEN 1 ELSE 0 END) AS \{qc}`;
+                                                            Ok((
+                                                                nq,
+                                                                array::push(cst.1, ex),
+                                                                upsert_synth_alias(cst.2, csp.1, qc),
+                                                                upsert_synth_alias(cst.3, csp.1, qc),
+                                                            ))
+                                                        },
+                                                    },
+                                                }
+                                            });
+                                            match cond_res {
+                                                Err(e) => Err(e),
+                                                Ok(cr) => Ok(cr.0 <~ {
+                                                    select_exprs: array::concat([kst.0, cr.1]),
+                                                    group_bys: all_gcols,
+                                                    distinct: if array::length(all_gcols) == 0 { False } else { cr.0.distinct },
+                                                    has_agg: True,
+                                                    synth_aliases: cr.2,
+                                                    out_aliases: cr.3,
+                                                }),
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::ReduceColumn(info) => {
+                    let parent_rel = info.0;
+                    let red_bit = info.1;
+                    let input_slot = info.2;
+                    let out_slot = info.3;
+                    let out_alias = info.4;
+                    match (build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms), emit_sql_template(ctx, parent_rel)) {
+                        (Ok(inner_q), Ok(inner_tmpl)) => {
+                            let col_res = slot_output_col_name(ctx, inner_q.out_aliases, inner_q.synth_aliases, input_slot);
+                            match col_res {
+                                Err(e) => Err(e),
+                                Ok(col_nm) => {
+                                    let fn_nm = if red_bit == capability::CAP_MIN { "MIN" } else { "MAX" };
+                                    let q_out = quote_sql_ident(out_alias);
+                                    let q0 = empty_query();
+                                    Ok(q0 <~ {
+                                        from_sql: `(\{inner_tmpl.sql}) AS sub`,
+                                        select_exprs: [`\{fn_nm}(sub.\{col_nm}) AS \{q_out}`],
+                                        has_agg: True,
+                                        narrowed_arm_ds: narrowed_arm_ds,
+                                        pred_reqs: inner_tmpl.pred_reqs,
+                                        codec_reqs: inner_tmpl.codec_reqs,
+                                        synth_aliases: [(out_slot, q_out)],
+                                        out_aliases: [(out_slot, q_out)],
+                                    })
+                                },
+                            }
+                        },
+                        (Err(e), _) => Err(e),
+                        (_, Err(e)) => Err(e),
+                    }
+                },
+                proof::PlanNode::OrderBy(info) => {
+                    match build_query(ctx, info.0, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => {
+                            let q = match q_in.raw_sql {
+                                Some(_) => unwrap_raw_sql(q_in) <~ { select_exprs: ["*"] },
+                                None => q_in,
+                            };
+                            let certs = rel.features.sort_certs;
+                            let specs_res = array::fold(info.1, Ok([].ty!(Array(String))), fn(acc, sp) {
+                                match acc {
+                                    Err(e) => Err(e),
+                                    Ok(out) => match slot_ref_synth(ctx, q.synth_aliases, sp.0) {
+                                        Err(e) => Err(e),
+                                        Ok(col) => match array::find(certs, fn(cp) { cp.0 == sp.0 }) {
+                                            Some(cp) => match render_order_cert(cmp_col_ref(ctx, sp.0, col), cp.1) {
+                                                Some(expr) => Ok(array::push(out, expr)),
+                                                None => Ok(out),
+                                            },
+                                            None => {
+                                                let dir = if sp.1 { "ASC" } else { "DESC" };
+                                                Ok(array::push(out, `\{col} \{dir}`))
+                                            },
+                                        },
+                                    },
+                                }
+                            });
+                            match specs_res {
+                                Err(e) => Err(e),
+                                Ok(os) => {
+                                    let final_os = if array::length(certs) == 0 {
+                                        os
+                                    } else {
+                                        let sorted_sids = array::map(info.1, fn(sp) { sp.0 });
+                                        match proof::visible_key_slots(rel.features) {
+                                            None => os,
+                                            Some(ties) => array::fold(ties, os, fn(acc, tsid) {
+                                                if fd::contains_int(sorted_sids, tsid) {
+                                                    acc
+                                                } else {
+                                                    match slot_ref_synth(ctx, q.synth_aliases, tsid) {
+                                                        Ok(tcol) => array::push(acc, `\{cmp_col_ref(ctx, tsid, tcol)} ASC`),
+                                                        Err(_) => acc,
+                                                    }
+                                                }
+                                            }),
+                                        }
+                                    };
+                                    Ok(q <~ { order_bys: final_os })
+                                },
+                            }
+                        },
+                    }
+                },
+                proof::PlanNode::Slice(info) => {
+                    match build_query(ctx, info.0, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_in) => {
+                            let q = match q_in.raw_sql {
+                                Some(_) => unwrap_raw_sql(q_in) <~ { select_exprs: ["*"] },
+                                None => q_in,
+                            };
+                            Ok(q <~ { limit: Some(info.1), offset: Some(info.2) })
+                        },
+                    }
+                },
+                proof::PlanNode::ProjectScalars(info) => {
+                    let parent_rel = info.0;
+                    let items = info.1;
+                    let kept_slots = info.2;
+                    match (proof::rel_at(ctx, parent_rel), build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms)) {
+                        (Err(e), _) => Err(e),
+                        (_, Err(e)) => Err(e),
+                        (Ok(prel), Ok(q_in)) => match wrap_query_for_stage(ctx, parent_rel, q_in, True, False) {
+                            Err(e) => Err(e),
+                            Ok(q0) => {
+                            let pf = prel.features;
+                            let slot_units = array::init(proof::slot_count(ctx), fn(sid) {
+                                match array::find(pf.scalar_outputs, fn(so) { so.slot == sid }) {
+                                    Some(so) => match so.field.unit {
+                                        Some(u) => u,
+                                        None => measure::MeasureUnit::Named(""),
+                                    },
+                                    None => {
+                                        let fid = proof::slot_field_id(ctx, sid);
+                                        if fid >= 0 {
+                                            match measure::unit_from_tag(table::field_unit_at(ctx.model, fid), ctx.model.strings) {
+                                                Some(u) => u,
+                                                None => measure::MeasureUnit::Named(""),
+                                            }
+                                        } else {
+                                            measure::MeasureUnit::Named("")
+                                        }
+                                    },
+                                }
+                            });
+                            let slot_time_enc = array::init(proof::slot_count(ctx), fn(sid) {
+                                let te = match array::find(pf.slot_time_enc, fn(p) { p.0 == sid }) {
+                                    Some(p) => p.1,
+                                    None => {
+                                        let fid = proof::slot_field_id(ctx, sid);
+                                        if fid >= 0 { table::field_time_enc_at(ctx.model, fid) } else { scalar::TIME_NONE }
+                                    },
+                                };
+                                (sid, te)
+                            });
+                            let slot_bools = array::fold(pf.visible_slots, [].ty!(Array(Int)), fn(acc, sid) {
+                                let is_b = match array::find(pf.scalar_outputs, fn(so) { so.slot == sid }) {
+                                    Some(so) => so.field.logical == scalar::Logical::Bool,
+                                    None => {
+                                        let fid = proof::slot_field_id(ctx, sid);
+                                        fid >= 0 && table::field_type(ctx.model, fid) == table::TY_BOOL
+                                    },
+                                };
+                                if is_b { array::push(acc, sid) } else { acc }
+                            });
+                            let emit_res = array::fold(
+                                items,
+                                Ok((q0.synth_aliases, q0.out_aliases, q0.wheres, [].ty!(Array((Int, String, String))))),
+                                fn(acc, it) {
+                                    match acc {
+                                        Err(e) => Err(e),
+                                        Ok(st) => {
+                                            let out_slot = it.0;
+                                            let alias = it.1;
+                                            let expr = it.2;
+                                            let reqs = it.3;
+                                            let cur_synths = st.0;
+                                            let cur_outs = st.1;
+                                            let cur_wheres = st.2;
+                                            let cur_exprs = st.3;
+                                            let slot_sql_fn = fn(sid: Int) {
+                                                match array::find(cur_exprs, fn(ce) { ce.0 == sid }) {
+                                                    Some(ce) => Ok(ce.2),
+                                                    None => slot_ref_synth(ctx, cur_synths, sid),
+                                                }
+                                            };
+                                            match scalar::emit_scalar_sql_ctx(expr, slot_sql_fn, slot_units, slot_time_enc, slot_bools) {
+                                                Err(e) => Err(e),
+                                                Ok(expr_sql) => {
+                                                    let req_wheres0 = array::fold(reqs, cur_wheres, fn(wacc, req) {
+                                                        array::fold(collect_req_nonnull_slots(req), wacc, fn(inner_w, rsid) {
+                                                            match (slot_sql_fn)(rsid) {
+                                                                Ok(rs) => array::push(inner_w, `(\{rs}) IS NOT NULL`),
+                                                                Err(_) => inner_w,
+                                                            }
+                                                        })
+                                                    });
+                                                    let req_wheres = if expr_has_deny_none(expr) {
+                                                        array::push(req_wheres0, `(\{expr_sql}) IS NOT NULL`)
+                                                    } else {
+                                                        req_wheres0
+                                                    };
+                                                    let qa = quote_sql_ident(alias);
+                                                    Ok((
+                                                        upsert_synth_alias(cur_synths, out_slot, qa),
+                                                        upsert_synth_alias(cur_outs, out_slot, qa),
+                                                        req_wheres,
+                                                        array::push(cur_exprs, (out_slot, alias, expr_sql)),
+                                                    ))
+                                                },
+                                            }
+                                        },
+                                    }
+                                },
+                            );
+                            match emit_res {
+                                Err(e) => Err(e),
+                                Ok(st) => {
+                                    let final_synths = st.0;
+                                    let final_outs = st.1;
+                                    let final_wheres = st.2;
+                                    let exprs = st.3;
+                                    let sels_res = array::fold(kept_slots, Ok([].ty!(Array(String))), fn(acc, sid) {
+                                        match acc {
+                                            Err(e) => Err(e),
+                                            Ok(out) => match array::find(exprs, fn(ce) { ce.0 == sid }) {
+                                                Some(ce) => Ok(array::push(out, `\{ce.2} AS \{quote_sql_ident(ce.1)}`)),
+                                                None => match slot_ref_synth(ctx, q0.synth_aliases, sid) {
+                                                    Ok(r) => Ok(array::push(out, r)),
+                                                    Err(e) => Err(e),
+                                                },
+                                            },
+                                        }
+                                    });
+                                    match sels_res {
+                                        Err(e) => Err(e),
+                                        Ok(sels) => Ok(q0 <~ {
+                                            select_exprs: sels,
+                                            wheres: final_wheres,
+                                            has_scalar_proj: array::length(items) > 0,
+                                            synth_aliases: final_synths,
+                                            out_aliases: final_outs,
+                                        }),
+                                    }
+                                },
+                            }
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::FilterScalar(info) => {
+                    let parent_rel = info.0;
+                    let expr = info.1;
+                    let _allow_none = info.2;
+                    let reqs = info.3;
+                    match (proof::rel_at(ctx, parent_rel), build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms)) {
+                        (Err(e), _) => Err(e),
+                        (_, Err(e)) => Err(e),
+                        (Ok(prel), Ok(q_in)) => match wrap_query_for_stage(ctx, parent_rel, q_in, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q0) => {
+                            let pf = prel.features;
+                            let slot_units = array::init(proof::slot_count(ctx), fn(sid) {
+                                match array::find(pf.scalar_outputs, fn(so) { so.slot == sid }) {
+                                    Some(so) => match so.field.unit {
+                                        Some(u) => u,
+                                        None => measure::MeasureUnit::Named(""),
+                                    },
+                                    None => {
+                                        let fid = proof::slot_field_id(ctx, sid);
+                                        if fid >= 0 {
+                                            match measure::unit_from_tag(table::field_unit_at(ctx.model, fid), ctx.model.strings) {
+                                                Some(u) => u,
+                                                None => measure::MeasureUnit::Named(""),
+                                            }
+                                        } else {
+                                            measure::MeasureUnit::Named("")
+                                        }
+                                    },
+                                }
+                            });
+                            let slot_time_enc = array::init(proof::slot_count(ctx), fn(sid) {
+                                let te = match array::find(pf.slot_time_enc, fn(p) { p.0 == sid }) {
+                                    Some(p) => p.1,
+                                    None => {
+                                        let fid = proof::slot_field_id(ctx, sid);
+                                        if fid >= 0 { table::field_time_enc_at(ctx.model, fid) } else { scalar::TIME_NONE }
+                                    },
+                                };
+                                (sid, te)
+                            });
+                            let slot_bools = array::fold(pf.visible_slots, [].ty!(Array(Int)), fn(acc, sid) {
+                                let is_b = match array::find(pf.scalar_outputs, fn(so) { so.slot == sid }) {
+                                    Some(so) => so.field.logical == scalar::Logical::Bool,
+                                    None => {
+                                        let fid = proof::slot_field_id(ctx, sid);
+                                        fid >= 0 && table::field_type(ctx.model, fid) == table::TY_BOOL
+                                    },
+                                };
+                                if is_b { array::push(acc, sid) } else { acc }
+                            });
+                            let slot_sql_fn = fn(sid: Int) {
+                                slot_ref_synth(ctx, q0.synth_aliases, sid)
+                            };
+                            match scalar::emit_scalar_sql_ctx(expr, slot_sql_fn, slot_units, slot_time_enc, slot_bools) {
+                                Err(e) => Err(e),
+                                Ok(pred_sql) => {
+                                    let req_wheres = array::fold(reqs, q0.wheres, fn(wacc, req) {
+                                        array::fold(collect_req_nonnull_slots(req), wacc, fn(inner_w, rsid) {
+                                            match (slot_sql_fn)(rsid) {
+                                                Ok(rs) => array::push(inner_w, `(\{rs}) IS NOT NULL`),
+                                                Err(_) => inner_w,
+                                            }
+                                        })
+                                    });
+                                    Ok(q0 <~ { wheres: array::push(req_wheres, pred_sql) })
+                                },
+                            }
+                            },
+                        },
+                    }
+                },
+                proof::PlanNode::FilterInRange(info) => {
+                    let parent_rel = info.0;
+                    let sid = info.1;
+                    let range = info.2;
+                    let time_enc = info.3;
+                    match build_query(ctx, parent_rel, narrowed_arm_ds, eff_arms) {
+                        Err(e) => Err(e),
+                        Ok(q_raw) => match wrap_query_for_stage(ctx, parent_rel, q_raw, True, True) {
+                            Err(e) => Err(e),
+                            Ok(q_in) => match slot_ref_synth(ctx, q_in.synth_aliases, sid) {
+                            Err(e) => Err(e),
+                            Ok(col) => {
+                                let wsql = if range.milliseconds == 0 {
+                                    "1 = 0"
+                                } else if time_enc == scalar::TIME_EPOCH_MS {
+                                    `(\{col} >= (CAST(? AS INTEGER) - \{range.milliseconds}) AND \{col} < CAST(? AS INTEGER))`
+                                } else {
+                                    `(\{col} >= ? AND \{col} < ?)`
+                                };
+                                Ok(q_in <~ { wheres: array::push(q_in.wheres, wsql) })
+                            },
+                            }
+                        },
+                    }
+                },
+            }
+            },
+        }
+    };
+
+@meta::abi_export
+pub def emit_sql_template: Fn(proof::ProofCtx, Int) -> Result(SqlTemplate, String) =
+    fn(ctx, rel_id) {
+        match proof::rel_at(ctx, rel_id) {
+            Err(e) => Err(e),
+            Ok(rel) => match build_query(ctx, rel_id, -1, None.ty!(Option(Array(Int)))) {
+                Err(e) => Err(e),
+                Ok(q) => match q.raw_sql {
+                    Some(raw) => Ok({
+                        sql: raw,
+                        pred_reqs: q.pred_reqs,
+                        codec_reqs: q.codec_reqs,
+                    }),
+                    None => {
+                    let select_list_res = if array::length(q.select_exprs) > 0 {
+                        Ok(q.select_exprs)
+                    } else {
+                        array::fold(rel.features.visible_slots, Ok([].ty!(Array(String))), fn(acc, sid) {
+                            match acc {
+                                Err(e) => Err(e),
+                                Ok(out) => match array::find(q.synth_aliases, fn(p) { p.0 == sid }) {
+                                    Some(p) => Ok(array::push(out, p.1)),
+                                    None => match slot_ref(ctx, sid) {
+                                        Err(e) => Err(e),
+                                        Ok(expr) => {
+                                            let fid = proof::slot_field_id(ctx, sid);
+                                            if fid >= 0 && string::contains(table::field_col(ctx.model, fid), "$a.") {
+                                                Ok(array::push(out, `(\{expr}) AS \{quote_sql_ident(table::field_name(ctx.model, fid))}`))
+                                            } else {
+                                                Ok(array::push(out, expr))
+                                            }
+                                        },
+                                    },
+                                },
+                            }
+                        })
+                    };
+                    match select_list_res {
+                        Err(e) => Err(e),
+                        Ok(base_sel_cols) => {
+                            let extra_scan_cols = if array::length(q.select_exprs) == 0
+                                && !q.distinct
+                                && !q.has_agg
+                                && !q.has_scalar_proj
+                                && array::length(q.joins) == 0
+                                && q.from_sql != ""
+                                && (table::ds_view_sql_at(ctx.model, rel.features.active_ds) != "" || table::ds_kind(ctx.model, rel.features.active_ds) == table::DS_UNIONSET) {
+                                let vis_cols_lc = array::map(rel.features.visible_slots, fn(sid) {
+                                    let fid = proof::slot_field_id(ctx, sid);
+                                    if fid >= 0 { ascii_lower(table::field_name(ctx.model, fid)) } else { "" }
+                                });
+                                array::flat_map(table::ds_via_boundary_cols(ctx.model, rel.features.active_ds), fn(ec) {
+                                    let lc = ascii_lower(ec);
+                                    if array::any(vis_cols_lc, fn(v) { v == lc }) {
+                                        [].ty!(Array(String))
+                                    } else {
+                                        [`t0.\{quote_sql_ident(ec)}`]
+                                    }
+                                })
+                            } else {
+                                [].ty!(Array(String))
+                            };
+                            let sel_cols = array::concat([base_sel_cols, extra_scan_cols]);
+                            let sel_kw = if q.distinct { "SELECT DISTINCT " } else { "SELECT " };
+                            let sel_str = if array::length(sel_cols) > 0 { join_strs(sel_cols, ", ") } else { "*" };
+                            let s0 = if q.from_sql == "" {
+                                `\{sel_kw}\{sel_str}`
+                            } else {
+                                `\{sel_kw}\{sel_str} FROM \{q.from_sql}`
+                            };
+                            let s1 = if array::length(q.joins) > 0 {
+                                `\{s0} \{join_strs(q.joins, " ")}`
+                            } else {
+                                s0
+                            };
+                            let s2 = if array::length(q.wheres) > 0 {
+                                `\{s1} WHERE \{join_strs(q.wheres, " AND ")}`
+                            } else {
+                                s1
+                            };
+                            let s3 = if array::length(q.group_bys) > 0 {
+                                `\{s2} GROUP BY \{join_strs(q.group_bys, ", ")}`
+                            } else {
+                                s2
+                            };
+                            let s4 = if array::length(q.order_bys) > 0 {
+                                `\{s3} ORDER BY \{join_strs(q.order_bys, ", ")}`
+                            } else {
+                                s3
+                            };
+                            let s5 = match (q.limit, q.offset) {
+                                (Some(lim), Some(off)) => `\{s4} LIMIT \{lim} OFFSET \{off}`,
+                                _ => s4,
+                            };
+                            Ok({
+                                sql: s5,
+                                pred_reqs: q.pred_reqs,
+                                codec_reqs: q.codec_reqs,
+                            })
+                        },
+                    }
+                    },
+                },
+            },
+        }
+    };
+
+def split_pred_args: Fn(String) -> Array(String) = fn(raw) {
+    let parts = string::split(raw, "|");
+    if array::length(parts) >= 2 { parts } else { [raw] }
+};
+
+def quote_codec_rep: Fn(String) -> String = fn(rep) {
+    let n = string::byte_len(rep);
+    if n >= 2 && string::byte_at(rep, 0) == 39 && string::byte_at(rep, n - 1) == 39 {
+        rep
+    } else if n >= 2 && string::byte_at(rep, 0) == 34 && string::byte_at(rep, n - 1) == 34 {
+        sql_escape_str(string::replace(rep, "\"", ""))
+    } else {
+        match string::parse@[Int](rep) {
+            Ok(_) => rep,
+            Err(_) => sql_escape_str(rep),
+        }
+    }
+};
+
+def apply_sql_template: Fn(SqlTemplate, callback::CallbackTable) -> Result(String, String) =
+    fn(tmpl, callbacks) {
+        let s1 = array::fold(array::enumerate(tmpl.pred_reqs), Ok(tmpl.sql), fn(acc, p) {
+            match acc {
+                Err(e) => Err(e),
+                Ok(cur) => match (callbacks.predicate_sql)(p.1.0, split_pred_args(p.1.1)) {
+                    Err(e) => Err(e),
+                    Ok(rep) => Ok(string::replace(cur, `__ONTO_PRED_\{p.0}__`, rep)),
+                },
+            }
+        });
+        match s1 {
+            Err(e) => Err(e),
+            Ok(sql1) => array::fold(array::enumerate(tmpl.codec_reqs), Ok(sql1), fn(acc, p) {
+                match acc {
+                    Err(e) => Err(e),
+                    Ok(cur) => match (callbacks.codec_encode)(p.1.0, p.1.1) {
+                        Err(e) => Err(e),
+                        Ok(rep) => Ok(string::replace(cur, `__ONTO_CODEC_\{p.0}__`, quote_codec_rep(rep))),
+                    },
+                }
+            }),
+        }
+    };
+
+def emit_sql: Fn(proof::ProofCtx, Int, callback::CallbackTable) -> Result(String, String) =
+    fn(ctx, rel_id, callbacks) {
+        match emit_sql_template(ctx, rel_id) {
+            Err(e) => Err(e),
+            Ok(tmpl) => apply_sql_template(tmpl, callbacks),
+        }
+    };
+
+def emit_viewport_templates: Fn(proof::ProofCtx, proof::ViewportSpec) -> Result((SqlTemplate, SqlTemplate), String) =
+    fn(ctx, vp) {
+        match (proof::rel_at(ctx, vp.rel_id), build_query(ctx, vp.rel_id, -1, None.ty!(Option(Array(Int))))) {
+            (Ok(rel), Ok(q)) => {
+                let select_list_res = if array::length(q.select_exprs) > 0 {
+                    Ok(q.select_exprs)
+                } else {
+                    slot_refs_all_synth(ctx, q.synth_aliases, rel.features.visible_slots)
+                };
+                match select_list_res {
+                    Err(e) => Err(e),
+                    Ok(sel_cols) => {
+                        let sel_kw = if q.distinct { "SELECT DISTINCT " } else { "SELECT " };
+                        let sel_str = if array::length(sel_cols) > 0 { join_strs(sel_cols, ", ") } else { "*" };
+                        let s0 = if q.from_sql == "" { `\{sel_kw}\{sel_str}` } else { `\{sel_kw}\{sel_str} FROM \{q.from_sql}` };
+                        let s1 = if array::length(q.joins) > 0 { `\{s0} \{join_strs(q.joins, " ")}` } else { s0 };
+                        let s2 = if array::length(q.wheres) > 0 { `\{s1} WHERE \{join_strs(q.wheres, " AND ")}` } else { s1 };
+                        let s3 = if array::length(q.group_bys) > 0 { `\{s2} GROUP BY \{join_strs(q.group_bys, ", ")}` } else { s2 };
+                        let s4 = if array::length(q.order_bys) > 0 { `\{s3} ORDER BY \{join_strs(q.order_bys, ", ")}` } else { s3 };
+                        let page_tmpl: SqlTemplate = {
+                            sql: `\{s4} LIMIT ? OFFSET ?`,
+                            pred_reqs: q.pred_reqs,
+                            codec_reqs: q.codec_reqs,
+                        };
+                        let total_tmpl: SqlTemplate = {
+                            sql: `SELECT COUNT(*) AS n FROM (\{s3}) AS viewport_rows`,
+                            pred_reqs: q.pred_reqs,
+                            codec_reqs: q.codec_reqs,
+                        };
+                        Ok((page_tmpl, total_tmpl))
+                    },
+                }
+            },
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+        }
+    };
+
+def emit_viewport: Fn(proof::ProofCtx, proof::ViewportSpec, callback::CallbackTable) -> Result((String, String), String) =
+    fn(ctx, vp, callbacks) {
+        match emit_viewport_templates(ctx, vp) {
+            Err(e) => Err(e),
+            Ok(pair) => match (apply_sql_template(pair.0, callbacks), apply_sql_template(pair.1, callbacks)) {
+                (Ok(p), Ok(t)) => Ok((p, t)),
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+            },
+        }
+    };
+
+def emit_pivot_replay_one: Fn(
+    proof::ProofCtx,
+    Option(pivot::ReplayScoreRef),
+    Array((Int, String)),
+    Array((Int, String)),
+) -> Result((Option(pivot::ReplayScoreSql), Array((Int, String)), Array((Int, String))), String) =
+    fn(ctx, opt_ref, pred_reqs, codec_reqs) {
+        match opt_ref {
+            None => Ok((None.ty!(Option(pivot::ReplayScoreSql)), pred_reqs, codec_reqs)),
+            Some(r) => match emit_sql_template(ctx, r.rel_id) {
+                Err(e) => Err(e),
+                Ok(rt) => {
+                    let shifted = shift_placeholders(
+                        rt.sql,
+                        array::length(pred_reqs),
+                        array::length(rt.pred_reqs),
+                        array::length(codec_reqs),
+                        array::length(rt.codec_reqs),
+                    );
+                    Ok((
+                        Some({
+                            sql: shifted,
+                            axis_col: r.axis_col,
+                            score_col: r.score_col,
+                            axis_cmp: r.axis_cmp,
+                        }),
+                        array::concat([pred_reqs, rt.pred_reqs]),
+                        array::concat([codec_reqs, rt.codec_reqs]),
+                    ))
+                },
+            },
+        }
+    };
+
+def emit_pivot_template: Fn(proof::ProofCtx, Int, pivot::PivotCert, Bool) -> Result(SqlTemplate, String) =
+    fn(ctx, rel_id, cert, paged) {
+        match emit_sql_template(ctx, rel_id) {
+            Err(e) => Err(e),
+            Ok(tmpl) => match emit_pivot_replay_one(ctx, cert.index_replay, tmpl.pred_reqs, tmpl.codec_reqs) {
+                Err(e) => Err(e),
+                Ok(r1) => match emit_pivot_replay_one(ctx, cert.column_replay, r1.1, r1.2) {
+                    Err(e) => Err(e),
+                    Ok(r2) => Ok({
+                        sql: pivot::emit_pivot_sql_with_replay(cert, tmpl.sql, r1.0, r2.0, paged),
+                        pred_reqs: r2.1,
+                        codec_reqs: r2.2,
+                    }),
+                },
+            },
+        }
+    };
+
+def emit_pivot_sql: Fn(proof::ProofCtx, Int, pivot::PivotCert, Bool, callback::CallbackTable) -> Result(String, String) =
+    fn(ctx, rel_id, cert, paged, callbacks) {
+        match emit_pivot_template(ctx, rel_id, cert, paged) {
+            Err(e) => Err(e),
+            Ok(tmpl) => apply_sql_template(tmpl, callbacks),
+        }
+    };
+
+// ---------- Dialect-neutral sql_ir::query::QueryAst lowering ----------
+
+type IrBuildState = struct {
+    bctx: qb::BuildCtx,
+    sources: Array(qb::Source),
+    joins: Array(qb::Join),
+    filter: Option(qb::Expr),
+    select_items: Array(qb::SelectItem),
+    grouping: Array(qb::Expr),
+    ordering: Array(qb::OrderBy),
+    limit: Option(qb::Expr),
+    offset: Option(qb::Expr),
+    distinct: Bool,
+    agg_aliases: Array((Int, String)),
+    narrowed_arm_ds: Int,
+};
+
+def ir_init_state: Fn() -> IrBuildState = fn() {
+    {
+        bctx: qb::build_context(),
+        sources: [].ty!(Array(qb::Source)),
+        joins: [].ty!(Array(qb::Join)),
+        filter: None.ty!(Option(qb::Expr)),
+        select_items: [].ty!(Array(qb::SelectItem)),
+        grouping: [].ty!(Array(qb::Expr)),
+        ordering: [].ty!(Array(qb::OrderBy)),
+        limit: None.ty!(Option(qb::Expr)),
+        offset: None.ty!(Option(qb::Expr)),
+        distinct: False,
+        agg_aliases: [].ty!(Array((Int, String))),
+        narrowed_arm_ds: -1,
+    }
+};
+
+def ir_and_filter: Fn(Option(qb::Expr), qb::Expr) -> Option(qb::Expr) = fn(cur, next_e) {
+    match cur {
+        None => Some(next_e),
+        Some(prev) => Some(qb::scalar(qb::ScalarFunction::And, [prev, next_e])),
+    }
+};
+
+def ir_slot_ref: Fn(proof::ProofCtx, IrBuildState, Int) -> Result(qb::ColumnRef, String) =
+    fn(ctx, st, sid) {
+        let fid = proof::slot_field_id(ctx, sid);
+        let a_idx = proof::slot_alias(ctx, sid);
+        if fid < 0 {
+            Err(`emit_query_ast: slot \{sid} is not backed by a physical field`)
+        } else {
+            let col_nm = table::field_col(ctx.model, fid);
+            let alias_nm = `t\{a_idx}`;
+            Ok({ source: alias_nm, column: col_nm })
+        }
+    };
+
+def ir_slot_expr: Fn(proof::ProofCtx, IrBuildState, Int) -> Result(qb::Expr, String) =
+    fn(ctx, st, sid) {
+        match array::find(st.agg_aliases, fn(p) { p.0 == sid }) {
+            Some(hit) => Ok(qb::Expr::Column({ source: "t0", column: hit.1 })),
+            None => match ir_slot_ref(ctx, st, sid) {
+                Ok(r) => Ok(qb::Expr::Column(r)),
+                Err(e) => Err(e),
+            },
+        }
+    };
+
+def ir_cmp_fn: Fn(String) -> qb::ScalarFunction = fn(op) {
+    if op == "=" { qb::ScalarFunction::Eq }
+    else if op == "!=" || op == "<>" { qb::ScalarFunction::Ne }
+    else if op == "<" { qb::ScalarFunction::Lt }
+    else if op == "<=" { qb::ScalarFunction::Le }
+    else if op == ">" { qb::ScalarFunction::Gt }
+    else { qb::ScalarFunction::Ge }
+};
+
+def ir_bind_val: Fn(proof::ProofCtx, IrBuildState, Int, String) -> (qb::BuildCtx, qb::Expr) =
+    fn(ctx, st, sid, raw_val) {
+        let fid = proof::slot_field_id(ctx, sid);
+        let ty = if fid >= 0 { table::field_type(ctx.model, fid) } else { table::TY_TEXT };
+        let val = if ty == table::TY_INT || ty == table::TY_BOOL {
+            match string::parse@[Int](raw_val) {
+                Ok(n) => qb::Val::Int(n),
+                Err(_) => qb::Val::String(raw_val),
+            }
+        } else if ty == table::TY_FLOAT {
+            match string::parse@[Float](raw_val) {
+                Ok(f) => qb::Val::Float(f),
+                Err(_) => qb::Val::String(raw_val),
+            }
+        } else {
+            qb::Val::String(raw_val)
+        };
+        qb::bind(st.bctx, val)
+    };
+
+def ir_lower_sql_pred: Fn(proof::ProofCtx, IrBuildState, proof::SqlPred) -> Result((IrBuildState, qb::Expr), String) =
+    fn(ctx, st, p) {
+        match p {
+            proof::SqlPred::And((l, r)) => match ir_lower_sql_pred(ctx, st, l) {
+                Err(e) => Err(e),
+                Ok((st1, le)) => match ir_lower_sql_pred(ctx, st1, r) {
+                    Err(e) => Err(e),
+                    Ok((st2, re)) => Ok((st2, qb::scalar(qb::ScalarFunction::And, [le, re]))),
+                },
+            },
+            proof::SqlPred::Or((l, r)) => match ir_lower_sql_pred(ctx, st, l) {
+                Err(e) => Err(e),
+                Ok((st1, le)) => match ir_lower_sql_pred(ctx, st1, r) {
+                    Err(e) => Err(e),
+                    Ok((st2, re)) => Ok((st2, qb::scalar(qb::ScalarFunction::Or, [le, re]))),
+                },
+            },
+            proof::SqlPred::Not(inner) => match ir_lower_sql_pred(ctx, st, inner) {
+                Err(e) => Err(e),
+                Ok((st1, ie)) => Ok((st1, qb::scalar(qb::ScalarFunction::Not, [ie]))),
+            },
+            proof::SqlPred::IsNotNull(sid) => match ir_slot_expr(ctx, st, sid) {
+                Err(e) => Err(e),
+                Ok(ce) => Ok((st, qb::is_not_null(ce))),
+            },
+            proof::SqlPred::IsNull(sid) => match ir_slot_expr(ctx, st, sid) {
+                Err(e) => Err(e),
+                Ok(ce) => Ok((st, qb::scalar(qb::ScalarFunction::Not, [qb::is_not_null(ce)]))),
+            },
+            proof::SqlPred::ConstCmp((sid, op, raw_val, _cb)) => match ir_slot_expr(ctx, st, sid) {
+                Err(e) => Err(e),
+                Ok(ce) => {
+                    let b = ir_bind_val(ctx, st, sid, raw_val);
+                    Ok((st <~ { bctx: b.0 }, qb::scalar(ir_cmp_fn(op), [ce, b.1])))
+                },
+            },
+            proof::SqlPred::SlotCmp((lsid, op, rsid)) => match (ir_slot_expr(ctx, st, lsid), ir_slot_expr(ctx, st, rsid)) {
+                (Ok(le), Ok(re)) => Ok((st, qb::scalar(ir_cmp_fn(op), [le, re]))),
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+            },
+            proof::SqlPred::NullSafeEq((lsid, rsid)) => match (ir_slot_expr(ctx, st, lsid), ir_slot_expr(ctx, st, rsid)) {
+                (Ok(le), Ok(re)) => {
+                    let both_null = qb::scalar(qb::ScalarFunction::And, [
+                        qb::scalar(qb::ScalarFunction::Not, [qb::is_not_null(le)]),
+                        qb::scalar(qb::ScalarFunction::Not, [qb::is_not_null(re)]),
+                    ]);
+                    Ok((st, qb::scalar(qb::ScalarFunction::Or, [qb::scalar(qb::ScalarFunction::Eq, [le, re]), both_null])))
+                },
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+            },
+            proof::SqlPred::NullSafeConst((lsid, raw_val, _cb)) => match ir_slot_expr(ctx, st, lsid) {
+                Err(e) => Err(e),
+                Ok(ce) => {
+                    let b = ir_bind_val(ctx, st, lsid, raw_val);
+                    Ok((st <~ { bctx: b.0 }, qb::scalar(qb::ScalarFunction::Eq, [ce, b.1])))
+                },
+            },
+            proof::SqlPred::InList((sid, vals, _cb)) => match ir_slot_expr(ctx, st, sid) {
+                Err(e) => Err(e),
+                Ok(ce) => {
+                    if array::length(vals) == 0 {
+                        Ok((st, qb::scalar(qb::ScalarFunction::BoolConst(False), [])))
+                    } else {
+                        let first_b = ir_bind_val(ctx, st, sid, vals[0]);
+                        let init_acc = (st <~ { bctx: first_b.0 }, qb::scalar(qb::ScalarFunction::Eq, [ce, first_b.1]));
+                        let out = array::fold(array::slice(vals, 1, array::length(vals)), init_acc, fn(acc, rv) {
+                            let bn = ir_bind_val(ctx, acc.0, sid, rv);
+                            (acc.0 <~ { bctx: bn.0 }, qb::scalar(qb::ScalarFunction::Or, [acc.1, qb::scalar(qb::ScalarFunction::Eq, [ce, bn.1])]))
+                        });
+                        Ok(out)
+                    }
+                },
+            },
+            proof::SqlPred::StrMatch(_) => Err("emit_query_ast: StrMatch not yet lowered"),
+            proof::SqlPred::ScalarSubqueryCmp(_) => Err("emit_query_ast: ScalarSubqueryCmp not yet lowered"),
+            proof::SqlPred::InSubnet(_) => Err("emit_query_ast: InSubnet not yet lowered"),
+        }
+    };
+
+def ir_build_plan: Fn(proof::ProofCtx, Int) -> Result(IrBuildState, String) =
+    fn(ctx, rel_id) {
+        match proof::rel_at(ctx, rel_id) {
+            Err(e) => Err(e),
+            Ok(rel) => match rel.plan {
+                proof::PlanNode::Scan(ds_id) => {
+                    let tbl = table::ds_sql_table(ctx.model, ds_id);
+                    let st0 = ir_init_state();
+                    let s0 = qb::source_with_hint(st0.bctx, tbl, "t0");
+                    Ok(st0 <~ { bctx: s0.0, sources: [s0.1] })
+                },
+                proof::PlanNode::Narrow((parent, _tid, arm_ds, _guard_cb)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => {
+                        if arm_ds >= 0 && table::ds_kind(ctx.model, arm_ds) != table::DS_UNIONSET {
+                            let tbl = table::ds_sql_table(ctx.model, arm_ds);
+                            let s0 = qb::source_with_hint(qb::build_context(), tbl, "t0");
+                            Ok(st <~ { bctx: s0.0, sources: [s0.1], narrowed_arm_ds: arm_ds })
+                        } else {
+                            Ok(st)
+                        }
+                    },
+                },
+                proof::PlanNode::FilterNonNull((parent, sid)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => match ir_slot_expr(ctx, st, sid) {
+                        Err(e) => Err(e),
+                        Ok(ce) => Ok(st <~ { filter: ir_and_filter(st.filter, qb::is_not_null(ce)) }),
+                    },
+                },
+                proof::PlanNode::FilterNull((parent, sid)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => match ir_slot_expr(ctx, st, sid) {
+                        Err(e) => Err(e),
+                        Ok(ce) => Ok(st <~ { filter: ir_and_filter(st.filter, qb::scalar(qb::ScalarFunction::Not, [qb::is_not_null(ce)])) }),
+                    },
+                },
+                proof::PlanNode::FilterConst((parent, sid, op, raw_val, _cb)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => match ir_slot_expr(ctx, st, sid) {
+                        Err(e) => Err(e),
+                        Ok(ce) => {
+                            let b = ir_bind_val(ctx, st, sid, raw_val);
+                            Ok(st <~ { bctx: b.0, filter: ir_and_filter(st.filter, qb::scalar(ir_cmp_fn(op), [ce, b.1])) })
+                        },
+                    },
+                },
+                proof::PlanNode::FilterIn((parent, sid, vals, _cb)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => match ir_lower_sql_pred(ctx, st, proof::SqlPred::InList((sid, vals, -1))) {
+                        Err(e) => Err(e),
+                        Ok((st1, pe)) => Ok(st1 <~ { filter: ir_and_filter(st1.filter, pe) }),
+                    },
+                },
+                proof::PlanNode::FilterSlotCmp((parent, lsid, op, rsid)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => match (ir_slot_expr(ctx, st, lsid), ir_slot_expr(ctx, st, rsid)) {
+                        (Ok(le), Ok(re)) => Ok(st <~ { filter: ir_and_filter(st.filter, qb::scalar(ir_cmp_fn(op), [le, re])) }),
+                        (Err(e), _) => Err(e),
+                        (_, Err(e)) => Err(e),
+                    },
+                },
+                proof::PlanNode::FilterPred((parent, sp)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => match ir_lower_sql_pred(ctx, st, sp) {
+                        Err(e) => Err(e),
+                        Ok((st1, pe)) => Ok(st1 <~ { filter: ir_and_filter(st1.filter, pe) }),
+                    },
+                },
+                proof::PlanNode::Associate((parent, rel_spec_id, right_alias, join_pairs, is_left)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => {
+                        let actual_right_ds = match array::get(join_pairs, 0) {
+                            Some(jp0) => {
+                                let ods = proof::slot_origin_ds(ctx, jp0.1);
+                                if ods >= 0 { ods } else { table::rel_to_ds(ctx.model, rel_spec_id) }
+                            },
+                            None => table::rel_to_ds(ctx.model, rel_spec_id),
+                        };
+                        let right_tbl = table::ds_sql_table(ctx.model, actual_right_ds);
+                        let sr = qb::source_with_hint(st.bctx, right_tbl, `t\{right_alias}`);
+                        let conds_res = array::fold(join_pairs, Ok([].ty!(Array(qb::JoinCondition))), fn(acc, jp) {
+                            match acc {
+                                Err(e) => Err(e),
+                                Ok(out) => match (ir_slot_ref(ctx, st, jp.0), ir_slot_ref(ctx, st, jp.1)) {
+                                    (Ok(lr), Ok(rr)) => Ok(array::push(out, qb::on_eq(lr, rr))),
+                                    (Err(e), _) => Err(e),
+                                    (_, Err(e)) => Err(e),
+                                },
+                            }
+                        });
+                        match conds_res {
+                            Err(e) => Err(e),
+                            Ok(conds) => {
+                                let jk = if is_left { qb::JoinKind::Left } else { qb::JoinKind::Inner };
+                                let jcond = if array::length(conds) == 1 { conds[0] } else { qb::on_and(conds) };
+                                Ok(st <~ { bctx: sr.0, joins: array::push(st.joins, qb::join_on(jk, sr.1, jcond)) })
+                            },
+                        }
+                    },
+                },
+                proof::PlanNode::Project((parent, sids)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => {
+                        let items_res = array::fold(sids, Ok([].ty!(Array(qb::SelectItem))), fn(acc, sid) {
+                            match acc {
+                                Err(e) => Err(e),
+                                Ok(out) => match ir_slot_expr(ctx, st, sid) {
+                                    Ok(ex) => Ok(array::push(out, qb::expr_item(ex))),
+                                    Err(e) => Err(e),
+                                },
+                            }
+                        });
+                        match items_res {
+                            Ok(items) => Ok(st <~ { select_items: items }),
+                            Err(e) => Err(e),
+                        }
+                    },
+                },
+                proof::PlanNode::ProjectAliased((parent, pairs)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => {
+                        let items_res = array::fold(pairs, Ok([].ty!(Array(qb::SelectItem))), fn(acc, pair) {
+                            match acc {
+                                Err(e) => Err(e),
+                                Ok(out) => match ir_slot_expr(ctx, st, pair.0) {
+                                    Ok(ex) => Ok(array::push(out, qb::named_expr_item(ex, pair.1))),
+                                    Err(e) => Err(e),
+                                },
+                            }
+                        });
+                        match items_res {
+                            Ok(items) => Ok(st <~ { select_items: items }),
+                            Err(e) => Err(e),
+                        }
+                    },
+                },
+                proof::PlanNode::Distinct((parent, _no_op, _is_ref_only)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => Ok(st <~ { distinct: True }),
+                },
+                proof::PlanNode::GroupSum((parent, g_slots, m_slot, out_sid, out_nm)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => {
+                        let gs_res = array::fold(g_slots, Ok([].ty!(Array(qb::Expr))), fn(acc, sid) {
+                            match acc {
+                                Err(e) => Err(e),
+                                Ok(out) => match ir_slot_expr(ctx, st, sid) {
+                                    Ok(ex) => Ok(array::push(out, ex)),
+                                    Err(e) => Err(e),
+                                },
+                            }
+                        });
+                        match (gs_res, ir_slot_expr(ctx, st, m_slot)) {
+                            (Ok(gs), Ok(me)) => {
+                                let g_items = array::map(gs, fn(ex) { qb::expr_item(ex) });
+                                let agg = qb::aggregate(qb::AggregateFunction::Sum, me, False, out_nm);
+                                Ok(st <~ {
+                                    grouping: gs,
+                                    select_items: array::push(g_items, agg),
+                                    agg_aliases: array::push(st.agg_aliases, (out_sid, out_nm)),
+                                })
+                            },
+                            (Err(e), _) => Err(e),
+                            (_, Err(e)) => Err(e),
+                        }
+                    },
+                },
+                proof::PlanNode::GroupCount((parent, g_slots, out_sid, out_nm)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => {
+                        let gs_res = array::fold(g_slots, Ok([].ty!(Array(qb::Expr))), fn(acc, sid) {
+                            match acc {
+                                Err(e) => Err(e),
+                                Ok(out) => match ir_slot_expr(ctx, st, sid) {
+                                    Ok(ex) => Ok(array::push(out, ex)),
+                                    Err(e) => Err(e),
+                                },
+                            }
+                        });
+                        match gs_res {
+                            Err(e) => Err(e),
+                            Ok(gs) => {
+                                let g_items = array::map(gs, fn(ex) { qb::expr_item(ex) });
+                                let agg = qb::aggregate(qb::AggregateFunction::Count, qb::scalar(qb::ScalarFunction::BoolConst(True), []), False, out_nm);
+                                Ok(st <~ {
+                                    grouping: gs,
+                                    select_items: array::push(g_items, agg),
+                                    agg_aliases: array::push(st.agg_aliases, (out_sid, out_nm)),
+                                })
+                            },
+                        }
+                    },
+                },
+                proof::PlanNode::Reduce((parent, red_bit, g_slots, opt_m_slot, out_sid, out_nm)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => {
+                        let fn_tag = if red_bit == capability::CAP_SUM { qb::AggregateFunction::Sum }
+                            else if red_bit == capability::CAP_MEAN { qb::AggregateFunction::Avg }
+                            else if red_bit == capability::CAP_MIN { qb::AggregateFunction::Min }
+                            else if red_bit == capability::CAP_MAX { qb::AggregateFunction::Max }
+                            else { qb::AggregateFunction::Count };
+                        let gs_res = array::fold(g_slots, Ok([].ty!(Array(qb::Expr))), fn(acc, sid) {
+                            match acc {
+                                Err(e) => Err(e),
+                                Ok(out) => match ir_slot_expr(ctx, st, sid) {
+                                    Ok(ex) => Ok(array::push(out, ex)),
+                                    Err(e) => Err(e),
+                                },
+                            }
+                        });
+                        let m_res = match opt_m_slot {
+                            Some(msid) => ir_slot_expr(ctx, st, msid),
+                            None => Ok(qb::scalar(qb::ScalarFunction::BoolConst(True), [])),
+                        };
+                        match (gs_res, m_res) {
+                            (Ok(gs), Ok(me)) => {
+                                let g_items = array::map(gs, fn(ex) { qb::expr_item(ex) });
+                                let agg = qb::aggregate(fn_tag, me, False, out_nm);
+                                Ok(st <~ {
+                                    grouping: gs,
+                                    select_items: array::push(g_items, agg),
+                                    agg_aliases: array::push(st.agg_aliases, (out_sid, out_nm)),
+                                })
+                            },
+                            (Err(e), _) => Err(e),
+                            (_, Err(e)) => Err(e),
+                        }
+                    },
+                },
+                proof::PlanNode::OrderBy((parent, specs)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => {
+                        let ords_res = array::fold(specs, Ok([].ty!(Array(qb::OrderBy))), fn(acc, sp) {
+                            match acc {
+                                Err(e) => Err(e),
+                                Ok(out) => match array::find(st.agg_aliases, fn(p) { p.0 == sp.0 }) {
+                                    Some(hit) => Ok(array::push(out, if sp.1 { qb::asc_aggregate(hit.1) } else { qb::desc_aggregate(hit.1) })),
+                                    None => match ir_slot_expr(ctx, st, sp.0) {
+                                        Ok(ex) => Ok(array::push(out, if sp.1 { qb::asc(ex) } else { qb::desc(ex) })),
+                                        Err(e) => Err(e),
+                                    },
+                                },
+                            }
+                        });
+                        match ords_res {
+                            Ok(ords) => Ok(st <~ { ordering: ords }),
+                            Err(e) => Err(e),
+                        }
+                    },
+                },
+                proof::PlanNode::Slice((parent, lim, off)) => match ir_build_plan(ctx, parent) {
+                    Err(e) => Err(e),
+                    Ok(st) => {
+                        let bl = qb::bind(st.bctx, qb::Val::Int(lim));
+                        let bo = qb::bind(bl.0, qb::Val::Int(off));
+                        Ok(st <~ { bctx: bo.0, limit: Some(bl.1), offset: Some(bo.1) })
+                    },
+                },
+                _ => Err("emit_query_ast: plan node not yet lowered to sql_ir"),
+            },
+        }
+    };
+
+pub def emit_query_ast: Fn(proof::ProofCtx, Int) -> Result(qb::QueryAst, String) =
+    fn(ctx, rel_id) {
+        match ir_build_plan(ctx, rel_id) {
+            Err(e) => Err(e),
+            Ok(st) => {
+                let plan: qb::Plan = {
+                    revision: "onto2-ir-v1",
+                    sources: st.sources,
+                    derived: None,
+                    projection: st.select_items,
+                    internal_measures: [],
+                    filter: st.filter,
+                    exists: [],
+                    joins: st.joins,
+                    grouping: st.grouping,
+                    having: [],
+                    ordering: st.ordering,
+                    limit: st.limit,
+                    offset: st.offset,
+                    partition: None,
+                    scalar_comparisons: [],
+                    ranked_key_comparisons: [],
+                };
+                let qp = if st.distinct { qb::QueryPlan::DistinctRows(plan) } else { qb::QueryPlan::Rows(plan) };
+                Ok(qb::finish(st.bctx, qp))
+            },
+        }
+    };
+
+pub def emit_sql_dialect: Fn(proof::ProofCtx, Int, Dialect) -> Result(qb::Query, String) =
+    fn(ctx, rel_id, dialect) {
+        match emit_query_ast(ctx, rel_id) {
+            Err(e) => Err(e),
+            Ok(ast) => Ok(render(dialect, ast)),
+        }
+    };
+
+pub use self::{
+    SqlQuery, SqlTemplate, Dialect,
+    bare_col_ident, dedup_or_parts,
+    apply_sql_template, emit_sql, emit_viewport_templates, emit_viewport,
+    emit_pivot_template, emit_pivot_sql,
+};

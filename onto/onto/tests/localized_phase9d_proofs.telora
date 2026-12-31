@@ -1,0 +1,572 @@
+// Localized Phase 9D proof & SQL tests (Red -> Green before 297-case regression).
+// Covers:
+//   1. Pure edge::prove_edge monoid (sequential hop composition, disjoint-union vs overlapping-source)
+//   2. Pure table::ds_is_member_of_ds & table::ds_disjoint (subset, unionset, trait-guarded subset)
+//   3. Single-branch 2-hop via join + SQL emission
+//   4. Multi-branch forward/reverse via join + concrete base dataset branch pruning in SQL
+//   5. Unified filter_edge_exists across direct (0), priority (1), disjunctive (2), via (3)
+//   6. Fanning-out via join sets same_grain = False and rejects unrecovered sum(...)
+//   7. Negative soundness: unrelated dataset navigating via or non-IsManaged member navigating priority
+//   8. AGG_COUNT_DISTINCT positive after 1:N fanout on groupable key; negative on non-groupable Float
+//   9. Derived field expression `$a.` SQL emission (`NULLIF(t0.raw_cap, -1)`)
+
+use std::array as array;
+use std::string as string;
+use std::test::{ Test, should_ok };
+use onto::callback as callback;
+use onto::capability as capability;
+use onto::edge as edge;
+use onto::measure as measure;
+use onto::proof as proof;
+use onto::sql as sql;
+use onto::table as table;
+
+def assert_true: Fn(Bool, String) -> Unit = fn(cond, msg) {
+    if cond { () } else { fail!(msg) }
+};
+
+def assert_false: Fn(Bool, String) -> Unit = fn(cond, msg) {
+    if cond { fail!(msg) } else { () }
+};
+
+def unwrap_ok: for(A) Fn(Result(A, String), String) -> A = fn(res, label) {
+    match res {
+        Ok(v) => v,
+        Err(e) => fail!(`\{label}: \{e}`),
+    }
+};
+
+// Minimal flat model containing:
+//   ds 0: NetDev (id, sn, site_a, site_b, raw_cap, tenant_id, cpu)     implements IsManaged(0)
+//   ds 1: SrvDev (id, sn, site_a, tenant_id)                           implements IsManaged(0)
+//   ds 2: UnmgDev (id, tenant_id)                                      does NOT implement IsManaged
+//   ds 3: Site (site_id, site_name)
+//   ds 4: Tenant (id, name)
+//   ds 5: Link (link_id, a_id, z_id)
+//   ds 6: Alarm (csn, ref_id)
+//   ds 7: Kpi (res_id, ts, val)
+//   ds 8: ALL_DEVS (unionset: arms NetDev, SrvDev, UnmgDev; device_id)
+//   ds 9: MGD_DEVS (subset of ALL_DEVS where implements(IsManaged), primary_ref, secondary_ref)
+//   ds 10: NetDevSub (subset of NetDev)
+def phase9d_model: Fn() -> table::StaticModel = fn() {
+    let base = table::empty_model();
+    let cap_num = capability::CAP_FILTER | capability::CAP_SORT | capability::CAP_MEAN | capability::CAP_SUM;
+    base <~ {
+        strings: [
+            // 0..10 datasets
+            "NetDev", "net_dev", "SrvDev", "srv_dev", "UnmgDev", "unmg_dev",
+            "Site", "site", "Tenant", "tenant", "Link", "link",
+            // 12..19 datasets
+            "Alarm", "alarm", "Kpi", "kpi", "ALL_DEVS", "MGD_DEVS", "NetDevSub",
+            // 19..30 fields
+            "id", "sn", "site_a", "site_b", "raw_cap", "NULLIF($a.raw_cap, -1)",
+            "tenant_id", "cpu", "site_id", "site_name", "name",
+            // 30..40 fields
+            "link_id", "a_id", "z_id", "csn", "ref_id", "res_id", "ts", "val",
+            "device_id", "primary_ref", "secondary_ref",
+            // 41..50 traits / rels / roles
+            "IsManaged",
+            "NET_SITE_DISJ", "NET_TENANT", "SRV_TENANT", "UNMG_TENANT",
+            "LINK_NET_DISJ", "KPI_NET", "NET_ALARM_PRIO",
+            "VIA_KPI_SITE", "VIA_ALL_TENANT", "VIA_ALL_LINKS", "VIA_LINK_NET",
+            // 53..57 extra
+            "derived_cap", "LINK_NET_A", "LINK_NET_Z", "VIA_LINK_SITE_MULTI",
+        ],
+        datasets: [
+            // ds 0: NetDev (fields 0..7, key 0)
+            0,  1,  table::DS_BASE,     -1, 0,  1, 0,  8,
+            // ds 1: SrvDev (fields 8..11, key 8)
+            2,  3,  table::DS_BASE,     -1, 1,  1, 8,  4,
+            // ds 2: UnmgDev (fields 12..13, key 12)
+            4,  5,  table::DS_BASE,     -1, 2,  1, 12, 2,
+            // ds 3: Site (fields 14..15, key 14)
+            6,  7,  table::DS_BASE,     -1, 3,  1, 14, 2,
+            // ds 4: Tenant (fields 16..17, key 16)
+            8,  9,  table::DS_BASE,     -1, 4,  1, 16, 2,
+            // ds 5: Link (fields 18..20, key 18)
+            10, 11, table::DS_BASE,     -1, 5,  1, 18, 3,
+            // ds 6: Alarm (fields 21..22, key 21)
+            12, 13, table::DS_BASE,     -1, 6,  1, 21, 2,
+            // ds 7: Kpi (fields 23..25, key 23,24)
+            14, 15, table::DS_BASE,     -1, 7,  2, 23, 3,
+            // ds 8: ALL_DEVS (field 26, key 26)
+            16, 16, table::DS_UNIONSET, -1, 9,  1, 26, 1,
+            // ds 9: MGD_DEVS (subset of ALL_DEVS, fields 27..28, key 27)
+            17, 17, table::DS_SUBSET,    8, 10, 1, 27, 2,
+            // ds 10: NetDevSub (subset of NetDev)
+            18, 1,  table::DS_SUBSET,    0, 0,  0, 0,  0,
+        ],
+        ds_pred_cb: [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0],
+        ds_req_trait: [-1, -1, -1, -1, -1, -1, -1, -1, -1, 0, -1],
+        unionset_arm_sql: [].ty!(Array(Int)),
+        ds_view_sql: [].ty!(Array(Int)),
+        dataset_keys: [0, 8, 12, 14, 16, 18, 21, 23, 24, 26, 27],
+        fields: [
+            // NetDev (0..7)
+            0, 19, 19, table::TY_TEXT,  0, 0, // 0: id
+            0, 20, 20, table::TY_TEXT,  1, 0, // 1: sn
+            0, 21, 21, table::TY_TEXT,  1, 0, // 2: site_a
+            0, 22, 22, table::TY_TEXT,  1, 0, // 3: site_b
+            0, 23, 23, table::TY_INT,   1, 0, // 4: raw_cap
+            0, 53, 24, table::TY_INT,   1, 0, // 5: derived_cap -> NULLIF($a.raw_cap, -1)
+            0, 25, 25, table::TY_TEXT,  1, 0, // 6: tenant_id
+            0, 26, 26, table::TY_FLOAT, 1, 1, // 7: cpu (non-groupable Float!)
+            // SrvDev (8..11)
+            1, 19, 19, table::TY_TEXT,  0, 0, // 8: id
+            1, 20, 20, table::TY_TEXT,  1, 0, // 9: sn
+            1, 21, 21, table::TY_TEXT,  1, 0, // 10: site_a
+            1, 25, 25, table::TY_TEXT,  1, 0, // 11: tenant_id
+            // UnmgDev (12..13)
+            2, 19, 19, table::TY_TEXT,  0, 0, // 12: id
+            2, 25, 25, table::TY_TEXT,  1, 0, // 13: tenant_id
+            // Site (14..15)
+            3, 27, 27, table::TY_TEXT,  0, 0, // 14: site_id
+            3, 28, 28, table::TY_TEXT,  0, 0, // 15: site_name
+            // Tenant (16..17)
+            4, 19, 19, table::TY_TEXT,  0, 0, // 16: id
+            4, 29, 29, table::TY_TEXT,  0, 0, // 17: name
+            // Link (18..20)
+            5, 30, 30, table::TY_TEXT,  0, 0, // 18: link_id
+            5, 31, 31, table::TY_TEXT,  1, 0, // 19: a_id
+            5, 32, 32, table::TY_TEXT,  1, 0, // 20: z_id
+            // Alarm (21..22)
+            6, 33, 33, table::TY_INT,   0, 0, // 21: csn
+            6, 34, 34, table::TY_TEXT,  1, 0, // 22: ref_id
+            // Kpi (23..25)
+            7, 35, 35, table::TY_TEXT,  0, 0, // 23: res_id
+            7, 36, 36, table::TY_INT,   0, 0, // 24: ts
+            7, 37, 37, table::TY_INT,   1, 1, // 25: val
+            // ALL_DEVS (26)
+            8, 38, 19, table::TY_TEXT,  0, 0, // 26: device_id
+            // MGD_DEVS (27..28)
+            9, 39, 39, table::TY_TEXT,  0, 0, // 27: primary_ref
+            9, 40, 40, table::TY_TEXT,  1, 0, // 28: secondary_ref
+        ],
+        field_caps: [
+            7, 7, 7, 7, 7, 7, 7, cap_num,
+            7, 7, 7, 7,
+            7, 7,
+            7, 7,
+            7, 7,
+            7, 7, 7,
+            7, 7,
+            7, 7, cap_num | capability::CAP_GROUP,
+            7,
+            7, 7,
+        ],
+        field_additive_axis: [
+            -1, -1, -1, -1, -1, -1, -1, 0,
+            -1, -1, -1, -1,
+            -1, -1,
+            -1, -1,
+            -1, -1,
+            -1, -1, -1,
+            -1, -1,
+            -1, -1, 24,
+            -1,
+            -1, -1,
+        ],
+        field_unit: [
+            -1, -1, -1, -1, -1, -1, -1, measure::UNIT_PERCENT,
+            -1, -1, -1, -1,
+            -1, -1,
+            -1, -1,
+            -1, -1,
+            -1, -1, -1,
+            -1, -1,
+            -1, -1, measure::UNIT_WATTS,
+            -1,
+            -1, -1,
+        ],
+        field_sem_id: [
+            0, -1, -1, -1, -1, -1, -1, -1,
+            0, -1, -1, -1,
+            0, -1,
+            1, -1,
+            2, -1,
+            3, -1, -1,
+            4, -1,
+            -1, -1, -1,
+            0,
+            0, -1,
+        ],
+        // Trait 0: IsManaged { primary_ref, secondary_ref }
+        traits: [41, 0, 2, -1],
+        trait_field_names: [39, 40],
+        trait_impls: [
+            // NetDev implements IsManaged
+            0, 0, -1, 0, 2,
+            // SrvDev implements IsManaged
+            1, 0, -1, 2, 2,
+        ],
+        trait_field_map: [
+            0, 0, 1, 1,
+            0, 8, 1, 9,
+        ],
+        unionset_arms: [
+            8, 0, 0, 0,
+            8, 1, 0, 0,
+            8, 2, 0, 0,
+        ],
+        // Direct relations:
+        //   rel 0: NET_TENANT (NetDev.tenant_id -> Tenant.id, M:1)
+        //   rel 1: SRV_TENANT (SrvDev.tenant_id -> Tenant.id, M:1)
+        //   rel 2: UNMG_TENANT (UnmgDev.tenant_id -> Tenant.id, M:1)
+        //   rel 3: KPI_NET (Kpi.res_id -> NetDev.id, M:1)
+        //   rel 4: LINK_NET_A (Link.a_id -> NetDev.id, M:1)
+        //   rel 5: LINK_NET_Z (Link.z_id -> NetDev.id, M:1)
+        //   rel 6: NET_SITE_A (NetDev.site_a -> Site.site_id, M:1)
+        relations: [
+            43, 0, 4, table::CARD_MANY_TO_ONE, 0, 1, 1,
+            44, 1, 4, table::CARD_MANY_TO_ONE, 1, 1, 1,
+            45, 2, 4, table::CARD_MANY_TO_ONE, 2, 1, 1,
+            47, 7, 0, table::CARD_MANY_TO_ONE, 3, 1, 0,
+            54, 5, 0, table::CARD_MANY_TO_ONE, 4, 1, 1,
+            55, 5, 0, table::CARD_MANY_TO_ONE, 5, 1, 1,
+            42, 0, 3, table::CARD_MANY_TO_ONE, 6, 1, 1,
+        ],
+        rel_join_pairs: [
+            6, 16,
+            11, 16,
+            13, 16,
+            23, 0,
+            19, 0,
+            20, 0,
+            2, 14,
+        ],
+        // Priority relation 0: Alarm.ref_id -> MGD_DEVS.(primary_ref, secondary_ref)
+        rel_priority_specs: [48, 6, 9, 22, 27, 28, 1, 1],
+        rel_priority_scopes: [0, 1, 19, -1],
+        // Disjunctive relation 0: NetDev.(site_a|site_b) -> Site.site_id
+        // Disjunctive relation 1: Link.(a_id|z_id) -> NetDev.id
+        rel_disj_specs: [
+            42, 0, 3, 0, 2, 1,
+            46, 5, 0, 2, 2, 1,
+        ],
+        rel_disj_branches: [
+            2, 14, 3, 14,
+            19, 0, 20, 0,
+        ],
+        // Via relations:
+        //   via 0: VIA_KPI_SITE: Kpi -> Site ( (rel 3, rel 6) )           // single-branch 2-hop M:1 -> preserves grain!
+        //   via 1: VIA_ALL_TENANT: ALL_DEVS -> Tenant ( (rel 0) | (rel 1) | (rel 2) ) // disjoint M:1 branches -> preserves grain!
+        //   via 2: VIA_ALL_LINKS: ALL_DEVS -> Link ( (rev disj 1) )       // reverse disjunctive -> fanout!
+        //   via 3: VIA_LINK_SITE_MULTI: Link -> Site ( (rel 4, rel 6) | (rel 5, rel 6) ) // overlapping entry (Link) -> fanout!
+        rel_via_specs: [
+            49, 7, 3, 0, 1,
+            50, 8, 4, 1, 3,
+            51, 8, 5, 4, 1,
+            56, 5, 3, 5, 2,
+        ],
+        rel_via_branches: [
+            0, 2, // via 0, br 0: hops 0..1
+            2, 1, // via 1, br 0: hop 2
+            3, 1, // via 1, br 1: hop 3
+            4, 1, // via 1, br 2: hop 4
+            5, 1, // via 2, br 0: hop 5
+            6, 2, // via 3, br 0: hops 6..7
+            8, 2, // via 3, br 1: hops 8..9
+        ],
+        rel_via_hops: [
+            0, 3, 0, -1, -1, // 0: KPI_NET fwd
+            0, 6, 0, -1, -1, // 1: NET_SITE_A fwd
+            0, 0, 0, -1, -1, // 2: NET_TENANT fwd
+            0, 1, 0, -1, -1, // 3: SRV_TENANT fwd
+            0, 2, 0, -1, -1, // 4: UNMG_TENANT fwd
+            2, 1, 1, -1, -1, // 5: rev LINK_NET_DISJ
+            0, 4, 0, -1, -1, // 6: LINK_NET_A fwd
+            0, 6, 0, -1, -1, // 7: NET_SITE_A fwd
+            0, 5, 0, -1, -1, // 8: LINK_NET_Z fwd
+            0, 6, 0, -1, -1, // 9: NET_SITE_A fwd
+        ],
+        ds_obs_unique: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    }
+};
+
+def empty_cbs: Fn() -> callback::CallbackTable = fn() {
+    {
+        predicate_sql: fn(_id, args) {
+            let a = match array::get(args, 0) { Some(x) => x, None => "t0" };
+            Ok(`\{a}.active = 1`)
+        },
+        codec_encode: fn(_id, v) { Ok(v) },
+        custom_guard: fn(_id, _args) { Ok(True) },
+    }
+};
+
+pub def test_edge_monoid_composition_and_disjoint_union: Test = should_ok(fn() {
+    let m = phase9d_model();
+    // Single-branch 2-hop M:1 -> preserves grain
+    let e0 = unwrap_ok(edge::prove_edge(m, 7, 3, 0, False), "VIA_KPI_SITE");
+    assert_true(e0.preserves_grain, "2-hop M:1 preserves grain");
+    assert_true(array::length(e0.reachable_via_branches) == 1, "1 reachable branch");
+
+    // Multi-branch disjoint M:1 (NetDev, SrvDev, UnmgDev) -> preserves grain
+    let e1 = unwrap_ok(edge::prove_edge(m, 8, 3, 1, False), "VIA_ALL_TENANT from ALL_DEVS");
+    assert_true(e1.preserves_grain, "disjoint M:1 branches preserve grain");
+    assert_true(array::length(e1.reachable_via_branches) == 3, "3 reachable branches from ALL_DEVS");
+
+    // Narrowed to concrete NetDev -> prunes to 1 reachable branch
+    let e1_net = unwrap_ok(edge::prove_edge(m, 0, 3, 1, False), "VIA_ALL_TENANT from NetDev");
+    assert_true(e1_net.preserves_grain, "single concrete branch preserves grain");
+    assert_true(array::length(e1_net.reachable_via_branches) == 1, "pruned to 1 branch for NetDev");
+
+    // Multi-branch overlapping entry (Link) -> loses grain
+    let e3 = unwrap_ok(edge::prove_edge(m, 5, 3, 3, False), "VIA_LINK_SITE_MULTI");
+    assert_false(e3.preserves_grain, "overlapping entry branches must lose grain");
+
+    // Reverse disjunctive via (attached_devices) -> loses grain
+    let e2r = unwrap_ok(edge::prove_edge(m, 5, 3, 2, True), "VIA_ALL_LINKS reverse");
+    assert_false(e2r.preserves_grain, "reverse disjunctive via must lose grain");
+});
+
+pub def test_ds_membership_and_disjointness: Test = should_ok(fn() {
+    let m = phase9d_model();
+    assert_true(table::ds_is_member_of_ds(m, 10, 0), "NetDevSub <= NetDev");
+    assert_true(table::ds_is_member_of_ds(m, 0, 8), "NetDev <= ALL_DEVS");
+    assert_true(table::ds_is_member_of_ds(m, 10, 8), "NetDevSub <= ALL_DEVS");
+    assert_true(table::ds_is_member_of_ds(m, 0, 9), "NetDev implements IsManaged => <= MGD_DEVS");
+    assert_true(table::ds_is_member_of_ds(m, 10, 9), "NetDevSub inherits IsManaged => <= MGD_DEVS");
+    assert_false(table::ds_is_member_of_ds(m, 2, 9), "UnmgDev lacks IsManaged => NOT <= MGD_DEVS");
+    assert_true(table::ds_disjoint(m, 0, 1), "NetDev and SrvDev disjoint");
+    assert_true(table::ds_disjoint(m, 10, 1), "NetDevSub and SrvDev disjoint");
+    assert_false(table::ds_disjoint(m, 0, 10), "NetDev and NetDevSub overlap");
+});
+
+pub def test_via_single_branch_2hop_and_sql: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9d_model());
+    let s = unwrap_ok(proof::scan(ctx0, 7), "scan Kpi");
+    let v = unwrap_ok(proof::associate_via_dir(s.0, s.1, 0, 0, True, False), "associate VIA_KPI_SITE");
+    let rel = unwrap_ok(proof::rel_at(v.0, v.1), "rel_at");
+    assert_true(rel.features.same_grain, "2-hop M:1 keeps same_grain");
+    let qsql = unwrap_ok(sql::emit_sql(v.0, v.1, empty_cbs()), "emit_sql");
+    assert_true(string::contains(qsql, "LEFT JOIN \"site\" AS t1"), `expected LEFT JOIN site AS t1: \{qsql}`);
+    assert_true(string::contains(qsql, "EXISTS (SELECT 1 FROM \"net_dev\" AS _m0"), `expected compact EXISTS mid-hop: \{qsql}`);
+});
+
+pub def test_via_multi_branch_pruning_and_fanout: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9d_model());
+    // Concrete NetDev navigating VIA_ALL_TENANT -> only NET_TENANT branch emitted
+    let s0 = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let v0 = unwrap_ok(proof::associate_via_dir(s0.0, s0.1, 0, 1, True, False), "assoc tenant");
+    let sql0 = unwrap_ok(sql::emit_sql(v0.0, v0.1, empty_cbs()), "sql0");
+    assert_false(string::contains(sql0, " OR "), `pruned branch must not emit OR: \{sql0}`);
+
+    // Link navigating reverse VIA_ALL_LINKS (attached_devices) -> loses same_grain
+    let sl = unwrap_ok(proof::scan(ctx0, 5), "scan Link");
+    let vl = unwrap_ok(proof::associate_via_dir(sl.0, sl.1, 0, 2, False, True), "assoc attached_devices");
+    let r = unwrap_ok(proof::rel_at(vl.0, vl.1), "rel_at");
+    assert_false(r.features.same_grain, "reverse disjunctive via must clear same_grain");
+});
+
+pub def test_unified_filter_edge_exists_all_kinds: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9d_model());
+    let s_net = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let s_site = unwrap_ok(proof::scan(s_net.0, 3), "scan Site");
+    // Direct (rkind 0): NetDev -> Tenant
+    let s_ten = unwrap_ok(proof::scan(s_site.0, 4), "scan Tenant");
+    let e_dir = unwrap_ok(proof::filter_edge_exists(s_ten.0, s_net.1, 0, 0, 0, False, s_ten.1, True), "direct exists");
+    assert_true(string::contains(unwrap_ok(sql::emit_sql(e_dir.0, e_dir.1, empty_cbs()), "sql"), "EXISTS (SELECT 1 FROM \"tenant\""), "direct EXISTS SQL");
+    // Disjunctive (rkind 2): NetDev -> Site
+    let e_disj = unwrap_ok(proof::filter_edge_exists(s_site.0, s_net.1, 0, 2, 0, False, s_site.1, False), "disj !exists");
+    let disj_sql = unwrap_ok(sql::emit_sql(e_disj.0, e_disj.1, empty_cbs()), "disj sql");
+    assert_true(string::contains(disj_sql, "NOT EXISTS") && string::contains(disj_sql, " OR "), `disj NOT EXISTS SQL: \{disj_sql}`);
+    // Priority (rkind 1): Alarm -> MGD_DEVS
+    let s_al = unwrap_ok(proof::scan(ctx0, 6), "scan Alarm");
+    let s_mg = unwrap_ok(proof::scan(s_al.0, 9), "scan MGD_DEVS");
+    let e_prio = unwrap_ok(proof::filter_edge_exists(s_mg.0, s_al.1, 0, 1, 0, False, s_mg.1, True), "prio exists");
+    assert_true(string::contains(unwrap_ok(sql::emit_sql(e_prio.0, e_prio.1, empty_cbs()), "prio sql"), "NOT EXISTS (SELECT 1 FROM \"net_dev\" AS _p"), "prio reviewed scope SQL");
+    // Via (rkind 3): Kpi -> Site
+    let s_kpi = unwrap_ok(proof::scan(ctx0, 7), "scan Kpi");
+    let s_site2 = unwrap_ok(proof::scan(s_kpi.0, 3), "scan Site");
+    let e_via = unwrap_ok(proof::filter_edge_exists(s_site2.0, s_kpi.1, 0, 3, 0, False, s_site2.1, True), "via exists");
+    assert_true(string::contains(unwrap_ok(sql::emit_sql(e_via.0, e_via.1, empty_cbs()), "via sql"), "EXISTS (SELECT 1 FROM \"site\""), "via EXISTS SQL");
+});
+
+pub def test_fanout_via_rejects_unrecovered_sum: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9d_model());
+    let sk = unwrap_ok(proof::scan(ctx0, 7), "scan Kpi");
+    let val_sid = match proof::find_slot_by_name(sk.0, sk.1, "val") { Some(x) => x, None => fail!("val") };
+    let res_sid = match proof::find_slot_by_name(sk.0, sk.1, "res_id") { Some(x) => x, None => fail!("res_id") };
+    // Navigate via 3 from Link? Attach Kpi -> NetDev via direct, then Link? Use Link via 3 (overlapping) check:
+    let sl = unwrap_ok(proof::scan(ctx0, 5), "scan Link");
+    let vl = unwrap_ok(proof::associate_via_dir(sl.0, sl.1, 0, 3, False, False), "via overlap");
+    let rl = unwrap_ok(proof::rel_at(vl.0, vl.1), "rel_at");
+    assert_false(rl.features.same_grain, "overlapping via clears same_grain");
+    // Direct check: val on KPI after single-branch M:1 via keeps same_grain and sum succeeds
+    let v_ok = unwrap_ok(proof::associate_via_dir(sk.0, sk.1, 0, 0, True, False), "via M:1");
+    let red_ok = proof::reduce_many(v_ok.0, v_ok.1, [res_sid], [(res_sid, "res_id")], [(capability::CAP_SUM, Some(val_sid), "s")]);
+    assert_true(match red_ok { Ok(_) => True, Err(_) => False }, "M:1 via keeps sum allowed");
+    // Reverse disjunctive via rejects direct sum on a measure joined alongside fanout
+    let s_net = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let net_id = match proof::find_slot_by_name(s_net.0, s_net.1, "id") { Some(x) => x, None => fail!("id") };
+    let net_cpu = match proof::find_slot_by_name(s_net.0, s_net.1, "cpu") { Some(x) => x, None => fail!("cpu") };
+    let v_fan = unwrap_ok(proof::associate_via_dir(s_net.0, s_net.1, 0, 2, False, False), "NetDev -> links fanout");
+    let red_bad = proof::reduce_many(v_fan.0, v_fan.1, [net_id], [(net_id, "id")], [(capability::CAP_SUM, Some(net_cpu), "s")]);
+    assert_true(match red_bad { Err(_) => True, Ok(_) => False }, "fanout via must reject unrecovered sum");
+});
+
+pub def test_negative_soundness_unrelated_and_non_managed: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9d_model());
+    // Tenant navigating VIA_KPI_SITE (expects Kpi) must fail
+    let st = unwrap_ok(proof::scan(ctx0, 4), "scan Tenant");
+    assert_true(match proof::associate_via_dir(st.0, st.1, 0, 0, True, False) { Err(_) => True, Ok(_) => False }, "unrelated dataset via must fail");
+    // UnmgDev (does NOT implement IsManaged) navigating reverse priority rel 0 (MGD_DEVS) must fail
+    let su = unwrap_ok(proof::scan(ctx0, 2), "scan UnmgDev");
+    assert_true(match proof::associate_declared_priority_dir(su.0, su.1, 0, False, True) { Err(_) => True, Ok(_) => False }, "non-IsManaged member must fail priority rel");
+    // NetDev (implements IsManaged) navigating reverse priority rel 0 succeeds
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    assert_true(match proof::associate_declared_priority_dir(sn.0, sn.1, 0, False, True) { Ok(_) => True, Err(_) => False }, "IsManaged member succeeds on priority rel");
+});
+
+pub def test_count_distinct_after_fanout_and_float_rejected: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9d_model());
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let net_id = match proof::find_slot_by_name(sn.0, sn.1, "id") { Some(x) => x, None => fail!("id") };
+    let net_cpu = match proof::find_slot_by_name(sn.0, sn.1, "cpu") { Some(x) => x, None => fail!("cpu") };
+    let v_fan = unwrap_ok(proof::associate_via_dir(sn.0, sn.1, 0, 2, False, False), "fanout");
+    // Positive: count_distinct(id) succeeds after 1:N fanout
+    let cd_ok = unwrap_ok(proof::reduce_many(v_fan.0, v_fan.1, [].ty!(Array(Int)), [].ty!(Array((Int, String))), [(proof::AGG_COUNT_DISTINCT, Some(net_id), "n_dev")]), "count_distinct ok");
+    let cd_sql = unwrap_ok(sql::emit_sql(cd_ok.0, cd_ok.1, empty_cbs()), "cd sql");
+    assert_true(string::contains(cd_sql, "COUNT(DISTINCT t0.\"id\") AS \"n_dev\""), `expected COUNT(DISTINCT): \{cd_sql}`);
+    // Negative: count_distinct(cpu) on non-groupable Float must fail
+    let cd_bad = proof::reduce_many(v_fan.0, v_fan.1, [].ty!(Array(Int)), [].ty!(Array((Int, String))), [(proof::AGG_COUNT_DISTINCT, Some(net_cpu), "bad")]);
+    assert_true(match cd_bad { Err(_) => True, Ok(_) => False }, "count_distinct on non-groupable Float must fail");
+});
+
+pub def test_derived_field_expr_sql_emission: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9d_model());
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let dcap = match proof::find_slot_by_name(sn.0, sn.1, "derived_cap") { Some(x) => x, None => fail!("derived_cap") };
+    let p = unwrap_ok(proof::project(sn.0, sn.1, [dcap]), "project derived_cap");
+    let psql = unwrap_ok(sql::emit_sql(p.0, p.1, empty_cbs()), "emit derived sql");
+    assert_true(string::contains(psql, "NULLIF(t0.raw_cap, -1)"), `expected derived expr without t0. prefix bug: \{psql}`);
+    assert_false(string::contains(psql, "t0.NULLIF"), `must not prefix t0. before NULLIF: \{psql}`);
+});
+
+pub def test_nested_exists_rejected: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9d_model());
+    let s_link = unwrap_ok(proof::scan(ctx0, 5), "scan Link");
+    let s_net = unwrap_ok(proof::scan(s_link.0, 0), "scan NetDev");
+    let s_site = unwrap_ok(proof::scan(s_net.0, 3), "scan Site");
+    let s_self = unwrap_ok(proof::scan(s_site.0, 0), "scan self NetDev");
+    let net_id = match proof::find_slot_by_name(s_self.0, s_net.1, "id") { Some(x) => x, None => fail!("net id") };
+    let self_id = match proof::find_slot_by_name(s_self.0, s_self.1, "id") { Some(x) => x, None => fail!("self id") };
+    // Child plan with a nested navigation edge exists is allowed (D2-036)
+    let child_nav_exists = unwrap_ok(
+        proof::filter_edge_exists(s_self.0, s_net.1, 0, 2, 0, False, s_site.1, True),
+        "inner nav exists",
+    );
+    let _outer_nav_ok = unwrap_ok(
+        proof::filter_edge_exists(child_nav_exists.0, s_link.1, 0, 3, 2, True, child_nav_exists.1, True),
+        "nested navigation exists inside filter_edge_exists must be allowed",
+    );
+    // Child plan with a nested column membership exists(...) must be rejected (error-R97a)
+    let child_col_exists = unwrap_ok(
+        proof::filter_exists(s_self.0, s_net.1, net_id, s_self.1, self_id, True),
+        "inner column exists",
+    );
+    match proof::filter_edge_exists(child_col_exists.0, s_link.1, 0, 3, 2, True, child_col_exists.1, True) {
+        Ok(_) => fail!("nested column exists inside filter_edge_exists must be rejected"),
+        Err(e) => assert_true(
+            string::contains(e, "navigation-endpoint-not-preserved"),
+            `expected navigation-endpoint-not-preserved, got: \{e}`,
+        ),
+    }
+});
+
+pub def test_one_hop_fanout_via_preserves_composite_key: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9d_model());
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    // VIA_ALL_LINKS is a 1-hop reverse disjunctive fanout (ALL_DEVS -> Link)
+    let v_fan = unwrap_ok(proof::associate_via_dir(sn.0, sn.1, 0, 2, False, False), "1-hop fanout via");
+    let r = unwrap_ok(proof::rel_at(v_fan.0, v_fan.1), "rel_at");
+    assert_false(r.features.same_grain, "1-hop fanout via clears same_grain");
+    assert_true(array::length(r.features.unique_keys) > 0, "1-hop fanout via preserves composite unique key");
+    let net_id = match proof::find_slot_by_name(v_fan.0, v_fan.1, "id") { Some(x) => x, None => fail!("id") };
+    let ord = unwrap_ok(proof::order_by(v_fan.0, v_fan.1, [(net_id, True)]), "order_by");
+    let _vp = unwrap_ok(proof::fit_to_view(ord.0, ord.1), "fit_to_view after 1-hop fanout via");
+});
+
+pub def test_consecutive_unwrap_false_schema_nullable: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9d_model());
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let net_id = match proof::find_slot_by_name(sn.0, sn.1, "id") { Some(x) => x, None => fail!("id") };
+    let net_sn = match proof::find_slot_by_name(sn.0, sn.1, "sn") { Some(x) => x, None => fail!("sn") };
+    // Schema-nullable slot `sn` stays legal across consecutive unwrap_or(..., False) filters
+    let f1 = unwrap_ok(
+        proof::filter_pred_unwrap_false(sn.0, sn.1, proof::SqlPred::ConstCmp((net_sn, "!=", "a", table::TY_TEXT))),
+        "first unwrap_false on nullable sn",
+    );
+    let _f2 = unwrap_ok(
+        proof::filter_pred_unwrap_false(f1.0, f1.1, proof::SqlPred::ConstCmp((net_sn, "!=", "b", table::TY_TEXT))),
+        "second unwrap_false on nullable sn",
+    );
+    // Non-nullable slot `id` must still be rejected by unwrap_or(..., False)
+    assert_true(
+        match proof::filter_pred_unwrap_false(sn.0, sn.1, proof::SqlPred::ConstCmp((net_id, "!=", "x", table::TY_TEXT))) {
+            Err(_) => True,
+            Ok(_) => False,
+        },
+        "unwrap_false on non-nullable id must fail",
+    );
+});
+
+pub def test_checked_errors_exact_slot_and_code: Test = should_ok(fn() {
+    let ctx0 = proof::new_ctx(phase9d_model());
+    let sn = unwrap_ok(proof::scan(ctx0, 0), "scan NetDev");
+    let net_cpu = match proof::find_slot_by_name(sn.0, sn.1, "cpu") { Some(x) => x, None => fail!("cpu") };
+    let net_sn = match proof::find_slot_by_name(sn.0, sn.1, "sn") { Some(x) => x, None => fail!("sn") };
+    // count_distinct on non-groupable Float reports exact offending slot
+    match proof::reduce_many_checked(
+        sn.0,
+        sn.1,
+        [].ty!(Array(Int)),
+        [].ty!(Array((Int, String))),
+        [(proof::AGG_COUNT_DISTINCT, Some(net_cpu), "bad")],
+    ) {
+        Ok(_) => fail!("expected reduce_many_checked error for non-groupable cpu"),
+        Err(pe) => {
+            assert_true(pe.slot == net_cpu, `expected slot=\{net_cpu}, got \{pe.slot}`);
+            assert_true(pe.code == "query-reduction", `expected query-reduction, got \{pe.code}`);
+        },
+    };
+    // group_by on non-groupable Float reports exact offending slot
+    match proof::reduce_many_checked(
+        sn.0,
+        sn.1,
+        [net_cpu],
+        [(net_cpu, "cpu")],
+        [(capability::CAP_COUNT, None, "cnt")],
+    ) {
+        Ok(_) => fail!("expected reduce_many_checked error for group_by cpu"),
+        Err(pe) => {
+            assert_true(pe.slot == net_cpu, `expected slot=\{net_cpu}, got \{pe.slot}`);
+            assert_true(pe.code == "query-reduction", `expected query-reduction, got \{pe.code}`);
+        },
+    };
+    // Projected non-FD slot reports query-entity-dependency + exact slot
+    let net_id = match proof::find_slot_by_name(sn.0, sn.1, "id") { Some(x) => x, None => fail!("id") };
+    match proof::reduce_many_checked(
+        sn.0,
+        sn.1,
+        [net_sn],
+        [(net_id, "id")],
+        [(capability::CAP_COUNT, None, "cnt")],
+    ) {
+        Ok(_) => fail!("expected FD error"),
+        Err(pe) => {
+            assert_true(pe.slot == net_id, `expected FD slot=\{net_id}, got \{pe.slot}`);
+            assert_true(pe.code == "query-entity-dependency", `expected query-entity-dependency, got \{pe.code}`);
+        },
+    };
+    // order_by on hidden/non-visible slot reports query-order + exact slot
+    let proj = unwrap_ok(proof::project(sn.0, sn.1, [net_id]), "project id");
+    match proof::order_by_checked(proj.0, proj.1, [(net_sn, True)]) {
+        Ok(_) => fail!("expected order_by_checked error for non-visible sn"),
+        Err(pe) => {
+            assert_true(pe.slot == net_sn, `expected order slot=\{net_sn}, got \{pe.slot}`);
+            assert_true(pe.code == "query-order", `expected query-order, got \{pe.code}`);
+        },
+    }
+});

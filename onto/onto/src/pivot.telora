@@ -1,0 +1,495 @@
+// Pure pivot-table proof certification and SQLite CTE emission.
+// Strictly localized: pure Int/String/Bool data and order/fd/capability helpers.
+
+use std::array as array;
+use std::fmt as fmt;
+use std::string as string;
+use onto::capability as capability;
+use onto::fd as fd;
+use onto::order as order;
+
+def MAX_COLUMNS_LIMIT: Int = 100;
+def MAX_PAGE_LIMIT: Int = 1000;
+def RANK_AXIS: Int = 0;
+def RANK_SUM: Int = 1;
+def RANK_FIRST: Int = 2;
+def RANK_LAST: Int = 3;
+def RANK_FIRST_LAST_DECLINE: Int = 4;
+def RANK_WINDOW_MEASURE: Int = 5;
+
+type AxisSpec = struct {
+    slot: Int,
+    col_name: String,
+    nullable: Bool,
+    cap_mask: Int,
+    cmp: Int,
+    enum_id: Int,
+    closed: Bool,
+    order_def: Option(order::OrderDef),
+    codes: Array(order::Code),
+};
+
+type ValueSpec = struct {
+    slot: Int,
+    col_name: String,
+    cap_mask: Int,
+    stat: Int,
+    cmp: Int,
+    enum_id: Int,
+};
+
+type RankRule = struct {
+    by: Int,
+    desc: Bool,
+};
+
+type ReplayScoreRef = struct {
+    rel_id: Int,
+    axis_col: String,
+    score_col: String,
+    axis_cmp: Int,
+};
+
+type ReplayScoreSql = struct {
+    sql: String,
+    axis_col: String,
+    score_col: String,
+    axis_cmp: Int,
+};
+
+type PivotInput = struct {
+    population_truncated: Bool,
+    sliced: Bool,
+    visible_slots: Array(Int),
+    unique_keys: Array(Array(Int)),
+    fixed_slots: Array(Int),
+    fds: Array(fd::FdRule),
+    index: AxisSpec,
+    columns: AxisSpec,
+    values: ValueSpec,
+    max_columns: Int,
+    include_empty: Bool,
+    overview: Bool,
+    rank_index: Array(RankRule),
+    rank_columns: Array(RankRule),
+    can_sum_index: Bool,
+    can_sum_columns: Bool,
+    has_replay: Bool,
+};
+
+type PivotCert = struct {
+    index_col: String,
+    columns_col: String,
+    values_col: String,
+    index_cmp: Int,
+    columns_cmp: Int,
+    max_columns: Int,
+    include_empty: Bool,
+    overview: Bool,
+    rank_index: Array(RankRule),
+    rank_columns: Array(RankRule),
+    index_business: Array(String),
+    columns_business: Array(String),
+    index_codes: Array((String, Int)),
+    columns_codes: Array((String, Int)),
+    index_replay: Option(ReplayScoreRef),
+    column_replay: Option(ReplayScoreRef),
+};
+
+def join_s: Fn(Array(String), String) -> String = fn(parts, sep) {
+    let f = array::fold(array::enumerate(parts), fmt::empty(), fn(acc, item) {
+        let acc1 = if item.0 == 0 { acc } else { fmt::write_str(acc, sep) };
+        fmt::write_str(acc1, item.1)
+    });
+    fmt::render(f)
+};
+
+def count_term_in_levels: Fn(order::OrderDef, Int) -> Int = fn(odef, term_id) {
+    array::fold(odef.levels, 0, fn(total, level) {
+        array::fold(level, total, fn(acc, t) {
+            if t == term_id { acc + 1 } else { acc }
+        })
+    })
+};
+
+def bind_axis: Fn(AxisSpec) -> Result((Array(String), Array((String, Int))), String) = fn(ax) {
+    if ax.nullable {
+        Err("pivot axis must be non-null")
+    } else if !capability::can_group(ax.cap_mask) {
+        Err("pivot axis must be groupable")
+    } else if ax.cmp != order::CMP_TEXT && ax.cmp != order::CMP_INT {
+        Err("pivot axis comparison must be text or int")
+    } else if ax.enum_id < 0 {
+        if !capability::can_sort(ax.cap_mask) {
+            Err("unencoded pivot axis must be sortable")
+        } else {
+            Ok(([].ty!(Array(String)), [].ty!(Array((String, Int)))))
+        }
+    } else {
+        match ax.order_def {
+            None => Err("enum pivot axis requires order definition"),
+            Some(odef) => {
+                let len = array::length(ax.codes);
+                let single_wires = len >= 1 && len <= 512 && array::all(ax.codes, fn(code) {
+                    array::length(code.wires) == 1
+                });
+                let injective = single_wires && array::all(ax.codes, fn(code) {
+                    let w = code.wires[0];
+                    order::valid_wire(ax.cmp, w)
+                        && array::length(array::filter(ax.codes, fn(other) {
+                            other.wires[0] == w
+                                || other.label == code.label
+                                || other.term_id == code.term_id
+                        })) == 1
+                        && count_term_in_levels(odef, code.term_id) == 1
+                });
+                if !injective {
+                    Err("enum pivot axis requires an injective codec")
+                } else if !ax.closed && odef.unknown != order::UNKNOWN_LAST {
+                    Err("open enum pivot axis requires unknown=Last")
+                } else {
+                    let levels = order::active_levels(odef, ax.codes, order::DIR_ASC);
+                    let business_wires = array::flat_map(levels, fn(lvl) {
+                        array::map(lvl, fn(code) { code.wires[0] })
+                    });
+                    let wire_ranks = array::flat_map(array::enumerate(levels), fn(entry) {
+                        let rank = entry.0;
+                        array::map(entry.1, fn(code) { (code.wires[0], rank) })
+                    });
+                    Ok((business_wires, wire_ranks))
+                }
+            },
+        }
+    }
+};
+
+def validate_rank_rule: Fn(RankRule, ValueSpec, Bool, Bool) -> Result(Unit, String) = fn(rule, values, can_sum_axis, has_replay) {
+    let by = rule.by;
+    if by == RANK_AXIS {
+        Ok(())
+    } else if by == RANK_SUM {
+        if values.stat == capability::STAT_NONE
+            && capability::has_cap(values.cap_mask, capability::CAP_SUM)
+            && can_sum_axis {
+            Ok(())
+        } else {
+            Err("pivot sum ranking requires non-aggregated SUM capability and summable axis")
+        }
+    } else if by == RANK_WINDOW_MEASURE {
+        if has_replay {
+            Ok(())
+        } else {
+            Err("pivot window measure ranking requires replay")
+        }
+    } else if by == RANK_FIRST || by == RANK_LAST || by == RANK_FIRST_LAST_DECLINE {
+        if capability::can_sort(values.cap_mask) {
+            Ok(())
+        } else {
+            Err("pivot endpoint ranking requires sortable values")
+        }
+    } else {
+        Err("unknown pivot rank rule")
+    }
+};
+
+def validate_rank: Fn(Array(RankRule), ValueSpec, Bool, Bool) -> Result(Unit, String) = fn(rules, values, can_sum_axis, has_replay) {
+    let len = array::length(rules);
+    if len > 2 {
+        Err("pivot rank accepts at most a score rule and one axis tie-breaker")
+    } else if len == 2 && !(rules[0].by != RANK_AXIS && rules[1].by == RANK_AXIS) {
+        Err("pivot rank with 2 rules must be [score, RANK_AXIS]")
+    } else {
+        array::fold(rules, Ok(()).ty!(Result(Unit, String)), fn(acc, rule) {
+            match acc {
+                Err(e) => Err(e),
+                Ok(()) => validate_rank_rule(rule, values, can_sum_axis, has_replay),
+            }
+        })
+    }
+};
+
+def prove_pivot: Fn(PivotInput) -> Result(PivotCert, String) = fn(inp) {
+    if inp.population_truncated || inp.sliced {
+        Err("pivot requires untruncated, unsliced population")
+    } else if inp.max_columns < 1 || inp.max_columns > MAX_COLUMNS_LIMIT {
+        Err("pivot max_columns must be between 1 and 100")
+    } else if inp.index.slot == inp.columns.slot
+        || inp.index.slot == inp.values.slot
+        || inp.columns.slot == inp.values.slot {
+        Err("pivot requires distinct index, columns, and values slots")
+    } else if !fd::contains_int(inp.visible_slots, inp.index.slot)
+        || !fd::contains_int(inp.visible_slots, inp.columns.slot)
+        || !fd::contains_int(inp.visible_slots, inp.values.slot) {
+        Err("pivot requires index, columns, and values slots to be visible")
+    } else if !fd::determines_key(inp.unique_keys, [inp.index.slot, inp.columns.slot], inp.fixed_slots, inp.fds) {
+        Err("pivot requires (index, columns) to uniquely identify rows")
+    } else {
+        match bind_axis(inp.index) {
+            Err(e) => Err(e),
+            Ok(idx_bound) => match bind_axis(inp.columns) {
+                Err(e) => Err(e),
+                Ok(col_bound) => {
+                    let idx_business = idx_bound.0;
+                    let idx_codes = idx_bound.1;
+                    let col_business = col_bound.0;
+                    let col_codes = col_bound.1;
+                    if inp.include_empty && !(inp.index.closed && inp.columns.closed) {
+                        Err("include_empty requires closed domains on both axes")
+                    } else if inp.include_empty
+                        && array::length(inp.rank_columns) == 0
+                        && array::length(col_business) > inp.max_columns {
+                        Err("include_empty column domain exceeds max_columns")
+                    } else if inp.values.enum_id >= 0
+                        || (inp.values.cmp != order::CMP_INT && inp.values.cmp != order::CMP_REAL) {
+                        Err("pivot values must be an unencoded numeric column")
+                    } else if inp.overview
+                        && !(inp.values.stat == capability::STAT_NONE
+                            && capability::has_cap(inp.values.cap_mask, capability::CAP_MEAN)
+                            && capability::has_cap(inp.values.cap_mask, capability::CAP_MIN)
+                            && capability::has_cap(inp.values.cap_mask, capability::CAP_MAX)) {
+                        Err("pivot overview requires non-aggregated Mean, Min, and Max capabilities")
+                    } else {
+                        match validate_rank(inp.rank_index, inp.values, inp.can_sum_index, inp.has_replay) {
+                            Err(e) => Err(e),
+                            Ok(()) => match validate_rank(inp.rank_columns, inp.values, inp.can_sum_columns, inp.has_replay) {
+                                Err(e) => Err(e),
+                                Ok(()) => Ok({
+                                    index_col: inp.index.col_name,
+                                    columns_col: inp.columns.col_name,
+                                    values_col: inp.values.col_name,
+                                    index_cmp: inp.index.cmp,
+                                    columns_cmp: inp.columns.cmp,
+                                    max_columns: inp.max_columns,
+                                    include_empty: inp.include_empty,
+                                    overview: inp.overview,
+                                    rank_index: inp.rank_index,
+                                    rank_columns: inp.rank_columns,
+                                    index_business: idx_business,
+                                    columns_business: col_business,
+                                    index_codes: idx_codes,
+                                    columns_codes: col_codes,
+                                    index_replay: None.ty!(Option(ReplayScoreRef)),
+                                    column_replay: None.ty!(Option(ReplayScoreRef)),
+                                }),
+                            },
+                        }
+                    }
+                },
+            },
+        }
+    }
+};
+
+def prove_display_columns: Fn(PivotCert, Array(RankRule)) -> Result(Array(RankRule), String) = fn(cert, display_rank) {
+    if array::length(cert.rank_columns) > 0 {
+        if display_rank == cert.rank_columns {
+            Ok(display_rank)
+        } else {
+            Err("display column ranking cannot override explicit business rank_columns")
+        }
+    } else {
+        Ok(display_rank)
+    }
+};
+
+def prove_page_budget: Fn(Int, Int) -> Result(Unit, String) = fn(offset, limit) {
+    if offset >= 0 && limit >= 1 && limit <= MAX_PAGE_LIMIT {
+        Ok(())
+    } else {
+        Err("pivot page budget requires offset >= 0 and 1 <= limit <= 1000")
+    }
+};
+
+def quote_ident: Fn(String) -> String = fn(name) {
+    let escaped = string::replace(name, "\"", "\"\"");
+    `"\{escaped}"`
+};
+
+def cmp_expr: Fn(String, Int) -> String = fn(expr, cmp) {
+    if cmp == order::CMP_TEXT {
+        `\{expr} COLLATE BINARY`
+    } else {
+        expr
+    }
+};
+
+def format_wire_lit: Fn(Int, String) -> String = fn(cmp, wire) {
+    if cmp == order::CMP_INT {
+        wire
+    } else if string::byte_len(wire) >= 2
+        && string::byte_at(wire, 0) == 39
+        && string::byte_at(wire, string::byte_len(wire) - 1) == 39 {
+        wire
+    } else {
+        let escaped = string::replace(wire, "'", "''");
+        `'\{escaped}'`
+    }
+};
+
+def business_order: Fn(Array((String, Int)), Int, String, Bool) -> String = fn(codes, cmp, expr, desc) {
+    let dir = if desc { "DESC" } else { "ASC" };
+    let val = cmp_expr(expr, cmp);
+    if array::length(codes) == 0 {
+        `\{val} \{dir}`
+    } else {
+        let cases = join_s(array::map(codes, fn(pair) {
+            let rank = if desc { 0 - pair.1 } else { pair.1 };
+            `WHEN \{format_wire_lit(cmp, pair.0)} THEN \{rank}`
+        }), " ");
+        `CASE \{val} \{cases} ELSE 2147483647 END ASC, \{val} \{dir}`
+    }
+};
+
+def axis_keys_sql: Fn(Array(String), Int, String, Bool) -> String = fn(business, cmp, key_col, include_empty) {
+    if include_empty {
+        if array::length(business) == 0 {
+            "SELECT NULL AS k WHERE 0"
+        } else {
+            let values = join_s(array::map(business, fn(w) {
+                `(\{format_wire_lit(cmp, w)})`
+            }), ", ");
+            `SELECT column1 AS k FROM (VALUES \{values})`
+        }
+    } else {
+        `SELECT DISTINCT \{cmp_expr(key_col, cmp)} AS k FROM cells`
+    }
+};
+
+def score_ctes_sql: Fn(String, String, String, Array((String, Int)), Int, Option(RankRule), Option(ReplayScoreSql)) -> Array(String) = fn(tag, key_col, peer_col, other_codes, other_cmp, score_opt, replay_sql) {
+    match score_opt {
+        None => [].ty!(Array(String)),
+        Some(rule) => {
+            if rule.by == RANK_SUM {
+                [`\{tag}_score AS (SELECT \{key_col} AS k, SUM(v) AS score FROM cells GROUP BY \{key_col})`]
+            } else if rule.by == RANK_WINDOW_MEASURE {
+                match replay_sql {
+                    Some(rs) => {
+                        let k_expr = cmp_expr(`q.\{quote_ident(rs.axis_col)}`, rs.axis_cmp);
+                        let s_expr = `q.\{quote_ident(rs.score_col)}`;
+                        [`\{tag}_score AS (SELECT \{k_expr} AS k, \{s_expr} AS score FROM (\{rs.sql}) q)`]
+                    },
+                    None => [`\{tag}_score AS (SELECT \{key_col} AS k, NULL AS score FROM cells GROUP BY \{key_col})`],
+                }
+            } else {
+                let first = business_order(other_codes, other_cmp, peer_col, False);
+                let ends = `\{tag}_ends AS (SELECT \{key_col} AS k, v, ROW_NUMBER() OVER (PARTITION BY \{key_col} ORDER BY \{first}) AS f, COUNT(*) OVER (PARTITION BY \{key_col}) AS n FROM cells WHERE v IS NOT NULL)`;
+                let f_expr = "MAX(CASE WHEN f = 1 THEN v END)";
+                let l_expr = "MAX(CASE WHEN f = n THEN v END)";
+                let score_expr = if rule.by == RANK_FIRST {
+                    f_expr
+                } else if rule.by == RANK_LAST {
+                    l_expr
+                } else {
+                    `(\{f_expr}) - (\{l_expr})`
+                };
+                [ends, `\{tag}_score AS (SELECT k, \{score_expr} AS score FROM \{tag}_ends GROUP BY k)`]
+            }
+        },
+    }
+};
+
+def axis_ctes_sql: Fn(String, String, String, Array(String), Array((String, Int)), Int, Array((String, Int)), Int, Array(RankRule), Bool, Option(ReplayScoreSql)) -> Array(String) = fn(tag, key_col, peer_col, business, codes, cmp, other_codes, other_cmp, rank, include_empty, replay_sql) {
+    let score_opt = array::find(rank, fn(r) { r.by != RANK_AXIS });
+    let axis_desc = match array::find(rank, fn(r) { r.by == RANK_AXIS }) {
+        Some(r) => r.desc,
+        None => False,
+    };
+    let keys_cte = `\{tag}_keys AS (\{axis_keys_sql(business, cmp, key_col, include_empty)})`;
+    let scores = score_ctes_sql(tag, key_col, peer_col, other_codes, other_cmp, score_opt, replay_sql);
+    let order_sql = business_order(codes, cmp, "a.k", axis_desc);
+    let axis_cte = match score_opt {
+        None => `\{tag}_axis AS (SELECT a.k, ROW_NUMBER() OVER (ORDER BY \{order_sql}) AS pos FROM \{tag}_keys a)`,
+        Some(item) => {
+            let dir = if item.desc { "DESC" } else { "ASC" };
+            let eligible = if item.by == RANK_FIRST_LAST_DECLINE { " WHERE s.score > 0" } else { "" };
+            let join_key = cmp_expr("a.k", cmp);
+            `\{tag}_axis AS (SELECT a.k, ROW_NUMBER() OVER (ORDER BY s.score IS NULL ASC, s.score \{dir}, \{order_sql}) AS pos FROM \{tag}_keys a LEFT JOIN \{tag}_score s ON \{join_key} = s.k\{eligible})`
+        },
+    };
+    array::concat([[keys_cte], scores, [axis_cte]])
+};
+
+def emit_pivot_sql_with_replay: Fn(PivotCert, String, Option(ReplayScoreSql), Option(ReplayScoreSql), Bool) -> String = fn(cert, input_sql, index_replay_sql, column_replay_sql, paged) {
+    let idx_ref = cmp_expr(`q.\{quote_ident(cert.index_col)}`, cert.index_cmp);
+    let col_ref = cmp_expr(`q.\{quote_ident(cert.columns_col)}`, cert.columns_cmp);
+    let val_ref = `q.\{quote_ident(cert.values_col)}`;
+    let cells_cte = `cells AS (SELECT \{idx_ref} AS i, \{col_ref} AS j, \{val_ref} AS v FROM (\{input_sql}) q)`;
+    let row_ctes = axis_ctes_sql(
+        "r", "i", "j",
+        cert.index_business, cert.index_codes, cert.index_cmp,
+        cert.columns_codes, cert.columns_cmp,
+        cert.rank_index, cert.include_empty, index_replay_sql
+    );
+    let col_ctes = axis_ctes_sql(
+        "c", "j", "i",
+        cert.columns_business, cert.columns_codes, cert.columns_cmp,
+        cert.index_codes, cert.index_cmp,
+        cert.rank_columns, cert.include_empty, column_replay_sql
+    );
+    let count_cte = "column_count AS (SELECT COUNT(*) AS n FROM c_axis)";
+    let allowed = if array::length(cert.rank_columns) == 0 {
+        `(SELECT n <= \{cert.max_columns} FROM column_count)`
+    } else {
+        "1"
+    };
+    let business_cols_cte = `business_columns AS (SELECT * FROM c_axis WHERE pos <= \{cert.max_columns} AND \{allowed})`;
+    let cp_cte = "cp AS (SELECT * FROM business_columns)";
+    let ri = cmp_expr("r.k", cert.index_cmp);
+    let cj = cmp_expr("c.k", cert.columns_cmp);
+    let overview_ctes = if cert.overview {
+        [`overview_cells AS (SELECT x.* FROM cells x JOIN r_axis r ON \{ri} = x.i)`]
+    } else {
+        [].ty!(Array(String))
+    };
+    let page_ctes = if paged {
+        [
+            "page_args AS (SELECT CAST(? AS INTEGER) AS lo, CAST(? AS INTEGER) AS n)",
+            "rp AS (SELECT r_axis.* FROM r_axis CROSS JOIN page_args WHERE pos > lo AND pos - lo <= n AND lo >= 0 AND n BETWEEN 1 AND 1000)",
+        ]
+    } else {
+        ["rp AS (SELECT * FROM r_axis)"]
+    };
+    let all_ctes = array::concat([
+        [cells_cte],
+        row_ctes,
+        col_ctes,
+        [count_cte, business_cols_cte, cp_cte],
+        overview_ctes,
+        page_ctes,
+    ]);
+    let overview_union = if cert.overview {
+        ` UNION ALL SELECT 4, NULL, c.pos, NULL, c.k, AVG(x.v), NULL, NULL, MIN(x.v), MAX(x.v), COUNT(x.v) FROM cp c LEFT JOIN overview_cells x ON \{cj} = x.j GROUP BY c.pos, c.k`
+    } else {
+        ""
+    };
+    let result_sql = `SELECT CASE WHEN \{allowed} THEN 0 ELSE 5 END AS kind, NULL AS row_pos, NULL AS column_pos, NULL AS row_key, NULL AS column_key, NULL AS value, (SELECT COUNT(*) FROM r_axis) AS row_total, (SELECT n FROM column_count) AS column_total, NULL AS min_value, NULL AS max_value, NULL AS non_null_count UNION ALL SELECT 1, pos, NULL, k, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM rp UNION ALL SELECT 2, NULL, pos, NULL, k, NULL, NULL, NULL, NULL, NULL, NULL FROM cp UNION ALL SELECT 3, r.pos, c.pos, NULL, NULL, x.v, NULL, NULL, NULL, NULL, NULL FROM cells x JOIN rp r ON \{ri} = x.i JOIN cp c ON \{cj} = x.j\{overview_union}`;
+    `WITH \{join_s(all_ctes, ", ")}, result AS (\{result_sql}) SELECT * FROM result WHERE kind = 5 OR \{allowed} ORDER BY kind, row_pos, column_pos`
+};
+
+def emit_pivot_sql: Fn(PivotCert, String, Bool) -> String = fn(cert, input_sql, paged) {
+    emit_pivot_sql_with_replay(cert, input_sql, None.ty!(Option(ReplayScoreSql)), None.ty!(Option(ReplayScoreSql)), paged)
+};
+
+pub use self::{
+    MAX_COLUMNS_LIMIT,
+    MAX_PAGE_LIMIT,
+    RANK_AXIS,
+    RANK_SUM,
+    RANK_FIRST,
+    RANK_LAST,
+    RANK_FIRST_LAST_DECLINE,
+    RANK_WINDOW_MEASURE,
+    AxisSpec,
+    ValueSpec,
+    RankRule,
+    ReplayScoreRef,
+    ReplayScoreSql,
+    PivotInput,
+    PivotCert,
+    join_s,
+    prove_pivot,
+    prove_display_columns,
+    prove_page_budget,
+    emit_pivot_sql_with_replay,
+    emit_pivot_sql,
+};

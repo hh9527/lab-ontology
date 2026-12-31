@@ -1,0 +1,569 @@
+// Batch 2 measure proof tests: multi-column observation keys, Percent/Ratio units,
+// fanout & re-grouping recovery, padded LEFT JOINs, double reduction / reduce_column / truncation,
+// and SourceStatistic rejection through onto::proof and onto::sql.
+
+use std::array as array;
+use std::string as string;
+use std::test::{ Test, should_ok };
+use onto::table as table;
+use onto::capability as cap;
+use onto::callback as callback;
+use onto::bounds as bounds;
+use onto::measure as measure;
+use onto::proof as proof;
+use onto::sql as sql;
+
+def assert_true: Fn(Bool, String) -> Unit = fn(cond, msg) {
+    if cond { () } else { fail!(msg) }
+};
+
+def assert_eq_int: Fn(Int, Int, String) -> Unit = fn(actual, expected, msg) {
+    if actual == expected { () } else { fail!(`\{msg}: expected \{expected}, got \{actual}`) }
+};
+
+def assert_eq_opt_int: Fn(Option(Int), Option(Int), String) -> Unit = fn(actual, expected, msg) {
+    if actual == expected {
+        ()
+    } else {
+        fail!(`\{msg}: option int mismatch`)
+    }
+};
+
+def assert_err: Fn(Result((proof::ProofCtx, Int), String), String) -> Unit = fn(res, msg) {
+    match res {
+        Err(_) => (),
+        Ok(_) => fail!(`expected Err for \{msg}`),
+    }
+};
+
+def assert_err_msg: Fn(Result((proof::ProofCtx, Int), String), String, String) -> Unit =
+    fn(res, expected_substr, msg) {
+        match res {
+            Err(e) => assert_true(
+                string::contains(e, expected_substr),
+                `\{msg}: expected error containing '\{expected_substr}', got '\{e}'`,
+            ),
+            Ok(_) => fail!(`expected Err for \{msg}`),
+        }
+    };
+
+def unwrap_rel: Fn(Result((proof::ProofCtx, Int), String), String) -> (proof::ProofCtx, Int) =
+    fn(res, msg) {
+        match res {
+            Ok(p) => p,
+            Err(e) => fail!(`\{msg}: \{e}`),
+        }
+    };
+
+def get_rel: Fn(proof::ProofCtx, Int) -> proof::RelState = fn(ctx, rid) {
+    match proof::rel_at(ctx, rid) {
+        Ok(r) => r,
+        Err(e) => fail!(e),
+    }
+};
+
+def slot_of: Fn(proof::ProofCtx, Int, Int) -> Int = fn(ctx, rid, fid) {
+    match proof::find_slot(ctx, rid, fid) {
+        Some(s) => s,
+        None => fail!(`missing slot for fid \{fid}`),
+    }
+};
+
+def slot_of_alias_fid: Fn(proof::ProofCtx, Int, Int, Int) -> Int = fn(ctx, rid, alias_idx, fid) {
+    let rel = get_rel(ctx, rid);
+    match array::find(rel.features.visible_slots, fn(sid) {
+        proof::slot_alias(ctx, sid) == alias_idx && proof::slot_field_id(ctx, sid) == fid
+    }) {
+        Some(s) => s,
+        None => fail!(`missing slot for alias \{alias_idx} fid \{fid}`),
+    }
+};
+
+def last_visible_slot: Fn(proof::ProofCtx, Int) -> Int = fn(ctx, rid) {
+    let vis = get_rel(ctx, rid).features.visible_slots;
+    match array::get(vis, array::length(vis) - 1) {
+        Some(s) => s,
+        None => fail!("no visible slots"),
+    }
+};
+
+def emit_ok: Fn(proof::ProofCtx, Int, String) -> String = fn(ctx, rid, msg) {
+    match sql::emit_sql(ctx, rid, callback::default_callbacks()) {
+        Ok(s) => s,
+        Err(e) => fail!(`\{msg} emit_sql failed: \{e}`),
+    }
+};
+
+// ============================================================================
+// 1. Multi-column observation_key = (tenant, device, ts), additive_axis = device
+// ============================================================================
+
+def obs_key_model: Fn() -> table::StaticModel = fn() {
+    let base = table::empty_model();
+    // fields: 0=tenant, 1=device, 2=ts, 3=watts (additive_axis=1)
+    base <~ {
+        strings: ["PowerObs", "power_obs", "tenant", "device", "ts", "watts"],
+        datasets: [0, 1, table::DS_BASE, -1, 0, 3, 0, 4],
+        ds_pred_cb: [-1],
+        dataset_keys: [0, 1, 2],
+        fields: [
+            0, 2, 2, table::TY_TEXT, 0, 0,
+            0, 3, 3, table::TY_TEXT, 0, 0,
+            0, 4, 4, table::TY_INT,  0, 0,
+            0, 5, 5, table::TY_INT,  0, 1,
+        ],
+        field_caps: [
+            cap::CAP_ALL_DEFAULT,
+            cap::CAP_ALL_DEFAULT,
+            cap::CAP_ALL_DEFAULT,
+            cap::CAP_ADDITIVE_DEFAULT,
+        ],
+        field_stats: [
+            cap::STAT_NONE,
+            cap::STAT_NONE,
+            cap::STAT_NONE,
+            cap::STAT_NONE,
+        ],
+        field_unit: [
+            measure::UNIT_NONE,
+            measure::UNIT_NONE,
+            measure::UNIT_NONE,
+            measure::UNIT_WATTS,
+        ],
+        field_additive_axis: [-1, -1, -1, 1],
+        ds_obs_unique: [1],
+    }
+};
+
+pub def test_multi_col_observation_key: Test = should_ok(fn() {
+    let s0 = unwrap_rel(proof::scan(proof::new_ctx(obs_key_model()), 0), "scan obs_key_model");
+    let tenant_s = slot_of(s0.0, s0.1, 0);
+    let ts_s = slot_of(s0.0, s0.1, 2);
+    let watts_s = slot_of(s0.0, s0.1, 3);
+
+    // SUM(watts) GROUP BY [tenant, ts] -> succeeds
+    let g_ok = unwrap_rel(
+        proof::reduce(s0.0, s0.1, cap::CAP_SUM, [tenant_s, ts_s], Some(watts_s), "total_watts"),
+        "SUM(watts) GROUP BY [tenant, ts]",
+    );
+    let q_ok = emit_ok(g_ok.0, g_ok.1, "SUM(watts) GROUP BY [tenant, ts]");
+    assert_true(string::contains(q_ok, "SUM(t0.\"watts\") AS \"total_watts\""), `expected SUM SQL: \{q_ok}`);
+    assert_true(string::contains(q_ok, "GROUP BY t0.\"tenant\", t0.\"ts\""), `expected GROUP BY SQL: \{q_ok}`);
+
+    // filter_const(tenant, "=", "t1") |> project([ts, watts]) |> SUM(watts) GROUP BY [ts]
+    // hidden raw `fixed` slot survives projection -> succeeds!
+    let ft = unwrap_rel(proof::filter_const(s0.0, s0.1, tenant_s, "=", "t1", -1), "fix tenant=t1");
+    let fp = unwrap_rel(proof::project(ft.0, ft.1, [ts_s, watts_s]), "project [ts, watts]");
+    let g_hidden = unwrap_rel(
+        proof::reduce(fp.0, fp.1, cap::CAP_SUM, [ts_s], Some(watts_s), "t1_watts"),
+        "SUM after hidden fixed tenant",
+    );
+    let q_hidden = emit_ok(g_hidden.0, g_hidden.1, "SUM after hidden fixed tenant");
+    assert_true(string::contains(q_hidden, "SUM(t0.\"watts\") AS \"t1_watts\""), `expected SUM SQL: \{q_hidden}`);
+    assert_true(string::contains(q_hidden, "t0.\"tenant\" = 't1'"), `expected tenant filter SQL: \{q_hidden}`);
+
+    // project([ts, watts]) |> SUM(watts) GROUP BY [ts] (without fixing tenant) -> REJECTED!
+    let p_unfixed = unwrap_rel(proof::project(s0.0, s0.1, [ts_s, watts_s]), "project unfixed [ts, watts]");
+    assert_err(
+        proof::reduce(p_unfixed.0, p_unfixed.1, cap::CAP_SUM, [ts_s], Some(watts_s), "bad_watts"),
+        "SUM without fixing or grouping tenant",
+    );
+
+    // Two fixed slots (tenant, ts) -> global SUM(watts) (group = []) -> succeeds!
+    let fts = unwrap_rel(proof::filter_const(ft.0, ft.1, ts_s, "=", "100", -1), "fix ts=100");
+    let g_global = unwrap_rel(
+        proof::reduce(fts.0, fts.1, cap::CAP_SUM, [].ty!(Array(Int)), Some(watts_s), "global_watts"),
+        "global SUM with two fixed slots",
+    );
+    let q_global = emit_ok(g_global.0, g_global.1, "global SUM");
+    assert_true(string::contains(q_global, "SUM(t0.\"watts\") AS \"global_watts\""), `expected global SUM SQL: \{q_global}`);
+    assert_true(!string::contains(q_global, "GROUP BY"), `expected no GROUP BY for global SUM: \{q_global}`);
+});
+
+// ============================================================================
+// 2. Percent & Ratio units, CAP_COUNT with measure, SourceStatistic rejection,
+//    Double reduction, reduce_column, & Truncation
+// ============================================================================
+
+def units_and_stats_model: Fn() -> table::StaticModel = fn() {
+    let base = table::empty_model();
+    // fields:
+    // 0: id          (key)
+    // 1: pct         (UNIT_PERCENT, CAP_ADDITIVE_DEFAULT, STAT_NONE)
+    // 2: ratio       (UNIT_RATIO,   CAP_ADDITIVE_DEFAULT, STAT_NONE)
+    // 3: watts       (UNIT_WATTS,   CAP_ADDITIVE_DEFAULT, STAT_NONE)
+    // 4: avg_watts   (UNIT_WATTS,   CAP_ADDITIVE_DEFAULT, STAT_MEAN)
+    // 5: ratio_watts (UNIT_WATTS,   CAP_ADDITIVE_DEFAULT, STAT_RATIO)
+    base <~ {
+        strings: ["Metrics", "metrics", "id", "pct", "ratio", "watts", "avg_watts", "ratio_watts"],
+        datasets: [0, 1, table::DS_BASE, -1, 0, 1, 0, 6],
+        ds_pred_cb: [-1],
+        dataset_keys: [0],
+        fields: [
+            0, 2, 2, table::TY_INT,   0, 0,
+            0, 3, 3, table::TY_FLOAT, 0, 1,
+            0, 4, 4, table::TY_FLOAT, 0, 1,
+            0, 5, 5, table::TY_INT,   0, 1,
+            0, 6, 6, table::TY_FLOAT, 0, 1,
+            0, 7, 7, table::TY_FLOAT, 0, 1,
+        ],
+        field_caps: [
+            cap::CAP_ALL_DEFAULT,
+            cap::CAP_ADDITIVE_DEFAULT,
+            cap::CAP_ADDITIVE_DEFAULT,
+            cap::CAP_ADDITIVE_DEFAULT,
+            cap::CAP_ADDITIVE_DEFAULT,
+            cap::CAP_ADDITIVE_DEFAULT,
+        ],
+        field_stats: [
+            cap::STAT_NONE,
+            cap::STAT_NONE,
+            cap::STAT_NONE,
+            cap::STAT_NONE,
+            cap::STAT_MEAN,
+            cap::STAT_RATIO,
+        ],
+        field_unit: [
+            measure::UNIT_NONE,
+            measure::UNIT_PERCENT,
+            measure::UNIT_RATIO,
+            measure::UNIT_WATTS,
+            measure::UNIT_WATTS,
+            measure::UNIT_WATTS,
+        ],
+        field_additive_axis: [-1, 0, 0, 0, 0, 0],
+        ds_obs_unique: [1],
+    }
+};
+
+pub def test_percent_ratio_and_count_rules: Test = should_ok(fn() {
+    let s0 = unwrap_rel(proof::scan(proof::new_ctx(units_and_stats_model()), 0), "scan units_and_stats_model");
+    let id_s = slot_of(s0.0, s0.1, 0);
+    let pct_s = slot_of(s0.0, s0.1, 1);
+    let ratio_s = slot_of(s0.0, s0.1, 2);
+    let watts_s = slot_of(s0.0, s0.1, 3);
+
+    // MEAN / MIN / MAX on Percent succeed & emit AVG / MIN / MAX
+    let g_mean = unwrap_rel(
+        proof::reduce(s0.0, s0.1, cap::CAP_MEAN, [id_s], Some(pct_s), "avg_pct"),
+        "MEAN on Percent",
+    );
+    let q_mean = emit_ok(g_mean.0, g_mean.1, "MEAN on Percent");
+    assert_true(string::contains(q_mean, "AVG(t0.\"pct\") AS \"avg_pct\""), `expected AVG SQL: \{q_mean}`);
+
+    let g_min = unwrap_rel(
+        proof::reduce(s0.0, s0.1, cap::CAP_MIN, [id_s], Some(pct_s), "min_pct"),
+        "MIN on Percent",
+    );
+    let q_min = emit_ok(g_min.0, g_min.1, "MIN on Percent");
+    assert_true(string::contains(q_min, "MIN(t0.\"pct\") AS \"min_pct\""), `expected MIN SQL: \{q_min}`);
+
+    let g_max = unwrap_rel(
+        proof::reduce(s0.0, s0.1, cap::CAP_MAX, [id_s], Some(pct_s), "max_pct"),
+        "MAX on Percent",
+    );
+    let q_max = emit_ok(g_max.0, g_max.1, "MAX on Percent");
+    assert_true(string::contains(q_max, "MAX(t0.\"pct\") AS \"max_pct\""), `expected MAX SQL: \{q_max}`);
+
+    // SUM on Percent and Ratio REJECTED even if CAP_SUM is set
+    assert_err_msg(
+        proof::reduce(s0.0, s0.1, cap::CAP_SUM, [id_s], Some(pct_s), "bad_pct_sum"),
+        "Percent",
+        "SUM on Percent rejected",
+    );
+    assert_err_msg(
+        proof::reduce(s0.0, s0.1, cap::CAP_SUM, [id_s], Some(ratio_s), "bad_ratio_sum"),
+        "Ratio",
+        "SUM on Ratio rejected",
+    );
+
+    // CAP_COUNT with Some(measure_slot) REJECTED
+    assert_err_msg(
+        proof::reduce(s0.0, s0.1, cap::CAP_COUNT, [id_s], Some(watts_s), "bad_cnt"),
+        "Count",
+        "CAP_COUNT with measure_slot rejected",
+    );
+});
+
+pub def test_source_statistic_rejected: Test = should_ok(fn() {
+    let s0 = unwrap_rel(proof::scan(proof::new_ctx(units_and_stats_model()), 0), "scan units_and_stats_model");
+    let id_s = slot_of(s0.0, s0.1, 0);
+    let mean_s = slot_of(s0.0, s0.1, 4);
+    let ratio_s = slot_of(s0.0, s0.1, 5);
+
+    // STAT_MEAN cannot be reduced with MEAN/SUM/MAX even if numeric, unit-bearing, CAP_ADDITIVE_DEFAULT
+    assert_err(proof::reduce(s0.0, s0.1, cap::CAP_MEAN, [id_s], Some(mean_s), "m1"), "MEAN on STAT_MEAN");
+    assert_err(proof::reduce(s0.0, s0.1, cap::CAP_SUM,  [id_s], Some(mean_s), "m2"), "SUM on STAT_MEAN");
+    assert_err(proof::reduce(s0.0, s0.1, cap::CAP_MAX,  [id_s], Some(mean_s), "m3"), "MAX on STAT_MEAN");
+
+    // STAT_RATIO cannot be reduced with MEAN/SUM/MAX even if numeric, unit-bearing, CAP_ADDITIVE_DEFAULT
+    assert_err(proof::reduce(s0.0, s0.1, cap::CAP_MEAN, [id_s], Some(ratio_s), "r1"), "MEAN on STAT_RATIO");
+    assert_err(proof::reduce(s0.0, s0.1, cap::CAP_SUM,  [id_s], Some(ratio_s), "r2"), "SUM on STAT_RATIO");
+    assert_err(proof::reduce(s0.0, s0.1, cap::CAP_MAX,  [id_s], Some(ratio_s), "r3"), "MAX on STAT_RATIO");
+});
+
+pub def test_double_reduction_reduce_column_and_truncation: Test = should_ok(fn() {
+    let s0 = unwrap_rel(proof::scan(proof::new_ctx(units_and_stats_model()), 0), "scan units_and_stats_model");
+    let id_s = slot_of(s0.0, s0.1, 0);
+    let watts_s = slot_of(s0.0, s0.1, 3);
+
+    // First reduction produces GRAIN_REDUCED
+    let g1 = unwrap_rel(
+        proof::reduce(s0.0, s0.1, cap::CAP_SUM, [id_s], Some(watts_s), "total_watts"),
+        "initial SUM",
+    );
+    assert_eq_int(get_rel(g1.0, g1.1).features.grain, proof::GRAIN_REDUCED, "grain is GRAIN_REDUCED");
+    let g1_id = slot_of(g1.0, g1.1, 0);
+    let total_slot = last_visible_slot(g1.0, g1.1);
+
+    // reduce after reduce -> REJECTED
+    assert_err(
+        proof::reduce(g1.0, g1.1, cap::CAP_MAX, [g1_id], Some(total_slot), "bad_double"),
+        "reduce after reduce rejected",
+    );
+
+    // reduce_column(CAP_MAX) on GRAIN_REDUCED -> SUCCEEDS with bounds::ONE and subquery SQL
+    let rc_max = unwrap_rel(
+        proof::reduce_column(g1.0, g1.1, cap::CAP_MAX, total_slot, "max_watts"),
+        "reduce_column CAP_MAX",
+    );
+    let rc_bounds = get_rel(rc_max.0, rc_max.1).features.bounds;
+    assert_eq_int(rc_bounds.lower, bounds::ONE.lower, "reduce_column bounds.lower == 1");
+    assert_eq_opt_int(rc_bounds.upper, bounds::ONE.upper, "reduce_column bounds.upper == Some(1)");
+    let q_rc = emit_ok(rc_max.0, rc_max.1, "reduce_column CAP_MAX");
+    assert_true(
+        string::contains(q_rc, "SELECT MAX(sub.\"total_watts\") AS \"max_watts\" FROM (") && string::contains(q_rc, ") AS sub"),
+        `expected subquery MAX SQL: \{q_rc}`,
+    );
+
+    // reduce_column(CAP_SUM) -> REJECTED
+    assert_err(
+        proof::reduce_column(g1.0, g1.1, cap::CAP_SUM, total_slot, "bad_rc_sum"),
+        "reduce_column CAP_SUM rejected",
+    );
+
+    // reduce(CAP_MAX) after order_by |> slice -> REJECTED (observations cleared on truncation)
+    let ord = unwrap_rel(proof::order_by(s0.0, s0.1, [(id_s, True)]), "order_by id");
+    let sl = unwrap_rel(proof::slice(ord.0, ord.1, 10, 0), "slice");
+    assert_eq_int(array::length(get_rel(sl.0, sl.1).features.observations), 0, "slice clears observations");
+    assert_err(
+        proof::reduce(sl.0, sl.1, cap::CAP_MAX, [id_s], Some(watts_s), "bad_after_slice"),
+        "reduce(CAP_MAX) after order_by |> slice rejected",
+    );
+});
+
+// ============================================================================
+// 3. Fanout & Re-grouping Recovery (1:N, N:1, project drop, distinct recovery)
+// ============================================================================
+
+def fanout_model: Fn() -> table::StaticModel = fn() {
+    let base = table::empty_model();
+    // Datasets:
+    // 0: Devices (0=device_id [key], 1=site_id, 2=power_watts [UNIT_WATTS, axis=0])
+    // 1: Alarms  (3=alarm_id  [key], 4=device_fk, 5=severity)
+    // 2: Sites   (6=site_pk   [key], 7=region, 8=capacity_kw [UNIT_KILOWATTS, axis=6])
+    // Relations:
+    // 0: device_alarms (Devices -> Alarms, ONE_TO_MANY, inner, 0 = 4)
+    // 1: device_site   (Devices -> Sites,  MANY_TO_ONE, inner, 1 = 6)
+    base <~ {
+        strings: [
+            "Devices", "devices", "Alarms", "alarms", "Sites", "sites",
+            "device_id", "site_id", "power_watts",
+            "alarm_id", "device_fk", "severity",
+            "site_pk", "region", "capacity_kw",
+            "device_alarms", "device_site",
+        ],
+        datasets: [
+            0, 1, table::DS_BASE, -1, 0, 1, 0, 3,
+            2, 3, table::DS_BASE, -1, 1, 1, 3, 3,
+            4, 5, table::DS_BASE, -1, 2, 1, 6, 3,
+        ],
+        ds_pred_cb: [-1, -1, -1],
+        dataset_keys: [0, 3, 6],
+        fields: [
+            0, 6,  6,  table::TY_INT,  0, 0,
+            0, 7,  7,  table::TY_INT,  0, 0,
+            0, 8,  8,  table::TY_INT,  0, 1,
+            1, 9,  9,  table::TY_INT,  0, 0,
+            1, 10, 10, table::TY_INT,  0, 0,
+            1, 11, 11, table::TY_TEXT, 0, 0,
+            2, 12, 12, table::TY_INT,  0, 0,
+            2, 13, 13, table::TY_TEXT, 0, 0,
+            2, 14, 14, table::TY_INT,  0, 1,
+        ],
+        relations: [
+            15, 0, 1, table::CARD_ONE_TO_MANY,  0, 1, 0,
+            16, 0, 2, table::CARD_MANY_TO_ONE, 1, 1, 0,
+        ],
+        rel_join_pairs: [
+            0, 4,
+            1, 6,
+        ],
+        field_caps: [
+            cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT, cap::CAP_ADDITIVE_DEFAULT,
+            cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT,
+            cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT, cap::CAP_ADDITIVE_DEFAULT,
+        ],
+        field_stats: [
+            cap::STAT_NONE, cap::STAT_NONE, cap::STAT_NONE,
+            cap::STAT_NONE, cap::STAT_NONE, cap::STAT_NONE,
+            cap::STAT_NONE, cap::STAT_NONE, cap::STAT_NONE,
+        ],
+        field_unit: [
+            measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_WATTS,
+            measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_NONE,
+            measure::UNIT_NONE, measure::UNIT_NONE, measure::UNIT_KILOWATTS,
+        ],
+        field_additive_axis: [
+            -1, -1, 0,
+            -1, -1, -1,
+            -1, -1, 6,
+        ],
+        ds_obs_unique: [1, 1, 1],
+    }
+};
+
+pub def test_fanout_and_recovery: Test = should_ok(fn() {
+    let s0 = unwrap_rel(proof::scan(proof::new_ctx(fanout_model()), 0), "scan Devices");
+
+    // 1:N join (Devices -> Alarms)
+    let j1n = unwrap_rel(proof::associate(s0.0, s0.1, 0), "Devices -> Alarms");
+    let dev_id = slot_of_alias_fid(j1n.0, j1n.1, 0, 0);
+    let site_id = slot_of_alias_fid(j1n.0, j1n.1, 0, 1);
+    let watts = slot_of_alias_fid(j1n.0, j1n.1, 0, 2);
+    let alarm_id = slot_of_alias_fid(j1n.0, j1n.1, 1, 3);
+
+    // SUM(power_watts) GROUP BY [site_id] -> REJECTED
+    assert_err(
+        proof::reduce(j1n.0, j1n.1, cap::CAP_SUM, [site_id], Some(watts), "bad_sum"),
+        "1:N SUM(power_watts) GROUP BY [site_id] rejected",
+    );
+
+    // SUM(power_watts) GROUP BY [site_id, alarm_id] -> RECOVERED & SUCCEEDS
+    let g_rec = unwrap_rel(
+        proof::reduce(j1n.0, j1n.1, cap::CAP_SUM, [site_id, alarm_id], Some(watts), "sum_by_alarm"),
+        "1:N SUM(power_watts) GROUP BY [site_id, alarm_id]",
+    );
+    let q_rec = emit_ok(g_rec.0, g_rec.1, "1:N recovered SUM");
+    assert_true(string::contains(q_rec, "SUM(t0.\"power_watts\") AS \"sum_by_alarm\""), `expected recovered SUM: \{q_rec}`);
+
+    // MAX(power_watts) GROUP BY [site_id] -> SUCCEEDS (extrema tolerate fanout)
+    let g_ext = unwrap_rel(
+        proof::reduce(j1n.0, j1n.1, cap::CAP_MAX, [site_id], Some(watts), "max_watts"),
+        "1:N MAX(power_watts) GROUP BY [site_id]",
+    );
+    let q_ext = emit_ok(g_ext.0, g_ext.1, "1:N MAX");
+    assert_true(string::contains(q_ext, "MAX(t0.\"power_watts\") AS \"max_watts\""), `expected MAX SQL: \{q_ext}`);
+
+    // Dropping peer key (alarm_id) via project makes fanout permanently unrecoverable
+    let p_drop = unwrap_rel(proof::project(j1n.0, j1n.1, [dev_id, site_id, watts]), "project dropping alarm_id");
+    assert_err(
+        proof::reduce(p_drop.0, p_drop.1, cap::CAP_SUM, [dev_id, site_id], Some(watts), "bad_dropped"),
+        "dropped peer key cannot recover fanout by grouping on remaining cols",
+    );
+
+    // distinct on complete unpadded observation key recovers fanout!
+    let dist = unwrap_rel(proof::distinct(p_drop.0, p_drop.1), "distinct on Devices key");
+    let g_dist = unwrap_rel(
+        proof::reduce(dist.0, dist.1, cap::CAP_SUM, [site_id], Some(watts), "dist_watts"),
+        "SUM after distinct on complete unpadded observation key",
+    );
+    let q_dist = emit_ok(g_dist.0, g_dist.1, "distinct recovery SUM");
+    assert_true(string::contains(q_dist, "SELECT DISTINCT"), `expected SELECT DISTINCT: \{q_dist}`);
+
+    // N:1 join (Devices -> Sites)
+    let jn1 = unwrap_rel(proof::associate(s0.0, s0.1, 1), "Devices -> Sites");
+    let n1_dev_id = slot_of_alias_fid(jn1.0, jn1.1, 0, 0);
+    let n1_region = slot_of_alias_fid(jn1.0, jn1.1, 1, 7);
+    let n1_cap = slot_of_alias_fid(jn1.0, jn1.1, 1, 8);
+
+    // SUM(capacity_kw) GROUP BY [region] -> REJECTED
+    assert_err(
+        proof::reduce(jn1.0, jn1.1, cap::CAP_SUM, [n1_region], Some(n1_cap), "bad_cap_sum"),
+        "N:1 SUM(capacity_kw) GROUP BY [region] rejected",
+    );
+
+    // filter_const(device_id, "=", "1") |> SUM(capacity_kw) GROUP BY [region] -> RECOVERED via measure::fix
+    let n1_fix = unwrap_rel(proof::filter_const(jn1.0, jn1.1, n1_dev_id, "=", "1", -1), "fix device_id=1");
+    let g_n1 = unwrap_rel(
+        proof::reduce(n1_fix.0, n1_fix.1, cap::CAP_SUM, [n1_region], Some(n1_cap), "cap_sum"),
+        "N:1 SUM(capacity_kw) recovered via fix(device_id)",
+    );
+    let q_n1 = emit_ok(g_n1.0, g_n1.1, "N:1 recovered SUM");
+    assert_true(string::contains(q_n1, "SUM(t1.\"capacity_kw\") AS \"cap_sum\""), `expected N:1 recovered SUM: \{q_n1}`);
+});
+
+// ============================================================================
+// 4. Padded LEFT JOIN (Devices LEFT JOIN DevicePowerExt, 1:1)
+// ============================================================================
+
+def padded_left_model: Fn() -> table::StaticModel = fn() {
+    let base = table::empty_model();
+    // Datasets:
+    // 0: Devices        (0=device_id [key], 1=site_id), ds_obs_unique = -1 (no left obs source!)
+    // 1: DevicePowerExt (2=ext_device_id [key], 3=rated_watts [UNIT_WATTS, axis=2]), ds_obs_unique = 1
+    // Relation:
+    // 0: device_ext (Devices LEFT JOIN DevicePowerExt, ONE_TO_ONE, nullable_right=1, 0 = 2)
+    base <~ {
+        strings: ["Devices", "devices", "DevicePowerExt", "device_power_ext", "device_id", "site_id", "ext_device_id", "rated_watts", "device_ext"],
+        datasets: [
+            0, 1, table::DS_BASE, -1, 0, 1, 0, 2,
+            2, 3, table::DS_BASE, -1, 1, 1, 2, 2,
+        ],
+        ds_pred_cb: [-1, -1],
+        dataset_keys: [0, 2],
+        fields: [
+            0, 4, 4, table::TY_INT, 0, 0,
+            0, 5, 5, table::TY_INT, 0, 0,
+            1, 6, 6, table::TY_INT, 0, 0,
+            1, 7, 7, table::TY_INT, 0, 1,
+        ],
+        relations: [
+            8, 0, 1, table::CARD_ONE_TO_ONE, 0, 1, 1,
+        ],
+        rel_join_pairs: [0, 2],
+        field_caps: [
+            cap::CAP_ALL_DEFAULT, cap::CAP_ALL_DEFAULT,
+            cap::CAP_ALL_DEFAULT, cap::CAP_ADDITIVE_DEFAULT,
+        ],
+        field_stats: [
+            cap::STAT_NONE, cap::STAT_NONE,
+            cap::STAT_NONE, cap::STAT_NONE,
+        ],
+        field_unit: [
+            measure::UNIT_NONE, measure::UNIT_NONE,
+            measure::UNIT_NONE, measure::UNIT_WATTS,
+        ],
+        field_additive_axis: [-1, -1, -1, 2],
+        ds_obs_unique: [-1, 1],
+    }
+};
+
+pub def test_padded_left_join_right_source: Test = should_ok(fn() {
+    let s0 = unwrap_rel(proof::scan(proof::new_ctx(padded_left_model()), 0), "scan Devices");
+    let j = unwrap_rel(proof::associate_mode(s0.0, s0.1, 0, True), "Devices LEFT JOIN DevicePowerExt");
+    let site_id = slot_of_alias_fid(j.0, j.1, 0, 1);
+    let rated = slot_of_alias_fid(j.0, j.1, 1, 3);
+
+    // MEAN(rated_watts) and MAX(rated_watts) on right source -> SUCCEED
+    let g_mean = unwrap_rel(
+        proof::reduce(j.0, j.1, cap::CAP_MEAN, [site_id], Some(rated), "avg_rated"),
+        "MEAN on padded right source",
+    );
+    let q_mean = emit_ok(g_mean.0, g_mean.1, "MEAN on padded right source");
+    assert_true(string::contains(q_mean, "AVG(t1.\"rated_watts\") AS \"avg_rated\""), `expected AVG SQL: \{q_mean}`);
+
+    let g_max = unwrap_rel(
+        proof::reduce(j.0, j.1, cap::CAP_MAX, [site_id], Some(rated), "max_rated"),
+        "MAX on padded right source",
+    );
+    let q_max = emit_ok(g_max.0, g_max.1, "MAX on padded right source");
+    assert_true(string::contains(q_max, "MAX(t1.\"rated_watts\") AS \"max_rated\""), `expected MAX SQL: \{q_max}`);
+
+    // Observation reduce(CAP_COUNT, [], None) on right-only padded source -> REJECTED
+    assert_err_msg(
+        proof::reduce(j.0, j.1, cap::CAP_COUNT, [].ty!(Array(Int)), None.ty!(Option(Int)), "obs_cnt"),
+        "observation count requires an unpadded source",
+        "CAP_COUNT on right-only padded source rejected",
+    );
+});

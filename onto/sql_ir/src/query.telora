@@ -1,0 +1,5445 @@
+use crate::util as util;
+use std::seq as seq;
+use std::array as array;
+use std::string as string;
+use std::value::{ScalarValue as Val};
+
+type Query = struct {
+    sql: String,
+    bindings: Array(Val),
+};
+
+type ColumnRef = struct {
+    source: String,
+    column: String,
+};
+
+type UtcBucketUnit = enum {
+    Year,
+    Quarter,
+    Week,
+    Hour,
+    Day,
+    Month
+};
+type UtcBucketEncoding = enum {
+    DateTimeUtc,
+    Date,
+    EpochMillis
+};
+type UtcBucketSpec = struct {
+    unit: UtcBucketUnit,
+    encoding: UtcBucketEncoding
+};
+
+type UnitSuffixScale = struct {
+    suffix: String,
+    scale: Float,
+};
+type CheckedParseKind = enum {
+    NonNegativeInt,
+    NonNegativeDecimal,
+    NumberWithUnit(Array(UnitSuffixScale)),
+};
+type ScalarFunction = enum {
+    Substr,
+    Instr,
+    // Binary ordering: SQLite BINARY / PostgreSQL C, not locale ordering.
+    BinaryText,
+    // Case-sensitive matching; portable callers use the documented common subset.
+    // SQLite executors must register regexp(pattern, value), preserving NULL.
+    RegexMatch,
+    CheckedParse(CheckedParseKind),
+    If,
+    Add,
+    Sub,
+    QuantityScale(Float),
+    // SQL division; pair ranking casts to double precision and guards zero.
+    Div,
+    // Folds ASCII A-Z only.
+    Lower,
+    Length,
+    UtcDaysAgo,
+    // Calendar bucket start, preserving the input logical type and NULL.
+    UtcTimeBucket(UtcBucketSpec),
+    EpochMillisToUtc,
+    ZonedTimeBucket(UtcBucketUnit),
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Not,
+    IsNotNull,
+    BoolConst(Bool),
+};
+
+// Arity belongs to the call itself; source visibility and
+// profile capabilities remain contextual Plan checks.
+@check(
+    fn(call) {
+        if scalar_call_valid(call.function, call.args) {
+            Ok(())
+        } else {
+            Err(blame!("invalid scalar call arity", call.args))
+        }
+    }
+)
+type ScalarCall = struct {
+    function: ScalarFunction,
+    args: Array(Expr),
+};
+
+type Expr = enum {
+    Exists(Exists),
+    Parameter(Int),
+    Column(ColumnRef),
+    AllocatedBind(AllocatedBinding),
+    Scalar(ScalarCall),
+};
+
+type AllocatedBinding = struct {
+    index: Int
+};
+
+type AggregateFunction = enum {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    Latest,
+};
+
+type LatestOrder = struct {
+    time: ColumnRef,
+    ties: Array(ColumnRef)
+};
+
+// Aggregate-local row filter; narrows only this aggregate's input rows.
+type AggregateCall = struct {
+    function: AggregateFunction,
+    arg: Expr,
+    distinct: Bool,
+    filter: Option(Expr),
+    alias: String,
+    latest: Option(LatestOrder),
+};
+
+type ComputedOp = enum {
+    Add,
+    Sub,
+};
+
+type ComputedAggregate = struct {
+    op: ComputedOp,
+    left: String,
+    right: String,
+    alias: String,
+};
+
+type SelectItem = enum {
+    Expr(Expr),
+    NamedExpr(NamedExprItem),
+    Aggregate(AggregateCall),
+    Computed(ComputedAggregate),
+};
+
+type NamedExprItem = struct {
+    expr: Expr,
+    alias: String
+};
+
+type HavingOp = enum {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+};
+
+type HavingMeasure = enum {
+    Ref(AggregateRef),
+    Call(AggregateCall),
+};
+
+type Having = struct {
+    op: HavingOp,
+    measure: HavingMeasure,
+    threshold: Expr,
+};
+
+pub type Extension = struct {
+    table: String,
+    keys: Array(String),
+    columns: Array(String)
+};
+
+pub type MatchGroup = struct {
+    pairs: Array((String, String)),
+    identity: Option(String),
+    marker: String,
+};
+
+type Source = struct {
+    extension: Option(Extension),
+    match_groups: Array(MatchGroup),
+    uuid_columns: Array(String),
+    alias: String,
+    table: String,
+    scope: Option(Expr),
+};
+
+pub def match_group_needs_lookup: Fn(MatchGroup) -> Bool = fn(group) {
+    match group.identity {
+        None => True,
+        Some(_) => !array::all(group.pairs, fn(pair) { pair.0 == pair.1 }),
+    }
+};
+
+pub def source_match_groups: Fn(Source, String, Array(String), Fn(String) -> String, String) -> String =
+fn(source, base, lookups, quote, text_type) {
+    source_match_projection(source, base, lookups, quote, text_type, None)
+};
+
+pub def source_match_projection: Fn(Source, String, Array(String), Fn(String) -> String, String, Option(Array(String))) -> String =
+fn(source, base, lookups, quote, text_type, columns) {
+    if source.match_groups == [] {
+        base
+    } else {
+        let is_uuid = fn(column: String) {
+            text_type != "" && array::any(source.uuid_columns, fn(c) { c == column })
+        };
+        let lookup_key = fn(column) {
+            let qualified = `match_input.\{quote(column)}`;
+            if is_uuid(column) { `CAST(\{qualified} AS \{text_type})` } else { qualified }
+        };
+        let base_key = fn(column) {
+            let qualified = `match_base.\{quote(column)}`;
+            if is_uuid(column) { `CAST(\{qualified} AS \{text_type})` } else { qualified }
+        };
+        let initial: (Array(String), Array(String), Int) = ([], [], 0);
+        let built = array::fold(array::enumerate(source.match_groups), initial, fn(state, item) {
+            let group = item.1;
+            let marker = quote(group.marker);
+            if !match_group_needs_lookup(group) {
+                let identity = match group.identity {
+                    Some(col) => col,
+                    None => fail!("window match group requires an identity column", group.marker),
+                };
+                let part_cols = array::fold(group.pairs, [].ty!(Array(String)), fn(used, pair) {
+                    if array::any(used, fn(column) { column == pair.0 }) { used } else { array::push(used, pair.0) }
+                });
+                let not_null_guards = util::join_strs(array::map(part_cols, fn(column) {
+                    `match_base.\{quote(column)} IS NOT NULL`
+                }), " AND ");
+                let part_by = util::join_strs(array::map(part_cols, base_key), ", ");
+                let id_expr = base_key(identity);
+                let marker_expr = `CASE WHEN \{not_null_guards} AND MIN(\{id_expr}) OVER (PARTITION BY \{part_by}) = MAX(\{id_expr}) OVER (PARTITION BY \{part_by}) THEN 1 END AS \{marker}`;
+                (array::push(state.0, marker_expr), state.1, state.2)
+            } else {
+                let alias = `match_group_\{state.2}`;
+                let columns = array::fold(group.pairs, [].ty!(Array(String)), fn(used, pair) {
+                    if array::any(used, fn(column) { column == pair.1 }) { used } else { array::push(used, pair.1) }
+                });
+                let projection = util::join_strs(array::map(columns, fn(column) {
+                    `\{lookup_key(column)} AS \{quote(column)}`
+                }), ", ");
+                let grouping = util::join_strs(array::map(columns, lookup_key), ", ");
+                let having = match group.identity {
+                    None => "",
+                    Some(identity) => ` HAVING COUNT(DISTINCT \{lookup_key(identity)}) = 1`,
+                };
+                let condition = util::join_strs(array::map(group.pairs, fn(pair) {
+                    `\{base_key(pair.0)} = \{alias}.\{quote(pair.1)}`
+                }), " AND ");
+                let join_sql = ` LEFT JOIN (SELECT \{projection}, 1 AS \{marker} FROM \{lookups[state.2]} AS match_input GROUP BY \{grouping}\{having}) AS \{alias} ON \{condition}`;
+                (array::push(state.0, `\{alias}.\{marker}`), array::push(state.1, join_sql), state.2 + 1)
+            }
+        });
+        let projection = match columns {
+            None => ["match_base.*"],
+            Some(items) => array::map(items, fn(column) { `match_base.\{quote(column)}` }),
+        };
+        let selected = util::join_strs(array::concat([projection, built.0]), ", ");
+        let joins = util::join_strs(built.1, "");
+        `(SELECT \{selected} FROM \{base} AS match_base\{joins})`
+    }
+};
+
+// A total keyed extension contributes only its declared columns. Keep the
+// outer alias and scope intact for filters, joins and correlated subqueries.
+pub def source_table: Fn(Source, Fn(String) -> String) -> String = fn(source, quote) {
+    source_table_projection(source, quote, None)
+};
+
+pub def source_table_projection: Fn(Source, Fn(String) -> String, Option(Array(String))) -> String =
+fn(source, quote, required) {
+    let table = quote(source.table);
+    match source.extension {
+        None => table,
+        Some(ext) => {
+            let columns = match required {
+                None => array::concat([["base.*"], array::map(ext.columns, fn(column) { `detail.\{quote(column)}` })]),
+                Some(items) => if items == [] { ["1"] } else { array::map(items, fn(column) {
+                    let alias = if array::any(ext.columns, fn(item) { item == column }) { "detail" } else { "base" };
+                    `\{alias}.\{quote(column)}`
+                }) },
+            };
+            let projection = util::join_strs(columns, ", ");
+            let condition = util::join_strs(array::map(ext.keys, fn(key) {
+                `base.\{quote(key)} = detail.\{quote(key)}`
+            }), " AND ");
+            `(SELECT \{projection} FROM \{table} AS base INNER JOIN \{quote(ext.table)} AS detail ON \{condition})`
+        }
+    }
+};
+
+// A graph occurrence owns its own physical representation. Only an unchanged
+// bound output may later be emitted through the raw column of that occurrence.
+pub type CanonicalSlot = struct {node:String,entity:Int,member:String,raw:Expr,output:Expr};
+type BuildCtx = struct {
+    canonical_slots: Array(CanonicalSlot),
+    source_aliases: Array(String),
+    projection_aliases: Array(String),
+    bindings: Array(Val),
+    next_binding: Int
+};
+
+def build_context: Fn() -> BuildCtx = fn() {
+    {canonical_slots: [], source_aliases: [], projection_aliases: [], bindings: [], next_binding: 1}
+};
+
+pub def independent_query_scope: Fn(BuildCtx) -> BuildCtx = fn(ctx) {
+    {...ctx, canonical_slots: [], source_aliases: [], projection_aliases: []}
+};
+
+def bind: Fn(BuildCtx, Val) -> (BuildCtx, Expr) = fn(ctx, value) {
+    (
+        {...ctx, bindings: array::push(ctx.bindings, value), next_binding: ctx.next_binding + 1},
+        Expr::AllocatedBind({index: ctx.next_binding})
+    )
+};
+
+def page_bound: Fn(BuildCtx, Int) -> (BuildCtx, Expr) = fn(ctx, value) {
+    if value < 0 {
+        fail!("pagination value must be non-negative", value)
+    } else {
+        bind(ctx, Val::Int(value))
+    }
+};
+
+def take_bound: Fn(BuildCtx, Int) -> (BuildCtx, Expr) = fn(ctx, value) {
+    if value <= 0 || value > max_partition_take {
+        fail!("partition take must be a positive integer within the cap", value)
+    } else {
+        bind(ctx, Val::Int(value))
+    }
+};
+
+def available_source_alias: Fn(Array(String), String, Int) -> String = fn(used, hint, index) {
+    let candidate = if index == 1 {
+        hint
+    } else {
+        `\{hint}_\{index}`
+    };
+    if array::any(
+        used,
+        fn(alias) {
+            alias == candidate
+        }
+    ) {
+        available_source_alias(used, hint, index + 1)
+    } else {
+        candidate
+    }
+};
+
+pub def add_match_group: Fn(Source, Array(String), Array((String, String)), Option(String), String) -> (Source, Expr) =
+fn(source, reserved, pairs, identity, hint) {
+    let used = array::concat([reserved, array::map(source.match_groups, fn(group) { group.marker })]);
+    let marker = available_source_alias(used, hint, 1);
+    let group: MatchGroup = {pairs, identity, marker};
+    (
+        source <~ {match_groups: array::push(source.match_groups, group)},
+        source_column(source, marker)
+    )
+};
+
+def source_with_hint: Fn(BuildCtx, String, String) -> (BuildCtx, Source) = fn(ctx, table, hint) {
+    if !is_sql_identifier(table) || !is_sql_identifier(hint) {
+        fail!("invalid source table or alias hint", (table, hint))
+    } else {
+        let alias = available_source_alias(ctx.source_aliases, hint, 1);
+        let next: BuildCtx = {...ctx, source_aliases: array::push(ctx.source_aliases, alias)};
+        (next, {alias, table, extension: None, scope: None, match_groups: [], uuid_columns: []})
+    }
+};
+
+pub def reserve_source_aliases: Fn(BuildCtx, Array(String)) -> BuildCtx = fn(ctx, aliases) {
+    array::fold(
+        aliases,
+        ctx,
+        fn(state, alias) {
+            if !is_sql_identifier(alias) {
+                fail!("invalid source alias", alias)
+            } else if array::any(
+                state.source_aliases,
+                fn(used) {
+                    used == alias
+                }
+            ) {
+                state
+            } else {
+                {...state, source_aliases: array::push(state.source_aliases, alias)}
+            }
+        }
+    )
+};
+
+def source_column_ref: Fn(Source, String) -> ColumnRef = fn(source_item, column_name) {
+    if is_sql_identifier(column_name) {
+        {source: source_item.alias, column: column_name}
+    } else {
+        fail!("invalid column symbol", column_name)
+    }
+};
+
+def source_column: Fn(Source, String) -> Expr = fn(source_item, column_name) {
+    Expr::Column(source_column_ref(source_item, column_name))
+};
+
+def column: Fn(Source, String) -> Expr = source_column;
+def column_ref: Fn(Source, String) -> ColumnRef = source_column_ref;
+def expr_ref: Fn(ColumnRef) -> Expr = fn(ref) {
+    Expr::Column(ref)
+};
+
+def project_column: Fn(BuildCtx, Source, String, String) -> (BuildCtx, SelectItem) = fn(
+    ctx,
+    source_item,
+    column_name,
+    hint
+) {
+    if !is_sql_identifier(hint) {
+        fail!("invalid projected column alias hint", hint)
+    } else {
+        let alias = available_source_alias(ctx.projection_aliases, hint, 1);
+        let next: BuildCtx = {
+            ...ctx,
+            projection_aliases: array::push(ctx.projection_aliases, alias)
+        };
+        (next, SelectItem::NamedExpr({expr: source_column(source_item, column_name), alias}))
+    }
+};
+
+type JoinKind = enum {
+    Inner,
+    Left,
+};
+
+type ColumnEq = struct {
+    left: ColumnRef,
+    right: ColumnRef,
+};
+
+type JoinCondition = enum {
+    Eq(ColumnEq),
+    Predicate(Expr),
+    Exists(Exists),
+    And(Array(JoinCondition)),
+    Or(Array(JoinCondition)),
+};
+
+type Join = struct {
+    kind: JoinKind,
+    source: Source,
+    condition: JoinCondition,
+};
+
+type PeerBranch = struct {
+    origin: ColumnEq,
+    peer: ColumnEq,
+};
+
+// distinct_keys adds origin.key <> peer.key for same-entity peers to prevent
+// self-loops; stays False when origin and peer are different tables.
+type PeerCorr = struct {
+    origin: Source,
+    peer: Source,
+    branch_a: PeerBranch,
+    branch_b: PeerBranch,
+    origin_filter: Option(Expr),
+    peer_filter: Option(Expr),
+    distinct_keys: Bool,
+    exchange: Bool,
+};
+
+type Exists = struct {
+    source: Source,
+    predicate_source: Option(Source),
+    pairs: Array(ColumnEq),
+    alternatives: Option(Array(Array(ColumnEq))),
+    filter: Option(Expr),
+    grouping: Array(Expr),
+    having: Array(Having),
+    peer: Option(PeerCorr),
+    negated: Bool,
+    any_group: Option(String),
+    link: Option(ExistsLink),
+    path: Array(Join),
+};
+
+// Preserve argument order; only adjacent alternatives of one existential form a disjunction.
+pub def existence_terms: Fn(Array(Exists), Array(String)) -> Array(String) = fn(items, terms) {
+    let state = array::fold(array::enumerate(items), ([], [], None), fn(state, pair) {
+        let group = pair.1.any_group;
+        let term = terms[pair.0];
+        if group != None && group == state.2 {
+            (state.0, array::push(state.1, term), group)
+        } else {
+            let done = if state.1 == [] { state.0 } else {
+                array::push(state.0, if array::length(state.1) == 1 { state.1[0] } else { `(\{util::join_strs(state.1, " OR ")})` })
+            };
+            (done, [term], group)
+        }
+    });
+    if state.1 == [] { state.0 } else {
+        array::push(state.0, if array::length(state.1) == 1 { state.1[0] } else { `(\{util::join_strs(state.1, " OR ")})` })
+    }
+};
+
+type ExistsLink = struct {
+    source: Source,
+    pairs: Array(ColumnEq),
+    alternatives: Option(Array(Array(ColumnEq))),
+    tail: Option(ExistsTail),
+    filter: Option(Expr),
+};
+
+type ExistsTail = struct {
+    source: Source,
+    pairs: Array(ColumnEq)
+};
+
+type UnionColumn = struct {
+    name: String,
+    expr: Expr,
+};
+
+type UnionBranch = struct {
+    source: Source,
+    outputs: Array(UnionColumn),
+    filter: Option(Expr),
+};
+
+type DerivedSource = struct {
+    alias: String,
+    branches: Array(UnionBranch),
+};
+
+type SetOpKind = enum {
+    Intersect,
+    Except,
+    Union,
+    UnionAll,
+};
+
+type Ordering = enum {
+    // The shared AST fixes the SQLite ordering semantics: ascending puts
+    // NULL first, descending puts NULL last. A PostgreSQL renderer must emit
+    // explicit NULLS FIRST/LAST instead of relying on PG's opposite defaults.
+    Asc,
+    Desc,
+};
+
+type AggregateRef = struct {
+    alias: String,
+};
+
+type OrderKey = enum {
+    Expr(Expr),
+    AggregateRef(AggregateRef),
+    Aggregate(AggregateCall),
+};
+
+type OrderBy = struct {
+    key: OrderKey,
+    direction: Ordering,
+};
+
+type Plan = struct {
+    revision: String,
+    sources: Array(Source),
+    derived: Option(DerivedSource),
+    projection: Array(SelectItem),
+    // Internal dependencies of projected computed measures; omitted from result columns.
+    internal_measures: Array(SelectItem),
+    filter: Option(Expr),
+    exists: Array(Exists),
+    joins: Array(Join),
+    grouping: Array(Expr),
+    having: Array(Having),
+    ordering: Array(OrderBy),
+    limit: Option(Expr),
+    offset: Option(Expr),
+    partition: Option(PartitionedTopN),
+    scalar_comparisons: Array(ScalarAggregateComparison),
+    ranked_key_comparisons: Array(RankedKeyComparison),
+};
+
+type SetPlan = struct {
+    kind: SetOpKind,
+    operands: Array(Plan)
+};
+type PairSide = enum {
+    Left,
+    Right
+};
+type PairRankOp = enum {
+    Subtract,
+    Ratio,
+    GrowthRate
+};
+type JoinedGroupOutput = struct {
+    side: PairSide,
+    column: String,
+    alias: String
+};
+type JoinedGroupRank = struct {
+    left_measure: String,
+    right_measure: String,
+    op: PairRankOp,
+    first: PairSide,
+    direction: Ordering,
+    take: Expr
+};
+type JoinedGroups = struct {
+    left: Plan,
+    right: Plan,
+    keys: Array(String),
+    left_identity: Array(Expr),
+    right_identity: Array(Expr),
+    outputs: Array(JoinedGroupOutput),
+    rank: Option(JoinedGroupRank),
+};
+type QueryPlan = enum {
+    Rows(Plan),
+    DistinctRows(Plan),
+    SetRows(SetPlan),
+    SetCount(SetPlan),
+    GroupCount(Plan),
+    JoinedGroups(JoinedGroups),
+    JoinedGroupCount(JoinedGroups),
+};
+
+type ResultOrder = struct {
+    key: Expr,
+    direction: Ordering
+};
+type ResultSelection = struct {
+    order_by: Array(ResultOrder),
+    take: Int
+};
+type QueryAst = struct {
+    ctx: BuildCtx,
+    plan: QueryPlan,
+    selection: Option(ResultSelection),
+    output_columns: Option(Array(String))
+};
+def finish: Fn(BuildCtx, QueryPlan) -> QueryAst = fn(ctx, plan) {
+    {ctx, plan, selection: None, output_columns: None}
+};
+
+def public_take_within: Fn(Int, Int) -> Int = fn(n, limit) {
+    if n >= 1 && n <= limit {
+        n
+    } else {
+        fail!(`final take must be an integer in 1..\{limit}`, n)
+    }
+};
+def public_take: Fn(Int) -> Int = fn(n) {
+    public_take_within(n, 400)
+};
+def bound_value: Fn(BuildCtx, Expr) -> Int = fn(ctx, expr) {
+    match expr {
+        Expr::AllocatedBind(binding) => match ctx.bindings[binding.index - 1] {
+            Val::Int(n) => public_take(n),
+            _ => fail!("final take must be a known integer"),
+        },
+        _ => fail!("final take must be a known integer"),
+    }
+};
+def scalar_plan: Fn(Plan) -> Bool = fn(plan) {
+    // Ordered reductions also finish with a scalar aggregate over the ranked rows.
+    plan.grouping == [] && plan.partition == None && array::any(
+        array::concat([plan.projection, plan.internal_measures]),
+        fn(item) {
+            match item {
+                SelectItem::Aggregate(_) => True,
+                _ => False
+            }
+        }
+    ) && array::all(
+        plan.projection,
+        fn(item) {
+            match item {
+                SelectItem::Aggregate(_) => True,
+                SelectItem::Computed(_) => True,
+                _ => False,
+            }
+        }
+    )
+};
+def rows_bound: Fn(BuildCtx, Plan) -> Int = fn(ctx, plan) {
+    if scalar_plan(plan) {
+        1
+    } else {
+        match plan.limit {
+            Some(take) => if plan.ordering != [] && plan.partition == None {
+                bound_value(ctx, take)
+            } else {
+                fail!(
+                    "multirow query requires final order_by and take (1..400); partition take does not bound the result"
+                )
+            },
+            None => fail!("multirow query requires final order_by and take (1..400)"),
+        }
+    }
+};
+def result_bound: Fn(QueryAst) -> Int = fn(ast) {
+    match ast.selection {
+        Some(selection) => if selection.order_by == [] {
+            fail!("final take requires nonempty order_by")
+        } else {
+            public_take(selection.take)
+        },
+        None => match ast.plan {
+            QueryPlan::Rows(plan) => rows_bound(ast.ctx, plan),
+            QueryPlan::DistinctRows(plan) => rows_bound(ast.ctx, plan),
+            QueryPlan::GroupCount(_) => 1,
+            QueryPlan::SetCount(_) => 1,
+            QueryPlan::JoinedGroupCount(_) => 1,
+            QueryPlan::JoinedGroups(joined) => match joined.rank {
+                Some(rank) => bound_value(ast.ctx, rank.take),
+                None => fail!(
+                    "GraphPair requires final order_by and take (1..400), or rank_by with take"
+                ),
+            },
+            QueryPlan::SetRows(_) => fail!("GraphUnion requires final order_by and take (1..400)"),
+        },
+    }
+};
+
+// Nonempty typed_projection merges final renaming into this selection layer;
+// ordering keys reference `__q_result` columns.
+def select_result: Fn(Query, QueryAst, Fn(Expr) -> String, Fn(String) -> String, Array((String, String))) -> Query = fn(query, ast, render, quote, typed_projection) {
+    match ast.selection {
+        None => query,
+        Some(selection) => {
+            let take = public_take(selection.take);
+            if selection.order_by == [] {
+                fail!("final take requires nonempty order_by")
+            } else {
+                let ordering = util::join_strs(
+                    array::map(
+                        selection.order_by,
+                        fn(item) {
+                            let direction = match item.direction {
+                                Ordering::Asc => "ASC",
+                                Ordering::Desc => "DESC"
+                            };
+                            `CASE WHEN \{render(item.key)} IS NULL THEN 0 ELSE 1 END \{direction}, \{render(item.key)} \{direction}`
+                        }
+                    ),
+                    ", "
+                );
+                let projection = if typed_projection != [] {
+                    if !array::all(
+                        typed_projection,
+                        fn(pair) { is_sql_identifier(pair.0) && is_sql_identifier(pair.1) }
+                    ) {
+                        fail!("invalid typed projection column")
+                    } else {
+                        ()
+                    };
+                    util::join_strs(
+                        array::map(
+                            typed_projection,
+                            fn(pair) {
+                                `\{render(Expr::Column({source: "__q_result", column: pair.0}))} AS \{quote(pair.1)}`
+                            }
+                        ),
+                        ", "
+                    )
+                } else {
+                    match ast.output_columns {
+                        None => "*",
+                        Some(columns) => util::join_strs(
+                            array::map(
+                                columns,
+                                fn(column) {
+                                    render(Expr::Column({source: "__q_result", column}))
+                                }
+                            ),
+                            ", "
+                        )
+                    }
+                };
+                {
+                    ...query,
+                    sql: `SELECT \{projection} FROM (\{query.sql}) AS __q_result ORDER BY \{ordering} LIMIT \{take}`
+                }
+            }
+        },
+    }
+};
+
+type PartitionedTopN = struct {
+    count_rows: Option(Bool),
+    partition_by: Array(Expr),
+    order_by: Array(OrderBy),
+    take: Expr,
+};
+
+type ScalarSubquery = struct {
+    source: Source,
+    joins: Array(Join),
+    filter: Option(Expr),
+    function: AggregateFunction,
+    arg: Expr,
+    distinct: Bool,
+    agg_filter: Option(Expr),
+};
+
+type ScalarAggregateComparison = struct {
+    outer: ColumnRef,
+    op: ScalarFunction,
+    inner: ScalarSubquery,
+};
+
+type RankedKeySubquery = struct {
+    source: Source,
+    joins: Array(Join),
+    filter: Option(Expr),
+    keys: Array(Expr), // exactly one projected/grouped key expression
+    order: AggregateCall,
+    direction: Ordering,
+};
+
+type RankedKeyComparison = struct {
+    outer: ColumnRef,
+    op: ScalarFunction,
+    inner: RankedKeySubquery,
+};
+
+type Operator = enum {
+    Source,
+    Project,
+    Column,
+    Bind,
+    Scalar,
+    Aggregate,
+    Filter,
+    Exists,
+    Join,
+    Group,
+    Having,
+    Order,
+    Limit,
+    Offset,
+    Partition,
+};
+
+def max_partition_take: Int = 1000;
+
+type PlanProfile = struct {
+    allowed_operators: Array(Operator),
+    allowed_join_kinds: Array(JoinKind),
+    allowed_aggregates: Array(AggregateFunction),
+    allowed_scalars: Array(ScalarFunction),
+    allow_distinct: Bool,
+};
+
+def is_ident_byte: Fn(Int, Bool) -> Bool = fn(b, first) {
+    let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+    if first { alpha } else { alpha || (b >= 48 && b <= 57) }
+};
+
+def is_sql_ident_loop: Fn(String, Int, Int) -> Bool = fn(s, i, n) {
+    if i >= n { True }
+    else if is_ident_byte(string::byte_at(s, i), i == 0) { is_sql_ident_loop(s, i + 1, n) }
+    else { False }
+};
+
+def is_sql_identifier: Fn(String) -> Bool = fn(text) {
+    let n = string::byte_len(text);
+    n > 0 && is_sql_ident_loop(text, 0, n)
+};
+
+def ops_member: Fn(Array(Operator), Operator) -> Bool = fn(items, op) {
+    array::any(
+        items,
+        fn(item) {
+            item == op
+        }
+    )
+};
+
+def push_unique_operator: Fn(Array(Operator), Operator) -> Array(Operator) = fn(items, op) {
+    if ops_member(items, op) {
+        items
+    } else {
+        array::push(items, op)
+    }
+};
+
+def ops_union: Fn(Array(Operator), Array(Operator)) -> Array(Operator) = fn(left, right) {
+    array::fold(right, left, push_unique_operator)
+};
+
+def expr_operators: Fn(Expr) -> Array(Operator) = fn(expr) {
+    match expr {
+        Expr::Column(_) => [Operator::Column],
+        Expr::Exists(ex) => exists_operators([ex]),
+        Expr::Parameter(_) => [Operator::Bind],
+        Expr::AllocatedBind(_) => [Operator::Bind],
+        Expr::Scalar(call) => {
+            let empty: Array(Operator) = [];
+            let child = array::fold(
+                call.args,
+                empty,
+                fn(acc, arg) {
+                    ops_union(acc, expr_operators(arg))
+                }
+            );
+            ops_union(child, [Operator::Scalar])
+        },
+    }
+};
+
+def exprs_operators: Fn(Array(Expr)) -> Array(Operator) = fn(exprs) {
+    let empty: Array(Operator) = [];
+    array::fold(
+        exprs,
+        empty,
+        fn(acc, expr) {
+            ops_union(acc, expr_operators(expr))
+        }
+    )
+};
+
+def aggregate_operators: Fn(AggregateCall) -> Array(Operator) = fn(call) {
+    let base = ops_union(
+        expr_operators(call.arg),
+        if call.function == AggregateFunction::Latest {
+            [Operator::Aggregate, Operator::Group, Operator::Order, Operator::Partition]
+        } else {
+            [Operator::Aggregate]
+        }
+    );
+    match call.filter {
+        Some(expr) => ops_union(ops_union(base, expr_operators(expr)), [Operator::Filter]),
+        None => base,
+    }
+};
+
+def select_item_operators: Fn(SelectItem) -> Array(Operator) = fn(item) {
+    match item {
+        SelectItem::Expr(expr) => expr_operators(expr),
+        SelectItem::NamedExpr(named) => expr_operators(named.expr),
+        SelectItem::Aggregate(call) => aggregate_operators(call),
+        SelectItem::Computed(_) => {
+            let empty: Array(Operator) = [];
+            ops_union(empty, [Operator::Scalar])
+        },
+    }
+};
+
+def order_key_operators: Fn(OrderKey) -> Array(Operator) = fn(key) {
+    match key {
+        OrderKey::Expr(expr) => expr_operators(expr),
+        OrderKey::AggregateRef(_) => [Operator::Aggregate],
+        OrderKey::Aggregate(call) => aggregate_operators(call),
+    }
+};
+
+def ordering_operators: Fn(Array(OrderBy)) -> Array(Operator) = fn(ordering) {
+    let empty: Array(Operator) = [];
+    array::fold(
+        ordering,
+        empty,
+        fn(acc, ob) {
+            ops_union(acc, order_key_operators(ob.key))
+        }
+    )
+};
+
+def join_condition_operators: Fn(JoinCondition) -> Array(Operator) = fn(condition) {
+    match condition {
+        JoinCondition::Eq(_) => [Operator::Column],
+        JoinCondition::Predicate(expr) => ops_union(expr_operators(expr), [Operator::Filter]),
+        JoinCondition::Exists(ex) => exists_operators([ex]),
+        JoinCondition::And(items) => {
+            let empty: Array(Operator) = [];
+            array::fold(
+                items,
+                empty,
+                fn(acc, item) {
+                    ops_union(acc, join_condition_operators(item))
+                }
+            )
+        },
+        JoinCondition::Or(items) => {
+            let empty: Array(Operator) = [];
+            array::fold(
+                items,
+                empty,
+                fn(acc, item) {
+                    ops_union(acc, join_condition_operators(item))
+                }
+            )
+        },
+    }
+};
+
+def joins_operators: Fn(Array(Join)) -> Array(Operator) = fn(joins) {
+    let empty: Array(Operator) = [];
+    array::fold(
+        joins,
+        empty,
+        fn(acc, join) {
+            ops_union(
+                ops_union(
+                    ops_union(acc, [Operator::Join]),
+                    join_condition_operators(join.condition)
+                ),
+                source_operators(join.source)
+            )
+        }
+    )
+};
+
+def source_operators: Fn(Source) -> Array(Operator) = fn(source_item) {
+    let scope = match source_item.scope {
+        Some(expr) => ops_union(expr_operators(expr), [Operator::Filter]),
+        None => [],
+    };
+    if source_item.match_groups == [] {
+        scope
+    } else {
+        ops_union(scope, [Operator::Column, Operator::Join, Operator::Group, Operator::Aggregate])
+    }
+};
+
+def exists_operators: Fn(Array(Exists)) -> Array(Operator) = fn(exists_list) {
+    let empty: Array(Operator) = [];
+    array::fold(
+        exists_list,
+        empty,
+        fn(acc, ex) {
+            match ex.peer {
+                Some(corr) => do {
+                    let base: Array(Operator) = [Operator::Exists, Operator::Column];
+                    let with_origin = match corr.origin_filter {
+                        Some(expr) => ops_union(base, expr_operators(expr)),
+                        None => base,
+                    };
+                    let with_peer = match corr.peer_filter {
+                        Some(expr) => ops_union(with_origin, expr_operators(expr)),
+                        None => with_origin,
+                    };
+                    ops_union(
+                        ops_union(ops_union(acc, with_peer), source_operators(corr.origin)),
+                        source_operators(corr.peer)
+                    )
+                },
+                None => match ex.link {
+                    Some(link) => do {
+                        let base: Array(Operator) = [Operator::Exists, Operator::Column];
+                        let with_filter = match link.filter {
+                            Some(expr) => ops_union(base, expr_operators(expr)),
+                            None => base,
+                        };
+                        let with_sources = ops_union(
+                            ops_union(acc, with_filter),
+                            source_operators(ex.source)
+                        );
+                        let with_link = ops_union(with_sources, source_operators(link.source));
+                        match link.tail {
+                            Some(tail) => ops_union(with_link, source_operators(tail.source)),
+                            None => with_link,
+                        }
+                    },
+                    None => do {
+                        let with_exists = ops_union(acc, [Operator::Exists]);
+                        let with_filter = match ex.filter {
+                            Some(expr) => ops_union(with_exists, expr_operators(expr)),
+                            None => with_exists,
+                        };
+                        let with_group = if array::length(ex.grouping) > 0 {
+                            ops_union(
+                                ops_union(with_filter, exprs_operators(ex.grouping)),
+                                [Operator::Group]
+                            )
+                        } else {
+                            with_filter
+                        };
+                        let with_path = array::fold(
+                            ex.path,
+                            with_group,
+                            fn(used, join) {
+                                ops_union(used, joins_operators([join]))
+                            }
+                        );
+                        ops_union(
+                            ops_union(with_path, having_operators(ex.having)),
+                            source_operators(ex.source)
+                        )
+                    },
+                },
+            }
+        }
+    )
+};
+
+def having_operators: Fn(Array(Having)) -> Array(Operator) = fn(having_list) {
+    let empty: Array(Operator) = [];
+    let with_flag = if array::length(having_list) > 0 {
+        ops_union(empty, [Operator::Having])
+    } else {
+        empty
+    };
+    array::fold(
+        having_list,
+        with_flag,
+        fn(acc, h) {
+            match h.measure {
+                HavingMeasure::Ref(_) => acc,
+                HavingMeasure::Call(call) => ops_union(acc, aggregate_operators(call)),
+            }
+        }
+    )
+};
+
+def union_branch_operators: Fn(UnionBranch) -> Array(Operator) = fn(branch) {
+    let out_exprs = array::map(
+        branch.outputs,
+        fn(col) {
+            col.expr
+        }
+    );
+    let out_ops = ops_union(exprs_operators(out_exprs), source_operators(branch.source));
+    match branch.filter {
+        Some(expr) => ops_union(ops_union(out_ops, expr_operators(expr)), [Operator::Filter]),
+        None => out_ops,
+    }
+};
+
+def derived_operators: Fn(DerivedSource) -> Array(Operator) = fn(ds) {
+    let empty: Array(Operator) = [];
+    array::fold(
+        ds.branches,
+        empty,
+        fn(acc, branch) {
+            ops_union(acc, union_branch_operators(branch))
+        }
+    )
+};
+
+def scalar_comparison_operators: Fn(ScalarAggregateComparison) -> Array(Operator) = fn(cmp) {
+    let with_filter: Array(Operator) = [Operator::Filter];
+    let with_column = ops_union(with_filter, [Operator::Column]);
+    let with_source = ops_union(with_column, [Operator::Source]);
+    let with_joins = if array::length(cmp.inner.joins) > 0 {
+        ops_union(ops_union(with_source, joins_operators(cmp.inner.joins)), [Operator::Column])
+    } else {
+        with_source
+    };
+    let with_agg = ops_union(
+        ops_union(
+            ops_union(with_joins, source_operators(cmp.inner.source)),
+            expr_operators(cmp.inner.arg)
+        ),
+        [Operator::Aggregate]
+    );
+    let with_agg_filter = match cmp.inner.agg_filter {
+        Some(expr) => ops_union(ops_union(with_agg, expr_operators(expr)), [Operator::Filter]),
+        None => with_agg,
+    };
+    match cmp.inner.filter {
+        Some(expr) => ops_union(
+            ops_union(with_agg_filter, expr_operators(expr)),
+            [Operator::Filter]
+        ),
+        None => with_agg_filter,
+    }
+};
+
+def scalar_comparisons_operators: Fn(Array(ScalarAggregateComparison)) -> Array(Operator) = fn(
+    comparisons
+) {
+    let empty: Array(Operator) = [];
+    array::fold(
+        comparisons,
+        empty,
+        fn(acc, cmp) {
+            ops_union(acc, scalar_comparison_operators(cmp))
+        }
+    )
+};
+
+def ranked_key_comparison_operators: Fn(RankedKeyComparison) -> Array(Operator) = fn(cmp) {
+    let sq = cmp.inner;
+    let base: Array(Operator) = [
+        Operator::Filter,
+        Operator::Source,
+        Operator::Aggregate,
+        Operator::Group,
+        Operator::Order
+    ];
+    let with_column = ops_union(base, [Operator::Column]);
+    let with_joins = if array::length(sq.joins) > 0 {
+        ops_union(ops_union(with_column, joins_operators(sq.joins)), [Operator::Column])
+    } else {
+        with_column
+    };
+    let with_key_scalars = array::fold(
+        sq.keys,
+        ops_union(with_joins, source_operators(sq.source)),
+        fn(acc, key) {
+            ops_union(acc, expr_operators(key))
+        }
+    );
+    let with_order_arg = ops_union(with_key_scalars, expr_operators(sq.order.arg));
+    let with_order_filter = match sq.order.filter {
+        Some(expr) => ops_union(ops_union(with_order_arg, expr_operators(expr)), [Operator::Filter]),
+        None => with_order_arg,
+    };
+    match sq.filter {
+        Some(expr) => ops_union(
+            ops_union(with_order_filter, expr_operators(expr)),
+            [Operator::Filter]
+        ),
+        None => with_order_filter,
+    }
+};
+
+def ranked_key_comparisons_operators: Fn(Array(RankedKeyComparison)) -> Array(Operator) = fn(
+    comparisons
+) {
+    let empty: Array(Operator) = [];
+    array::fold(
+        comparisons,
+        empty,
+        fn(acc, cmp) {
+            ops_union(acc, ranked_key_comparison_operators(cmp))
+        }
+    )
+};
+
+def canonical_operators: Array(Operator) = [
+    Operator::Source,
+    Operator::Project,
+    Operator::Column,
+    Operator::Bind,
+    Operator::Scalar,
+    Operator::Aggregate,
+    Operator::Filter,
+    Operator::Exists,
+    Operator::Join,
+    Operator::Group,
+    Operator::Having,
+    Operator::Order,
+    Operator::Limit,
+    Operator::Offset,
+    Operator::Partition,
+];
+
+def operators: Fn(Plan) -> Array(Operator) = fn(plan) {
+    let base: Array(Operator) = [Operator::Source];
+    let with_projection = if array::length(plan.projection) > 0 {
+        ops_union(base, [Operator::Project])
+    } else {
+        base
+    };
+    let with_items = array::fold(
+        plan.projection,
+        with_projection,
+        fn(acc, item) {
+            ops_union(acc, select_item_operators(item))
+        }
+    );
+    let with_internal = array::fold(
+        plan.internal_measures,
+        with_items,
+        fn(acc, item) {
+            ops_union(acc, select_item_operators(item))
+        }
+    );
+    let with_filter = match plan.filter {
+        Some(expr) => ops_union(ops_union(with_internal, expr_operators(expr)), [Operator::Filter]),
+        None => with_internal,
+    };
+    let with_exists = ops_union(with_filter, exists_operators(plan.exists));
+    let with_comparisons = ops_union(
+        with_exists,
+        scalar_comparisons_operators(plan.scalar_comparisons)
+    );
+    let with_ranked = ops_union(
+        with_comparisons,
+        ranked_key_comparisons_operators(plan.ranked_key_comparisons)
+    );
+    let with_joins = ops_union(
+        ops_union(with_ranked, joins_operators(plan.joins)),
+        array::fold(
+            plan.sources,
+            base,
+            fn(acc, source_item) {
+                ops_union(acc, source_operators(source_item))
+            }
+        )
+    );
+    let with_group = if array::length(plan.grouping) > 0 {
+        ops_union(ops_union(with_joins, exprs_operators(plan.grouping)), [Operator::Group])
+    } else {
+        with_joins
+    };
+    let with_having = ops_union(with_group, having_operators(plan.having));
+    let with_order = if array::length(plan.ordering) > 0 {
+        ops_union(ops_union(with_having, ordering_operators(plan.ordering)), [Operator::Order])
+    } else {
+        with_having
+    };
+    let with_limit = if plan.limit != None {
+        ops_union(with_order, [Operator::Limit])
+    } else {
+        with_order
+    };
+    let with_offset = if plan.offset != None {
+        ops_union(with_limit, [Operator::Offset])
+    } else {
+        with_limit
+    };
+    let used = match plan.partition {
+        Some(pt) => {
+            let with_window_order = ops_union(with_offset, ordering_operators(pt.order_by));
+            let with_partition_order = ops_union(with_window_order, [Operator::Order]);
+            ops_union(with_partition_order, [Operator::Partition])
+        },
+        None => with_offset,
+    };
+    let used_all = match plan.derived {
+        Some(ds) => ops_union(used, derived_operators(ds)),
+        None => used,
+    };
+    array::filter(
+        canonical_operators,
+        fn(op) {
+            ops_member(used_all, op)
+        }
+    )
+};
+
+pub def quantity_scale_sql: Fn(String, Float, String) -> String = fn(input, factor, sql_type) {
+    `(CAST(\{input} AS \{sql_type}) * CAST(\{factor} AS \{sql_type}))`
+};
+
+def scalar_arity_ok: Fn(ScalarFunction, Array(Expr)) -> Bool = fn(function, args) {
+    let len = array::length(args);
+    match function {
+        ScalarFunction::Substr => len == 2 || len == 3,
+        ScalarFunction::Instr => len == 2,
+        ScalarFunction::BinaryText => len == 1,
+        ScalarFunction::RegexMatch => len == 2,
+        ScalarFunction::CheckedParse(_) => len == 1,
+        ScalarFunction::If => len == 3,
+        ScalarFunction::Add => len == 2,
+        ScalarFunction::Sub => len == 2,
+        ScalarFunction::QuantityScale(factor) => len == 1 && factor > 0.0,
+        ScalarFunction::Div => len == 2,
+        ScalarFunction::Lower => len == 1,
+        ScalarFunction::Length => len == 1,
+        ScalarFunction::UtcDaysAgo => len == 2,
+        ScalarFunction::EpochMillisToUtc => len == 1,
+        ScalarFunction::ZonedTimeBucket(_) => len == 2,
+        ScalarFunction::UtcTimeBucket(spec) => len == 1 && !(
+            spec.encoding == UtcBucketEncoding::Date && spec.unit == UtcBucketUnit::Hour || spec.encoding != UtcBucketEncoding::DateTimeUtc && (
+                spec.unit == UtcBucketUnit::Year || spec.unit == UtcBucketUnit::Quarter || spec.unit == UtcBucketUnit::Week
+            )
+        ),
+        ScalarFunction::Eq => len == 2,
+        ScalarFunction::Ne => len == 2,
+        ScalarFunction::Lt => len == 2,
+        ScalarFunction::Le => len == 2,
+        ScalarFunction::Gt => len == 2,
+        ScalarFunction::Ge => len == 2,
+        ScalarFunction::And => len == 2,
+        ScalarFunction::Or => len == 2,
+        ScalarFunction::Not => len == 1,
+        ScalarFunction::IsNotNull => len == 1,
+        ScalarFunction::BoolConst(_) => len == 0,
+    }
+};
+
+def known_alias: Fn(Array(String), String) -> Bool = fn(aliases, alias) {
+    array::any(
+        aliases,
+        fn(candidate) {
+            candidate == alias
+        }
+    )
+};
+
+def utc_days_args_ok: Fn(Array(Expr)) -> Bool = fn(args) {
+    match (args[0], args[1]) {
+        (Expr::AllocatedBind(_), Expr::AllocatedBind(_)) => True,
+        _ => False,
+    }
+};
+
+def scalar_call_valid: Fn(ScalarFunction, Array(Expr)) -> Bool = fn(function, args) {
+    scalar_arity_ok(function, args) && (
+        match function {
+            ScalarFunction::UtcDaysAgo => utc_days_args_ok(args),
+            _ => True,
+        }
+    )
+};
+
+def expr_valid: Fn(Expr, Array(String)) -> Bool = fn(expr, aliases) {
+    match expr {
+        Expr::Column(ref) => is_sql_identifier(ref.column) && known_alias(aliases, ref.source),
+        Expr::Exists(ex) => exists_structure_ok(ex, aliases),
+        Expr::Parameter(index) => index >= 0,
+        Expr::AllocatedBind(binding) => binding.index > 0,
+        Expr::Scalar(call) => array::all(
+            call.args,
+            fn(arg) {
+                expr_valid(arg, aliases)
+            }
+        ),
+    }
+};
+
+def select_item_valid: Fn(SelectItem, Array(String)) -> Bool = fn(item, aliases) {
+    match item {
+        SelectItem::Expr(expr) => expr_valid(expr, aliases),
+        SelectItem::NamedExpr(named) => is_sql_identifier(named.alias) && expr_valid(
+            named.expr,
+            aliases
+        ),
+        SelectItem::Aggregate(call) => is_sql_identifier(call.alias) && expr_valid(
+            call.arg,
+            aliases
+        ) && latest_call_valid(call, aliases) && (
+            match call.filter {
+                Some(expr) => expr_valid(expr, aliases),
+                None => True,
+            }
+        ),
+        SelectItem::Computed(_) => True,
+    }
+};
+
+def latest_call_valid: Fn(AggregateCall, Array(String)) -> Bool = fn(call, aliases) {
+    match call.latest {
+        None => call.function != AggregateFunction::Latest,
+        Some(order) => call.function == AggregateFunction::Latest && !call.distinct && call.filter == None && match call.arg {
+            Expr::Column(arg) => expr_valid(call.arg,aliases) && arg.source == order.time.source && array::all(
+                array::concat([[order.time], order.ties]),
+                fn(ref) {
+                    ref.source == arg.source && expr_valid(Expr::Column(ref), aliases)
+                }
+            ) && !array::any(
+                order.ties,
+                fn(ref) {
+                    ref == order.time
+                }
+            ) && array::all(
+                order.ties,
+                fn(ref) {
+                    count_in(
+                        array::map(
+                            order.ties,
+                            fn(tie) {
+                                tie.column
+                            }
+                        ),
+                        ref.column
+                    ) == 1
+                }
+            ),
+            _ => False,
+        },
+    }
+};
+
+def latest_calls: Fn(Plan) -> Array(AggregateCall) = fn(plan) {
+    array::flat_map(
+        array::concat([plan.projection, plan.internal_measures]),
+        fn(item) {
+            match item {
+                SelectItem::Aggregate(call) => if call.function == AggregateFunction::Latest {
+                    [call]
+                } else {
+                    []
+                },
+                _ => []
+            }
+        }
+    )
+};
+
+// The model proves ordinary aggregate contributions at the grouping grain.
+// latest_stage materializes each argument and filter on the joined row before
+// ranking. Only ordered reductions share a clock. Correlated subqueries stay
+// outside this scalar projection contract.
+def ordinary_input_scalar: Fn(Expr) -> Bool = fn(expr) {
+    match expr {
+        Expr::Column(_) => True,
+        Expr::Exists(_) => False,
+        Expr::Parameter(index) => index >= 0,
+        Expr::AllocatedBind(_) => True,
+        Expr::Scalar(call) => array::all(call.args,ordinary_input_scalar),
+    }
+};
+
+def validate_latest_plan: Fn(Plan) -> Bool = fn(plan) {
+    let calls = latest_calls(plan);
+    if array::length(calls) == 0 {
+        True
+    } else if plan.partition != None || plan.derived != None {
+        fail!("Latest cannot combine with raw partitioning or a derived union source")
+    } else if !array::all(calls,fn(call) {latest_call_valid(call,aliases_of(plan))}) {
+        fail!("Latest requires a direct sample with its own clock and ties, without DISTINCT or a local filter")
+    } else if !array::all(
+        calls,
+        fn(call) {
+            call.latest == calls[0].latest
+        }
+    ) {
+        fail!("Latest measures in one grouped operand require the same sample source and ordering")
+    } else if array::any(
+        array::concat([plan.projection, plan.internal_measures]),
+        fn(item) {
+            match item {
+                SelectItem::Aggregate(call) => call.function != AggregateFunction::Latest && match call.filter {
+                    Some(expr) => !ordinary_input_scalar(call.arg) || !ordinary_input_scalar(expr),
+                    None => !ordinary_input_scalar(call.arg)
+                },
+                _ => False,
+            }
+        }
+    ) {
+        fail!("Latest stage requires row-local scalar aggregate arguments and filters")
+    } else if array::any(
+        plan.having,
+        fn(item) {
+            match item.measure {
+                HavingMeasure::Call(call) => call.function == AggregateFunction::Latest,
+                _ => False,
+            }
+        }
+    ) || array::any(
+        plan.ordering,
+        fn(item) {
+            match item.key {
+                OrderKey::Aggregate(call) => call.function == AggregateFunction::Latest,
+                _ => False,
+            }
+        }
+    ) {
+        fail!("Latest predicates and ordering must reference a projected measure")
+    } else {
+        True
+    }
+};
+
+// Latest preserves the complete eligible input for ordinary aggregates. Only
+// its single-row reduction consumes the shared pre-group row number.
+type LatestStage = struct {
+    input: Plan,
+    output: Plan,
+    partition: Array(String),
+    order: Array(String)
+};
+
+def latest_stage: Fn(Plan) -> LatestStage = fn(plan) {
+    // Also guard direct callers before mapping both sources to private slots.
+    let _ = validate_latest_plan(plan);
+    let latest = latest_calls(plan)[0];
+    let order = match latest.latest {
+        Some(order) => order,
+        None => fail!("Latest ordering is required")
+    };
+    let item_exprs: Fn(SelectItem) -> Array(Expr) = fn(item) {
+        match item {
+            SelectItem::Expr(expr) => [expr],
+            SelectItem::NamedExpr(named) => [named.expr],
+            SelectItem::Aggregate(call) => array::concat(
+                [
+                    [call.arg],
+                    match call.filter {
+                        Some(expr) => [expr],
+                        None => []
+                    }
+                ]
+            ),
+            SelectItem::Computed(_) => [],
+        }
+    };
+    let expressions = array::fold(
+        array::concat(
+            [
+                plan.grouping,
+                array::flat_map(
+                    array::concat([plan.projection, plan.internal_measures]),
+                    item_exprs
+                ),
+                array::map(
+                    array::concat([[order.time], order.ties]),
+                    fn(ref) {
+                        Expr::Column(ref)
+                    }
+                ),
+                array::flat_map(
+                    plan.ordering,
+                    fn(item) {
+                        match item.key {
+                            OrderKey::Expr(expr) => [expr],
+                            OrderKey::Aggregate(call) => item_exprs(SelectItem::Aggregate(call)),
+                            _ => [],
+                        }
+                    }
+                ),
+                array::flat_map(
+                    plan.having,
+                    fn(item) {
+                        match item.measure {
+                            HavingMeasure::Call(call) => item_exprs(SelectItem::Aggregate(call)),
+                            _ => [],
+                        }
+                    }
+                ),
+            ]
+        ),
+        [],
+        fn(acc, expr) {
+            if array::any(
+                acc,
+                fn(existing) {
+                    existing == expr
+                }
+            ) {
+                acc
+            } else {
+                array::push(acc, expr)
+            }
+        }
+    );
+    let names = array::map(
+        array::enumerate(expressions),
+        fn(pair) {
+            `__latest_input_\{pair.0}`
+        }
+    );
+    let name_of: Fn(Expr) -> String = fn(expr) {
+        let found = match array::find(
+            array::enumerate(expressions),
+            fn(pair) {
+                pair.1 == expr
+            }
+        ) {
+            Some(pair) => pair,
+            None => fail!("missing Latest stage expression"),
+        };
+        names[found.0]
+    };
+    let source: Source = {table: "__latest_stage", alias: "__latest_stage", extension: None, scope: None, match_groups: [], uuid_columns: []};
+    let mapped: Fn(Expr) -> Expr = fn(expr) {
+        column(source, name_of(expr))
+    };
+    let mapped_ref: Fn(ColumnRef) -> ColumnRef = fn(ref) {
+        column_ref(source, name_of(Expr::Column(ref)))
+    };
+    let map_call: Fn(AggregateCall) -> AggregateCall = fn(call) {
+        if call.function == AggregateFunction::Latest {
+            if call.filter != None {
+                fail!("Latest does not support aggregate-local filter; apply row filters before grouping")
+            } else { () };
+            {
+                ...call,
+                arg: mapped(call.arg),
+                latest: Some(
+                    {time: mapped_ref(order.time), ties: array::map(order.ties, mapped_ref)}
+                )
+            }
+        } else {
+            let mapped_filter = match call.filter {
+                Some(expr) => Some(mapped(expr)),
+                None => None
+            };
+            {
+                ...call,
+                arg: mapped(call.arg),
+                filter: mapped_filter
+            }
+        }
+    };
+    let map_item: Fn(SelectItem) -> SelectItem = fn(item) {
+        match item {
+            SelectItem::Expr(expr) => SelectItem::Expr(mapped(expr)),
+            SelectItem::NamedExpr(named) => SelectItem::NamedExpr(
+                {...named, expr: mapped(named.expr)}
+            ),
+            SelectItem::Aggregate(call) => SelectItem::Aggregate(map_call(call)),
+            SelectItem::Computed(_) => item,
+        }
+    };
+    let input: Plan = {
+        ...plan,
+        projection: array::map(
+            array::enumerate(expressions),
+            fn(pair) {
+                SelectItem::NamedExpr({expr: pair.1, alias: names[pair.0]})
+            }
+        ),
+        internal_measures: [],
+        grouping: [],
+        having: [],
+        ordering: [],
+        limit: None,
+        offset: None,
+        partition: None
+    };
+    let output: Plan = {
+        ...plan,
+        sources: [source],
+        derived: None,
+        joins: [],
+        filter: None,
+        exists: [],
+        scalar_comparisons: [],
+        ranked_key_comparisons: [],
+        projection: array::map(plan.projection, map_item),
+        internal_measures: array::map(plan.internal_measures, map_item),
+        grouping: array::map(plan.grouping, mapped),
+        having: array::map(
+            plan.having,
+            fn(item) {
+                {
+                    ...item,
+                    measure: match item.measure {
+                        HavingMeasure::Call(call) => HavingMeasure::Call(map_call(call)),
+                        _ => item.measure,
+                    }
+                }
+            }
+        ),
+        ordering: array::map(
+            plan.ordering,
+            fn(item) {
+                {
+                    ...item,
+                    key: match item.key {
+                        OrderKey::Expr(expr) => OrderKey::Expr(mapped(expr)),
+                        OrderKey::Aggregate(call) => OrderKey::Aggregate(map_call(call)),
+                        _ => item.key,
+                    }
+                }
+            }
+        )
+    };
+    {
+        input,
+        output,
+        partition: array::map(plan.grouping, name_of),
+        order: array::map(
+            array::concat([[order.time], order.ties]),
+            fn(ref) {
+                name_of(Expr::Column(ref))
+            }
+        )
+    }
+};
+
+def column_ref_id_ok: Fn(ColumnRef) -> Bool = fn(ref) {
+    is_sql_identifier(ref.source) && is_sql_identifier(ref.column)
+};
+
+def column_eq_id_ok: Fn(ColumnEq) -> Bool = fn(eq) {
+    column_ref_id_ok(eq.left) && column_ref_id_ok(eq.right)
+};
+
+def column_eq_known: Fn(ColumnEq, Array(String)) -> Bool = fn(eq, aliases) {
+    is_sql_identifier(eq.left.column) && is_sql_identifier(eq.right.column) && known_alias(
+        aliases,
+        eq.left.source
+    ) && known_alias(aliases, eq.right.source)
+};
+
+def join_on_identifiers_valid: Fn(JoinCondition) -> Bool = fn(condition) {
+    match condition {
+        JoinCondition::Eq(eq) => column_eq_id_ok(eq),
+        JoinCondition::Predicate(_) => True,
+        JoinCondition::Exists(_) => True,
+        JoinCondition::And(items) => array::all(items, join_on_identifiers_valid),
+        JoinCondition::Or(items) => array::all(items, join_on_identifiers_valid),
+    }
+};
+
+def join_on_shape_ok: Fn(JoinCondition) -> Bool = fn(condition) {
+    match condition {
+        JoinCondition::Eq(_) => True,
+        JoinCondition::Predicate(_) => True,
+        JoinCondition::Exists(_) => True,
+        JoinCondition::And(items) => array::length(items) > 0 && array::all(items, join_on_shape_ok),
+        JoinCondition::Or(items) => array::length(items) > 0 && array::all(items, join_on_shape_ok),
+    }
+};
+
+def join_on_condition_valid: Fn(JoinCondition, Array(String)) -> Bool = fn(condition, aliases) {
+    match condition {
+        JoinCondition::Eq(eq) => column_eq_known(eq, aliases),
+        JoinCondition::Predicate(expr) => expr_valid(expr, aliases),
+        JoinCondition::Exists(ex) => exists_structure_ok(ex, aliases),
+        JoinCondition::And(items) => array::length(items) > 0 && array::all(
+            items,
+            fn(child) {
+                join_on_condition_valid(child, aliases)
+            }
+        ),
+        JoinCondition::Or(items) => array::length(items) > 0 && array::all(
+            items,
+            fn(child) {
+                join_on_condition_valid(child, aliases)
+            }
+        ),
+    }
+};
+
+def join_identifiers_valid: Fn(Join) -> Bool = fn(join) {
+    source_valid(join.source) && join_on_identifiers_valid(join.condition)
+};
+
+def source_valid: Fn(Source) -> Bool = fn(source_item) {
+    is_sql_identifier(source_item.alias) && is_sql_identifier(source_item.table) &&
+    array::all(source_item.match_groups, fn(group) {
+        is_sql_identifier(group.marker) && group.pairs != [] &&
+        array::all(group.pairs, fn(pair) { is_sql_identifier(pair.0) && is_sql_identifier(pair.1) }) &&
+        match group.identity {
+            None => True,
+            Some(column) => is_sql_identifier(column),
+        }
+    }) && array::all(source_item.uuid_columns, is_sql_identifier) && (
+        match source_item.scope {
+            Some(expr) => expr_valid(expr, [source_item.alias]),
+            None => True,
+        }
+    )
+};
+
+def join_condition_valid: Fn(Join, Array(String)) -> Bool = fn(join, aliases) {
+    join_on_condition_valid(join.condition, aliases)
+};
+
+def joins_conditions_valid: Fn(Array(Join), Array(String)) -> Bool = fn(joins, initial_aliases) {
+    let state: (Array(String), Bool) = array::fold(
+        joins,
+        (initial_aliases, True),
+        fn(acc, join) {
+            let visible = array::push(acc.0, join.source.alias);
+            (visible, acc.1 && join_condition_valid(join, visible))
+        }
+    );
+    state.1
+};
+
+def aliases_of: Fn(Plan) -> Array(String) = fn(plan) {
+    match plan.derived {
+        Some(ds) => [ds.alias],
+        None => array::fold(
+            plan.joins,
+            array::map(
+                plan.sources,
+                fn(source) {
+                    source.alias
+                }
+            ),
+            fn(acc, join) {
+                array::push(acc, join.source.alias)
+            }
+        ),
+    }
+};
+
+def projected_measure_aliases: Fn(Plan) -> Array(String) = fn(plan) {
+    let empty: Array(String) = [];
+    array::fold(
+        plan.projection,
+        empty,
+        fn(acc, item) {
+            match item {
+                SelectItem::Expr(_) => acc,
+                SelectItem::NamedExpr(_) => acc,
+                SelectItem::Aggregate(call) => array::push(acc, call.alias),
+                SelectItem::Computed(ca) => array::push(acc, ca.alias),
+            }
+        }
+    )
+};
+
+def order_key_valid: Fn(OrderKey, Array(String), Array(String)) -> Bool = fn(
+    key,
+    source_aliases,
+    measure_aliases
+) {
+    match key {
+        OrderKey::Expr(expr) => expr_valid(expr, source_aliases),
+        OrderKey::AggregateRef(ref) => is_sql_identifier(ref.alias) && known_alias(
+            measure_aliases,
+            ref.alias
+        ),
+        OrderKey::Aggregate(call) => call.function != AggregateFunction::Latest && call.latest == None && expr_valid(
+            call.arg,
+            source_aliases
+        ) && (
+            match call.filter {
+                Some(expr) => expr_valid(expr, source_aliases),
+                None => True,
+            }
+        ),
+    }
+};
+
+def expr_member: Fn(Array(Expr), Expr) -> Bool = fn(exprs, target) {
+    array::any(
+        exprs,
+        fn(candidate) {
+            candidate == target
+        }
+    )
+};
+
+def exprs_subset: Fn(Array(Expr), Array(Expr)) -> Bool = fn(needles, haystack) {
+    array::all(
+        needles,
+        fn(needle) {
+            expr_member(haystack, needle)
+        }
+    )
+};
+
+def find_item_by_alias: Fn(Plan, String) -> Option(SelectItem) = fn(plan, alias) {
+    array::find(
+        plan.projection,
+        fn(item) {
+            match item {
+                SelectItem::Expr(_) => False,
+                SelectItem::NamedExpr(_) => False,
+                SelectItem::Aggregate(call) => call.alias == alias,
+                SelectItem::Computed(ca) => ca.alias == alias,
+            }
+        }
+    )
+};
+
+def computed_operand: Fn(Plan, String) -> Option(SelectItem) = fn(plan, alias) {
+    match find_item_by_alias(plan, alias) {
+        Some(item) => Some(item),
+        None => array::find(
+            plan.internal_measures,
+            fn(item) {
+                match item {
+                    SelectItem::Aggregate(call) => call.alias == alias,
+                    SelectItem::Computed(ca) => ca.alias == alias,
+                    _ => False,
+                }
+            }
+        ),
+    }
+};
+
+def count_in: Fn(Array(String), String) -> Int = fn(items, target) {
+    seq::count(
+        seq::filter(
+            seq::from_array(items),
+            fn(item) {
+                item == target
+            }
+        )
+    )
+};
+
+def measure_aliases_distinct: Fn(Plan) -> Bool = fn(plan) {
+    let aliases = array::concat(
+        [
+            projected_measure_aliases(plan),
+            array::map(
+                plan.internal_measures,
+                fn(item) {
+                    match item {
+                        SelectItem::Aggregate(call) => call.alias,
+                        SelectItem::Computed(ca) => ca.alias,
+                        _ => "",
+                    }
+                }
+            )
+        ]
+    );
+    array::all(
+        array::enumerate(aliases),
+        fn(pair) {
+            count_in(aliases, pair.1) == 1
+        }
+    )
+};
+
+def computed_cycle_from: Fn(Plan, String, Array(String)) -> Bool = fn(plan, alias, path) {
+    if array::any(
+        path,
+        fn(p) {
+            p == alias
+        }
+    ) {
+        True
+    } else {
+        match computed_operand(plan, alias) {
+            Some(SelectItem::Computed(ca)) => {
+                let next_path = array::push(path, alias);
+                computed_cycle_from(plan, ca.left, next_path) || computed_cycle_from(
+                    plan,
+                    ca.right,
+                    next_path
+                )
+            },
+            _ => False,
+        }
+    }
+};
+
+// Checks structural alias/acyclic resolution only; business grain compatibility belongs to Ontology.
+def computed_ok: Fn(Plan, ComputedAggregate) -> Bool = fn(plan, ca) {
+    let alias_ok = is_sql_identifier(ca.alias) && !computed_cycle_from(plan, ca.alias, []);
+    let left_ok = match computed_operand(plan, ca.left) {
+        Some(SelectItem::Aggregate(_)) => True,
+        Some(SelectItem::Computed(_)) => True,
+        _ => False,
+    };
+    let right_ok = match computed_operand(plan, ca.right) {
+        Some(SelectItem::Aggregate(_)) => True,
+        Some(SelectItem::Computed(_)) => True,
+        _ => False,
+    };
+    alias_ok && left_ok && right_ok
+};
+
+def computed_items_ok: Fn(Plan) -> Bool = fn(plan) {
+    array::all(
+        array::concat([plan.projection, plan.internal_measures]),
+        fn(item) {
+            match item {
+                SelectItem::Computed(ca) => computed_ok(plan, ca),
+                _ => True,
+            }
+        }
+    )
+};
+
+def computed_reaches: Fn(Plan, String, String, Array(String)) -> Bool = fn(
+    plan,
+    alias,
+    target,
+    visited
+) {
+    if alias == target {
+        True
+    } else if array::any(
+        visited,
+        fn(name) {
+            name == alias
+        }
+    ) {
+        False
+    } else match computed_operand(plan, alias) {
+        Some(SelectItem::Computed(item)) => {
+            let path = array::push(visited, alias);
+            computed_reaches(plan, item.left, target, path) || computed_reaches(
+                plan,
+                item.right,
+                target,
+                path
+            )
+        },
+        _ => False,
+    }
+};
+
+def internal_measures_used: Fn(Plan) -> Bool = fn(plan) {
+    array::all(
+        plan.internal_measures,
+        fn(item) {
+            let alias = match item {
+                SelectItem::Aggregate(call) => call.alias,
+                SelectItem::Computed(ca) => ca.alias,
+                _ => "",
+            };
+            array::any(
+                plan.projection,
+                fn(projected) {
+                    match projected {
+                        SelectItem::Computed(ca) => computed_reaches(plan, ca.alias, alias, []),
+                        _ => False,
+                    }
+                }
+            )
+        }
+    )
+};
+
+def partition_structure_ok: Fn(Plan, PartitionedTopN) -> Bool = fn(plan, pt) {
+    let take_ok = page_value_ok(pt.take, True);
+    let row_plan = array::length(plan.grouping) == 0 && array::length(plan.having) == 0 && array::all(
+        plan.projection,
+        fn(item) {
+            match item {
+                SelectItem::Expr(_) => True,
+                SelectItem::NamedExpr(_) => True,
+                _ => False
+            }
+        }
+    );
+    let aliases = aliases_of(plan);
+    let keys_ok = array::length(pt.partition_by) > 0 && (
+        if row_plan {
+            array::all(
+                pt.partition_by,
+                fn(expr) {
+                    expr_valid(expr, aliases)
+                }
+            )
+        } else {
+            exprs_subset(pt.partition_by, plan.grouping)
+        }
+    );
+    let order_ok = array::length(pt.order_by) > 0 && array::all(
+        pt.order_by,
+        fn(ob) {
+            match ob.key {
+                OrderKey::Expr(expr) => if row_plan {
+                    expr_valid(expr, aliases)
+                } else {
+                    expr_member(plan.grouping, expr)
+                },
+                OrderKey::AggregateRef(ref) => is_sql_identifier(ref.alias) && known_alias(
+                    projected_measure_aliases(plan),
+                    ref.alias
+                ),
+                // Partition ordering requires projected aggregates.
+                OrderKey::Aggregate(_) => False,
+            }
+        }
+    );
+    let tie_break_ok = array::all(
+        plan.grouping,
+        fn(group_expr) {
+            if expr_member(pt.partition_by, group_expr) {
+                True
+            } else {
+                array::any(
+                    pt.order_by,
+                    fn(ob) {
+                        match ob.key {
+                            OrderKey::Expr(expr) => expr == group_expr,
+                            OrderKey::AggregateRef(_) => False,
+                            OrderKey::Aggregate(_) => False,
+                        }
+                    }
+                )
+            }
+        }
+    );
+    let no_combo_ok = plan.limit == None && plan.offset == None && array::length(plan.ordering) == 0;
+    take_ok && keys_ok && order_ok && tie_break_ok && no_combo_ok
+};
+
+def alt_ok: Fn(Array(ColumnEq), String, Array(String)) -> Bool = fn(alt, inner, main_aliases) {
+    array::length(alt) > 0 && array::all(
+        alt,
+        fn(p) {
+            column_ref_id_ok(p.left) && is_sql_identifier(p.right.source) && is_sql_identifier(
+                p.right.column
+            ) && p.right.source == inner && known_alias(main_aliases, p.left.source)
+        }
+    )
+};
+
+def alternatives_ok: Fn(Array(Array(ColumnEq)), String, Array(String)) -> Bool = fn(
+    alternatives,
+    inner,
+    main_aliases
+) {
+    array::length(alternatives) > 0 && array::all(
+        alternatives,
+        fn(alt) {
+            alt_ok(alt, inner, main_aliases)
+        }
+    )
+};
+
+def peer_side_eq_ok: Fn(ColumnEq, Array(String), String, ColumnRef) -> Bool = fn(
+    eq,
+    main_aliases,
+    inner_alias,
+    key
+) {
+    column_ref_id_ok(eq.left) && known_alias(main_aliases, eq.left.source) && eq.right == key && key.source == inner_alias && is_sql_identifier(
+        key.column
+    )
+};
+
+def peer_corr_ok: Fn(PeerCorr, Array(String)) -> Bool = fn(corr, main_aliases) {
+    let origin_alias = corr.origin.alias;
+    let peer_alias = corr.peer.alias;
+    let origin_id_ok = source_valid(corr.origin) && !known_alias(main_aliases, origin_alias);
+    let peer_id_ok = source_valid(corr.peer) && !known_alias(main_aliases, peer_alias) && peer_alias != origin_alias;
+    let origin_key = corr.branch_a.origin.right;
+    let peer_key = corr.branch_a.peer.right;
+    let hub_alias = corr.branch_a.origin.left.source;
+    let hub_same = corr.branch_a.peer.left.source == hub_alias && corr.branch_b.origin.left.source == hub_alias && corr.branch_b.peer.left.source == hub_alias;
+    let hub_roles = corr.branch_a.origin.left.column != corr.branch_a.peer.left.column && corr.branch_b.origin.left == corr.branch_a.peer.left && corr.branch_b.peer.left == corr.branch_a.origin.left;
+    let side_a_ok = peer_side_eq_ok(corr.branch_a.origin, main_aliases, origin_alias, origin_key) && peer_side_eq_ok(
+        corr.branch_a.peer,
+        main_aliases,
+        peer_alias,
+        peer_key
+    );
+    let side_b_ok = peer_side_eq_ok(corr.branch_b.origin, main_aliases, origin_alias, origin_key) && peer_side_eq_ok(
+        corr.branch_b.peer,
+        main_aliases,
+        peer_alias,
+        peer_key
+    );
+    let origin_allowed = array::push(main_aliases, origin_alias);
+    let peer_allowed = array::push(main_aliases, peer_alias);
+    let origin_filter_ok = match corr.origin_filter {
+        Some(expr) => expr_valid(expr, origin_allowed),
+        None => True,
+    };
+    let peer_filter_ok = match corr.peer_filter {
+        Some(expr) => expr_valid(expr, peer_allowed),
+        None => True,
+    };
+    let distinct_ok = if corr.distinct_keys {
+        is_sql_identifier(origin_key.column) && is_sql_identifier(peer_key.column) && origin_key.source != peer_key.source
+    } else {
+        True
+    };
+    origin_id_ok && peer_id_ok && hub_same && hub_roles && side_a_ok && side_b_ok && origin_filter_ok && peer_filter_ok && distinct_ok
+};
+
+def link_structure_ok: Fn(Exists, ExistsLink, Array(String)) -> Bool = fn(ex, link, main_aliases) {
+    let hop = ex.source.alias;
+    let hop_ok = source_valid(ex.source) && !known_alias(main_aliases, hop);
+    let link_source_ok = source_valid(link.source) && link.source.alias != hop && !known_alias(
+        main_aliases,
+        link.source.alias
+    );
+    let hop_pairs_ok = match ex.alternatives {
+        Some(alternatives) => array::length(ex.pairs) == 0 && alternatives_ok(
+            alternatives,
+            hop,
+            main_aliases
+        ),
+        None => array::length(ex.pairs) > 0 && array::all(
+            ex.pairs,
+            fn(p) {
+                column_ref_id_ok(p.left) && is_sql_identifier(p.right.source) && is_sql_identifier(
+                    p.right.column
+                ) && p.right.source == hop && known_alias(main_aliases, p.left.source)
+            }
+        ),
+    };
+    let link_pairs_ok = match link.alternatives {
+        None => array::length(link.pairs) > 0 && array::all(
+            link.pairs,
+            fn(p) {
+                column_ref_id_ok(p.left) && column_ref_id_ok(p.right) && p.left.source == hop && p.right.source == link.source.alias
+            }
+        ),
+        Some(alternatives) => array::length(link.pairs) == 0 && alternatives_ok(
+            alternatives,
+            link.source.alias,
+            [hop]
+        ),
+    };
+    let mode_ok = array::length(ex.path) == 0 && ex.filter == None && array::length(ex.grouping) == 0 && array::length(
+        ex.having
+    ) == 0 && ex.peer == None;
+    let tail_ok = match link.tail {
+        None => True,
+        Some(tail) => source_valid(tail.source) && tail.source.alias != hop && tail.source.alias != link.source.alias && !known_alias(
+            main_aliases,
+            tail.source.alias
+        ) && array::length(tail.pairs) > 0 && array::all(
+            tail.pairs,
+            fn(p) {
+                column_ref_id_ok(p.left) && column_ref_id_ok(p.right) && p.left.source == link.source.alias && p.right.source == tail.source.alias
+            }
+        ),
+    };
+    let allowed = match link.tail {
+        None => array::concat([main_aliases, [hop, link.source.alias]]),
+        Some(tail) => array::concat([main_aliases, [hop, link.source.alias, tail.source.alias]]),
+    };
+    let filter_ok = match link.filter {
+        Some(expr) => expr_valid(expr, allowed),
+        None => True,
+    };
+    hop_ok && link_source_ok && hop_pairs_ok && link_pairs_ok && tail_ok && mode_ok && filter_ok
+};
+
+def path_condition_ok: Fn(JoinCondition, Array(String), String) -> Bool = fn(
+    condition,
+    visible,
+    next
+) {
+    match condition {
+        JoinCondition::Eq(pair) => column_ref_id_ok(pair.left) && column_ref_id_ok(pair.right) && (
+            (known_alias(visible, pair.left.source) && pair.right.source == next) || (
+                known_alias(visible, pair.right.source) && pair.left.source == next
+            ) || (known_alias(visible, pair.left.source) && known_alias(visible, pair.right.source))
+        ),
+        JoinCondition::Predicate(expr) => expr_valid(expr, array::push(visible, next)),
+        JoinCondition::Exists(ex) => exists_structure_ok(ex, array::push(visible, next)),
+        JoinCondition::And(parts) => array::length(parts) > 0 && array::all(
+            parts,
+            fn(part) {
+                path_condition_ok(part, visible, next)
+            }
+        ),
+        JoinCondition::Or(parts) => array::length(parts) > 0 && array::all(
+            parts,
+            fn(part) {
+                path_condition_ok(part, visible, next)
+            }
+        ),
+    }
+};
+
+def path_condition_joins_new: Fn(JoinCondition, String) -> Bool = fn(condition, next) {
+    match condition {
+        JoinCondition::Eq(pair) => pair.left.source == next || pair.right.source == next,
+        JoinCondition::And(parts) => array::any(
+            parts,
+            fn(part) {
+                path_condition_joins_new(part, next)
+            }
+        ),
+        JoinCondition::Or(parts) => array::length(parts) > 0 && array::all(
+            parts,
+            fn(part) {
+                path_condition_joins_new(part, next)
+            }
+        ),
+        _ => False,
+    }
+};
+
+def path_structure_ok: Fn(Exists, Array(String)) -> Bool = fn(ex, main_aliases) {
+    let first = ex.source.alias;
+    let initial: (Array(String), Bool) = ([first], True);
+    let checked = array::fold(
+        ex.path,
+        initial,
+        fn(state, join) {
+            let alias = join.source.alias;
+            (
+                array::push(state.0, alias),
+                state.1 && join.kind == JoinKind::Inner && source_valid(join.source) && !known_alias(
+                    main_aliases,
+                    alias
+                ) && !known_alias(state.0, alias) && path_condition_ok(
+                    join.condition,
+                    array::concat([main_aliases, state.0]),
+                    alias
+                ) && path_condition_joins_new(join.condition, alias)
+            )
+        }
+    );
+    let allowed = array::concat([main_aliases, checked.0]);
+    let filter_ok = match ex.filter {
+        Some(expr) => expr_valid(expr, allowed),
+        None => True,
+    };
+    checked.1 && ex.peer == None && ex.link == None && filter_ok
+};
+
+def exists_structure_ok: Fn(Exists, Array(String)) -> Bool = fn(ex, main_aliases) {
+    match ex.peer {
+        Some(corr) => array::length(ex.path) == 0 && peer_corr_ok(corr, main_aliases),
+        None => match ex.link {
+            Some(link) => link_structure_ok(ex, link, main_aliases),
+            None => do {
+                let inner = ex.source.alias;
+                let id_ok = source_valid(ex.source) && !known_alias(main_aliases, inner);
+                let allowed = array::concat(
+                    [
+                        main_aliases,
+                        [inner],
+                        array::map(
+                            ex.path,
+                            fn(join) {
+                                join.source.alias
+                            }
+                        )
+                    ]
+                );
+                let filter_ok = match ex.filter {
+                    Some(expr) => expr_valid(expr, allowed),
+                    None => True,
+                };
+                let group_ok = array::all(
+                    ex.grouping,
+                    fn(expr) {
+                        expr_valid(expr, allowed)
+                    }
+                );
+                let having_ok = array::all(
+                    ex.having,
+                    fn(h) {
+                        let measure_ok = match h.measure {
+                            HavingMeasure::Ref(_) => False,
+                            HavingMeasure::Call(call) => call.function != AggregateFunction::Latest && call.latest == None && expr_valid(
+                                call.arg,
+                                allowed
+                            ) && (
+                                match call.filter {
+                                    Some(expr) => expr_valid(expr, allowed),
+                                    None => True,
+                                }
+                            ),
+                        };
+                        measure_ok && match h.threshold {
+                            Expr::Parameter(index) => index >= 0,
+                            Expr::AllocatedBind(binding) => binding.index > 0,
+                            _ => False,
+                        }
+                    }
+                );
+                let body_ok = match ex.alternatives {
+                    Some(alternatives) => {
+                        let alt_ok_result = array::length(ex.pairs) == 0 && alternatives_ok(
+                            alternatives,
+                            inner,
+                            main_aliases
+                        );
+                        id_ok && alt_ok_result && filter_ok && group_ok && having_ok
+                    },
+                    None => {
+                        let pairs_ok = array::all(
+                            ex.pairs,
+                            fn(p) {
+                                column_ref_id_ok(p.left) && is_sql_identifier(p.right.source) && is_sql_identifier(
+                                    p.right.column
+                                ) && p.right.source == inner && known_alias(
+                                    main_aliases,
+                                    p.left.source
+                                )
+                            }
+                        );
+                        id_ok && array::length(ex.pairs) > 0 && pairs_ok && filter_ok && group_ok && having_ok
+                    },
+                };
+                body_ok && (
+                    if array::length(ex.path) > 0 {
+                        path_structure_ok(ex, main_aliases)
+                    } else {
+                        True
+                    }
+                )
+            },
+        },
+    }
+};
+
+def exists_list_ok: Fn(Array(Exists), Array(String)) -> Bool = fn(exists_list, aliases) {
+    array::all(
+        exists_list,
+        fn(ex) {
+            exists_structure_ok(ex, aliases)
+        }
+    )
+};
+
+def having_measure_ok: Fn(Plan, HavingMeasure, Array(String)) -> Bool = fn(plan, measure, aliases) {
+    match measure {
+        HavingMeasure::Ref(ref) => is_sql_identifier(ref.alias) && match find_item_by_alias(
+            plan,
+            ref.alias
+        ) {
+            Some(SelectItem::Aggregate(_)) => True,
+            Some(SelectItem::Computed(_)) => True,
+            _ => False,
+        },
+        HavingMeasure::Call(call) => call.function != AggregateFunction::Latest && call.latest == None && expr_valid(
+            call.arg,
+            aliases
+        ) && (
+            match call.filter {
+                Some(expr) => expr_valid(expr, aliases),
+                None => True,
+            }
+        ),
+    }
+};
+
+def having_ok: Fn(Plan, Array(String), Having) -> Bool = fn(plan, aliases, h) {
+    having_measure_ok(plan, h.measure, aliases) && match h.threshold {
+        Expr::Parameter(index) => index >= 0,
+        Expr::AllocatedBind(binding) => binding.index > 0,
+        _ => False,
+    }
+};
+
+def page_value_ok: Fn(Expr, Bool) -> Bool = fn(expr, positive) {
+    match expr {
+        Expr::AllocatedBind(binding) => binding.index > 0,
+        _ => False,
+    }
+};
+
+def page_value_in_context: Fn(Expr, BuildCtx, Bool) -> Bool = fn(expr, ctx, positive) {
+    match expr {
+        Expr::AllocatedBind(binding) => if binding.index > 0 && binding.index <= array::length(
+            ctx.bindings
+        ) {
+            match ctx.bindings[binding.index - 1] {
+                Val::Int(value) => if positive {
+                    value > 0 && value <= max_partition_take
+                } else {
+                    value >= 0
+                },
+                _ => False,
+            }
+        } else {
+            False
+        },
+        _ => page_value_ok(expr, positive),
+    }
+};
+
+def pagination_in_context: Fn(Plan, BuildCtx) -> Plan = fn(plan, ctx) {
+    let limit_ok = match plan.limit {
+        Some(value) => page_value_in_context(value, ctx, False),
+        None => True,
+    };
+    let offset_ok = match plan.offset {
+        Some(value) => page_value_in_context(value, ctx, False),
+        None => True,
+    };
+    let take_ok = match plan.partition {
+        Some(partition) => page_value_in_context(partition.take, ctx, True),
+        None => True,
+    };
+    if limit_ok && offset_ok && take_ok {
+        plan
+    } else {
+        fail!(
+            "constructed pagination binding must contain an integer within its allowed range",
+            plan
+        )
+    }
+};
+
+def validate_contextual_pagination: Fn(QueryPlan, BuildCtx) -> QueryPlan = fn(query_plan, ctx) {
+    match query_plan {
+        QueryPlan::Rows(plan) => QueryPlan::Rows(pagination_in_context(plan, ctx)),
+        QueryPlan::DistinctRows(plan) => QueryPlan::DistinctRows(pagination_in_context(plan, ctx)),
+        QueryPlan::GroupCount(plan) => QueryPlan::GroupCount(pagination_in_context(plan, ctx)),
+        QueryPlan::SetRows(set) => QueryPlan::SetRows(
+            {
+                ...set,
+                operands: array::map(
+                    set.operands,
+                    fn(plan) {
+                        pagination_in_context(plan, ctx)
+                    }
+                )
+            }
+        ),
+        QueryPlan::SetCount(set) => QueryPlan::SetCount(
+            {
+                ...set,
+                operands: array::map(
+                    set.operands,
+                    fn(plan) {
+                        pagination_in_context(plan, ctx)
+                    }
+                )
+            }
+        ),
+        QueryPlan::JoinedGroups(joined) => if match joined.rank {
+            Some(rank) => page_value_in_context(rank.take, ctx, True),
+            None => True,
+        } {
+            QueryPlan::JoinedGroups(
+                {
+                    ...joined,
+                    left: pagination_in_context(joined.left, ctx),
+                    right: pagination_in_context(joined.right, ctx)
+                }
+            )
+        } else {
+            fail!(
+                "joined group rank take binding must contain an integer within its allowed range",
+                joined.rank
+            )
+        },
+        QueryPlan::JoinedGroupCount(joined) => QueryPlan::JoinedGroupCount(
+            {
+                ...joined,
+                left: pagination_in_context(joined.left, ctx),
+                right: pagination_in_context(joined.right, ctx)
+            }
+        ),
+    }
+};
+
+def having_list_ok: Fn(Plan, Array(String), Array(Having)) -> Bool = fn(plan, aliases, having_list) {
+    array::all(
+        having_list,
+        fn(h) {
+            having_ok(plan, aliases, h)
+        }
+    )
+};
+
+def expr_derived_cols_ok: Fn(Expr, String, Array(String)) -> Bool = fn(expr, alias, names) {
+    match expr {
+        Expr::Column(ref) => if ref.source == alias {
+            array::any(
+                names,
+                fn(name) {
+                    name == ref.column
+                }
+            )
+        } else {
+            True
+        },
+        Expr::Exists(_) => False,
+        Expr::Parameter(index) => index >= 0,
+        Expr::AllocatedBind(_) => True,
+        Expr::Scalar(call) => array::all(
+            call.args,
+            fn(arg) {
+                expr_derived_cols_ok(arg, alias, names)
+            }
+        ),
+    }
+};
+
+def aggregate_call_derived_cols_ok: Fn(AggregateCall, String, Array(String)) -> Bool = fn(
+    call,
+    alias,
+    names
+) {
+    expr_derived_cols_ok(call.arg, alias, names) && match call.latest {
+        None => True,
+        Some(order) => array::all(
+            array::concat([[order.time], order.ties]),
+            fn(ref) {
+                expr_derived_cols_ok(Expr::Column(ref), alias, names)
+            }
+        ),
+    } && (
+        match call.filter {
+            Some(expr) => expr_derived_cols_ok(expr, alias, names),
+            None => True,
+        }
+    )
+};
+
+def select_item_derived_cols_ok: Fn(SelectItem, String, Array(String)) -> Bool = fn(
+    item,
+    alias,
+    names
+) {
+    match item {
+        SelectItem::Expr(expr) => expr_derived_cols_ok(expr, alias, names),
+        SelectItem::NamedExpr(named) => expr_derived_cols_ok(named.expr, alias, names),
+        SelectItem::Aggregate(call) => aggregate_call_derived_cols_ok(call, alias, names),
+        SelectItem::Computed(_) => True,
+    }
+};
+
+def derived_outer_cols_ok: Fn(Plan, String, Array(String)) -> Bool = fn(plan, alias, names) {
+    let projection_ok = array::all(
+        plan.projection,
+        fn(item) {
+            select_item_derived_cols_ok(item, alias, names)
+        }
+    );
+    let filter_ok = match plan.filter {
+        Some(expr) => expr_derived_cols_ok(expr, alias, names),
+        None => True,
+    };
+    let group_ok = array::all(
+        plan.grouping,
+        fn(expr) {
+            expr_derived_cols_ok(expr, alias, names)
+        }
+    );
+    let order_ok = array::all(
+        plan.ordering,
+        fn(ob) {
+            match ob.key {
+                OrderKey::Expr(expr) => expr_derived_cols_ok(expr, alias, names),
+                OrderKey::AggregateRef(_) => True,
+                OrderKey::Aggregate(call) => aggregate_call_derived_cols_ok(call, alias, names),
+            }
+        }
+    );
+    let partition_cols_ok = match plan.partition {
+        Some(pt) => array::all(
+            pt.partition_by,
+            fn(expr) {
+                expr_derived_cols_ok(expr, alias, names)
+            }
+        ) && array::all(
+            pt.order_by,
+            fn(ob) {
+                match ob.key {
+                    OrderKey::Expr(expr) => expr_derived_cols_ok(expr, alias, names),
+                    OrderKey::AggregateRef(_) => True,
+                    OrderKey::Aggregate(_) => True,
+                }
+            }
+        ),
+        None => True,
+    };
+    let having_cols_ok = array::all(
+        plan.having,
+        fn(h) {
+            match h.measure {
+                HavingMeasure::Ref(_) => True,
+                HavingMeasure::Call(call) => aggregate_call_derived_cols_ok(call, alias, names),
+            }
+        }
+    );
+    projection_ok && filter_ok && group_ok && order_ok && partition_cols_ok && having_cols_ok
+};
+
+def names_of: Fn(Array(UnionBranch)) -> Array(String) = fn(branches) {
+    if array::length(branches) > 0 {
+        array::map(
+            branches[0].outputs,
+            fn(col) {
+                col.name
+            }
+        )
+    } else {
+        let empty: Array(String) = [];
+        empty
+    }
+};
+
+def branch_names_match: Fn(Array(UnionBranch), Array(String)) -> Bool = fn(branches, expected) {
+    array::all(
+        branches,
+        fn(branch) {
+            array::map(
+                branch.outputs,
+                fn(col) {
+                    col.name
+                }
+            ) == expected
+        }
+    )
+};
+
+def union_names_ok: Fn(Array(String)) -> Bool = fn(names) {
+    array::all(names, is_sql_identifier) && array::all(
+        array::enumerate(names),
+        fn(pair) {
+            count_in(names, pair.1) == 1
+        }
+    )
+};
+
+def derived_structure_ok: Fn(DerivedSource) -> Bool = fn(ds) {
+    let base_ok = is_sql_identifier(ds.alias) && array::length(ds.branches) > 0;
+    if !base_ok {
+        False
+    } else {
+        let expected = names_of(ds.branches);
+        let branches_ok = array::all(
+            ds.branches,
+            fn(branch) {
+                let alias_ok = source_valid(branch.source) && branch.source.alias != ds.alias;
+                let local: Array(String) = [branch.source.alias];
+                let outputs_ok = array::length(branch.outputs) > 0 && array::all(
+                    branch.outputs,
+                    fn(col) {
+                        is_sql_identifier(col.name) && expr_valid(col.expr, local)
+                    }
+                );
+                let filter_ok = match branch.filter {
+                    Some(expr) => expr_valid(expr, local),
+                    None => True,
+                };
+                alias_ok && outputs_ok && filter_ok
+            }
+        );
+        array::length(expected) > 0 && union_names_ok(expected) && branch_names_match(
+            ds.branches,
+            expected
+        ) && branches_ok
+    }
+};
+
+def derived_plan_ok: Fn(Plan, DerivedSource) -> Bool = fn(plan, ds) {
+    let physical_empty = array::length(plan.sources) == 0 && array::length(plan.joins) == 0 && array::length(
+        plan.exists
+    ) == 0;
+    let aliases: Array(String) = [ds.alias];
+    let names = names_of(ds.branches);
+    let projection_nonempty = array::length(plan.projection) > 0;
+    let projection_ok = array::all(
+        plan.projection,
+        fn(item) {
+            select_item_valid(item, aliases)
+        }
+    );
+    let filter_ok = match plan.filter {
+        Some(expr) => expr_valid(expr, aliases),
+        None => True,
+    };
+    let grouping_ok = array::all(
+        plan.grouping,
+        fn(expr) {
+            expr_valid(expr, aliases)
+        }
+    );
+    let measure_aliases = projected_measure_aliases(plan);
+    let ordering_ok = array::all(
+        plan.ordering,
+        fn(ob) {
+            order_key_valid(ob.key, aliases, measure_aliases)
+        }
+    );
+    let direct_order_agg = array::any(
+        plan.ordering,
+        fn(ob) {
+            match ob.key {
+                OrderKey::Aggregate(_) => True,
+                OrderKey::Expr(_) => False,
+                OrderKey::AggregateRef(_) => False,
+            }
+        }
+    );
+    let order_agg_group_ok = if direct_order_agg {
+        array::length(plan.grouping) > 0
+    } else {
+        True
+    };
+    let limit_ok = match plan.limit {
+        Some(value) => page_value_ok(value, False),
+        None => True,
+    };
+    let offset_ok = match plan.offset {
+        Some(value) => page_value_ok(value, False),
+        None => True,
+    };
+    let offset_ordering_ok = match plan.offset {
+        Some(_) => array::length(plan.ordering) > 0,
+        None => True,
+    };
+    let partition_ok = match plan.partition {
+        Some(pt) => partition_structure_ok(plan, pt),
+        None => True,
+    };
+    let measures_ok = measure_aliases_distinct(plan) && computed_items_ok(plan);
+    let having_ok_result = having_list_ok(plan, aliases, plan.having);
+    let scalar_cmp_ok = array::all(
+        plan.scalar_comparisons,
+        fn(cmp) {
+            scalar_comparison_derived_valid(cmp, ds.alias, names)
+        }
+    );
+    let ranked_cmp_ok = array::all(
+        plan.ranked_key_comparisons,
+        fn(cmp) {
+            ranked_comparison_derived_valid(cmp, ds.alias, names)
+        }
+    );
+    physical_empty && derived_structure_ok(ds) && projection_nonempty && projection_ok && filter_ok && grouping_ok && ordering_ok && order_agg_group_ok && limit_ok && offset_ok && offset_ordering_ok && partition_ok && measures_ok && having_ok_result && scalar_cmp_ok && ranked_cmp_ok && derived_outer_cols_ok(
+        plan,
+        ds.alias,
+        names
+    )
+};
+
+def structure_ok: Fn(Plan) -> Bool = fn(plan) {
+    match plan.derived {
+        Some(ds) => derived_plan_ok(plan, ds),
+        None => structure_ok_tables(plan),
+    }
+};
+
+def structure_ok_tables: Fn(Plan) -> Bool = fn(plan) {
+    let sources_nonempty = array::length(plan.sources) > 0;
+    let projection_nonempty = array::length(plan.projection) > 0;
+    let source_ids_ok = array::all(
+        plan.sources,
+        fn(source) {
+            source_valid(source)
+        }
+    );
+    let join_ids_ok = array::all(plan.joins, join_identifiers_valid);
+    let aliases = aliases_of(plan);
+    let join_conds_ok = joins_conditions_valid(
+        plan.joins,
+        array::map(
+            plan.sources,
+            fn(source) {
+                source.alias
+            }
+        )
+    );
+    let projection_ok = array::all(
+        plan.projection,
+        fn(item) {
+            select_item_valid(item, aliases)
+        }
+    );
+    let filter_ok = match plan.filter {
+        Some(expr) => expr_valid(expr, aliases),
+        None => True,
+    };
+    let exists_ok = exists_list_ok(plan.exists, aliases);
+    let grouping_ok = array::all(
+        plan.grouping,
+        fn(expr) {
+            expr_valid(expr, aliases)
+        }
+    );
+    let having_ok_result = having_list_ok(plan, aliases, plan.having);
+    let measure_aliases = projected_measure_aliases(plan);
+    let ordering_ok = array::all(
+        plan.ordering,
+        fn(ob) {
+            order_key_valid(ob.key, aliases, measure_aliases)
+        }
+    );
+    let direct_order_agg = array::any(
+        plan.ordering,
+        fn(ob) {
+            match ob.key {
+                OrderKey::Aggregate(_) => True,
+                OrderKey::Expr(_) => False,
+                OrderKey::AggregateRef(_) => False,
+            }
+        }
+    );
+    let order_agg_group_ok = if direct_order_agg {
+        array::length(plan.grouping) > 0
+    } else {
+        True
+    };
+    let limit_ok = match plan.limit {
+        Some(value) => page_value_ok(value, False),
+        None => True,
+    };
+    let offset_ok = match plan.offset {
+        Some(value) => page_value_ok(value, False),
+        None => True,
+    };
+    let offset_ordering_ok = match plan.offset {
+        Some(_) => array::length(plan.ordering) > 0,
+        None => True,
+    };
+    let partition_ok = match plan.partition {
+        Some(pt) => partition_structure_ok(plan, pt),
+        None => True,
+    };
+    let measures_ok = measure_aliases_distinct(plan) && computed_items_ok(plan);
+    let scalar_cmp_ok = array::all(
+        plan.scalar_comparisons,
+        fn(cmp) {
+            scalar_comparison_valid(cmp, aliases)
+        }
+    );
+    let ranked_cmp_ok = array::all(
+        plan.ranked_key_comparisons,
+        fn(cmp) {
+            ranked_comparison_valid(cmp, aliases)
+        }
+    );
+    sources_nonempty && projection_nonempty && source_ids_ok && join_ids_ok && join_conds_ok && projection_ok && filter_ok && exists_ok && grouping_ok && having_ok_result && ordering_ok && order_agg_group_ok && limit_ok && offset_ok && offset_ordering_ok && partition_ok && measures_ok && scalar_cmp_ok && ranked_cmp_ok
+};
+
+def scalar_subquery_inner_ok: Fn(ScalarSubquery) -> Bool = fn(sq) {
+    let main_alias = sq.source.alias;
+    let joins_local: Array(Join) = sq.joins;
+    let join_aliases: Array(String) = array::map(
+        joins_local,
+        fn(join_item) {
+            join_item.source.alias
+        }
+    );
+    let main_names: Array(String) = [main_alias];
+    let inner_aliases = array::concat([main_names, join_aliases]);
+    let source_id_ok = source_valid(sq.source);
+    let join_ids_ok = array::all(joins_local, join_identifiers_valid);
+    let join_shape_ok = array::all(
+        joins_local,
+        fn(join_item) {
+            join_on_shape_ok(join_item.condition)
+        }
+    );
+    let join_conds_ok = joins_conditions_valid(joins_local, main_names);
+    let agg_arg_ok = expr_valid(sq.arg, inner_aliases);
+    let agg_filter_ok = match sq.agg_filter {
+        Some(expr) => expr_valid(expr, inner_aliases),
+        None => True,
+    };
+    let row_filter_ok = match sq.filter {
+        Some(expr) => expr_valid(expr, inner_aliases),
+        None => True,
+    };
+    sq.function != AggregateFunction::Latest && source_id_ok && join_ids_ok && join_shape_ok && join_conds_ok && agg_arg_ok && agg_filter_ok && row_filter_ok
+};
+
+def scalar_comparison_op_ok: Fn(ScalarFunction) -> Bool = fn(op) {
+    match op {
+        ScalarFunction::Eq => True,
+        ScalarFunction::Ne => True,
+        ScalarFunction::Lt => True,
+        ScalarFunction::Le => True,
+        ScalarFunction::Gt => True,
+        ScalarFunction::Ge => True,
+        _ => False,
+    }
+};
+
+def scalar_comparison_valid: Fn(ScalarAggregateComparison, Array(String)) -> Bool = fn(
+    cmp,
+    main_aliases
+) {
+    let outer_ok = column_ref_id_ok(cmp.outer) && known_alias(main_aliases, cmp.outer.source);
+    outer_ok && scalar_comparison_op_ok(cmp.op) && scalar_subquery_inner_ok(cmp.inner)
+};
+
+def scalar_comparison_derived_valid: Fn(ScalarAggregateComparison, String, Array(String)) -> Bool = fn(
+    cmp,
+    alias,
+    names
+) {
+    let outer_ok = column_ref_id_ok(cmp.outer) && cmp.outer.source == alias && array::any(
+        names,
+        fn(name) {
+            name == cmp.outer.column
+        }
+    );
+    outer_ok && scalar_comparison_op_ok(cmp.op) && scalar_subquery_inner_ok(cmp.inner)
+};
+
+def ranked_inner_ok: Fn(RankedKeySubquery) -> Bool = fn(sq) {
+    let main_alias = sq.source.alias;
+    let join_aliases: Array(String) = array::map(
+        sq.joins,
+        fn(join_item) {
+            join_item.source.alias
+        }
+    );
+    let no_self_dup = !array::any(
+        join_aliases,
+        fn(a) {
+            a == main_alias
+        }
+    );
+    let joins_distinct = array::all(
+        array::enumerate(join_aliases),
+        fn(pair) {
+            count_in(join_aliases, pair.1) == 1
+        }
+    );
+    let inner_aliases = array::concat([[main_alias], join_aliases]);
+    let source_id_ok = source_valid(sq.source);
+    let join_ids_ok = array::all(sq.joins, join_identifiers_valid);
+    let join_shape_ok = array::all(
+        sq.joins,
+        fn(join_item) {
+            join_on_shape_ok(join_item.condition)
+        }
+    );
+    let join_conds_ok = joins_conditions_valid(sq.joins, [main_alias]);
+    let keys_single = array::length(sq.keys) == 1;
+    let key_ok = keys_single && (
+        match array::get(sq.keys, 0) {
+            Some(key) => expr_valid(key, inner_aliases),
+            None => False,
+        }
+    );
+    let order_arg_ok = expr_valid(sq.order.arg, inner_aliases);
+    let order_filter_ok = match sq.order.filter {
+        Some(expr) => expr_valid(expr, inner_aliases),
+        None => True,
+    };
+    let row_filter_ok = match sq.filter {
+        Some(expr) => expr_valid(expr, inner_aliases),
+        None => True,
+    };
+    sq.order.function != AggregateFunction::Latest && sq.order.latest == None && source_id_ok && join_ids_ok && join_shape_ok && join_conds_ok && no_self_dup && joins_distinct && key_ok && order_arg_ok && order_filter_ok && row_filter_ok
+};
+
+def ranked_comparison_valid: Fn(RankedKeyComparison, Array(String)) -> Bool = fn(cmp, main_aliases) {
+    let outer_ok = column_ref_id_ok(cmp.outer) && known_alias(main_aliases, cmp.outer.source);
+    outer_ok && scalar_comparison_op_ok(cmp.op) && ranked_inner_ok(cmp.inner)
+};
+
+def ranked_comparison_derived_valid: Fn(RankedKeyComparison, String, Array(String)) -> Bool = fn(
+    cmp,
+    alias,
+    names
+) {
+    let outer_ok = column_ref_id_ok(cmp.outer) && cmp.outer.source == alias && array::any(
+        names,
+        fn(name) {
+            name == cmp.outer.column
+        }
+    );
+    outer_ok && scalar_comparison_op_ok(cmp.op) && ranked_inner_ok(cmp.inner)
+};
+
+def expr_subqueries: Fn(Expr) -> Array(ScalarSubquery) = fn(expr) {
+    match expr {
+        Expr::Scalar(call) => array::concat(array::map(call.args, expr_subqueries)),
+        Expr::Column(_) => {
+            let empty: Array(ScalarSubquery) = [];
+            empty
+        },
+        Expr::Exists(_) => [],
+        Expr::Parameter(_) => [],
+        Expr::AllocatedBind(_) => [],
+    }
+};
+
+def aggregate_call_subqueries: Fn(AggregateCall) -> Array(ScalarSubquery) = fn(call) {
+    let base = expr_subqueries(call.arg);
+    match call.filter {
+        Some(expr) => array::concat([base, expr_subqueries(expr)]),
+        None => base,
+    }
+};
+
+def select_item_subqueries: Fn(SelectItem) -> Array(ScalarSubquery) = fn(item) {
+    match item {
+        SelectItem::Expr(expr) => expr_subqueries(expr),
+        SelectItem::NamedExpr(named) => expr_subqueries(named.expr),
+        SelectItem::Aggregate(call) => aggregate_call_subqueries(call),
+        SelectItem::Computed(_) => {
+            let empty: Array(ScalarSubquery) = [];
+            empty
+        },
+    }
+};
+
+def order_key_subqueries: Fn(OrderKey) -> Array(ScalarSubquery) = fn(key) {
+    match key {
+        OrderKey::Expr(expr) => expr_subqueries(expr),
+        OrderKey::Aggregate(call) => aggregate_call_subqueries(call),
+        OrderKey::AggregateRef(_) => {
+            let empty: Array(ScalarSubquery) = [];
+            empty
+        },
+    }
+};
+
+def having_subqueries: Fn(Array(Having)) -> Array(ScalarSubquery) = fn(having_list) {
+    let empty: Array(ScalarSubquery) = [];
+    array::fold(
+        having_list,
+        empty,
+        fn(acc, h) {
+            match h.measure {
+                HavingMeasure::Ref(_) => acc,
+                HavingMeasure::Call(call) => array::concat([acc, aggregate_call_subqueries(call)]),
+            }
+        }
+    )
+};
+
+def plan_subqueries: Fn(Plan) -> Array(ScalarSubquery) = fn(plan) {
+    let projection_parts = array::concat(array::map(plan.projection, select_item_subqueries));
+    let filter_parts = match plan.filter {
+        Some(expr) => expr_subqueries(expr),
+        None => {
+            let empty: Array(ScalarSubquery) = [];
+            empty
+        },
+    };
+    let exists_parts = array::concat(
+        array::map(
+            plan.exists,
+            fn(ex) {
+                match ex.peer {
+                    Some(corr) => {
+                        let origin = match corr.origin_filter {
+                            Some(expr) => expr_subqueries(expr),
+                            None => {
+                                let empty: Array(ScalarSubquery) = [];
+                                empty
+                            },
+                        };
+                        let peer = match corr.peer_filter {
+                            Some(expr) => expr_subqueries(expr),
+                            None => {
+                                let empty: Array(ScalarSubquery) = [];
+                                empty
+                            },
+                        };
+                        array::concat([origin, peer])
+                    },
+                    None => match ex.link {
+                        Some(link) => match link.filter {
+                            Some(expr) => expr_subqueries(expr),
+                            None => {
+                                let empty: Array(ScalarSubquery) = [];
+                                empty
+                            },
+                        },
+                        None => {
+                            let filter = match ex.filter {
+                                Some(expr) => expr_subqueries(expr),
+                                None => {
+                                    let empty: Array(ScalarSubquery) = [];
+                                    empty
+                                },
+                            };
+                            let group = array::concat(array::map(ex.grouping, expr_subqueries));
+                            array::concat(
+                                [filter, array::concat([group, having_subqueries(ex.having)])]
+                            )
+                        },
+                    },
+                }
+            }
+        )
+    );
+    let group_parts = array::concat(array::map(plan.grouping, expr_subqueries));
+    let having_parts = having_subqueries(plan.having);
+    let order_parts = array::concat(
+        array::map(
+            plan.ordering,
+            fn(ob) {
+                order_key_subqueries(ob.key)
+            }
+        )
+    );
+    let partition_parts = match plan.partition {
+        Some(pt) => array::concat(
+            [
+                array::concat(array::map(pt.partition_by, expr_subqueries)),
+                array::concat(
+                    array::map(
+                        pt.order_by,
+                        fn(ob) {
+                            order_key_subqueries(ob.key)
+                        }
+                    )
+                ),
+            ]
+        ),
+        None => {
+            let empty: Array(ScalarSubquery) = [];
+            empty
+        },
+    };
+    let derived_parts = match plan.derived {
+        Some(ds) => array::concat(
+            array::map(
+                ds.branches,
+                fn(branch) {
+                    let outputs = array::concat(
+                        array::map(
+                            branch.outputs,
+                            fn(col) {
+                                expr_subqueries(col.expr)
+                            }
+                        )
+                    );
+                    let filter = match branch.filter {
+                        Some(expr) => expr_subqueries(expr),
+                        None => {
+                            let empty: Array(ScalarSubquery) = [];
+                            empty
+                        },
+                    };
+                    array::concat([outputs, filter])
+                }
+            )
+        ),
+        None => {
+            let empty: Array(ScalarSubquery) = [];
+            empty
+        },
+    };
+    let comparison_parts = array::concat(
+        array::map(
+            plan.scalar_comparisons,
+            fn(cmp) {
+                [cmp.inner]
+            }
+        )
+    );
+    array::concat(
+        [
+            projection_parts,
+            filter_parts,
+            exists_parts,
+            group_parts,
+            having_parts,
+            order_parts,
+            partition_parts,
+            derived_parts,
+            comparison_parts
+        ]
+    )
+};
+
+def scalar_subquery_profiles_ok: Fn(Plan, PlanProfile) -> Bool = fn(plan, profile) {
+    let subqueries = plan_subqueries(plan);
+    array::all(
+        subqueries,
+        fn(sq) {
+            let agg_function_ok = array::any(
+                profile.allowed_aggregates,
+                fn(a) {
+                    a == sq.function
+                }
+            );
+            let distinct_ok = if profile.allow_distinct {
+                True
+            } else {
+                sq.distinct == False
+            };
+            let join_kinds_ok = array::all(
+                sq.joins,
+                fn(join_item) {
+                    array::any(
+                        profile.allowed_join_kinds,
+                        fn(kind) {
+                            kind == join_item.kind
+                        }
+                    )
+                }
+            );
+            let agg_scalars_ok = expr_scalars_ok(sq.arg, profile.allowed_scalars) && (
+                match sq.agg_filter {
+                    Some(expr) => expr_scalars_ok(expr, profile.allowed_scalars),
+                    None => True,
+                }
+            );
+            let row_scalars_ok = match sq.filter {
+                Some(expr) => expr_scalars_ok(expr, profile.allowed_scalars),
+                None => True,
+            };
+            agg_function_ok && distinct_ok && join_kinds_ok && agg_scalars_ok && row_scalars_ok && source_scalars_ok(
+                sq.source,
+                profile.allowed_scalars
+            ) && array::all(
+                sq.joins,
+                fn(join_item) {
+                    source_scalars_ok(join_item.source, profile.allowed_scalars) && join_condition_scalars_ok(
+                        join_item.condition,
+                        profile.allowed_scalars
+                    )
+                }
+            )
+        }
+    )
+};
+
+def ranked_subquery_profiles_ok: Fn(Plan, PlanProfile) -> Bool = fn(plan, profile) {
+    array::all(
+        plan.ranked_key_comparisons,
+        fn(cmp) {
+            let sq = cmp.inner;
+            let keys_scalars_ok = array::all(
+                sq.keys,
+                fn(key) {
+                    expr_scalars_ok(key, profile.allowed_scalars)
+                }
+            );
+            let agg_function_ok = array::any(
+                profile.allowed_aggregates,
+                fn(a) {
+                    a == sq.order.function
+                }
+            );
+            let distinct_ok = if profile.allow_distinct {
+                True
+            } else {
+                sq.order.distinct == False
+            };
+            let join_kinds_ok = array::all(
+                sq.joins,
+                fn(join_item) {
+                    array::any(
+                        profile.allowed_join_kinds,
+                        fn(kind) {
+                            kind == join_item.kind
+                        }
+                    )
+                }
+            );
+            let order_scalars_ok = expr_scalars_ok(sq.order.arg, profile.allowed_scalars) && (
+                match sq.order.filter {
+                    Some(expr) => expr_scalars_ok(expr, profile.allowed_scalars),
+                    None => True,
+                }
+            );
+            let row_scalars_ok = match sq.filter {
+                Some(expr) => expr_scalars_ok(expr, profile.allowed_scalars),
+                None => True,
+            };
+            keys_scalars_ok && agg_function_ok && distinct_ok && join_kinds_ok && order_scalars_ok && row_scalars_ok && source_scalars_ok(
+                sq.source,
+                profile.allowed_scalars
+            ) && array::all(
+                sq.joins,
+                fn(join_item) {
+                    source_scalars_ok(join_item.source, profile.allowed_scalars) && join_condition_scalars_ok(
+                        join_item.condition,
+                        profile.allowed_scalars
+                    )
+                }
+            )
+        }
+    )
+};
+
+def validate_structure_tables: Fn(Plan) -> Plan = fn(plan) {
+    if array::length(plan.sources) == 0 {
+        fail!("plan must declare at least one source", plan)
+    } else if array::length(plan.projection) == 0 {
+        fail!("plan must declare a non-empty projection", plan)
+    } else if !array::all(plan.sources, source_valid) {
+        fail!("plan declares an invalid source identifier", plan)
+    } else if !array::all(plan.joins, join_identifiers_valid) {
+        fail!("plan declares an invalid join identifier", plan)
+    } else if !array::all(
+        plan.joins,
+        fn(join) {
+            join_on_shape_ok(join.condition)
+        }
+    ) {
+        fail!("plan join condition must combine at least one equality", plan)
+    } else if !joins_conditions_valid(
+        plan.joins,
+        array::map(
+            plan.sources,
+            fn(source) {
+                source.alias
+            }
+        )
+    ) {
+        fail!("plan join condition references a source not yet joined", plan)
+    } else if !array::all(
+        plan.projection,
+        fn(item) {
+            select_item_valid(item, aliases_of(plan))
+        }
+    ) {
+        fail!("plan projection contains an invalid expression", plan)
+    } else if !array::all(
+        plan.internal_measures,
+        fn(item) {
+            (
+                match item {
+                    SelectItem::Aggregate(_) => True,
+                    SelectItem::Computed(_) => True,
+                    _ => False
+                }
+            ) && select_item_valid(item, aliases_of(plan))
+        }
+    ) {
+        fail!("plan internal aggregate contains an invalid expression", plan)
+    } else if !match plan.filter {
+        Some(expr) => expr_valid(expr, aliases_of(plan)),
+        None => True,
+    } {
+        fail!("plan filter contains an invalid expression", plan)
+    } else if !exists_list_ok(plan.exists, aliases_of(plan)) {
+        fail!("plan has an invalid correlated EXISTS filter", plan)
+    } else if !array::all(
+        plan.grouping,
+        fn(expr) {
+            expr_valid(expr, aliases_of(plan))
+        }
+    ) {
+        fail!("plan grouping contains an invalid expression", plan)
+    } else if !having_list_ok(plan, aliases_of(plan), plan.having) {
+        fail!("plan HAVING references an unprojected or unknown aggregate", plan)
+    } else if !array::all(
+        plan.ordering,
+        fn(ob) {
+            order_key_valid(ob.key, aliases_of(plan), projected_measure_aliases(plan))
+        }
+    ) {
+        fail!("plan ordering contains an invalid or unprojected ordering target", plan)
+    } else if !match plan.offset {
+        Some(_) => array::length(plan.ordering) > 0,
+        None => True,
+    } {
+        fail!("plan offset requires a stable ordering", plan.offset, plan.ordering)
+    } else if !match plan.partition {
+        Some(pt) => page_value_ok(pt.take, True),
+        None => True,
+    } {
+        fail!("partition take must be a positive integer within the cap", plan)
+    } else if !match plan.partition {
+        Some(pt) => partition_structure_ok(plan, pt),
+        None => True,
+    } {
+        fail!("partition key must be a selected grouping expression", plan)
+    } else if !match plan.partition {
+        Some(pt) => partition_structure_ok(plan, pt),
+        None => True,
+    } {
+        fail!("partition ordering must be non-empty with selected targets", plan)
+    } else if !match plan.partition {
+        Some(pt) => array::all(
+            plan.grouping,
+            fn(group_expr) {
+                if expr_member(pt.partition_by, group_expr) {
+                    True
+                } else {
+                    array::any(
+                        pt.order_by,
+                        fn(ob) {
+                            match ob.key {
+                                OrderKey::Expr(expr) => expr == group_expr,
+                                OrderKey::AggregateRef(_) => False,
+                                OrderKey::Aggregate(_) => False,
+                            }
+                        }
+                    )
+                }
+            }
+        ),
+        None => True,
+    } {
+        fail!("partition ordering must cover non-partition grouping expressions", plan)
+    } else if !match plan.partition {
+        Some(_) => plan.limit == None && plan.offset == None && array::length(plan.ordering) == 0,
+        None => True,
+    } {
+        fail!("partitioned top N cannot be combined with global limit, offset or ordering", plan)
+    } else if !array::all(
+        plan.scalar_comparisons,
+        fn(cmp) {
+            scalar_comparison_valid(cmp, aliases_of(plan))
+        }
+    ) {
+        fail!("plan has an invalid scalar aggregate comparison predicate", plan)
+    } else if !array::all(
+        plan.ranked_key_comparisons,
+        fn(cmp) {
+            ranked_comparison_valid(cmp, aliases_of(plan))
+        }
+    ) {
+        fail!("plan has an invalid ranked grouped-key comparison predicate", plan)
+    } else if !measure_aliases_distinct(plan) {
+        fail!("projected aggregate and computed aggregate aliases must be distinct", plan)
+    } else if !computed_items_ok(plan) {
+        fail!(
+            "computed aggregate has an unknown operand, an unresolved alias or a dependency cycle",
+            plan
+        )
+    } else if !internal_measures_used(plan) {
+        fail!("internal measure must be referenced by a projected computed measure", plan)
+    } else {
+        plan
+    }
+};
+
+def validate_structure: Fn(Plan) -> Plan = fn(plan) {
+    let checked = validate_latest_plan(plan);
+    match plan.derived {
+        Some(ds) => {
+            if array::length(plan.sources) > 0 || array::length(plan.joins) > 0 || array::length(
+                plan.exists
+            ) > 0 || array::length(plan.internal_measures) > 0 {
+                fail!(
+                    "a derived source plan cannot also declare physical sources, joins, EXISTS or internal measures",
+                    plan
+                )
+            } else if !derived_structure_ok(ds) {
+                fail!("plan declares an invalid derived UNION ALL relation", plan)
+            } else if !derived_plan_ok(plan, ds) {
+                fail!(
+                    "outer plan over the derived source references unknown columns or invalid expressions",
+                    plan
+                )
+            } else {
+                plan
+            }
+        },
+        None => validate_structure_tables(plan),
+    }
+};
+
+def operator_allowed: Fn(Operator, Array(Operator)) -> Bool = fn(op, allowed) {
+    array::any(
+        allowed,
+        fn(candidate) {
+            candidate == op
+        }
+    )
+};
+
+def scalar_function_allowed: Fn(ScalarFunction, ScalarFunction) -> Bool = fn(candidate, requested) {
+    match (candidate, requested) {
+        (ScalarFunction::QuantityScale(_), ScalarFunction::QuantityScale(_)) => True,
+        (ScalarFunction::CheckedParse(CheckedParseKind::NumberWithUnit(_)), ScalarFunction::CheckedParse(CheckedParseKind::NumberWithUnit(_))) => True,
+        _ => candidate == requested,
+    }
+};
+
+def expr_scalars_ok: Fn(Expr, Array(ScalarFunction)) -> Bool = fn(expr, allowed) {
+    match expr {
+        Expr::Column(_) => True,
+        Expr::Exists(ex) => exists_body_scalars_ok(ex, allowed),
+        Expr::Parameter(index) => index >= 0,
+        Expr::AllocatedBind(_) => True,
+        Expr::Scalar(call) => {
+            let self_ok = array::any(
+                allowed,
+                fn(candidate) {
+                    scalar_function_allowed(candidate, call.function)
+                }
+            );
+            self_ok && array::all(
+                call.args,
+                fn(arg) {
+                    expr_scalars_ok(arg, allowed)
+                }
+            )
+        },
+    }
+};
+
+def source_scalars_ok: Fn(Source, Array(ScalarFunction)) -> Bool = fn(source_item, allowed) {
+    match source_item.scope {
+        Some(expr) => expr_scalars_ok(expr, allowed),
+        None => True,
+    }
+};
+
+def join_condition_scalars_ok: Fn(JoinCondition, Array(ScalarFunction)) -> Bool = fn(
+    condition,
+    allowed
+) {
+    match condition {
+        JoinCondition::Eq(_) => True,
+        JoinCondition::Predicate(expr) => expr_scalars_ok(expr, allowed),
+        JoinCondition::Exists(ex) => exists_body_scalars_ok(ex, allowed),
+        JoinCondition::And(items) => array::all(
+            items,
+            fn(item) {
+                join_condition_scalars_ok(item, allowed)
+            }
+        ),
+        JoinCondition::Or(items) => array::all(
+            items,
+            fn(item) {
+                join_condition_scalars_ok(item, allowed)
+            }
+        ),
+    }
+};
+
+def source_profile_accepts: Fn(Source, PlanProfile) -> Bool = fn(source_item, profile) {
+    source_valid(source_item) && array::all(
+        source_operators(source_item),
+        fn(op) {
+            operator_allowed(op, profile.allowed_operators)
+        }
+    ) && source_scalars_ok(source_item, profile.allowed_scalars)
+};
+
+def select_scalars_ok: Fn(SelectItem, Array(ScalarFunction)) -> Bool = fn(item, allowed) {
+    match item {
+        SelectItem::Expr(expr) => expr_scalars_ok(expr, allowed),
+        SelectItem::NamedExpr(named) => expr_scalars_ok(named.expr, allowed),
+        SelectItem::Aggregate(call) => expr_scalars_ok(call.arg, allowed) && (
+            match call.filter {
+                Some(expr) => expr_scalars_ok(expr, allowed),
+                None => True,
+            }
+        ),
+        SelectItem::Computed(ca) => {
+            let op_allowed = match ca.op {
+                ComputedOp::Add => array::any(
+                    allowed,
+                    fn(candidate) {
+                        candidate == ScalarFunction::Add
+                    }
+                ),
+                ComputedOp::Sub => array::any(
+                    allowed,
+                    fn(candidate) {
+                        candidate == ScalarFunction::Sub
+                    }
+                ),
+            };
+            op_allowed
+        },
+    }
+};
+
+def order_key_scalars_ok: Fn(OrderKey, Array(ScalarFunction)) -> Bool = fn(key, allowed) {
+    match key {
+        OrderKey::Expr(expr) => expr_scalars_ok(expr, allowed),
+        OrderKey::AggregateRef(_) => True,
+        OrderKey::Aggregate(call) => aggregate_call_scalars_ok(call, allowed),
+    }
+};
+
+def select_aggregate_ok: Fn(SelectItem, Array(AggregateFunction)) -> Bool = fn(item, allowed) {
+    match item {
+        SelectItem::Expr(_) => True,
+        SelectItem::NamedExpr(_) => True,
+        SelectItem::Aggregate(call) => array::any(
+            allowed,
+            fn(candidate) {
+                candidate == call.function
+            }
+        ),
+        SelectItem::Computed(_) => True,
+    }
+};
+
+def aggregate_call_scalars_ok: Fn(AggregateCall, Array(ScalarFunction)) -> Bool = fn(call, allowed) {
+    expr_scalars_ok(call.arg, allowed) && (
+        match call.filter {
+            Some(expr) => expr_scalars_ok(expr, allowed),
+            None => True,
+        }
+    )
+};
+
+def aggregate_profile_accepts: Fn(AggregateCall, PlanProfile) -> Bool = fn(call, profile) {
+    array::any(
+        profile.allowed_aggregates,
+        fn(function) {
+            function == call.function
+        }
+    ) && (!call.distinct || profile.allow_distinct) && array::all(
+        aggregate_operators(call),
+        fn(op) {
+            operator_allowed(op, profile.allowed_operators)
+        }
+    ) && aggregate_call_scalars_ok(call, profile.allowed_scalars)
+};
+
+def expr_profile_accepts: Fn(Expr, PlanProfile) -> Bool = fn(expr, profile) {
+    match expr {
+        Expr::Column(_) => operator_allowed(Operator::Column, profile.allowed_operators),
+        Expr::Exists(ex) => exists_body_aggregates_ok(ex, profile.allowed_aggregates) && (profile.allow_distinct || exists_body_distinct_ok(ex)) && exists_body_scalars_ok(ex, profile.allowed_scalars) && array::all(exists_operators([ex]), fn(op) { operator_allowed(op, profile.allowed_operators) }),
+        Expr::Parameter(_) => operator_allowed(Operator::Bind, profile.allowed_operators),
+        Expr::AllocatedBind(_) => operator_allowed(Operator::Bind, profile.allowed_operators),
+        Expr::Scalar(call) => operator_allowed(Operator::Scalar, profile.allowed_operators) && array::any(
+            profile.allowed_scalars,
+            fn(candidate) {
+                candidate == call.function
+            }
+        ) && array::all(
+            call.args,
+            fn(arg) {
+                expr_profile_accepts(arg, profile)
+            }
+        ),
+    }
+};
+
+def predicate_profile_accepts: Fn(Expr, PlanProfile) -> Bool = fn(expr, profile) {
+    operator_allowed(Operator::Filter, profile.allowed_operators) && expr_profile_accepts(
+        expr,
+        profile
+    )
+};
+
+def having_measure_scalars_ok: Fn(HavingMeasure, Array(ScalarFunction)) -> Bool = fn(
+    measure,
+    allowed
+) {
+    match measure {
+        HavingMeasure::Ref(_) => True,
+        HavingMeasure::Call(call) => aggregate_call_scalars_ok(call, allowed),
+    }
+};
+
+def having_list_scalars_ok: Fn(Array(Having), Array(ScalarFunction)) -> Bool = fn(
+    having_list,
+    allowed
+) {
+    array::all(
+        having_list,
+        fn(h) {
+            having_measure_scalars_ok(h.measure, allowed)
+        }
+    )
+};
+
+def having_measure_aggregate_ok: Fn(HavingMeasure, Array(AggregateFunction)) -> Bool = fn(
+    measure,
+    allowed
+) {
+    match measure {
+        HavingMeasure::Ref(_) => True,
+        HavingMeasure::Call(call) => array::any(
+            allowed,
+            fn(candidate) {
+                candidate == call.function
+            }
+        ),
+    }
+};
+
+def having_list_aggregates_ok: Fn(Array(Having), Array(AggregateFunction)) -> Bool = fn(
+    having_list,
+    allowed
+) {
+    array::all(
+        having_list,
+        fn(h) {
+            having_measure_aggregate_ok(h.measure, allowed)
+        }
+    )
+};
+
+def having_measure_distinct_ok: Fn(HavingMeasure) -> Bool = fn(measure) {
+    match measure {
+        HavingMeasure::Ref(_) => True,
+        HavingMeasure::Call(call) => call.distinct == False,
+    }
+};
+
+def peer_corr_scalars_ok: Fn(PeerCorr, Array(ScalarFunction)) -> Bool = fn(corr, allowed) {
+    let origin_ok = match corr.origin_filter {
+        Some(expr) => expr_scalars_ok(expr, allowed),
+        None => True,
+    };
+    let peer_ok = match corr.peer_filter {
+        Some(expr) => expr_scalars_ok(expr, allowed),
+        None => True,
+    };
+    origin_ok && peer_ok && source_scalars_ok(corr.origin, allowed) && source_scalars_ok(
+        corr.peer,
+        allowed
+    )
+};
+
+def exists_body_scalars_ok: Fn(Exists, Array(ScalarFunction)) -> Bool = fn(ex, allowed) {
+    match ex.peer {
+        Some(corr) => peer_corr_scalars_ok(corr, allowed),
+        None => match ex.link {
+            Some(link) => source_scalars_ok(ex.source, allowed) && source_scalars_ok(
+                link.source,
+                allowed
+            ) && (
+                match link.tail {
+                    Some(tail) => source_scalars_ok(tail.source, allowed),
+                    None => True,
+                }
+            ) && (
+                match link.filter {
+                    Some(expr) => expr_scalars_ok(expr, allowed),
+                    None => True,
+                }
+            ),
+            None => do {
+                let filter_ok = match ex.filter {
+                    Some(expr) => expr_scalars_ok(expr, allowed),
+                    None => True,
+                };
+                let group_ok = array::all(
+                    ex.grouping,
+                    fn(expr) {
+                        expr_scalars_ok(expr, allowed)
+                    }
+                );
+                filter_ok && group_ok && having_list_scalars_ok(ex.having, allowed) && source_scalars_ok(
+                    ex.source,
+                    allowed
+                ) && array::all(
+                    ex.path,
+                    fn(join) {
+                        source_scalars_ok(join.source, allowed)
+                    }
+                )
+            },
+        },
+    }
+};
+
+def exists_body_aggregates_ok: Fn(Exists, Array(AggregateFunction)) -> Bool = fn(ex, allowed) {
+    match ex.peer {
+        Some(_) => True,
+        None => match ex.link {
+            Some(_) => True,
+            None => array::all(
+                ex.having,
+                fn(h) {
+                    having_measure_aggregate_ok(h.measure, allowed)
+                }
+            ),
+        },
+    }
+};
+
+def exists_body_distinct_ok: Fn(Exists) -> Bool = fn(ex) {
+    match ex.peer {
+        Some(_) => True,
+        None => match ex.link {
+            Some(_) => True,
+            None => array::all(
+                ex.having,
+                fn(h) {
+                    having_measure_distinct_ok(h.measure)
+                }
+            ),
+        },
+    }
+};
+
+def join_condition_exists_profile_ok: Fn(JoinCondition, PlanProfile) -> Bool = fn(
+    condition,
+    profile
+) {
+    match condition {
+        JoinCondition::Exists(ex) => exists_body_aggregates_ok(ex, profile.allowed_aggregates) && (
+            profile.allow_distinct || exists_body_distinct_ok(ex)
+        ),
+        JoinCondition::And(items) => array::all(
+            items,
+            fn(item) {
+                join_condition_exists_profile_ok(item, profile)
+            }
+        ),
+        JoinCondition::Or(items) => array::all(
+            items,
+            fn(item) {
+                join_condition_exists_profile_ok(item, profile)
+            }
+        ),
+        _ => True,
+    }
+};
+
+def union_branch_scalars_ok: Fn(UnionBranch, Array(ScalarFunction)) -> Bool = fn(branch, allowed) {
+    let output_ok = array::all(
+        branch.outputs,
+        fn(col) {
+            expr_scalars_ok(col.expr, allowed)
+        }
+    );
+    let filter_ok = match branch.filter {
+        Some(expr) => expr_scalars_ok(expr, allowed),
+        None => True,
+    };
+    output_ok && filter_ok && source_scalars_ok(branch.source, allowed)
+};
+
+def derived_branches_scalars_ok: Fn(DerivedSource, Array(ScalarFunction)) -> Bool = fn(ds, allowed) {
+    array::all(
+        ds.branches,
+        fn(branch) {
+            union_branch_scalars_ok(branch, allowed)
+        }
+    )
+};
+
+def profile_accepts: Fn(Plan, PlanProfile) -> Bool = fn(plan, profile) {
+    let used = operators(plan);
+    let ops_ok = array::all(
+        used,
+        fn(op) {
+            operator_allowed(op, profile.allowed_operators)
+        }
+    );
+    let joins_ok = array::all(
+        plan.joins,
+        fn(join) {
+            array::any(
+                profile.allowed_join_kinds,
+                fn(kind) {
+                    kind == join.kind
+                }
+            )
+        }
+    );
+    let aggregates_ok = array::all(
+        plan.projection,
+        fn(item) {
+            select_aggregate_ok(item, profile.allowed_aggregates)
+        }
+    ) && array::all(
+        plan.internal_measures,
+        fn(item) {
+            select_aggregate_ok(item, profile.allowed_aggregates)
+        }
+    ) && having_list_aggregates_ok(plan.having, profile.allowed_aggregates) && array::all(
+        plan.exists,
+        fn(ex) {
+            exists_body_aggregates_ok(ex, profile.allowed_aggregates)
+        }
+    ) && array::all(
+        plan.ordering,
+        fn(ob) {
+            match ob.key {
+                OrderKey::Aggregate(call) => array::any(
+                    profile.allowed_aggregates,
+                    fn(a) {
+                        a == call.function
+                    }
+                ),
+                OrderKey::Expr(_) => True,
+                OrderKey::AggregateRef(_) => True,
+            }
+        }
+    );
+    let scalars_ok = array::all(
+        plan.sources,
+        fn(source_item) {
+            source_scalars_ok(source_item, profile.allowed_scalars)
+        }
+    ) && array::all(
+        plan.joins,
+        fn(join_item) {
+            source_scalars_ok(join_item.source, profile.allowed_scalars) && join_condition_scalars_ok(
+                join_item.condition,
+                profile.allowed_scalars
+            )
+        }
+    ) && array::all(
+        plan.projection,
+        fn(item) {
+            select_scalars_ok(item, profile.allowed_scalars)
+        }
+    ) && array::all(
+        plan.internal_measures,
+        fn(item) {
+            select_scalars_ok(item, profile.allowed_scalars)
+        }
+    ) && (
+        match plan.filter {
+            Some(expr) => expr_scalars_ok(expr, profile.allowed_scalars),
+            None => True,
+        }
+    ) && (
+        match plan.derived {
+            Some(ds) => derived_branches_scalars_ok(ds, profile.allowed_scalars),
+            None => True,
+        }
+    ) && array::all(
+        plan.exists,
+        fn(ex) {
+            exists_body_scalars_ok(ex, profile.allowed_scalars)
+        }
+    ) && array::all(
+        plan.grouping,
+        fn(expr) {
+            expr_scalars_ok(expr, profile.allowed_scalars)
+        }
+    ) && having_list_scalars_ok(plan.having, profile.allowed_scalars) && array::all(
+        plan.ordering,
+        fn(ob) {
+            order_key_scalars_ok(ob.key, profile.allowed_scalars)
+        }
+    );
+    let distinct_ok = if profile.allow_distinct {
+        True
+    } else {
+        array::all(
+            plan.projection,
+            fn(item) {
+                match item {
+                    SelectItem::Expr(_) => True,
+                    SelectItem::NamedExpr(_) => True,
+                    SelectItem::Aggregate(call) => call.distinct == False,
+                    SelectItem::Computed(_) => True,
+                }
+            }
+        ) && array::all(
+            plan.internal_measures,
+            fn(item) {
+                match item {
+                    SelectItem::Aggregate(call) => !call.distinct,
+                    SelectItem::Computed(_) => True,
+                    _ => False,
+                }
+            }
+        ) && array::all(
+            plan.having,
+            fn(h) {
+                having_measure_distinct_ok(h.measure)
+            }
+        ) && array::all(
+            plan.exists,
+            fn(ex) {
+                exists_body_distinct_ok(ex)
+            }
+        ) && array::all(
+            plan.ordering,
+            fn(ob) {
+                match ob.key {
+                    OrderKey::Aggregate(call) => call.distinct == False,
+                    OrderKey::Expr(_) => True,
+                    OrderKey::AggregateRef(_) => True,
+                }
+            }
+        )
+    };
+    let partition_ok = match plan.partition {
+        Some(pt) => array::all(
+            pt.partition_by,
+            fn(expr) {
+                expr_scalars_ok(expr, profile.allowed_scalars)
+            }
+        ) && array::all(
+            pt.order_by,
+            fn(ob) {
+                order_key_scalars_ok(ob.key, profile.allowed_scalars)
+            }
+        ),
+        None => True,
+    };
+    ops_ok && joins_ok && aggregates_ok && scalars_ok && distinct_ok && array::all(
+        plan.joins,
+        fn(join) {
+            join_condition_exists_profile_ok(join.condition, profile)
+        }
+    ) && partition_ok && scalar_subquery_profiles_ok(plan, profile) && ranked_subquery_profiles_ok(
+        plan,
+        profile
+    )
+};
+
+def validate: Fn(Plan, PlanProfile) -> Plan = fn(plan, profile) {
+    let structured = validate_structure(plan);
+    if profile_accepts(structured, profile) {
+        structured
+    } else {
+        fail!("plan uses capabilities not allowed by the profile", plan, profile)
+    }
+};
+
+def aggregate_name: Fn(AggregateFunction) -> String = fn(function) {
+    match function {
+        AggregateFunction::Count => "count",
+        AggregateFunction::Sum => "sum",
+        AggregateFunction::Avg => "avg",
+        AggregateFunction::Min => "min",
+        AggregateFunction::Max => "max",
+        AggregateFunction::Latest => fail!("Latest requires a staged grouped reduction"),
+    }
+};
+
+def validate_distinct_plan: Fn(Plan) -> Plan = fn(plan) {
+    let structured = validate_structure(plan);
+    if structured.partition != None {
+        fail!("distinct row lowering does not combine with partitioned top N", plan)
+    } else if array::length(structured.grouping) > 0 {
+        fail!("distinct row lowering requires an ungrouped row projection", plan)
+    } else if array::length(structured.having) > 0 {
+        fail!("distinct row lowering does not accept HAVING predicates", plan)
+    } else if !array::all(
+        structured.projection,
+        fn(item) {
+            match item {
+                SelectItem::Expr(_) => True,
+                SelectItem::NamedExpr(_) => True,
+                SelectItem::Aggregate(_) => False,
+                SelectItem::Computed(_) => False,
+            }
+        }
+    ) {
+        fail!("distinct row lowering requires a projection of plain dimension expressions", plan)
+    } else {
+        let projected: Array(Expr) = array::map(
+            structured.projection,
+            fn(item) {
+                match item {
+                    SelectItem::Expr(expr) => expr,
+                    SelectItem::NamedExpr(named) => named.expr,
+                    _ => fail!("distinct row projection is not expression-only", plan),
+                }
+            }
+        );
+        let order_ok = array::all(
+            structured.ordering,
+            fn(ob) {
+                match ob.key {
+                    OrderKey::Expr(expr) => expr_member(projected, expr),
+                    OrderKey::AggregateRef(_) => False,
+                    OrderKey::Aggregate(_) => False,
+                }
+            }
+        );
+        if !order_ok {
+            fail!("distinct row ordering must reference a projected dimension expression", plan)
+        } else {
+            structured
+        }
+    }
+};
+
+def set_op_sql: Fn(SetOpKind) -> String = fn(kind) {
+    match kind {
+        SetOpKind::Intersect => "INTERSECT",
+        SetOpKind::Except => "EXCEPT",
+        SetOpKind::Union => "UNION",
+        SetOpKind::UnionAll => "UNION ALL",
+    }
+};
+
+def set_item_category: Fn(SelectItem) -> String = fn(item) {
+    match item {
+        SelectItem::Expr(_) => "expr",
+        SelectItem::NamedExpr(_) => "expr",
+        SelectItem::Aggregate(_) => "agg",
+        SelectItem::Computed(_) => "computed",
+    }
+};
+
+def set_categories: Fn(Plan) -> Array(String) = fn(plan) {
+    array::map(plan.projection, set_item_category)
+};
+
+def set_operand_embeddable: Fn(Plan) -> Bool = fn(plan) {
+    array::length(plan.ordering) == 0 && plan.limit == None && plan.offset == None && plan.partition == None
+};
+
+def set_ok: Fn(SetOpKind, Array(Plan)) -> Bool = fn(kind, operands) {
+    if array::length(operands) < 2 {
+        False
+    } else {
+        let first = operands[0];
+        array::length(first.projection) > 0 && array::all(
+            operands,
+            fn(plan) {
+                structure_ok(plan) && set_operand_embeddable(plan) && array::length(plan.projection) == array::length(
+                    first.projection
+                ) && set_categories(plan) == set_categories(first)
+            }
+        )
+    }
+};
+
+def validate_set_operands: Fn(SetOpKind, Array(Plan)) -> Array(Plan) = fn(kind, operands) {
+    if array::length(operands) < 2 {
+        fail!("set operation requires at least two operands", kind)
+    } else {
+        let structured = array::map(operands, validate_structure);
+        let first = structured[0];
+        if let Some(entry) = array::find(
+            array::enumerate(structured),
+            fn(entry) {
+                !set_operand_embeddable(entry.1)
+            }
+        ) {
+            fail!(
+                "set operation operand carries local ordering/limit/offset/partition that cannot be embedded",
+                kind,
+                entry.0 + 1
+            )
+        } else if let Some(entry) = array::find(
+            array::enumerate(structured),
+            fn(entry) {
+                array::length(entry.1.projection) == 0
+            }
+        ) {
+            fail!("set operation operands must have a non-zero projection", kind, entry.0 + 1)
+        } else if let Some(entry) = array::find(
+            array::enumerate(structured),
+            fn(entry) {
+                array::length(entry.1.projection) != array::length(first.projection)
+            }
+        ) {
+            fail!("set operation operand projection arity mismatch", kind, entry.0 + 1)
+        } else if let Some(entry) = array::find(
+            array::enumerate(structured),
+            fn(entry) {
+                set_categories(entry.1) != set_categories(first)
+            }
+        ) {
+            fail!(
+                "set operation operands have positionally incompatible projection shapes",
+                kind,
+                entry.0 + 1
+            )
+        } else {
+            structured
+        }
+    }
+};
+
+def validate_joined_groups: Fn(JoinedGroups) -> JoinedGroups = fn(joined) {
+    let left = validate_structure(joined.left);
+    let right = validate_structure(joined.right);
+    let left_names = array::map(
+        left.projection,
+        fn(item) {
+            match item {
+                SelectItem::NamedExpr(named) => named.alias,
+                SelectItem::Aggregate(call) => call.alias,
+                SelectItem::Computed(computed) => computed.alias,
+                _ => "",
+            }
+        }
+    );
+    let right_names = array::map(
+        right.projection,
+        fn(item) {
+            match item {
+                SelectItem::NamedExpr(named) => named.alias,
+                SelectItem::Aggregate(call) => call.alias,
+                SelectItem::Computed(computed) => computed.alias,
+                _ => "",
+            }
+        }
+    );
+    let outputs = array::map(
+        joined.outputs,
+        fn(item) {
+            item.alias
+        }
+    );
+    if array::length(joined.keys) == 0 || array::length(outputs) == 0 || array::length(joined.keys) != array::length(
+        joined.left_identity
+    ) || array::length(joined.keys) != array::length(joined.right_identity) || !set_operand_embeddable(
+        left
+    ) || !set_operand_embeddable(right) {
+        fail!(
+            "joined groups require grouped, embeddable operands, identity keys and visible outputs"
+        )
+    } else if !array::all(
+        array::enumerate(joined.keys),
+        fn(entry) {
+            let key = entry.1;
+            is_sql_identifier(key) && count_in(left_names, key) == 1 && count_in(right_names, key) == 1 && seq::count(
+                seq::filter(
+                    seq::from_array(joined.keys),
+                    fn(other) {
+                        other == key
+                    }
+                )
+            ) == 1 && array::any(
+                left.projection,
+                fn(item) {
+                    match item {
+                        SelectItem::NamedExpr(named) => named.alias == key && named.expr == joined.left_identity[
+                            entry.0
+                        ] && array::any(
+                            left.grouping,
+                            fn(expr) {
+                                expr == named.expr
+                            }
+                        ) && match named.expr {
+                            Expr::Column(_) => True,
+                            _ => False
+                        },
+                        _ => False,
+                    }
+                }
+            ) && array::any(
+                right.projection,
+                fn(item) {
+                    match item {
+                        SelectItem::NamedExpr(named) => named.alias == key && named.expr == joined.right_identity[
+                            entry.0
+                        ] && array::any(
+                            right.grouping,
+                            fn(expr) {
+                                expr == named.expr
+                            }
+                        ) && match named.expr {
+                            Expr::Column(_) => True,
+                            _ => False
+                        },
+                        _ => False,
+                    }
+                }
+            )
+        }
+    ) {
+        fail!(
+            "joined groups require uniquely projected grouping identity columns on both operands",
+            joined.keys
+        )
+    } else if !array::all(
+        outputs,
+        fn(name) {
+            is_sql_identifier(name) && seq::count(
+                seq::filter(
+                    seq::from_array(outputs),
+                    fn(other) {
+                        other == name
+                    }
+                )
+            ) == 1 && !array::any(
+                joined.keys,
+                fn(key) {
+                    key == name
+                }
+            ) && (joined.rank == None || name != "comparison_value")
+        }
+    ) || !array::all(
+        joined.outputs,
+        fn(item) {
+            is_sql_identifier(item.column) && !array::any(
+                joined.keys,
+                fn(key) {
+                    key == item.column
+                }
+            ) && count_in(
+                match item.side {
+                    PairSide::Left => left_names,
+                    PairSide::Right => right_names
+                },
+                item.column
+            ) == 1
+        }
+    ) {
+        fail!("joined groups output must name unique projected non-key columns on its operand")
+    } else if match joined.rank {
+        None => False,
+        Some(rank) => !page_value_ok(rank.take, True) || !array::any(
+            joined.outputs,
+            fn(item) {
+                item.side == PairSide::Left && item.column == rank.left_measure
+            }
+        ) || !array::any(
+            joined.outputs,
+            fn(item) {
+                item.side == PairSide::Right && item.column == rank.right_measure
+            }
+        ) || !array::any(
+            left.projection,
+            fn(item) {
+                match item {
+                    SelectItem::Aggregate(call) => call.alias == rank.left_measure,
+                    SelectItem::Computed(call) => call.alias == rank.left_measure,
+                    _ => False,
+                }
+            }
+        ) || !array::any(
+            right.projection,
+            fn(item) {
+                match item {
+                    SelectItem::Aggregate(call) => call.alias == rank.right_measure,
+                    SelectItem::Computed(call) => call.alias == rank.right_measure,
+                    _ => False,
+                }
+            }
+        ),
+    } {
+        fail!(
+            "joined group rank requires projected measure aliases and an allocated take binding",
+            joined.rank
+        )
+    } else {
+        {...joined, left, right}
+    }
+};
+
+def validate_query_plan: Fn(QueryPlan) -> QueryPlan = fn(query_plan) {
+    match query_plan {
+        QueryPlan::Rows(plan) => QueryPlan::Rows(validate_structure(plan)),
+        QueryPlan::DistinctRows(plan) => QueryPlan::DistinctRows(validate_distinct_plan(plan)),
+        QueryPlan::SetRows(set) => {
+            QueryPlan::SetRows({...set, operands: validate_set_operands(set.kind, set.operands)})
+        },
+        QueryPlan::SetCount(set) => {
+            QueryPlan::SetCount({...set, operands: validate_set_operands(set.kind, set.operands)})
+        },
+        QueryPlan::GroupCount(plan) => {
+            let structured = validate_structure(plan);
+            if array::length(structured.grouping) == 0 {
+                fail!("group count requires grouped inner plan", plan)
+            } else {
+                QueryPlan::GroupCount(structured)
+            }
+        },
+        QueryPlan::JoinedGroups(joined) => QueryPlan::JoinedGroups(validate_joined_groups(joined)),
+        QueryPlan::JoinedGroupCount(joined) => QueryPlan::JoinedGroupCount(validate_joined_groups(joined)),
+    }
+};
+
+def scalar_subquery_spec: Fn(
+    Source,
+    Array(Join),
+    Option(Expr),
+    AggregateFunction,
+    Expr,
+    Bool,
+    Option(Expr)
+) -> ScalarSubquery = fn(source_item, joins, row_filter, function, arg, distinct, agg_filter) {
+    let sq: ScalarSubquery = {
+        source: source_item,
+        joins,
+        filter: row_filter,
+        function,
+        arg,
+        distinct,
+        agg_filter,
+    };
+    sq
+};
+
+def scalar_aggregate_comparison: Fn(
+    ColumnRef,
+    ScalarFunction,
+    ScalarSubquery
+) -> ScalarAggregateComparison = fn(outer, op, inner) {
+    let cmp: ScalarAggregateComparison = {outer: outer, op: op, inner: inner};
+    cmp
+};
+
+def ranked_key_subquery_spec: Fn(
+    Source,
+    Array(Join),
+    Option(Expr),
+    Array(Expr),
+    AggregateCall,
+    Ordering
+) -> RankedKeySubquery = fn(source_item, joins, row_filter, keys, order, direction) {
+    let sq: RankedKeySubquery = {
+        source: source_item,
+        joins: joins,
+        filter: row_filter,
+        keys: keys,
+        order: order,
+        direction: direction,
+    };
+    sq
+};
+
+def ranked_key_comparison: Fn(ColumnRef, ScalarFunction, RankedKeySubquery) -> RankedKeyComparison = fn(
+    outer,
+    op,
+    inner
+) {
+    let cmp: RankedKeyComparison = {outer: outer, op: op, inner: inner};
+    cmp
+};
+
+def scalar: Fn(ScalarFunction, Array(Expr)) -> Expr = fn(function, args) {
+    let call: ScalarCall = {function: function, args: args};
+    Expr::Scalar(call)
+};
+
+def substr: Fn(Array(Expr)) -> Expr = fn(args) {
+    let call: ScalarCall = {function: ScalarFunction::Substr, args: args};
+    Expr::Scalar(call)
+};
+
+def instr: Fn(Expr, Expr) -> Expr = fn(haystack, needle) {
+    let call: ScalarCall = {function: ScalarFunction::Instr, args: [haystack, needle]};
+    Expr::Scalar(call)
+};
+
+def scalar_if: Fn(Expr, Expr, Expr) -> Expr = fn(cond, then_expr, else_expr) {
+    let call: ScalarCall = {function: ScalarFunction::If, args: [cond, then_expr, else_expr]};
+    Expr::Scalar(call)
+};
+
+def is_not_null: Fn(Expr) -> Expr = fn(value) {
+    scalar(ScalarFunction::IsNotNull, [value])
+};
+
+def add: Fn(Expr, Expr) -> Expr = fn(left, right) {
+    let call: ScalarCall = {function: ScalarFunction::Add, args: [left, right]};
+    Expr::Scalar(call)
+};
+
+def sub: Fn(Expr, Expr) -> Expr = fn(left, right) {
+    let call: ScalarCall = {function: ScalarFunction::Sub, args: [left, right]};
+    Expr::Scalar(call)
+};
+
+def lower: Fn(Expr) -> Expr = fn(value) {
+    let call: ScalarCall = {function: ScalarFunction::Lower, args: [value]};
+    Expr::Scalar(call)
+};
+
+def length: Fn(Expr) -> Expr = fn(value) {
+    let call: ScalarCall = {function: ScalarFunction::Length, args: [value]};
+    Expr::Scalar(call)
+};
+
+def expr_item: Fn(Expr) -> SelectItem = fn(expr) {
+    SelectItem::Expr(expr)
+};
+
+def named_expr_item: Fn(Expr, String) -> SelectItem = fn(expr, alias) {
+    let item: NamedExprItem = {expr, alias};
+    SelectItem::NamedExpr(item)
+};
+
+def aggregate: Fn(AggregateFunction, Expr, Bool, String) -> SelectItem = fn(
+    function,
+    arg,
+    distinct,
+    alias
+) {
+    let call: AggregateCall = {
+        function: function,
+        arg: arg,
+        distinct: distinct,
+        filter: None,
+        alias: alias,
+        latest: None
+    };
+    SelectItem::Aggregate(call)
+};
+
+def aggregate_filtered: Fn(AggregateFunction, Expr, Bool, Option(Expr), String) -> SelectItem = fn(
+    function,
+    arg,
+    distinct,
+    filter,
+    alias
+) {
+    let call: AggregateCall = {
+        function: function,
+        arg: arg,
+        distinct: distinct,
+        filter: filter,
+        alias: alias,
+        latest: None
+    };
+    SelectItem::Aggregate(call)
+};
+
+def computed_aggregate: Fn(ComputedOp, String, String, String) -> ComputedAggregate = fn(
+    op,
+    left,
+    right,
+    alias
+) {
+    let item: ComputedAggregate = {op: op, left: left, right: right, alias: alias};
+    item
+};
+
+def computed_item: Fn(ComputedOp, String, String, String) -> SelectItem = fn(op, left, right, alias) {
+    SelectItem::Computed(computed_aggregate(op, left, right, alias))
+};
+
+def column_eq: Fn(ColumnRef, ColumnRef) -> ColumnEq = fn(left, right) {
+    let item: ColumnEq = {left: left, right: right};
+    item
+};
+
+def on_eq: Fn(ColumnRef, ColumnRef) -> JoinCondition = fn(left, right) {
+    JoinCondition::Eq(column_eq(left, right))
+};
+
+def on_predicate: Fn(Expr) -> JoinCondition = fn(expr) {
+    JoinCondition::Predicate(expr)
+};
+
+def on_exists: Fn(Exists) -> JoinCondition = fn(ex) {
+    JoinCondition::Exists(ex)
+};
+
+def on_and: Fn(Array(JoinCondition)) -> JoinCondition = fn(items) {
+    JoinCondition::And(items)
+};
+
+def on_or: Fn(Array(JoinCondition)) -> JoinCondition = fn(items) {
+    JoinCondition::Or(items)
+};
+
+def join: Fn(JoinKind, Source, ColumnRef, ColumnRef) -> Join = fn(kind, source_item, left, right) {
+    let item: Join = {kind: kind, source: source_item, condition: on_eq(left, right)};
+    item
+};
+
+def join_on: Fn(JoinKind, Source, JoinCondition) -> Join = fn(kind, source_item, condition) {
+    let item: Join = {kind: kind, source: source_item, condition: condition};
+    item
+};
+
+def exists: Fn(Source, Array(ColumnEq), Option(Expr)) -> Exists = fn(ex_source, pairs, inner_filter) {
+    let empty_group: Array(Expr) = [];
+    let empty_having: Array(Having) = [];
+    let item: Exists = {
+        source: ex_source,
+        predicate_source: None,
+        pairs: pairs,
+        alternatives: None,
+        filter: inner_filter,
+        grouping: empty_group,
+        having: empty_having,
+        peer: None,
+        negated: False,
+        any_group: None,
+        link: None,
+        path: [],
+    };
+    item
+};
+
+def exists_grouped: Fn(Source, Array(ColumnEq), Option(Expr), Array(Expr), Array(Having)) -> Exists = fn(
+    ex_source,
+    pairs,
+    inner_filter,
+    grouping,
+    having_list
+) {
+    let item: Exists = {
+        source: ex_source,
+        predicate_source: None,
+        pairs: pairs,
+        alternatives: None,
+        filter: inner_filter,
+        grouping: grouping,
+        having: having_list,
+        peer: None,
+        negated: False,
+        any_group: None,
+        link: None,
+        path: [],
+    };
+    item
+};
+
+def exists_union: Fn(Source, Array(Array(ColumnEq)), Option(Expr)) -> Exists = fn(
+    ex_source,
+    alternatives,
+    inner_filter
+) {
+    let empty_pairs: Array(ColumnEq) = [];
+    let empty_group: Array(Expr) = [];
+    let empty_having: Array(Having) = [];
+    let item: Exists = {
+        source: ex_source,
+        predicate_source: None,
+        pairs: empty_pairs,
+        alternatives: Some(alternatives),
+        filter: inner_filter,
+        grouping: empty_group,
+        having: empty_having,
+        peer: None,
+        negated: False,
+        any_group: None,
+        link: None,
+        path: [],
+    };
+    item
+};
+
+def peer_branch: Fn(ColumnEq, ColumnEq) -> PeerBranch = fn(origin, peer) {
+    let item: PeerBranch = {origin: origin, peer: peer};
+    item
+};
+
+def peer_corr: Fn(Source, Source, PeerBranch, PeerBranch, Option(Expr), Option(Expr)) -> PeerCorr = fn(
+    origin,
+    peer,
+    branch_a,
+    branch_b,
+    origin_filter,
+    peer_filter
+) {
+    let item: PeerCorr = {
+        origin: origin,
+        peer: peer,
+        branch_a: branch_a,
+        branch_b: branch_b,
+        origin_filter: origin_filter,
+        peer_filter: peer_filter,
+        distinct_keys: False,
+        exchange: True,
+    };
+    item
+};
+
+def peer_corr_distinct: Fn(
+    Source,
+    Source,
+    PeerBranch,
+    PeerBranch,
+    Option(Expr),
+    Option(Expr),
+    Bool
+) -> PeerCorr = fn(origin, peer, branch_a, branch_b, origin_filter, peer_filter, distinct_keys) {
+    let item: PeerCorr = {
+        origin: origin,
+        peer: peer,
+        branch_a: branch_a,
+        branch_b: branch_b,
+        origin_filter: origin_filter,
+        peer_filter: peer_filter,
+        distinct_keys: distinct_keys,
+        exchange: True,
+    };
+    item
+};
+
+def peer_corr_roles: Fn(
+    Source,
+    Source,
+    PeerBranch,
+    PeerBranch,
+    Option(Expr),
+    Option(Expr),
+    Bool,
+    Bool
+) -> PeerCorr = fn(
+    origin,
+    peer,
+    branch_a,
+    branch_b,
+    origin_filter,
+    peer_filter,
+    distinct_keys,
+    exchange
+) {
+    let item: PeerCorr = {
+        origin,
+        peer,
+        branch_a,
+        branch_b,
+        origin_filter,
+        peer_filter,
+        distinct_keys,
+        exchange,
+    };
+    item
+};
+
+def exists_peer: Fn(PeerCorr) -> Exists = fn(corr) {
+    let empty_pairs: Array(ColumnEq) = [];
+    let empty_group: Array(Expr) = [];
+    let empty_having: Array(Having) = [];
+    let item: Exists = {
+        source: corr.origin,
+        predicate_source: None,
+        pairs: empty_pairs,
+        alternatives: None,
+        filter: None,
+        grouping: empty_group,
+        having: empty_having,
+        peer: Some(corr),
+        negated: False,
+        any_group: None,
+        link: None,
+        path: [],
+    };
+    item
+};
+
+def exists_not: Fn(Exists) -> Exists = fn(ex) {
+    ex <~ {negated: True, any_group: None}
+};
+
+def exists_two_hop: Fn(Source, Array(ColumnEq), Source, Array(ColumnEq), Option(Expr)) -> Exists = fn(
+    hop_source,
+    hop_pairs,
+    link_source,
+    link_pairs,
+    link_filter
+) {
+    let empty_group: Array(Expr) = [];
+    let empty_having: Array(Having) = [];
+    let link: ExistsLink = {
+        source: link_source,
+        pairs: link_pairs,
+        alternatives: None,
+        tail: None,
+        filter: link_filter
+    };
+    let item: Exists = {
+        source: hop_source,
+        predicate_source: None,
+        pairs: hop_pairs,
+        alternatives: None,
+        filter: None,
+        grouping: empty_group,
+        having: empty_having,
+        peer: None,
+        negated: False,
+        any_group: None,
+        link: Some(link),
+        path: [],
+    };
+    item
+};
+
+def exists_path: Fn(Source, Array(ColumnEq), Array(Join)) -> Exists = fn(source, pairs, path) {
+    {...exists(source, pairs, None), path}
+};
+
+def exists_path_alternatives: Fn(Source, Array(Array(ColumnEq)), Array(Join)) -> Exists = fn(
+    source,
+    alternatives,
+    path
+) {
+    {...exists_union(source, alternatives, None), path}
+};
+
+def exists_two_hop_alternatives: Fn(
+    Source,
+    Array(Array(ColumnEq)),
+    Source,
+    Array(ColumnEq),
+    Option(Expr)
+) -> Exists = fn(hop_source, alternatives, link_source, link_pairs, link_filter) {
+    let empty_pairs: Array(ColumnEq) = [];
+    let base = exists_two_hop(hop_source, empty_pairs, link_source, link_pairs, link_filter);
+    {...base, alternatives: Some(alternatives)}
+};
+
+def exists_three_hop_alternatives: Fn(
+    Source,
+    Array(ColumnEq),
+    Source,
+    Array(Array(ColumnEq)),
+    Source,
+    Array(ColumnEq),
+    Option(Expr)
+) -> Exists = fn(
+    hop_source,
+    hop_pairs,
+    site_source,
+    site_alternatives,
+    tenant_source,
+    tenant_pairs,
+    filter
+) {
+    let base = exists_two_hop(hop_source, hop_pairs, site_source, [], filter);
+    let link: ExistsLink = {
+        source: site_source,
+        pairs: [],
+        alternatives: Some(site_alternatives),
+        tail: Some({source: tenant_source, pairs: tenant_pairs}),
+        filter
+    };
+    {...base, link: Some(link)}
+};
+
+def exists_three_hop_double_alternatives: Fn(
+    Source,
+    Array(Array(ColumnEq)),
+    Source,
+    Array(Array(ColumnEq)),
+    Source,
+    Array(ColumnEq),
+    Option(Expr)
+) -> Exists = fn(
+    hop_source,
+    endpoint_alternatives,
+    site_source,
+    site_alternatives,
+    tenant_source,
+    tenant_pairs,
+    filter
+) {
+    let base = exists_three_hop_alternatives(
+        hop_source,
+        [],
+        site_source,
+        site_alternatives,
+        tenant_source,
+        tenant_pairs,
+        filter
+    );
+    {...base, alternatives: Some(endpoint_alternatives)}
+};
+
+def having_bound: Fn(HavingOp, String, Expr) -> Having = fn(op, measure_alias, threshold) {
+    let ref: AggregateRef = {alias: measure_alias};
+    {op, measure: HavingMeasure::Ref(ref), threshold}
+};
+
+def having_call_bound: Fn(HavingOp, AggregateFunction, Expr, Bool, Expr) -> Having = fn(
+    op,
+    function,
+    arg,
+    distinct,
+    threshold
+) {
+    let call: AggregateCall = {
+        function,
+        arg,
+        distinct,
+        filter: None,
+        alias: "__having",
+        latest: None
+    };
+    {op, measure: HavingMeasure::Call(call), threshold}
+};
+
+def having_call_filtered_bound: Fn(
+    HavingOp,
+    AggregateFunction,
+    Expr,
+    Bool,
+    Option(Expr),
+    Expr
+) -> Having = fn(op, function, arg, distinct, filter, threshold) {
+    let call: AggregateCall = {function, arg, distinct, filter, alias: "__having", latest: None};
+    {op, measure: HavingMeasure::Call(call), threshold}
+};
+
+def union_column: Fn(String, Expr) -> UnionColumn = fn(name, expr) {
+    let item: UnionColumn = {name: name, expr: expr};
+    item
+};
+
+def union_branch: Fn(Source, Array(UnionColumn), Option(Expr)) -> UnionBranch = fn(
+    source,
+    outputs,
+    filter
+) {
+    let item: UnionBranch = {source: source, outputs: outputs, filter: filter};
+    item
+};
+
+def derived_source: Fn(String, Array(UnionBranch)) -> DerivedSource = fn(alias, branches) {
+    let item: DerivedSource = {alias: alias, branches: branches};
+    item
+};
+
+def asc: Fn(Expr) -> OrderBy = fn(expr) {
+    let item: OrderBy = {key: OrderKey::Expr(expr), direction: Ordering::Asc};
+    item
+};
+
+def desc: Fn(Expr) -> OrderBy = fn(expr) {
+    let item: OrderBy = {key: OrderKey::Expr(expr), direction: Ordering::Desc};
+    item
+};
+
+def asc_aggregate: Fn(String) -> OrderBy = fn(alias) {
+    let ref: AggregateRef = {alias: alias};
+    let item: OrderBy = {key: OrderKey::AggregateRef(ref), direction: Ordering::Asc};
+    item
+};
+
+def desc_aggregate: Fn(String) -> OrderBy = fn(alias) {
+    let ref: AggregateRef = {alias: alias};
+    let item: OrderBy = {key: OrderKey::AggregateRef(ref), direction: Ordering::Desc};
+    item
+};
+
+def order_by: Fn(OrderKey, Ordering) -> OrderBy = fn(key, direction) {
+    let item: OrderBy = {key: key, direction: direction};
+    item
+};
+
+def partitioned_top_n_bound: Fn(Array(Expr), Array(OrderBy), Expr) -> PartitionedTopN = fn(
+    partition_by,
+    order_by,
+    take
+) {
+    {partition_by, order_by, take, count_rows: None}
+};
+
+pub use self::{
+    Val,
+    Query,
+    ColumnRef,
+    ColumnEq,
+    ScalarFunction,
+    UtcBucketUnit,
+    UtcBucketEncoding,
+    UnitSuffixScale,
+    CheckedParseKind,
+    UtcBucketSpec,
+    ScalarCall,
+    Expr,
+    AggregateFunction,
+    AggregateCall,
+    LatestOrder,
+    LatestStage,
+    latest_calls,
+    latest_stage,
+    ComputedOp,
+    ComputedAggregate,
+    SelectItem,
+    NamedExprItem,
+    HavingOp,
+    HavingMeasure,
+    Having,
+    Source,
+    AllocatedBinding,
+    BuildCtx,
+    build_context,
+    bind,
+    page_bound,
+    take_bound,
+    source_with_hint,
+    source_column_ref,
+    source_column,
+    column,
+    column_ref,
+    expr_ref,
+    project_column,
+    JoinKind,
+    JoinCondition,
+    Join,
+    Exists,
+    ExistsLink,
+    ExistsTail,
+    PeerBranch,
+    PeerCorr,
+    UnionColumn,
+    UnionBranch,
+    DerivedSource,
+    SetOpKind,
+    Ordering,
+    AggregateRef,
+    OrderKey,
+    OrderBy,
+    Plan,
+    SetPlan,
+    JoinedGroups,
+    JoinedGroupRank,
+    JoinedGroupOutput,
+    PairSide,
+    PairRankOp,
+    QueryPlan,
+    QueryAst,
+    finish,
+    PartitionedTopN,
+    ScalarSubquery,
+    ScalarAggregateComparison,
+    RankedKeySubquery,
+    RankedKeyComparison,
+    Operator,
+    PlanProfile,
+    is_sql_identifier,
+    max_partition_take,
+    operators,
+    structure_ok,
+    validate_structure,
+    validate_distinct_plan,
+    validate_set_operands,
+    validate_query_plan,
+    validate_contextual_pagination,
+    find_item_by_alias,
+    computed_operand,
+    profile_accepts,
+    aggregate_profile_accepts,
+    predicate_profile_accepts,
+    source_profile_accepts,
+    validate,
+    set_ok,
+    set_op_sql,
+    aggregate_name,
+    scalar_subquery_spec,
+    scalar_aggregate_comparison,
+    ranked_key_subquery_spec,
+    ranked_key_comparison,
+    scalar,
+    substr,
+    instr,
+    scalar_if,
+    is_not_null,
+    add,
+    sub,
+    lower,
+    length,
+    expr_item,
+    named_expr_item,
+    aggregate,
+    aggregate_filtered,
+    computed_aggregate,
+    computed_item,
+    column_eq,
+    on_eq,
+    on_predicate,
+    on_exists,
+    on_and,
+    on_or,
+    join,
+    join_on,
+    exists,
+    exists_grouped,
+    exists_union,
+    exists_not,
+    exists_two_hop,
+    exists_path,
+    exists_path_alternatives,
+    exists_two_hop_alternatives,
+    exists_three_hop_alternatives,
+    exists_three_hop_double_alternatives,
+    peer_branch,
+    peer_corr,
+    peer_corr_distinct,
+    peer_corr_roles,
+    exists_peer,
+    having_bound,
+    having_call_bound,
+    having_call_filtered_bound,
+    union_column,
+    union_branch,
+    derived_source,
+    asc,
+    desc,
+    asc_aggregate,
+    desc_aggregate,
+    order_by,
+    partitioned_top_n_bound,
+};
+
+// 局部准备产出能力摘要；profile 校验直接比较能力集合。
+def capability_union: for(A) Fn(Array(A), Array(A)) -> Array(A) = fn(left, right) {
+    array::fold(
+        right,
+        left,
+        fn(values, value) {
+            if array::any(
+                values,
+                fn(other) {
+                    other == value
+                }
+            ) {
+                values
+            } else {
+                array::push(values, value)
+            }
+        }
+    )
+};
+def combine_requirements: Fn(Array(PlanProfile)) -> PlanProfile = fn(profiles) {
+    array::fold(
+        profiles,
+        {
+            allowed_operators: [],
+            allowed_join_kinds: [],
+            allowed_aggregates: [],
+            allowed_scalars: [],
+            allow_distinct: False
+        }.ty!(PlanProfile),
+        fn(left, right) {
+            {
+                allowed_operators: capability_union(left.allowed_operators, right.allowed_operators),
+                allowed_join_kinds: capability_union(
+                    left.allowed_join_kinds,
+                    right.allowed_join_kinds
+                ),
+                allowed_aggregates: capability_union(
+                    left.allowed_aggregates,
+                    right.allowed_aggregates
+                ),
+                allowed_scalars: capability_union(left.allowed_scalars, right.allowed_scalars),
+                allow_distinct: left.allow_distinct || right.allow_distinct
+            }
+        }
+    )
+};
+def expression_scalars: Fn(Expr) -> Array(ScalarFunction) = fn(expr) {
+    match expr {
+        Expr::Scalar(call) => array::fold(
+            call.args,
+            [call.function],
+            fn(values, child) {
+                capability_union(values, expression_scalars(child))
+            }
+        ),
+        _ => []
+    }
+};
+def expression_requirements: Fn(Expr) -> PlanProfile = fn(expr) {
+    {
+        allowed_operators: expr_operators(expr),
+        allowed_join_kinds: [],
+        allowed_aggregates: [],
+        allowed_scalars: expression_scalars(expr),
+        allow_distinct: False
+    }
+};
+def aggregate_requirements: Fn(AggregateCall) -> PlanProfile = fn(call) {
+    {
+        allowed_operators: aggregate_operators(call),
+        allowed_join_kinds: [],
+        allowed_aggregates: [call.function],
+        allowed_scalars: capability_union(
+            expression_scalars(call.arg),
+            match call.filter {
+                Some(value) => expression_scalars(value),
+                None => []
+            }
+        ),
+        allow_distinct: call.distinct
+    }
+};
+def requirements_accepted: Fn(PlanProfile, PlanProfile) -> Bool = fn(required, allowed) {
+    array::all(
+        required.allowed_operators,
+        fn(value) {
+            array::any(
+                allowed.allowed_operators,
+                fn(other) {
+                    other == value
+                }
+            )
+        }
+    ) && array::all(
+        required.allowed_join_kinds,
+        fn(value) {
+            array::any(
+                allowed.allowed_join_kinds,
+                fn(other) {
+                    other == value
+                }
+            )
+        }
+    ) && array::all(
+        required.allowed_aggregates,
+        fn(value) {
+            array::any(
+                allowed.allowed_aggregates,
+                fn(other) {
+                    other == value
+                }
+            )
+        }
+    ) && array::all(
+        required.allowed_scalars,
+        fn(value) {
+            array::any(
+                allowed.allowed_scalars,
+                fn(other) {
+                    other == value
+                }
+            )
+        }
+    ) && (!required.allow_distinct || allowed.allow_distinct)
+};
+pub use self::{
+    combine_requirements,
+    expression_requirements,
+    aggregate_requirements,
+    requirements_accepted
+};
+
+pub use self::{capability_union};
+
+pub use self::{ResultOrder, ResultSelection, public_take, public_take_within, result_bound, select_result, scalar_plan};
+
+// 等价的同列相等析取在 SQL 后端紧凑表达为 IN；不增加领域或执行能力。
+pub type EqualitySet = struct {
+    input: Expr,
+    values: Array(Expr)
+};
+pub def equality_set: Fn(Expr) -> Option(EqualitySet) = fn(expr) {
+    match expr {
+        Expr::Scalar(call) => if call.function == ScalarFunction::Eq && array::length(call.args) == 2 {
+            Some({input: call.args[0], values: [call.args[1]]}.ty!(EqualitySet))
+        } else if call.function == ScalarFunction::Or && array::length(call.args) == 2 {
+            match (equality_set(call.args[0]), equality_set(call.args[1])) {
+                (Some(left), Some(right)) => if left.input == right.input {
+                    Some(
+                        {input: left.input, values: array::concat([left.values, right.values])}.ty!(
+                            EqualitySet
+                        )
+                    )
+                } else {
+                    None
+                },
+                _ => None
+            }
+        } else {
+            None
+        },
+        _ => None
+    }
+};
+
+def source_uuid_entry: Fn(Source) -> Array((String, Array(String))) = fn(source) {
+    if source.uuid_columns == [] { [] } else { [(source.alias, source.uuid_columns)] }
+};
+
+def join_uuid_sources: Fn(Join) -> Array((String, Array(String))) = fn(join) {
+    array::concat([source_uuid_entry(join.source), condition_uuid_sources(join.condition)])
+};
+
+def condition_uuid_sources: Fn(JoinCondition) -> Array((String, Array(String))) = fn(condition) {
+    match condition {
+        JoinCondition::Eq(_) => [],
+        JoinCondition::Predicate(_) => [],
+        JoinCondition::Exists(ex) => exists_uuid_sources(ex),
+        JoinCondition::And(items) => array::flat_map(items, condition_uuid_sources),
+        JoinCondition::Or(items) => array::flat_map(items, condition_uuid_sources),
+    }
+};
+
+def exists_uuid_sources: Fn(Exists) -> Array((String, Array(String))) = fn(ex) {
+    let pred_src = match ex.predicate_source { Some(s) => source_uuid_entry(s), None => [] };
+    let peer_src = match ex.peer {
+        Some(p) => array::concat([source_uuid_entry(p.origin), source_uuid_entry(p.peer)]),
+        None => [],
+    };
+    let link_src = match ex.link {
+        Some(l) => array::concat([
+            source_uuid_entry(l.source),
+            match l.tail { Some(t) => source_uuid_entry(t.source), None => [] },
+        ]),
+        None => [],
+    };
+    array::concat([
+        source_uuid_entry(ex.source),
+        pred_src,
+        peer_src,
+        link_src,
+        array::flat_map(ex.path, join_uuid_sources),
+    ])
+};
+
+def plan_node_uuid_sources: Fn(Plan) -> Array((String, Array(String))) = fn(plan) {
+    let derived_src = match plan.derived {
+        Some(d) => array::flat_map(d.branches, fn(b) { source_uuid_entry(b.source) }),
+        None => [],
+    };
+    let scalar_src = array::flat_map(plan.scalar_comparisons, fn(c) {
+        array::concat([source_uuid_entry(c.inner.source), array::flat_map(c.inner.joins, join_uuid_sources)])
+    });
+    let ranked_src = array::flat_map(plan.ranked_key_comparisons, fn(c) {
+        array::concat([source_uuid_entry(c.inner.source), array::flat_map(c.inner.joins, join_uuid_sources)])
+    });
+    array::concat([
+        array::flat_map(plan.sources, source_uuid_entry),
+        derived_src,
+        array::flat_map(plan.joins, join_uuid_sources),
+        array::flat_map(plan.exists, exists_uuid_sources),
+        scalar_src,
+        ranked_src,
+    ])
+};
+
+pub def plan_uuid_sources: Fn(QueryPlan) -> Array((String, Array(String))) = fn(query_plan) {
+    match query_plan {
+        QueryPlan::Rows(p) => plan_node_uuid_sources(p),
+        QueryPlan::DistinctRows(p) => plan_node_uuid_sources(p),
+        QueryPlan::GroupCount(p) => plan_node_uuid_sources(p),
+        QueryPlan::SetRows(s) => array::flat_map(s.operands, plan_node_uuid_sources),
+        QueryPlan::SetCount(s) => array::flat_map(s.operands, plan_node_uuid_sources),
+        QueryPlan::JoinedGroups(j) => array::concat([plan_node_uuid_sources(j.left), plan_node_uuid_sources(j.right)]),
+        QueryPlan::JoinedGroupCount(j) => array::concat([plan_node_uuid_sources(j.left), plan_node_uuid_sources(j.right)]),
+    }
+};
