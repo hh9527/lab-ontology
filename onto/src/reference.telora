@@ -6,6 +6,7 @@ use std::fmt as fmt;
 use std::string as string;
 use onto::fd as fd;
 use onto::order as order;
+use onto::sql_ast as sql_ast;
 
 type PrimaryScope = struct {
     phys_table: String,
@@ -124,19 +125,34 @@ fn(left_grain, left_sliced, right_grain, right_sliced, scalar_cmp, prim_cmp, sec
     }
 };
 
-def emit_priority_ref_sql: Fn(PriorityBind, String, String, String, String, String, Array(String)) -> String =
-fn(bind, left_sql, right_sql, scalar_col, prim_col, sec_col, select_cols) {
-    let owner_sql = if bind.reverse { left_sql } else { right_sql };
-    let join_kw = if bind.is_left { "LEFT JOIN" } else { "INNER JOIN" };
-    let sel = if array::length(select_cols) > 0 { join_s(select_cols, ", ") } else { "*" };
+def emit_priority_ref_ast: Fn(PriorityBind, sql_ast::QueryNode, sql_ast::QueryNode, String, String, String, Array(String)) -> sql_ast::QueryNode =
+fn(bind, left_node, right_node, scalar_col, prim_col, sec_col, select_cols) {
+    let owner_node = if bind.reverse { left_node } else { right_node };
+    let join_kind = if bind.is_left { sql_ast::JoinKind::Left } else { sql_ast::JoinKind::Inner };
     if bind.secondary_slot < 0 || sec_col == "" {
         if !bind.reverse {
             let prim_ok = eligible_expr(bind.empty_is_missing, `r.\{prim_col} COLLATE BINARY`);
-            `SELECT \{sel} FROM (\{left_sql}) AS l \{join_kw} (\{right_sql}) AS r ON \{prim_ok} AND l.\{scalar_col} COLLATE BINARY = r.\{prim_col} COLLATE BINARY`
+            sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                select_exprs: select_cols,
+                from: sql_ast::FromSource::Subquery((left_node, "l")),
+                joins: [{
+                    kind: join_kind,
+                    source: sql_ast::FromSource::Subquery((right_node, "r")),
+                    on: Some(`\{prim_ok} AND l.\{scalar_col} COLLATE BINARY = r.\{prim_col} COLLATE BINARY`),
+                }],
+            })
         } else {
             let r_scalar = `r.\{scalar_col} COLLATE BINARY`;
             let r_ok = eligible_expr(bind.empty_is_missing, r_scalar);
-            `SELECT \{sel} FROM (\{owner_sql}) AS l \{join_kw} (\{right_sql}) AS r ON \{r_ok} AND \{r_scalar} = l.\{prim_col} COLLATE BINARY`
+            sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                select_exprs: select_cols,
+                from: sql_ast::FromSource::Subquery((owner_node, "l")),
+                joins: [{
+                    kind: join_kind,
+                    source: sql_ast::FromSource::Subquery((right_node, "r")),
+                    on: Some(`\{r_ok} AND \{r_scalar} = l.\{prim_col} COLLATE BINARY`),
+                }],
+            })
         }
     } else {
         let probes = array::map(bind.primaries, fn(ps) {
@@ -151,16 +167,69 @@ fn(bind, left_sql, right_sql, scalar_col, prim_col, sec_col, select_cols) {
         let blocker_probes = join_s(probes, " UNION ALL ");
         let sec_expr = `candidate.\{sec_col} COLLATE BINARY`;
         let sec_ok = eligible_expr(bind.empty_is_missing, sec_expr);
-        let effective_owners = `SELECT candidate.*, CASE WHEN \{sec_ok} AND NOT EXISTS (\{blocker_probes}) THEN \{sec_expr} END AS __onto_secondary FROM (\{owner_sql}) AS candidate`;
+        let eff_owners_node = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+            select_exprs: [
+                "candidate.*",
+                `CASE WHEN \{sec_ok} AND NOT EXISTS (\{blocker_probes}) THEN \{sec_expr} END AS __onto_secondary`,
+            ],
+            from: sql_ast::FromSource::Subquery((owner_node, "candidate")),
+        });
         if !bind.reverse {
             let prim_ok = eligible_expr(bind.empty_is_missing, prim_col);
-            `WITH priority_owners AS MATERIALIZED (\{effective_owners}), priority_references AS MATERIALIZED (SELECT *, \{prim_col} AS __onto_reference FROM priority_owners WHERE \{prim_ok} UNION ALL SELECT *, __onto_secondary AS __onto_reference FROM priority_owners WHERE __onto_secondary IS NOT NULL) SELECT \{sel} FROM (\{left_sql}) AS l \{join_kw} priority_references AS r ON l.\{scalar_col} COLLATE BINARY = r.__onto_reference`
+            let arm1 = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                select_exprs: ["*", `\{prim_col} AS __onto_reference`],
+                from: sql_ast::FromSource::CteRef(("priority_owners", "")),
+                wheres: [sql_ast::WherePred::Raw(prim_ok)],
+            });
+            let arm2 = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                select_exprs: ["*", "__onto_secondary AS __onto_reference"],
+                from: sql_ast::FromSource::CteRef(("priority_owners", "")),
+                wheres: [sql_ast::WherePred::Raw("__onto_secondary IS NOT NULL")],
+            });
+            let pref_node = sql_ast::QueryNode::Union([
+                { distinct: False, body: arm1 },
+                { distinct: False, body: arm2 },
+            ]);
+            sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                ctes: [
+                    { name: "priority_owners", materialized: True, body: eff_owners_node },
+                    { name: "priority_references", materialized: True, body: pref_node },
+                ],
+                select_exprs: select_cols,
+                from: sql_ast::FromSource::Subquery((left_node, "l")),
+                joins: [{
+                    kind: join_kind,
+                    source: sql_ast::FromSource::CteRef(("priority_references", "r")),
+                    on: Some(`l.\{scalar_col} COLLATE BINARY = r.__onto_reference`),
+                }],
+            })
         } else {
             let r_scalar = `r.\{scalar_col} COLLATE BINARY`;
             let r_ok = eligible_expr(bind.empty_is_missing, r_scalar);
-            `SELECT \{sel} FROM (\{effective_owners}) AS l \{join_kw} (\{right_sql}) AS r ON \{r_ok} AND \{r_scalar} IN (l.\{prim_col}, l.__onto_secondary)`
+            sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                select_exprs: select_cols,
+                from: sql_ast::FromSource::Subquery((eff_owners_node, "l")),
+                joins: [{
+                    kind: join_kind,
+                    source: sql_ast::FromSource::Subquery((right_node, "r")),
+                    on: Some(`\{r_ok} AND \{r_scalar} IN (l.\{prim_col}, l.__onto_secondary)`),
+                }],
+            })
         }
     }
+};
+
+def emit_priority_ref_sql: Fn(PriorityBind, String, String, String, String, String, Array(String)) -> String =
+fn(bind, left_sql, right_sql, scalar_col, prim_col, sec_col, select_cols) {
+    sql_ast::render(emit_priority_ref_ast(
+        bind,
+        sql_ast::QueryNode::Raw(left_sql),
+        sql_ast::QueryNode::Raw(right_sql),
+        scalar_col,
+        prim_col,
+        sec_col,
+        select_cols,
+    ))
 };
 
 def prove_resolve: Fn(Int, Bool, Int, Bool, Array(Array(Int)), Array(Int), Array(fd::FdRule), Array(Array(MatchPair)), Int) -> Result(ResolveCert, String) =
@@ -193,17 +262,49 @@ fn(left_grain, left_sliced, right_grain, right_sliced, right_keys, right_fixed, 
     }
 };
 
+def emit_resolve_ast_mode: Fn(ResolveCert, sql_ast::QueryNode, sql_ast::QueryNode, Array(String), Bool) -> sql_ast::QueryNode =
+fn(cert, left_node, right_node, select_cols, is_left) {
+    let join_kind = if is_left { sql_ast::JoinKind::Left } else { sql_ast::JoinKind::Inner };
+    if cert.dead_right_elide {
+        sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+            select_exprs: select_cols,
+            from: sql_ast::FromSource::Subquery((left_node, "l")),
+        })
+    } else if cert.direct {
+        sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+            select_exprs: select_cols,
+            from: sql_ast::FromSource::Subquery((left_node, "l")),
+            joins: [{
+                kind: join_kind,
+                source: sql_ast::FromSource::Subquery((right_node, "r")),
+                on: Some(render_alt_cond(cert.alternatives, "r")),
+            }],
+        })
+    } else {
+        let on_r = render_alt_cond(cert.alternatives, "r");
+        let on_c = render_alt_cond(cert.alternatives, "c");
+        sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+            ctes: [{ name: "match_targets", materialized: False, body: right_node }],
+            select_exprs: select_cols,
+            from: sql_ast::FromSource::Subquery((left_node, "l")),
+            joins: [{
+                kind: join_kind,
+                source: sql_ast::FromSource::CteRef(("match_targets", "r")),
+                on: Some(`(\{on_r}) AND (SELECT COUNT(*) FROM (SELECT 1 FROM match_targets AS c WHERE \{on_c} LIMIT 2)) = 1`),
+            }],
+        })
+    }
+};
+
 def emit_resolve_sql_mode: Fn(ResolveCert, String, String, Array(String), Bool) -> String =
 fn(cert, left_sql, right_sql, select_cols, is_left) {
-    let sel = if array::length(select_cols) > 0 { join_s(select_cols, ", ") } else { "*" };
-    let jkw = if is_left { "LEFT JOIN" } else { "INNER JOIN" };
-    if cert.dead_right_elide {
-        `SELECT \{sel} FROM (\{left_sql}) AS l`
-    } else if cert.direct {
-        `SELECT \{sel} FROM (\{left_sql}) AS l \{jkw} (\{right_sql}) AS r ON \{render_alt_cond(cert.alternatives, "r")}`
-    } else {
-        `WITH match_targets AS (\{right_sql}) SELECT \{sel} FROM (\{left_sql}) AS l \{jkw} match_targets AS r ON (\{render_alt_cond(cert.alternatives, "r")}) AND (SELECT COUNT(*) FROM (SELECT 1 FROM match_targets AS c WHERE \{render_alt_cond(cert.alternatives, "c")} LIMIT 2)) = 1`
-    }
+    sql_ast::render(emit_resolve_ast_mode(
+        cert,
+        sql_ast::QueryNode::Raw(left_sql),
+        sql_ast::QueryNode::Raw(right_sql),
+        select_cols,
+        is_left,
+    ))
 };
 
 def emit_resolve_sql: Fn(ResolveCert, String, String, Array(String)) -> String =
@@ -218,8 +319,10 @@ pub use self::{
     ResolveCert,
     join_s,
     prove_priority_ref,
+    emit_priority_ref_ast,
     emit_priority_ref_sql,
     prove_resolve,
+    emit_resolve_ast_mode,
     emit_resolve_sql_mode,
     emit_resolve_sql,
 };

@@ -19,6 +19,7 @@ use onto::reference as reference;
 use onto::pair as pair;
 use onto::scalar as scalar;
 use onto::proof as proof;
+use onto::sql_ast as sql_ast;
 use sql_ir::{ Dialect, render };
 use sql_ir::query as qb;
 
@@ -60,6 +61,15 @@ type BoundSqlTemplate = struct {
     pg_idx: Int,
 };
 
+type BoundSqlAst = struct {
+    ast: sql_ast::QueryNode,
+    pred_reqs: Array((Int, String)),
+    codec_reqs: Array((Int, String)),
+    time_params: Array((String, String, String)),
+    bindings: Array(SqlBinding),
+    pg_idx: Int,
+};
+
 def legacy_emit_cfg: Fn(Dialect) -> SqlEmitCfg = fn(dialect) {
     {
         dialect,
@@ -88,9 +98,10 @@ def empty_param_state: Fn() -> ParamState = fn() {
 };
 
 type SqlQuery = struct {
-    from_sql: String,
-    joins: Array(String),
-    wheres: Array(String),
+    ctes: Array(sql_ast::Cte),
+    from: sql_ast::FromSource,
+    joins: Array(sql_ast::JoinClause),
+    wheres: Array(sql_ast::WherePred),
     select_exprs: Array(String),
     group_bys: Array(String),
     order_bys: Array(String),
@@ -108,11 +119,15 @@ type SqlQuery = struct {
     out_aliases: Array((Int, String)),
     collapsed_alias_max: Int,
     collapsed_extra_cols: Array((Int, String, String)),
-    raw_sql: Option(String),
+    raw_node: Option(sql_ast::QueryNode),
     is_uql: Bool,
     cfg: SqlEmitCfg,
     bindings: Array(SqlBinding),
     pg_idx: Int,
+};
+
+def push_where_raw: Fn(Array(sql_ast::WherePred), String) -> Array(sql_ast::WherePred) = fn(ws, s) {
+    array::push(ws, sql_ast::WherePred::Raw(s))
 };
 
 def order_dir_sql: Fn(Bool, Bool) -> String = fn(asc, is_uql) {
@@ -133,9 +148,10 @@ def with_param_state: Fn(SqlQuery, ParamState) -> SqlQuery = fn(q, ps) {
 
 def empty_query_cfg: Fn(SqlEmitCfg, ParamState) -> SqlQuery = fn(cfg, ps) {
     {
-        from_sql: "",
-        joins: [].ty!(Array(String)),
-        wheres: [].ty!(Array(String)),
+        ctes: [].ty!(Array(sql_ast::Cte)),
+        from: sql_ast::FromSource::Empty,
+        joins: [].ty!(Array(sql_ast::JoinClause)),
+        wheres: [].ty!(Array(sql_ast::WherePred)),
         select_exprs: [].ty!(Array(String)),
         group_bys: [].ty!(Array(String)),
         order_bys: [].ty!(Array(String)),
@@ -153,7 +169,7 @@ def empty_query_cfg: Fn(SqlEmitCfg, ParamState) -> SqlQuery = fn(cfg, ps) {
         out_aliases: [].ty!(Array((Int, String))),
         collapsed_alias_max: -1,
         collapsed_extra_cols: [].ty!(Array((Int, String, String))),
-        raw_sql: None.ty!(Option(String)),
+        raw_node: None.ty!(Option(sql_ast::QueryNode)),
         is_uql: cfg.dialect == Dialect::Uql,
         cfg,
         bindings: ps.bindings,
@@ -370,15 +386,15 @@ def visible_select_for_raw: Fn(SqlQuery) -> Array(String) = fn(q_in) {
     }
 };
 
-def unwrap_raw_sql: Fn(SqlQuery) -> SqlQuery = fn(q_in) {
-    match q_in.raw_sql {
-        Some(raw) => {
+def unwrap_raw_node: Fn(SqlQuery) -> SqlQuery = fn(q_in) {
+    match q_in.raw_node {
+        Some(raw_ast) => {
             let base_synths = array::map(q_in.synth_aliases, fn(p) { (p.0, `t0.\{quote_sql_ident(bare_col_ident(p.1))}`) });
             let full_synths = array::fold(q_in.out_aliases, base_synths, fn(acc, p) {
                 upsert_synth_alias(acc, p.0, `t0.\{quote_sql_ident(bare_col_ident(p.1))}`)
             });
             empty_query_cfg(q_in.cfg, param_state_of(q_in)) <~ {
-                from_sql: `(\{raw}) AS t0`,
+                from: sql_ast::FromSource::Subquery((raw_ast, "t0")),
                 pred_reqs: q_in.pred_reqs,
                 codec_reqs: q_in.codec_reqs,
                 time_params: q_in.time_params,
@@ -646,7 +662,7 @@ def slot_refs_all_synth: Fn(proof::ProofCtx, Array((Int, String)), Array(Int)) -
         })
     };
 
-def unionset_subquery_filtered: Fn(table::StaticModel, Int, Option(Array(Int))) -> Result(String, String) =
+def unionset_arms_filtered: Fn(table::StaticModel, Int, Option(Array(Int))) -> Result(Array(sql_ast::UnionArm), String) =
     fn(model, ds_id, active_arms) {
         let all_arms = table::unionset_arm_list_with_sql(model, ds_id);
         let arms = match active_arms {
@@ -662,30 +678,33 @@ def unionset_subquery_filtered: Fn(table::StaticModel, Int, Option(Array(Int))) 
             Err(`unionset '\{table::ds_name(model, ds_id)}' has no surviving arms`)
         } else {
             let shared_fids = table::ds_field_ids(model, ds_id);
-            let parts = array::fold(array::enumerate(arms), Ok([].ty!(Array(String))), fn(acc, p) {
-                match acc {
-                    Err(e) => Err(e),
-                    Ok(out) => {
-                        let arm_ds = p.1.0;
-                        let merge = p.1.2;
-                        let pre_sql = p.1.3;
-                        let stmt = if pre_sql != "" {
-                            pre_sql
-                        } else {
-                            let cols = array::map(shared_fids, fn(fid) { quote_sql_ident(table::field_col(model, fid)) });
-                            let col_list = if array::length(cols) > 0 { join_strs(cols, ", ") } else { "*" };
-                            `SELECT \{col_list} FROM \{quote_sql_ident(table::ds_sql_table(model, arm_ds))}`
-                        };
-                        let kw = if merge == table::MERGE_DISTINCT { " UNION " } else { " UNION ALL " };
-                        let item = if p.0 == 0 { stmt } else { `\{kw}\{stmt}` };
-                        Ok(array::push(out, item))
-                    },
+            let out_arms = array::map(arms, fn(arm) {
+                let arm_ds = arm.0;
+                let merge = arm.2;
+                let pre_sql = arm.3;
+                let body = if pre_sql != "" {
+                    sql_ast::QueryNode::Raw(pre_sql)
+                } else {
+                    let cols = array::map(shared_fids, fn(fid) { quote_sql_ident(table::field_col(model, fid)) });
+                    sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                        select_exprs: cols,
+                        from: sql_ast::FromSource::Table((quote_sql_ident(table::ds_sql_table(model, arm_ds)), "")),
+                    })
+                };
+                {
+                    distinct: merge == table::MERGE_DISTINCT,
+                    body,
                 }
             });
-            match parts {
-                Err(e) => Err(e),
-                Ok(xs) => Ok(`(\{join_strs(xs, "")}) AS t0`),
-            }
+            Ok(out_arms)
+        }
+    };
+
+def unionset_subquery_filtered: Fn(table::StaticModel, Int, Option(Array(Int))) -> Result(String, String) =
+    fn(model, ds_id, active_arms) {
+        match unionset_arms_filtered(model, ds_id, active_arms) {
+            Err(e) => Err(e),
+            Ok(arms) => Ok(sql_ast::render_from_source_str(sql_ast::FromSource::Union((arms, "t0")))),
         }
     };
 
@@ -793,10 +812,10 @@ def shift_all_placeholders: Fn(String, Int, Int, Int, Int, Int, Int) -> String =
         shift_time_params(s1, time_off, time_cnt)
     };
 
-def merge_template_bindings: Fn(SqlQuery, SqlTemplate) -> (SqlQuery, String) =
-    fn(dst, src) {
-        let shifted = shift_all_placeholders(
-            src.sql,
+def merge_ast_bindings: Fn(SqlQuery, SqlQuery, sql_ast::QueryNode) -> (SqlQuery, sql_ast::QueryNode) =
+    fn(dst, src, src_node) {
+        let shifted = sql_ast::shift_query_node(
+            src_node,
             array::length(dst.pred_reqs),
             array::length(src.pred_reqs),
             array::length(dst.codec_reqs),
@@ -808,6 +827,8 @@ def merge_template_bindings: Fn(SqlQuery, SqlTemplate) -> (SqlQuery, String) =
             pred_reqs: array::concat([dst.pred_reqs, src.pred_reqs]),
             codec_reqs: array::concat([dst.codec_reqs, src.codec_reqs]),
             time_params: array::concat([dst.time_params, src.time_params]),
+            bindings: src.bindings,
+            pg_idx: src.pg_idx,
         };
         (merged, shifted)
     };
@@ -864,11 +885,11 @@ def slot_output_col_name: Fn(proof::ProofCtx, Array((Int, String)), Array((Int, 
         }
     };
 
-def render_sql_pred: Fn(proof::ProofCtx, Int, SqlQuery, proof::SqlPred) -> Result((SqlQuery, String), String) =
+def render_sql_pred: Fn(proof::ProofCtx, Int, SqlQuery, proof::SqlPred) -> Result((SqlQuery, sql_ast::WherePred), String) =
     fn(ctx, pred_rel_id, q, expr) {
         match expr {
             proof::SqlPred::SlotCmp(t) => match (slot_ref_synth(ctx, q.synth_aliases, t.0), slot_ref_synth(ctx, q.synth_aliases, t.2)) {
-                (Ok(lc), Ok(rc)) => Ok((q, `(\{lc} \{t.1} \{rc})`)),
+                (Ok(lc), Ok(rc)) => Ok((q, sql_ast::WherePred::Raw(`(\{lc} \{t.1} \{rc})`))),
                 (Err(e), _) => Err(e),
                 (_, Err(e)) => Err(e),
             },
@@ -876,7 +897,7 @@ def render_sql_pred: Fn(proof::ProofCtx, Int, SqlQuery, proof::SqlPred) -> Resul
                 (Ok(lc), Ok(rc)) => {
                     let lcc = cmp_col_ref(ctx, p.0, lc);
                     let rcc = cmp_col_ref(ctx, p.1, rc);
-                    Ok((q, `((\{lcc} = \{rcc}) OR (\{lcc} IS NULL AND \{rcc} IS NULL))`))
+                    Ok((q, sql_ast::WherePred::Raw(`((\{lcc} = \{rcc}) OR (\{lcc} IS NULL AND \{rcc} IS NULL))`)))
                 },
                 (Err(e), _) => Err(e),
                 (_, Err(e)) => Err(e),
@@ -885,16 +906,16 @@ def render_sql_pred: Fn(proof::ProofCtx, Int, SqlQuery, proof::SqlPred) -> Resul
                 Err(e) => Err(e),
                 Ok(col) => if t.3 >= 0 {
                     match emit_codec_cmp(ctx.model, col, t.1, t.2, t.3) {
-                        Some(clause) => Ok((q, `(\{clause})`)),
+                        Some(clause) => Ok((q, sql_ast::WherePred::Raw(`(\{clause})`))),
                         None => {
                             let req = push_codec_req(q, t.3, t.2);
-                            Ok((req.0, `(\{col} \{t.1} \{req.1})`))
+                            Ok((req.0, sql_ast::WherePred::Raw(`(\{col} \{t.1} \{req.1})`)))
                         },
                     }
                 } else if t.3 == proof::CODEC_EXT_PARAM {
                     let fid = proof::slot_field_id(ctx, t.0);
                     let (ps1, tok) = emit_ext_param_sql(ctx.model, fid, t.2, q.cfg, param_state_of(q));
-                    Ok((with_param_state(q, ps1), `(\{col} \{t.1} \{tok})`))
+                    Ok((with_param_state(q, ps1), sql_ast::WherePred::Raw(`(\{col} \{t.1} \{tok})`)))
                 } else {
                     let fid = proof::slot_field_id(ctx, t.0);
                     let is_num = fid < 0 || table::field_type(ctx.model, fid) == table::TY_INT || table::field_type(ctx.model, fid) == table::TY_FLOAT;
@@ -912,23 +933,23 @@ def render_sql_pred: Fn(proof::ProofCtx, Int, SqlQuery, proof::SqlPred) -> Resul
                             },
                         }
                     };
-                    Ok((q, `(\{col} \{t.1} \{lit})`))
+                    Ok((q, sql_ast::WherePred::Raw(`(\{col} \{t.1} \{lit})`)))
                 },
             },
             proof::SqlPred::NullSafeConst(t) => match slot_ref_synth(ctx, q.synth_aliases, t.0) {
                 Err(e) => Err(e),
                 Ok(col) => if t.2 >= 0 {
                     match emit_codec_cmp(ctx.model, col, "IS", t.1, t.2) {
-                        Some(clause) => Ok((q, `(\{clause})`)),
+                        Some(clause) => Ok((q, sql_ast::WherePred::Raw(`(\{clause})`))),
                         None => {
                             let req = push_codec_req(q, t.2, t.1);
-                            Ok((req.0, `(\{col} IS \{req.1})`))
+                            Ok((req.0, sql_ast::WherePred::Raw(`(\{col} IS \{req.1})`)))
                         },
                     }
                 } else if t.2 == proof::CODEC_EXT_PARAM {
                     let fid = proof::slot_field_id(ctx, t.0);
                     let (ps1, tok) = emit_ext_param_sql(ctx.model, fid, t.1, q.cfg, param_state_of(q));
-                    Ok((with_param_state(q, ps1), `(\{col} IS \{tok})`))
+                    Ok((with_param_state(q, ps1), sql_ast::WherePred::Raw(`(\{col} IS \{tok})`)))
                 } else {
                     let fid = proof::slot_field_id(ctx, t.0);
                     let lit = if q.cfg.dari_mode {
@@ -939,37 +960,37 @@ def render_sql_pred: Fn(proof::ProofCtx, Int, SqlQuery, proof::SqlPred) -> Resul
                             None => sql_escape_str(t.1),
                         }
                     };
-                    Ok((q, `(\{col} IS \{lit})`))
+                    Ok((q, sql_ast::WherePred::Raw(`(\{col} IS \{lit})`)))
                 },
             },
             proof::SqlPred::IsNull(sid) => match slot_ref_synth(ctx, q.synth_aliases, sid) {
                 Err(e) => Err(e),
-                Ok(col) => Ok((q, `(\{col} IS NULL)`)),
+                Ok(col) => Ok((q, sql_ast::WherePred::Raw(`(\{col} IS NULL)`))),
             },
             proof::SqlPred::IsNotNull(sid) => match slot_ref_synth(ctx, q.synth_aliases, sid) {
                 Err(e) => Err(e),
-                Ok(col) => Ok((q, `(\{col} IS NOT NULL)`)),
+                Ok(col) => Ok((q, sql_ast::WherePred::Raw(`(\{col} IS NOT NULL)`))),
             },
             proof::SqlPred::InList(t) => match slot_ref_synth(ctx, q.synth_aliases, t.0) {
                 Err(e) => Err(e),
                 Ok(col) => if array::length(t.1) == 0 {
-                    Ok((q, "(1 = 0)"))
+                    Ok((q, sql_ast::WherePred::Raw("(1 = 0)")))
                 } else if t.2 >= 0 {
                     match emit_codec_in_list(ctx.model, col, t.1, t.2) {
-                        Some(clause) => Ok((q, clause)),
+                        Some(clause) => Ok((q, sql_ast::WherePred::Raw(clause))),
                         None => {
                             let packed = array::fold(t.1, (q, [].ty!(Array(String))), fn(st, v) {
                                 let req = push_codec_req(st.0, t.2, v);
                                 (req.0, array::push(st.1, req.1))
                             });
-                            Ok((packed.0, `(\{col} IN (\{join_strs(packed.1, ", ")}))`))
+                            Ok((packed.0, sql_ast::WherePred::Raw(`(\{col} IN (\{join_strs(packed.1, ", ")}))`)))
                         },
                     }
                 } else {
                     let packed = array::fold(t.1, [].ty!(Array(String)), fn(st, v) {
                         array::push(st, sql_escape_str(v))
                     });
-                    Ok((q, `(\{col} IN (\{join_strs(packed, ", ")}))`))
+                    Ok((q, sql_ast::WherePred::Raw(`(\{col} IN (\{join_strs(packed, ", ")}))`)))
                 },
             },
             proof::SqlPred::StrMatch(t) => match slot_ref_synth(ctx, q.synth_aliases, t.0) {
@@ -983,37 +1004,26 @@ def render_sql_pred: Fn(proof::ProofCtx, Int, SqlQuery, proof::SqlPred) -> Resul
                     } else {
                         `%\{pat}%`
                     };
-                    Ok((q, `(\{col} LIKE \{sql_escape_str(wrapped)} ESCAPE '!')`))
+                    Ok((q, sql_ast::WherePred::Raw(`(\{col} LIKE \{sql_escape_str(wrapped)} ESCAPE '!')`)))
                 },
             },
             proof::SqlPred::InSubnet(t) => match slot_ref_synth(ctx, q.synth_aliases, t.0) {
                 Err(e) => Err(e),
-                Ok(col) => Ok((q, emit_in_subnet_sql(col, t.1, q.cfg.dari_mode))),
+                Ok(col) => Ok((q, sql_ast::WherePred::Raw(emit_in_subnet_sql(col, t.1, q.cfg.dari_mode)))),
             },
             proof::SqlPred::ScalarSubqueryCmp(t) => match (
                 slot_ref_synth(ctx, q.synth_aliases, t.0),
-                build_and_render_cfg(ctx, t.2, -1, None.ty!(Option(Array(Int))), q.cfg, param_state_of(q)),
+                build_and_ast_cfg(ctx, t.2, -1, None.ty!(Option(Array(Int))), q.cfg, param_state_of(q)),
             ) {
-                (Ok(lcol), Ok((rq, rtmpl))) => match slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, t.3) {
+                (Ok(lcol), Ok((rq, rnode))) => match slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, t.3) {
                     Err(e) => Err(e),
                     Ok(rcol) => {
-                        let shifted = shift_all_placeholders(
-                            rtmpl.sql,
-                            array::length(q.pred_reqs),
-                            array::length(rtmpl.pred_reqs),
-                            array::length(q.codec_reqs),
-                            array::length(rtmpl.codec_reqs),
-                            array::length(q.time_params),
-                            array::length(rtmpl.time_params),
-                        );
-                        let nq = q <~ {
-                            pred_reqs: array::concat([q.pred_reqs, rtmpl.pred_reqs]),
-                            codec_reqs: array::concat([q.codec_reqs, rtmpl.codec_reqs]),
-                            time_params: array::concat([q.time_params, rtmpl.time_params]),
-                            bindings: rq.bindings,
-                            pg_idx: rq.pg_idx,
-                        };
-                        Ok((nq, `(\{lcol} \{t.1} (SELECT \{rcol} FROM (\{shifted}) AS _sq))`))
+                        let (nq, r_shifted) = merge_ast_bindings(q, rq, rnode);
+                        let sq_sel = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                            select_exprs: [rcol],
+                            from: sql_ast::FromSource::Subquery((r_shifted, "_sq")),
+                        });
+                        Ok((nq, sql_ast::WherePred::SubqueryPred((`(\{lcol} \{t.1} `, sq_sel, ")"))))
                     },
                 },
                 (Err(e), _) => Err(e),
@@ -1037,30 +1047,33 @@ def render_sql_pred: Fn(proof::ProofCtx, Int, SqlQuery, proof::SqlPred) -> Resul
                         match null_checks {
                             Err(e) => Err(e),
                             Ok(checks) => if array::length(checks) == 0 {
-                                Ok((res.0, `(NOT \{res.1})`))
+                                Ok((res.0, sql_ast::WherePred::Not(res.1)))
                             } else {
-                                Ok((res.0, `(\{join_strs(checks, " OR ")} OR (NOT \{res.1}))`))
+                                Ok((res.0, sql_ast::WherePred::Or((
+                                    sql_ast::WherePred::Raw(join_strs(checks, " OR ")),
+                                    sql_ast::WherePred::Not(res.1),
+                                ))))
                             },
                         }
                     },
                 },
                 _ => match render_sql_pred(ctx, pred_rel_id, q, inner) {
                     Err(e) => Err(e),
-                    Ok(res) => Ok((res.0, `(NOT \{res.1})`)),
+                    Ok(res) => Ok((res.0, sql_ast::WherePred::Not(res.1))),
                 },
             },
             proof::SqlPred::And(pair_e) => match render_sql_pred(ctx, pred_rel_id, q, pair_e.0) {
                 Err(e) => Err(e),
                 Ok(r0) => match render_sql_pred(ctx, pred_rel_id, r0.0, pair_e.1) {
                     Err(e) => Err(e),
-                    Ok(r1) => Ok((r1.0, `(\{r0.1} AND \{r1.1})`)),
+                    Ok(r1) => Ok((r1.0, sql_ast::WherePred::And((r0.1, r1.1)))),
                 },
             },
             proof::SqlPred::Or(pair_e) => match render_sql_pred(ctx, pred_rel_id, q, pair_e.0) {
                 Err(e) => Err(e),
                 Ok(r0) => match render_sql_pred(ctx, pred_rel_id, r0.0, pair_e.1) {
                     Err(e) => Err(e),
-                    Ok(r1) => Ok((r1.0, `(\{r0.1} OR \{r1.1})`)),
+                    Ok(r1) => Ok((r1.0, sql_ast::WherePred::Or((r0.1, r1.1)))),
                 },
             },
         }
@@ -1433,30 +1446,38 @@ def emit_edge_match_pred: Fn(
         }
     };
 
-def emit_target_table_sql: Fn(table::StaticModel, Int, String) -> Result(String, String) =
+def emit_target_table_source: Fn(table::StaticModel, Int, String) -> Result(sql_ast::FromSource, String) =
     fn(model, tgt_ds, alias) {
         let view_sql = table::ds_view_sql_at(model, tgt_ds);
         if view_sql != "" {
-            Ok(`(\{view_sql}) AS \{alias}`)
+            Ok(sql_ast::FromSource::RawView((view_sql, alias)))
         } else if table::ds_kind(model, tgt_ds) == table::DS_UNIONSET {
-            match unionset_subquery_filtered(model, tgt_ds, None.ty!(Option(Array(Int)))) {
+            match unionset_arms_filtered(model, tgt_ds, None.ty!(Option(Array(Int)))) {
                 Err(e) => Err(e),
-                Ok(sub) => Ok(string::replace(sub, ") AS t0", `) AS \{alias}`)),
+                Ok(arms) => Ok(sql_ast::FromSource::Union((arms, alias))),
             }
         } else {
-            Ok(`\{quote_sql_ident(table::ds_sql_table(model, tgt_ds))} AS \{alias}`)
+            Ok(sql_ast::FromSource::Table((quote_sql_ident(table::ds_sql_table(model, tgt_ds)), alias)))
+        }
+    };
+
+def emit_target_table_sql: Fn(table::StaticModel, Int, String) -> Result(String, String) =
+    fn(model, tgt_ds, alias) {
+        match emit_target_table_source(model, tgt_ds, alias) {
+            Err(e) => Err(e),
+            Ok(src) => Ok(sql_ast::render_from_source_str(src)),
         }
     };
 
 def wrap_query_for_stage: Fn(proof::ProofCtx, Int, SqlQuery, Bool, Bool) -> Result(SqlQuery, String) =
     fn(ctx, parent_rel, q_in, wrap_agg, wrap_scalar) {
-        let q = unwrap_raw_sql(q_in);
+        let q = unwrap_raw_node(q_in);
         if (wrap_agg && q.has_agg) || (wrap_scalar && q.has_scalar_proj) {
             match proof::rel_at(ctx, parent_rel) {
                 Err(e) => Err(e),
-                Ok(prel) => match render_query_to_template(ctx, prel, q_in) {
+                Ok(prel) => match query_to_ast(ctx, prel, q_in) {
                     Err(e) => Err(e),
-                    Ok(inner) => {
+                    Ok(inner_node) => {
                     let base_synths = array::map(q.synth_aliases, fn(p) {
                         (p.0, `t0.\{quote_sql_ident(bare_col_ident(p.1))}`)
                     });
@@ -1484,10 +1505,10 @@ def wrap_query_for_stage: Fn(proof::ProofCtx, Int, SqlQuery, Bool, Bool) -> Resu
                         }
                     });
                     Ok(empty_query_cfg(q.cfg, param_state_of(q)) <~ {
-                        from_sql: `(\{inner.sql}) AS t0`,
-                        pred_reqs: inner.pred_reqs,
-                        codec_reqs: inner.codec_reqs,
-                        time_params: inner.time_params,
+                        from: sql_ast::FromSource::Subquery((inner_node, "t0")),
+                        pred_reqs: q.pred_reqs,
+                        codec_reqs: q.codec_reqs,
+                        time_params: q.time_params,
                         synth_aliases: full_aliases,
                         out_aliases: full_out,
                         collapsed_alias_max: array::length(prel.features.alias_ds) - 1,
@@ -1503,13 +1524,13 @@ def wrap_query_for_stage: Fn(proof::ProofCtx, Int, SqlQuery, Bool, Bool) -> Resu
 
 def wrap_query_for_slice_stage: Fn(proof::ProofCtx, Int, SqlQuery) -> Result(SqlQuery, String) =
     fn(ctx, parent_rel, q_in) {
-        let q = unwrap_raw_sql(q_in);
+        let q = unwrap_raw_node(q_in);
         if q.has_agg || q.has_scalar_proj || q.limit != None || q.offset != None {
             match proof::rel_at(ctx, parent_rel) {
                 Err(e) => Err(e),
-                Ok(prel) => match render_query_to_template(ctx, prel, q_in) {
+                Ok(prel) => match query_to_ast(ctx, prel, q_in) {
                     Err(e) => Err(e),
-                    Ok(inner) => {
+                    Ok(inner_node) => {
                     let base_synths = array::map(q.synth_aliases, fn(p) {
                         (p.0, `t0.\{quote_sql_ident(bare_col_ident(p.1))}`)
                     });
@@ -1537,10 +1558,10 @@ def wrap_query_for_slice_stage: Fn(proof::ProofCtx, Int, SqlQuery) -> Result(Sql
                         }
                     });
                     Ok(empty_query_cfg(q.cfg, param_state_of(q)) <~ {
-                        from_sql: `(\{inner.sql}) AS t0`,
-                        pred_reqs: inner.pred_reqs,
-                        codec_reqs: inner.codec_reqs,
-                        time_params: inner.time_params,
+                        from: sql_ast::FromSource::Subquery((inner_node, "t0")),
+                        pred_reqs: q.pred_reqs,
+                        codec_reqs: q.codec_reqs,
+                        time_params: q.time_params,
                         synth_aliases: full_aliases,
                         out_aliases: full_out,
                         collapsed_alias_max: array::length(prel.features.alias_ds) - 1,
@@ -1556,8 +1577,8 @@ def wrap_query_for_slice_stage: Fn(proof::ProofCtx, Int, SqlQuery) -> Result(Sql
 
 def apply_order_by_query: Fn(proof::ProofCtx, proof::RelState, Int, SqlQuery, Array((Int, Bool))) -> Result(SqlQuery, String) =
     fn(ctx, rel, parent_rel, q_in, specs) {
-        let q_res = match q_in.raw_sql {
-            Some(_) => Ok(unwrap_raw_sql(q_in) <~ { select_exprs: visible_select_for_raw(q_in) }),
+        let q_res = match q_in.raw_node {
+            Some(_) => Ok(unwrap_raw_node(q_in) <~ { select_exprs: visible_select_for_raw(q_in) }),
             None => if q_in.limit != None || q_in.offset != None {
                 wrap_query_for_slice_stage(ctx, parent_rel, q_in)
             } else {
@@ -1618,8 +1639,8 @@ def apply_order_by_query: Fn(proof::ProofCtx, proof::RelState, Int, SqlQuery, Ar
 
 def apply_slice_query: Fn(SqlQuery, Int, Int) -> Result(SqlQuery, String) =
     fn(q_in, lim, off) {
-        let q = match q_in.raw_sql {
-            Some(_) => unwrap_raw_sql(q_in) <~ { select_exprs: visible_select_for_raw(q_in) },
+        let q = match q_in.raw_node {
+            Some(_) => unwrap_raw_node(q_in) <~ { select_exprs: visible_select_for_raw(q_in) },
             None => q_in,
         };
         let prev_win = if q.limit != None || q.offset != None {
@@ -1643,7 +1664,7 @@ def apply_filter_in_range_query: Fn(proof::ProofCtx, Int, SqlQuery, Int, scalar:
                 Err(e) => Err(e),
                 Ok(col) => {
                     if range.milliseconds == 0 {
-                        Ok(q_in <~ { wheres: array::push(q_in.wheres, "1 = 0") })
+                        Ok(q_in <~ { wheres: push_where_raw(q_in.wheres, "1 = 0") })
                     } else if decl_name != "" {
                         let enc = if time_enc == scalar::TIME_EPOCH_MS { "EpochMillis" } else { "DateTimeUtc" };
                         if q_in.cfg.dari_mode {
@@ -1651,7 +1672,7 @@ def apply_filter_in_range_query: Fn(proof::ProofCtx, Int, SqlQuery, Int, scalar:
                             let (b2, e_idx) = intern_sql_binding(b1, decl_name, Some("end"), enc);
                             let wsql = `(\{col} >= :__dari_\{s_idx} AND \{col} < :__dari_\{e_idx})`;
                             Ok(q_in <~ {
-                                wheres: array::push(q_in.wheres, wsql),
+                                wheres: push_where_raw(q_in.wheres, wsql),
                                 bindings: b2,
                             })
                         } else {
@@ -1663,7 +1684,7 @@ def apply_filter_in_range_query: Fn(proof::ProofCtx, Int, SqlQuery, Int, scalar:
                             );
                             let wsql = `(\{col} >= __ONTO_TPARAM_\{s_idx}__ AND \{col} < __ONTO_TPARAM_\{e_idx}__)`;
                             Ok(q_in <~ {
-                                wheres: array::push(q_in.wheres, wsql),
+                                wheres: push_where_raw(q_in.wheres, wsql),
                                 time_params: next_tp,
                             })
                         }
@@ -1674,7 +1695,7 @@ def apply_filter_in_range_query: Fn(proof::ProofCtx, Int, SqlQuery, Int, scalar:
                                 Err(e) => Err(e),
                                 Ok((ps2, c2)) => {
                                     let wsql = `(\{col} >= (\{c1} - \{range.milliseconds}) AND \{col} < \{c2})`;
-                                    Ok(with_param_state(q_in, ps2) <~ { wheres: array::push(q_in.wheres, wsql) })
+                                    Ok(with_param_state(q_in, ps2) <~ { wheres: push_where_raw(q_in.wheres, wsql) })
                                 },
                             },
                         }
@@ -1682,7 +1703,7 @@ def apply_filter_in_range_query: Fn(proof::ProofCtx, Int, SqlQuery, Int, scalar:
                         let (ps1, p1) = alloc_positional_param(q_in.cfg, param_state_of(q_in));
                         let (ps2, p2) = alloc_positional_param(q_in.cfg, ps1);
                         let wsql = `(\{col} >= \{p1} AND \{col} < \{p2})`;
-                        Ok(with_param_state(q_in, ps2) <~ { wheres: array::push(q_in.wheres, wsql) })
+                        Ok(with_param_state(q_in, ps2) <~ { wheres: push_where_raw(q_in.wheres, wsql) })
                     }
                 },
             },
@@ -1750,12 +1771,12 @@ def apply_filter_scalar_query: Fn(proof::ProofCtx, proof::RelState, Int, SqlQuer
                             let req_wheres = array::fold(reqs, q0.wheres, fn(wacc, req) {
                                 array::fold(collect_req_nonnull_slots(req), wacc, fn(inner_w, rsid) {
                                     match (slot_sql_fn)(rsid) {
-                                        Ok(rs) => array::push(inner_w, `(\{rs}) IS NOT NULL`),
+                                        Ok(rs) => push_where_raw(inner_w, `(\{rs}) IS NOT NULL`),
                                         Err(_) => inner_w,
                                     }
                                 })
                             });
-                            Ok(with_param_state(q0, next_ps) <~ { wheres: array::push(req_wheres, pred_sql) })
+                            Ok(with_param_state(q0, next_ps) <~ { wheres: push_where_raw(req_wheres, pred_sql) })
                         },
                     },
                 }
@@ -1769,37 +1790,37 @@ def emit_scan_query: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
     if narrowed_arm_ds >= 0 {
         let q = empty_query_cfg(cfg, ps);
         Ok(q <~ {
-            from_sql: `\{quote_sql_ident(table::ds_sql_table(ctx.model, narrowed_arm_ds))} AS t0`,
+            from: sql_ast::FromSource::Table((quote_sql_ident(table::ds_sql_table(ctx.model, narrowed_arm_ds)), "t0")),
             narrowed_arm_ds: narrowed_arm_ds,
         })
     } else if kind == table::DS_SUBSET {
         let view_sql = table::ds_view_sql_at(ctx.model, ds_id);
         if view_sql != "" {
-            Ok(empty_query_cfg(cfg, ps) <~ { from_sql: `(\{view_sql}) AS t0` })
+            Ok(empty_query_cfg(cfg, ps) <~ { from: sql_ast::FromSource::RawView((view_sql, "t0")) })
         } else {
             let parent_ds = table::ds_parent(ctx.model, ds_id);
             let pred_cb = table::ds_pred_cb_id(ctx.model, ds_id);
             let q0 = empty_query_cfg(cfg, ps) <~ {
-                from_sql: `\{quote_sql_ident(table::ds_sql_table(ctx.model, parent_ds))} AS t0`,
+                from: sql_ast::FromSource::Table((quote_sql_ident(table::ds_sql_table(ctx.model, parent_ds)), "t0")),
             };
             if pred_cb >= 0 {
                 let req = push_pred_req(q0, pred_cb, "t0");
-                Ok(req.0 <~ { wheres: [req.1] })
+                Ok(req.0 <~ { wheres: [sql_ast::WherePred::Raw(req.1)] })
             } else {
                 Ok(q0)
             }
         }
     } else if kind == table::DS_UNIONSET {
-        match unionset_subquery_filtered(ctx.model, ds_id, eff_arms) {
+        match unionset_arms_filtered(ctx.model, ds_id, eff_arms) {
             Err(e) => Err(e),
-            Ok(sub) => {
+            Ok(arms) => {
                 let q = empty_query_cfg(cfg, ps);
-                Ok(q <~ { from_sql: sub })
+                Ok(q <~ { from: sql_ast::FromSource::Union((arms, "t0")) })
             },
         }
     } else {
         let q = empty_query_cfg(cfg, ps);
-        Ok(q <~ { from_sql: `\{quote_sql_ident(table::ds_sql_table(ctx.model, ds_id))} AS t0` })
+        Ok(q <~ { from: sql_ast::FromSource::Table((quote_sql_ident(table::ds_sql_table(ctx.model, ds_id)), "t0")) })
     }
 
     };
@@ -1808,9 +1829,9 @@ def apply_from_query: Fn(proof::ProofCtx, proof::RelState, (Int, Array((Int, Int
     fn(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps) {
         let up_rel_id = info.0;
         let triples = info.1;
-        match build_and_render_cfg(ctx, up_rel_id, -1, None.ty!(Option(Array(Int))), cfg, ps) {
+        match build_and_ast_cfg(ctx, up_rel_id, -1, None.ty!(Option(Array(Int))), cfg, ps) {
             Err(e) => Err(e),
-            Ok((up_q, up_tmpl)) => {
+            Ok((up_q, up_node)) => {
                 let active_triples = if array::length(up_q.out_aliases) > 0 {
                     array::filter(triples, fn(tr) {
                         array::any(up_q.out_aliases, fn(p) { p.0 == tr.0 })
@@ -1834,11 +1855,11 @@ def apply_from_query: Fn(proof::ProofCtx, proof::RelState, (Int, Array((Int, Int
                 });
                 let q0 = empty_query_cfg(cfg, param_state_of(up_q));
                 Ok(q0 <~ {
-                    from_sql: `(\{up_tmpl.sql}) AS t0`,
+                    from: sql_ast::FromSource::Subquery((up_node, "t0")),
                     select_exprs: if array::length(up_q.out_aliases) > 0 && array::length(s_aliases) > 0 { array::map(s_aliases, fn(p) { p.1 }) } else { [] },
-                    pred_reqs: up_tmpl.pred_reqs,
-                    codec_reqs: up_tmpl.codec_reqs,
-                    time_params: up_tmpl.time_params,
+                    pred_reqs: up_q.pred_reqs,
+                    codec_reqs: up_q.codec_reqs,
+                    time_params: up_q.time_params,
                     synth_aliases: s_aliases,
                     out_aliases: o_aliases,
                 })
@@ -1858,9 +1879,9 @@ def apply_lookup_identity_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int,
         match (proof::rel_at(ctx, left_rel), build_query_cfg(ctx, left_rel, narrowed_arm_ds, eff_arms, cfg, ps)) {
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(e),
-            (Ok(lrel), Ok(lq)) => match build_and_render_cfg(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq)) {
+            (Ok(lrel), Ok(lq)) => match build_and_ast_cfg(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq)) {
                 Err(e) => Err(e),
-                Ok((rq, rtmpl)) => match (
+                Ok((rq, rnode)) => match (
                     slot_ref_synth(ctx, lq.synth_aliases, lsid),
                     slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, rsid),
                 ) {
@@ -1868,31 +1889,21 @@ def apply_lookup_identity_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int,
                         let rcol = quote_sql_ident(bare_col_ident(rcol_raw));
                         let r_alias_idx = array::length(lrel.features.alias_ds);
                         let r_alias = `t\{r_alias_idx}`;
-                        let shifted = shift_all_placeholders(
-                            rtmpl.sql,
-                            array::length(lq.pred_reqs),
-                            array::length(rtmpl.pred_reqs),
-                            array::length(lq.codec_reqs),
-                            array::length(rtmpl.codec_reqs),
-                            array::length(lq.time_params),
-                            array::length(rtmpl.time_params),
-                        );
-                        let jkw = if is_left { "LEFT JOIN" } else { "INNER JOIN" };
-                        let join_clause = `\{jkw} (\{shifted}) AS \{r_alias} ON \{lcol} = \{r_alias}.\{rcol}`;
+                        let (lq1, r_shifted) = merge_ast_bindings(lq, rq, rnode);
+                        let join_clause: sql_ast::JoinClause = {
+                            kind: if is_left { sql_ast::JoinKind::Left } else { sql_ast::JoinKind::Inner },
+                            source: sql_ast::FromSource::Subquery((r_shifted, r_alias)),
+                            on: Some(`\{lcol} = \{r_alias}.\{rcol}`),
+                        };
                         let r_aliases = array::flat_map(rmap, fn(pair) {
                             match slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, pair.0) {
                                 Ok(cn) => [(pair.1, `\{r_alias}.\{quote_sql_ident(bare_col_ident(cn))}`)],
                                 Err(_) => [].ty!(Array((Int, String))),
                             }
                         });
-                        Ok(lq <~ {
-                            joins: array::push(lq.joins, join_clause),
-                            pred_reqs: array::concat([lq.pred_reqs, rtmpl.pred_reqs]),
-                            codec_reqs: array::concat([lq.codec_reqs, rtmpl.codec_reqs]),
-                            time_params: array::concat([lq.time_params, rtmpl.time_params]),
-                            synth_aliases: array::concat([lq.synth_aliases, r_aliases]),
-                            bindings: rq.bindings,
-                            pg_idx: rq.pg_idx,
+                        Ok(lq1 <~ {
+                            joins: array::push(lq1.joins, join_clause),
+                            synth_aliases: array::concat([lq1.synth_aliases, r_aliases]),
                         })
                     },
                     (Err(e), _) => Err(e),
@@ -1910,10 +1921,10 @@ def apply_associate_priority_query: Fn(proof::ProofCtx, proof::RelState, (Int, I
         let bind = info.2;
         let pick_right = info.3;
         let rmap = info.4;
-        match (proof::rel_at(ctx, left_rel), proof::rel_at(ctx, right_rel), build_and_render_cfg(ctx, left_rel, narrowed_arm_ds, None.ty!(Option(Array(Int))), cfg, ps)) {
-            (Ok(lrel), Ok(rrel), Ok((lq, ltmpl))) => match build_and_render_cfg(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq)) {
+        match (proof::rel_at(ctx, left_rel), proof::rel_at(ctx, right_rel), build_and_ast_cfg(ctx, left_rel, narrowed_arm_ds, None.ty!(Option(Array(Int))), cfg, ps)) {
+            (Ok(lrel), Ok(rrel), Ok((lq, lnode))) => match build_and_ast_cfg(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq)) {
                 Err(e) => Err(e),
-                Ok((rq, rtmpl)) => {
+                Ok((rq, rnode)) => {
                     let s_col_res = slot_output_col_name(ctx, if bind.reverse { rq.out_aliases } else { lq.out_aliases }, if bind.reverse { rq.synth_aliases } else { lq.synth_aliases }, bind.scalar_slot);
                     let p_col_res = slot_output_col_name(ctx, if bind.reverse { lq.out_aliases } else { rq.out_aliases }, if bind.reverse { lq.synth_aliases } else { rq.synth_aliases }, bind.primary_slot);
                     let c_col_res = if bind.secondary_slot < 0 {
@@ -1930,22 +1941,22 @@ def apply_associate_priority_query: Fn(proof::ProofCtx, proof::RelState, (Int, I
                             let r_extra = table::ds_via_boundary_cols(ctx.model, rrel.features.active_ds);
                             let sel_and_aliases = dedup_join_select(ctx, lq.out_aliases, lq.synth_aliases, rq.out_aliases, rq.synth_aliases, lrel.features.visible_slots, rmap, r_alias_idx, r_extra);
                             let sel_cols = sel_and_aliases.0;
-                            let r_shifted = shift_all_placeholders(
-                                rtmpl.sql,
-                                array::length(ltmpl.pred_reqs),
-                                array::length(rtmpl.pred_reqs),
-                                array::length(ltmpl.codec_reqs),
-                                array::length(rtmpl.codec_reqs),
-                                array::length(ltmpl.time_params),
-                                array::length(rtmpl.time_params),
+                            let r_shifted = sql_ast::shift_query_node(
+                                rnode,
+                                array::length(lq.pred_reqs),
+                                array::length(rq.pred_reqs),
+                                array::length(lq.codec_reqs),
+                                array::length(rq.codec_reqs),
+                                array::length(lq.time_params),
+                                array::length(rq.time_params),
                             );
-                            let body = reference::emit_priority_ref_sql(bind, ltmpl.sql, r_shifted, scol, pcol, ccol, sel_cols);
+                            let body_node = reference::emit_priority_ref_ast(bind, lnode, r_shifted, scol, pcol, ccol, sel_cols);
                             let q0 = empty_query_cfg(cfg, param_state_of(rq));
                             Ok(q0 <~ {
-                                raw_sql: Some(body),
-                                pred_reqs: array::concat([ltmpl.pred_reqs, rtmpl.pred_reqs]),
-                                codec_reqs: array::concat([ltmpl.codec_reqs, rtmpl.codec_reqs]),
-                                time_params: array::concat([ltmpl.time_params, rtmpl.time_params]),
+                                raw_node: Some(body_node),
+                                pred_reqs: array::concat([lq.pred_reqs, rq.pred_reqs]),
+                                codec_reqs: array::concat([lq.codec_reqs, rq.codec_reqs]),
+                                time_params: array::concat([lq.time_params, rq.time_params]),
                                 synth_aliases: sel_and_aliases.1,
                                 out_aliases: sel_and_aliases.1,
                                 collapsed_alias_max: r_alias_idx,
@@ -1973,30 +1984,30 @@ def apply_resolve_ref_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, ref
         let pick_right = info.3;
         let rmap = info.4;
         let is_left = info.5;
-        match (proof::rel_at(ctx, left_rel), proof::rel_at(ctx, right_rel), build_and_render_cfg(ctx, left_rel, narrowed_arm_ds, None.ty!(Option(Array(Int))), cfg, ps)) {
-            (Ok(lrel), Ok(rrel), Ok((lq, ltmpl))) => match build_and_render_cfg(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq)) {
+        match (proof::rel_at(ctx, left_rel), proof::rel_at(ctx, right_rel), build_and_ast_cfg(ctx, left_rel, narrowed_arm_ds, None.ty!(Option(Array(Int))), cfg, ps)) {
+            (Ok(lrel), Ok(rrel), Ok((lq, lnode))) => match build_and_ast_cfg(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq)) {
                 Err(e) => Err(e),
-                Ok((rq, rtmpl)) => {
+                Ok((rq, rnode)) => {
                     let r_alias_idx = array::length(lrel.features.alias_ds);
                     let r_extra = table::ds_via_boundary_cols(ctx.model, rrel.features.active_ds);
                     let sel_and_aliases = dedup_join_select(ctx, lq.out_aliases, lq.synth_aliases, rq.out_aliases, rq.synth_aliases, lrel.features.visible_slots, rmap, r_alias_idx, r_extra);
                     let sel_cols = sel_and_aliases.0;
-                    let r_shifted = shift_all_placeholders(
-                        rtmpl.sql,
-                        array::length(ltmpl.pred_reqs),
-                        array::length(rtmpl.pred_reqs),
-                        array::length(ltmpl.codec_reqs),
-                        array::length(rtmpl.codec_reqs),
-                        array::length(ltmpl.time_params),
-                        array::length(rtmpl.time_params),
+                    let r_shifted = sql_ast::shift_query_node(
+                        rnode,
+                        array::length(lq.pred_reqs),
+                        array::length(rq.pred_reqs),
+                        array::length(lq.codec_reqs),
+                        array::length(rq.codec_reqs),
+                        array::length(lq.time_params),
+                        array::length(rq.time_params),
                     );
-                    let body = reference::emit_resolve_sql_mode(cert, ltmpl.sql, r_shifted, sel_cols, is_left);
+                    let body_node = reference::emit_resolve_ast_mode(cert, lnode, r_shifted, sel_cols, is_left);
                     let q0 = empty_query_cfg(cfg, param_state_of(rq));
                     Ok(q0 <~ {
-                        raw_sql: Some(body),
-                        pred_reqs: array::concat([ltmpl.pred_reqs, rtmpl.pred_reqs]),
-                        codec_reqs: array::concat([ltmpl.codec_reqs, rtmpl.codec_reqs]),
-                        time_params: array::concat([ltmpl.time_params, rtmpl.time_params]),
+                        raw_node: Some(body_node),
+                        pred_reqs: array::concat([lq.pred_reqs, rq.pred_reqs]),
+                        codec_reqs: array::concat([lq.codec_reqs, rq.codec_reqs]),
+                        time_params: array::concat([lq.time_params, rq.time_params]),
                         synth_aliases: sel_and_aliases.1,
                         out_aliases: sel_and_aliases.1,
                         collapsed_alias_max: r_alias_idx,
@@ -2019,11 +2030,11 @@ def apply_pair_reductions_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int,
         let r_groups = info.3;
         let pp = info.4;
         let out_meta = info.5;
-        match build_and_render_cfg(ctx, left_rel, -1, None.ty!(Option(Array(Int))), cfg, ps) {
+        match build_and_ast_cfg(ctx, left_rel, -1, None.ty!(Option(Array(Int))), cfg, ps) {
             Err(e) => Err(e),
-            Ok((lq, ltmpl)) => match build_and_render_cfg(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq)) {
+            Ok((lq, lnode)) => match build_and_ast_cfg(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq)) {
                 Err(e) => Err(e),
-                Ok((rq, rtmpl)) => {
+                Ok((rq, rnode)) => {
                     let l_kcols = array::map(array::enumerate(l_groups), fn(ep) { `k\{ep.0}` });
                     let r_kcols = array::map(array::enumerate(r_groups), fn(ep) { `k\{ep.0}` });
                     let l_ksels = array::fold(array::enumerate(l_groups), Ok([].ty!(Array(String))), fn(acc, ep) {
@@ -2044,14 +2055,14 @@ def apply_pair_reductions_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int,
                             },
                         }
                     });
-                    let r_shifted = shift_all_placeholders(
-                        rtmpl.sql,
-                        array::length(ltmpl.pred_reqs),
-                        array::length(rtmpl.pred_reqs),
-                        array::length(ltmpl.codec_reqs),
-                        array::length(rtmpl.codec_reqs),
-                        array::length(ltmpl.time_params),
-                        array::length(rtmpl.time_params),
+                    let r_shifted = sql_ast::shift_query_node(
+                        rnode,
+                        array::length(lq.pred_reqs),
+                        array::length(rq.pred_reqs),
+                        array::length(lq.codec_reqs),
+                        array::length(rq.codec_reqs),
+                        array::length(lq.time_params),
+                        array::length(rq.time_params),
                     );
                     let build_aggs = fn(is_right: Bool, sq: SqlQuery) {
                         let picks_side = array::filter(out_meta, fn(m) { m.2 == is_right && !m.3 });
@@ -2074,8 +2085,16 @@ def apply_pair_reductions_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int,
                     };
                     match (l_ksels, r_ksels, build_aggs(False, lq), build_aggs(True, rq)) {
                         (Ok(lks), Ok(rks), Ok(lags), Ok(rags)) => {
-                            let l_sql = `SELECT \{join_strs(array::concat([lks, lags]), ", ")} FROM (\{ltmpl.sql}) AS src GROUP BY \{join_strs(l_kcols, ", ")}`;
-                            let r_sql = `SELECT \{join_strs(array::concat([rks, rags]), ", ")} FROM (\{r_shifted}) AS src GROUP BY \{join_strs(r_kcols, ", ")}`;
+                            let l_agg_node = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                select_exprs: array::concat([lks, lags]),
+                                from: sql_ast::FromSource::Subquery((lnode, "src")),
+                                group_bys: l_kcols,
+                            });
+                            let r_agg_node = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                select_exprs: array::concat([rks, rags]),
+                                from: sql_ast::FromSource::Subquery((r_shifted, "src")),
+                                group_bys: r_kcols,
+                            });
                             let sel_exprs = array::map(out_meta, fn(m) {
                                 let side = if m.2 { "rhs" } else { "lhs" };
                                 if m.3 {
@@ -2093,7 +2112,7 @@ def apply_pair_reductions_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int,
                                 `lhs.k\{ep.0} AS __onto_tie_\{ep.0}`
                             });
                             let all_sel_exprs = array::concat([sel_exprs, tie_sel_exprs]);
-                            let body = pair::emit_pair_sql(l_sql, r_sql, l_kcols, r_kcols, pp.left_key_cmps, all_sel_exprs);
+                            let body_node = pair::emit_pair_ast(l_agg_node, r_agg_node, l_kcols, r_kcols, pp.left_key_cmps, all_sel_exprs);
                             let out_aliases = array::map(out_meta, fn(m) { (m.0, m.1) });
                             let tie_aliases = array::map(array::enumerate(rel.features.pair_tie_slots), fn(ep) {
                                 (ep.1, `__onto_tie_\{ep.0}`)
@@ -2101,10 +2120,10 @@ def apply_pair_reductions_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int,
                             let all_aliases = array::concat([out_aliases, tie_aliases]);
                             let q0 = empty_query_cfg(cfg, param_state_of(rq));
                             Ok(q0 <~ {
-                                raw_sql: Some(body),
-                                pred_reqs: array::concat([ltmpl.pred_reqs, rtmpl.pred_reqs]),
-                                codec_reqs: array::concat([ltmpl.codec_reqs, rtmpl.codec_reqs]),
-                                time_params: array::concat([ltmpl.time_params, rtmpl.time_params]),
+                                raw_node: Some(body_node),
+                                pred_reqs: array::concat([lq.pred_reqs, rq.pred_reqs]),
+                                codec_reqs: array::concat([lq.codec_reqs, rq.codec_reqs]),
+                                time_params: array::concat([lq.time_params, rq.time_params]),
                                 synth_aliases: all_aliases,
                                 out_aliases: out_aliases,
                             })
@@ -2135,16 +2154,16 @@ def apply_filter_const_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, St
                     Err(e) => Err(e),
                     Ok(col) => if codec_cb >= 0 {
                         match emit_codec_cmp(ctx.model, col, op, raw_val, codec_cb) {
-                            Some(clause) => Ok(q <~ { wheres: array::push(q.wheres, clause) }),
+                            Some(clause) => Ok(q <~ { wheres: push_where_raw(q.wheres, clause) }),
                             None => {
                                 let req = push_codec_req(q, codec_cb, raw_val);
-                                Ok(req.0 <~ { wheres: array::push(req.0.wheres, `\{col} \{op} \{req.1}`) })
+                                Ok(req.0 <~ { wheres: push_where_raw(req.0.wheres, `\{col} \{op} \{req.1}`) })
                             },
                         }
                     } else if codec_cb == proof::CODEC_EXT_PARAM {
                         let fid = proof::slot_field_id(ctx, sid);
                         let (ps1, tok) = emit_ext_param_sql(ctx.model, fid, raw_val, q.cfg, param_state_of(q));
-                        Ok(with_param_state(q, ps1) <~ { wheres: array::push(q.wheres, `\{col} \{op} \{tok}`) })
+                        Ok(with_param_state(q, ps1) <~ { wheres: push_where_raw(q.wheres, `\{col} \{op} \{tok}`) })
                     } else {
                         let fid = proof::slot_field_id(ctx, sid);
                         let is_num_ty = fid < 0
@@ -2164,7 +2183,7 @@ def apply_filter_const_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, St
                                 },
                             }
                         };
-                        Ok(q <~ { wheres: array::push(q.wheres, `\{col} \{op} \{val_sql}`) })
+                        Ok(q <~ { wheres: push_where_raw(q.wheres, `\{col} \{op} \{val_sql}`) })
                     },
                 },
             },
@@ -2185,17 +2204,17 @@ def apply_filter_in_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Array
                 Ok(q) => match slot_ref_synth(ctx, q.synth_aliases, sid) {
                     Err(e) => Err(e),
                     Ok(col) => if array::length(vals) == 0 {
-                        Ok(q <~ { wheres: array::push(q.wheres, "1 = 0") })
+                        Ok(q <~ { wheres: push_where_raw(q.wheres, "1 = 0") })
                     } else if codec_cb >= 0 {
                         match emit_codec_in_list(ctx.model, col, vals, codec_cb) {
-                            Some(clause) => Ok(q <~ { wheres: array::push(q.wheres, clause) }),
+                            Some(clause) => Ok(q <~ { wheres: push_where_raw(q.wheres, clause) }),
                             None => {
                                 let packed = array::fold(vals, (q, [].ty!(Array(String))), fn(st, v) {
                                     let req = push_codec_req(st.0, codec_cb, v);
                                     (req.0, array::push(st.1, req.1))
                                 });
                                 let clause = `\{col} IN (\{join_strs(packed.1, ", ")})`;
-                                Ok(packed.0 <~ { wheres: array::push(packed.0.wheres, clause) })
+                                Ok(packed.0 <~ { wheres: push_where_raw(packed.0.wheres, clause) })
                             },
                         }
                     } else {
@@ -2203,7 +2222,7 @@ def apply_filter_in_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Array
                             array::push(st, sql_escape_str(v))
                         });
                         let clause = `\{col} IN (\{join_strs(packed, ", ")})`;
-                        Ok(q <~ { wheres: array::push(q.wheres, clause) })
+                        Ok(q <~ { wheres: push_where_raw(q.wheres, clause) })
                     },
                 },
             },
@@ -2221,7 +2240,7 @@ def apply_associate_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Int, 
         match build_query_cfg(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps) {
             Err(e) => Err(e),
             Ok(q_in) => {
-                let was_wrapped = q_in.raw_sql != None || q_in.has_agg || q_in.has_scalar_proj;
+                let was_wrapped = q_in.raw_node != None || q_in.has_agg || q_in.has_scalar_proj;
                 match wrap_query_for_stage(ctx, parent_rel, q_in, True, True) {
                     Err(e) => Err(e),
                     Ok(q) => {
@@ -2238,7 +2257,7 @@ def apply_associate_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Int, 
                         match conds_res {
                             Err(e) => Err(e),
                             Ok(conds) => {
-                                let join_kw = if is_left { "LEFT JOIN" } else { "INNER JOIN" };
+                                let join_kind = if is_left { sql_ast::JoinKind::Left } else { sql_ast::JoinKind::Inner };
                                 let actual_right_ds = match array::get(join_pairs, 0) {
                                     Some(jp0) => {
                                         let ods = proof::slot_origin_ds(ctx, jp0.1);
@@ -2247,9 +2266,9 @@ def apply_associate_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Int, 
                                     None => table::rel_to_ds(ctx.model, rel_spec_id),
                                 };
                                 let right_alias_s = `t\{right_alias}`;
-                                match emit_target_table_sql(ctx.model, actual_right_ds, right_alias_s) {
+                                match emit_target_table_source(ctx.model, actual_right_ds, right_alias_s) {
                                     Err(e) => Err(e),
-                                    Ok(right_tbl_sql) => {
+                                    Ok(right_src) => {
                                         let sub_pred_cb = if table::ds_kind(ctx.model, actual_right_ds) == table::DS_SUBSET && table::ds_view_sql_at(ctx.model, actual_right_ds) == "" {
                                             table::ds_pred_cb_id(ctx.model, actual_right_ds)
                                         } else {
@@ -2280,11 +2299,19 @@ def apply_associate_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Int, 
                                                 `t\{left_alias}|t\{right_alias}`
                                             };
                                             let pr = push_pred_req(q_sub, pred_cb, pair_tag);
-                                            let clause = `\{join_kw} \{right_tbl_sql} ON \{join_strs(conds_sub, " AND ")} AND (\{pr.1})`;
-                                            Ok(pr.0 <~ { joins: array::push(pr.0.joins, clause) })
+                                            let jclause: sql_ast::JoinClause = {
+                                                kind: join_kind,
+                                                source: right_src,
+                                                on: Some(`\{join_strs(conds_sub, " AND ")} AND (\{pr.1})`),
+                                            };
+                                            Ok(pr.0 <~ { joins: array::push(pr.0.joins, jclause) })
                                         } else {
-                                            let clause = `\{join_kw} \{right_tbl_sql} ON \{join_strs(conds_sub, " AND ")}`;
-                                            Ok(q_sub <~ { joins: array::push(q_sub.joins, clause) })
+                                            let jclause: sql_ast::JoinClause = {
+                                                kind: join_kind,
+                                                source: right_src,
+                                                on: Some(join_strs(conds_sub, " AND ")),
+                                            };
+                                            Ok(q_sub <~ { joins: array::push(q_sub.joins, jclause) })
                                         }
                                     },
                                 }
@@ -2305,9 +2332,9 @@ def apply_distinct_query: Fn(proof::ProofCtx, proof::RelState, (Int, Bool, Bool)
         if no_op {
             build_query_cfg(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps)
         } else if wrap_subquery {
-            match build_and_render_cfg(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps) {
+            match build_and_ast_cfg(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps) {
                 Err(e) => Err(e),
-                Ok((inner_q, inner)) => {
+                Ok((inner_q, inner_node)) => {
                     let base_synths = array::map(inner_q.synth_aliases, fn(p) {
                         (p.0, `distinct_input.\{quote_sql_ident(bare_col_ident(p.1))}`)
                     });
@@ -2316,13 +2343,13 @@ def apply_distinct_query: Fn(proof::ProofCtx, proof::RelState, (Int, Bool, Bool)
                     });
                     let q0 = empty_query_cfg(cfg, param_state_of(inner_q));
                     Ok(q0 <~ {
-                        from_sql: `(\{inner.sql}) AS distinct_input`,
+                        from: sql_ast::FromSource::Subquery((inner_node, "distinct_input")),
                         select_exprs: ["*"],
                         distinct: True,
                         narrowed_arm_ds: narrowed_arm_ds,
-                        pred_reqs: inner.pred_reqs,
-                        codec_reqs: inner.codec_reqs,
-                        time_params: inner.time_params,
+                        pred_reqs: inner_q.pred_reqs,
+                        codec_reqs: inner_q.codec_reqs,
+                        time_params: inner_q.time_params,
                         synth_aliases: full_synths,
                         out_aliases: inner_q.out_aliases,
                     })
@@ -2354,31 +2381,35 @@ def apply_filter_exists_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, I
         if is_pruned_empty {
             let q0 = empty_query_cfg(cfg, ps);
             Ok(q0 <~ {
-                from_sql: "",
+                from: sql_ast::FromSource::Empty,
                 select_exprs: ["NULL"],
-                wheres: ["0"],
+                wheres: [sql_ast::WherePred::Raw("0")],
             })
         } else {
             match build_query_cfg(ctx, left_rel, narrowed_arm_ds, eff_arms, cfg, ps) {
                 Err(e) => Err(e),
                 Ok(lq_in) => match wrap_query_for_slice_stage(ctx, left_rel, lq_in) {
                     Err(e) => Err(e),
-                    Ok(lq) => match build_and_render_cfg(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq)) {
+                    Ok(lq) => match build_and_ast_cfg(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq)) {
                         Err(e) => Err(e),
-                        Ok((rq, rtmpl)) => match (slot_ref_synth(ctx, lq.synth_aliases, lsid), slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, rsid)) {
+                        Ok((rq, rnode)) => match (slot_ref_synth(ctx, lq.synth_aliases, lsid), slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, rsid)) {
                             (Ok(lcol), Ok(rcol)) => {
-                                let merged_r = merge_template_bindings(lq, rtmpl);
-                                let shifted = merged_r.1;
+                                let (merged_q, shifted_node) = merge_ast_bindings(lq, rq, rnode);
                                 let lref = cmp_col_ref(ctx, lsid, lcol);
                                 let rident = quote_sql_ident(bare_col_ident(rcol));
                                 let rref = cmp_col_ref(ctx, lsid, `peer.\{rident}`);
-                                let clause = if positive {
-                                    `(\{lcol} IS NOT NULL AND \{lref} IN (SELECT \{rref} FROM (\{shifted}) AS peer WHERE peer.\{rident} IS NOT NULL))`
+                                let peer_sel = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                    select_exprs: [rref],
+                                    from: sql_ast::FromSource::Subquery((shifted_node, "peer")),
+                                    wheres: [sql_ast::WherePred::Raw(`peer.\{rident} IS NOT NULL`)],
+                                });
+                                let pred_node = if positive {
+                                    sql_ast::WherePred::SubqueryPred((`(\{lcol} IS NOT NULL AND \{lref} IN `, peer_sel, "))"))
                                 } else {
-                                    `(\{lcol} IS NULL OR \{lref} NOT IN (SELECT \{rref} FROM (\{shifted}) AS peer WHERE peer.\{rident} IS NOT NULL))`
+                                    sql_ast::WherePred::SubqueryPred((`(\{lcol} IS NULL OR \{lref} NOT IN `, peer_sel, "))"))
                                 };
-                                Ok(with_param_state(merged_r.0, param_state_of(rq)) <~ {
-                                    wheres: array::push(merged_r.0.wheres, clause),
+                                Ok(merged_q <~ {
+                                    wheres: array::push(merged_q.wheres, pred_node),
                                 })
                             },
                             (Err(e), _) => Err(e),
@@ -2411,11 +2442,11 @@ def apply_via_assoc_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Int, 
                         let src_alias = if src_alias_idx <= q.collapsed_alias_max { "t0" } else { `t\{src_alias_idx}` };
                         let src_col_map = collapsed_col_map_for(q, src_alias_idx);
                         match (
-                            emit_target_table_sql(ctx.model, tgt_ds, right_alias),
+                            emit_target_table_source(ctx.model, tgt_ds, right_alias),
                             emit_edge_match_pred(ctx.model, q, 3, via_id, is_rev, reachable_brs, src_ds, tgt_ds, src_alias, right_alias, src_col_map),
                         ) {
-                            (Ok(tbl_sql), Ok((q1, cond))) => {
-                                let join_kw = if is_left { "LEFT JOIN" } else { "INNER JOIN" };
+                            (Ok(tgt_src), Ok((q1, cond))) => {
+                                let join_kind = if is_left { sql_ast::JoinKind::Left } else { sql_ast::JoinKind::Inner };
                                 let t_pred_cb = if table::ds_view_sql_at(ctx.model, tgt_ds) == "" {
                                     table::ds_pred_cb_id(ctx.model, tgt_ds)
                                 } else {
@@ -2427,8 +2458,12 @@ def apply_via_assoc_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Int, 
                                 } else {
                                     (q1, cond)
                                 };
-                                let clause = `\{join_kw} \{tbl_sql} ON \{q_final.1}`;
-                                Ok(q_final.0 <~ { joins: array::push(q_final.0.joins, clause) })
+                                let jclause: sql_ast::JoinClause = {
+                                    kind: join_kind,
+                                    source: tgt_src,
+                                    on: Some(q_final.1),
+                                };
+                                Ok(q_final.0 <~ { joins: array::push(q_final.0.joins, jclause) })
                             },
                             (Err(e), _) => Err(e),
                             (_, Err(e)) => Err(e),
@@ -2469,13 +2504,13 @@ def apply_filter_edge_exists_query: Fn(proof::ProofCtx, proof::RelState, (Int, I
                         let c_len = array::length(rq.codec_reqs);
                         let t_off = array::length(lq.time_params);
                         let t_len = array::length(rq.time_params);
-                        let shifted_from = shift_all_placeholders(
-                            string::replace(rq.from_sql, "AS t0", `AS \{sub_alias}`),
+                        let shifted_from = sql_ast::shift_from_source(
+                            sql_ast::re_alias_source(rq.from, sub_alias),
                             p_off, p_len, c_off, c_len, t_off, t_len,
                         );
                         let shifted_wheres = array::map(rq.wheres, fn(w) {
-                            shift_all_placeholders(
-                                string::replace(w, "t0.", `\{sub_alias}.`),
+                            sql_ast::shift_where_pred(
+                                sql_ast::rewrite_where_alias(w, "t0.", `\{sub_alias}.`),
                                 p_off, p_len, c_off, c_len, t_off, t_len,
                             )
                         });
@@ -2489,10 +2524,13 @@ def apply_filter_edge_exists_query: Fn(proof::ProofCtx, proof::RelState, (Int, I
                         match emit_edge_match_pred(ctx.model, lq1, rkind, rid, is_rev, reachable_brs, src_ds, tgt_ds, src_alias, sub_alias, src_col_map) {
                             Err(e) => Err(e),
                             Ok((lq2, econd)) => {
-                                let all_conds = array::concat([[econd], shifted_wheres]);
-                                let kw = if positive { "EXISTS" } else { "NOT EXISTS" };
-                                let clause = `\{kw} (SELECT 1 FROM \{shifted_from} WHERE \{join_strs(all_conds, " AND ")})`;
-                                Ok(lq2 <~ { wheres: array::push(lq2.wheres, clause) })
+                                let all_conds = array::concat([[sql_ast::WherePred::Raw(econd)], shifted_wheres]);
+                                let sub_sel = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                    select_exprs: ["1"],
+                                    from: shifted_from,
+                                    wheres: all_conds,
+                                });
+                                Ok(lq2 <~ { wheres: array::push(lq2.wheres, sql_ast::WherePred::Exists((positive, sub_sel))) })
                             },
                         }
                     },
@@ -2516,9 +2554,9 @@ def apply_filter_rel_exists_query: Fn(proof::ProofCtx, proof::RelState, (Int, In
             Err(e) => Err(e),
             Ok(lq_in) => match wrap_query_for_slice_stage(ctx, left_rel, lq_in) {
                 Err(e) => Err(e),
-                Ok(lq) => match build_and_render_cfg(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq)) {
+                Ok(lq) => match build_and_ast_cfg(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq)) {
                     Err(e) => Err(e),
-                    Ok((rq, rtmpl)) => {
+                    Ok((rq, rnode)) => {
                         let conds_res = array::fold(join_pairs, Ok([].ty!(Array(String))), fn(acc, jp) {
                             match acc {
                                 Err(e) => Err(e),
@@ -2532,9 +2570,7 @@ def apply_filter_rel_exists_query: Fn(proof::ProofCtx, proof::RelState, (Int, In
                         match conds_res {
                             Err(e) => Err(e),
                             Ok(conds) => {
-                                let merged_r = merge_template_bindings(lq, rtmpl);
-                                let lq1 = with_param_state(merged_r.0, param_state_of(rq));
-                                let shifted = merged_r.1;
+                                let (lq1, shifted_node) = merge_ast_bindings(lq, rq, rnode);
                                 let pair_guard = if rel_pred_cb >= 0 {
                                     let raw_left_alias = match array::get(join_pairs, 0) {
                                         Some(jp0) => proof::slot_alias(ctx, jp0.0),
@@ -2550,29 +2586,42 @@ def apply_filter_rel_exists_query: Fn(proof::ProofCtx, proof::RelState, (Int, In
                                 } else {
                                     (lq1, conds)
                                 };
-                                let clause = if rel_pred_cb < 0 && array::length(join_pairs) == 1 {
+                                let pred_node = if rel_pred_cb < 0 && array::length(join_pairs) == 1 {
                                     let jp = join_pairs[0];
                                     match (slot_ref_synth(ctx, lq.synth_aliases, jp.0), slot_output_col_name(ctx, rq.out_aliases, rq.synth_aliases, jp.1)) {
                                         (Ok(lcol), Ok(rcol)) => {
                                             let lref = cmp_col_ref(ctx, jp.0, lcol);
                                             let rident = quote_sql_ident(bare_col_ident(rcol));
                                             let rref = cmp_col_ref(ctx, jp.0, `_sub.\{rident}`);
+                                            let sub_sel = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                                select_exprs: [rref],
+                                                from: sql_ast::FromSource::Subquery((shifted_node, "_sub")),
+                                                wheres: [sql_ast::WherePred::Raw(`_sub.\{rident} IS NOT NULL`)],
+                                            });
                                             if positive {
-                                                `(\{lcol} IS NOT NULL AND \{lref} IN (SELECT \{rref} FROM (\{shifted}) AS _sub WHERE _sub.\{rident} IS NOT NULL))`
+                                                sql_ast::WherePred::SubqueryPred((`(\{lcol} IS NOT NULL AND \{lref} IN `, sub_sel, "))"))
                                             } else {
-                                                `(\{lcol} IS NULL OR \{lref} NOT IN (SELECT \{rref} FROM (\{shifted}) AS _sub WHERE _sub.\{rident} IS NOT NULL))`
+                                                sql_ast::WherePred::SubqueryPred((`(\{lcol} IS NULL OR \{lref} NOT IN `, sub_sel, "))"))
                                             }
                                         },
                                         _ => {
-                                            let kw = if positive { "EXISTS" } else { "NOT EXISTS" };
-                                            `\{kw} (SELECT 1 FROM (\{shifted}) AS _sub WHERE \{join_strs(pair_guard.1, " AND ")})`
+                                            let sub_sel = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                                select_exprs: ["1"],
+                                                from: sql_ast::FromSource::Subquery((shifted_node, "_sub")),
+                                                wheres: array::map(pair_guard.1, fn(s) { sql_ast::WherePred::Raw(s) }),
+                                            });
+                                            sql_ast::WherePred::Exists((positive, sub_sel))
                                         },
                                     }
                                 } else {
-                                    let kw = if positive { "EXISTS" } else { "NOT EXISTS" };
-                                    `\{kw} (SELECT 1 FROM (\{shifted}) AS _sub WHERE \{join_strs(pair_guard.1, " AND ")})`
+                                    let sub_sel = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                        select_exprs: ["1"],
+                                        from: sql_ast::FromSource::Subquery((shifted_node, "_sub")),
+                                        wheres: array::map(pair_guard.1, fn(s) { sql_ast::WherePred::Raw(s) }),
+                                    });
+                                    sql_ast::WherePred::Exists((positive, sub_sel))
                                 };
-                                Ok(pair_guard.0 <~ { wheres: array::push(pair_guard.0.wheres, clause) })
+                                Ok(pair_guard.0 <~ { wheres: array::push(pair_guard.0.wheres, pred_node) })
                             },
                         }
                     },
@@ -2589,8 +2638,8 @@ def apply_top_per_query: Fn(proof::ProofCtx, proof::RelState, (Int, Array(Int), 
         let part_slots = info.1;
         let ord_specs = info.2;
         let limit = info.3;
-        match build_and_render_cfg(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps) {
-            Ok((inner_q, inner_tmpl)) => {
+        match build_and_ast_cfg(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps) {
+            Ok((inner_q, inner_node)) => {
                 let part_res = array::fold(part_slots, Ok([].ty!(Array(String))), fn(acc, sid) {
                     match acc {
                         Err(e) => Err(e),
@@ -2615,7 +2664,13 @@ def apply_top_per_query: Fn(proof::ProofCtx, proof::RelState, (Int, Array(Int), 
                 match (part_res, ord_res) {
                     (Ok(pcols), Ok(ocols)) => {
                         let q0 = empty_query_cfg(cfg, param_state_of(inner_q));
-                        let sub = `(SELECT rank_input.*, ROW_NUMBER() OVER (PARTITION BY \{join_strs(pcols, ", ")} ORDER BY \{join_strs(ocols, ", ")}) AS __onto_rank FROM (\{inner_tmpl.sql}) AS rank_input) AS ranked`;
+                        let ranked_inner = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                            select_exprs: [
+                                "rank_input.*",
+                                `ROW_NUMBER() OVER (PARTITION BY \{join_strs(pcols, ", ")} ORDER BY \{join_strs(ocols, ", ")}) AS __onto_rank`,
+                            ],
+                            from: sql_ast::FromSource::Subquery((inner_node, "rank_input")),
+                        });
                         let out_slots = if array::length(inner_q.out_aliases) > 0 {
                             array::filter(rel.features.visible_slots, fn(sid) {
                                 array::any(inner_q.out_aliases, fn(p) { p.0 == sid })
@@ -2636,13 +2691,13 @@ def apply_top_per_query: Fn(proof::ProofCtx, proof::RelState, (Int, Array(Int), 
                             }
                         });
                         Ok(q0 <~ {
-                            from_sql: sub,
+                            from: sql_ast::FromSource::Subquery((ranked_inner, "ranked")),
                             select_exprs: if array::length(out_s) > 0 { array::map(out_s, fn(p) { p.1 }) } else { ["*"] },
-                            wheres: [`__onto_rank <= \{limit}`],
+                            wheres: [sql_ast::WherePred::Raw(`__onto_rank <= \{limit}`)],
                             narrowed_arm_ds: narrowed_arm_ds,
-                            pred_reqs: inner_tmpl.pred_reqs,
-                            codec_reqs: inner_tmpl.codec_reqs,
-                            time_params: inner_tmpl.time_params,
+                            pred_reqs: inner_q.pred_reqs,
+                            codec_reqs: inner_q.codec_reqs,
+                            time_params: inner_q.time_params,
                             synth_aliases: out_s,
                             out_aliases: out_o,
                         })
@@ -2664,8 +2719,8 @@ def apply_wide_per_query: Fn(proof::ProofCtx, proof::RelState, (Int, Array(Int),
         let ord_specs = info.2;
         let k = info.3;
         let out_specs = info.4;
-        match build_and_render_cfg(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps) {
-            Ok((inner_q, inner_tmpl)) => {
+        match build_and_ast_cfg(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps) {
+            Ok((inner_q, inner_node)) => {
                 let part_res = array::fold(part_slots, Ok([].ty!(Array((Int, String)))), fn(acc, sid) {
                     match acc {
                         Err(e) => Err(e),
@@ -2707,19 +2762,25 @@ def apply_wide_per_query: Fn(proof::ProofCtx, proof::RelState, (Int, Array(Int),
                         let synth_wide = array::map(out_specs, fn(t) { (t.1, quote_sql_ident(t.2)) });
                         let out_part = array::map(pcols, fn(p) { (p.0, bare_col_ident(p.1)) });
                         let out_wide = array::map(out_specs, fn(t) { (t.1, bare_col_ident(t.2)) });
-                        let sub = `(SELECT __wp_in.*, ROW_NUMBER() OVER (PARTITION BY \{join_strs(part_in_cols, ", ")} ORDER BY \{join_strs(ocols, ", ")}) AS __wp_rn FROM (\{inner_tmpl.sql}) AS __wp_in) AS __wp_ranked`;
+                        let ranked_inner = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                            select_exprs: [
+                                "__wp_in.*",
+                                `ROW_NUMBER() OVER (PARTITION BY \{join_strs(part_in_cols, ", ")} ORDER BY \{join_strs(ocols, ", ")}) AS __wp_rn`,
+                            ],
+                            from: sql_ast::FromSource::Subquery((inner_node, "__wp_in")),
+                        });
                         let _ = part_len;
                         let q0 = empty_query_cfg(cfg, param_state_of(inner_q));
                         Ok(q0 <~ {
-                            from_sql: sub,
+                            from: sql_ast::FromSource::Subquery((ranked_inner, "__wp_ranked")),
                             select_exprs: array::concat([part_sel_cols, wide_sels]),
-                            wheres: [`__wp_rn <= \{k}`],
+                            wheres: [sql_ast::WherePred::Raw(`__wp_rn <= \{k}`)],
                             group_bys: part_grp_cols,
                             has_agg: True,
                             narrowed_arm_ds: narrowed_arm_ds,
-                            pred_reqs: inner_tmpl.pred_reqs,
-                            codec_reqs: inner_tmpl.codec_reqs,
-                            time_params: inner_tmpl.time_params,
+                            pred_reqs: inner_q.pred_reqs,
+                            codec_reqs: inner_q.codec_reqs,
+                            time_params: inner_q.time_params,
                             synth_aliases: array::concat([synth_part, synth_wide]),
                             out_aliases: array::concat([out_part, out_wide]),
                         })
@@ -2778,12 +2839,16 @@ def apply_group_count_query: Fn(proof::ProofCtx, proof::RelState, (Int, Array(In
                     Err(e) => Err(e),
                     Ok(gcols) => {
                         let q = if q_in.distinct && array::length(gcols) == 0 {
-                            let sel = if array::length(q_in.select_exprs) > 0 { join_strs(q_in.select_exprs, ", ") } else { "*" };
-                            let s0 = if q_in.from_sql == "" { `SELECT DISTINCT \{sel}` } else { `SELECT DISTINCT \{sel} FROM \{q_in.from_sql}` };
-                            let s1 = if array::length(q_in.joins) > 0 { `\{s0} \{join_strs(q_in.joins, " ")}` } else { s0 };
-                            let s2 = if array::length(q_in.wheres) > 0 { `\{s1} WHERE \{join_strs(q_in.wheres, " AND ")}` } else { s1 };
+                            let d_inner = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                ctes: q_in.ctes,
+                                distinct: True,
+                                select_exprs: q_in.select_exprs,
+                                from: q_in.from,
+                                joins: q_in.joins,
+                                wheres: q_in.wheres,
+                            });
                             empty_query_cfg(cfg, param_state_of(q_in)) <~ {
-                                from_sql: `(\{s2}) AS _d`,
+                                from: sql_ast::FromSource::Subquery((d_inner, "_d")),
                                 pred_reqs: q_in.pred_reqs,
                                 codec_reqs: q_in.codec_reqs,
                                 time_params: q_in.time_params,
@@ -2853,12 +2918,16 @@ def apply_reduce_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Array(In
                         }
                     };
                     let q = if q_in.distinct && array::length(gcols) == 0 && !is_distinct_count_one && opt_msid == None {
-                        let sel = if array::length(q_in.select_exprs) > 0 { join_strs(q_in.select_exprs, ", ") } else { "*" };
-                        let s0 = if q_in.from_sql == "" { `SELECT DISTINCT \{sel}` } else { `SELECT DISTINCT \{sel} FROM \{q_in.from_sql}` };
-                        let s1 = if array::length(q_in.joins) > 0 { `\{s0} \{join_strs(q_in.joins, " ")}` } else { s0 };
-                        let s2 = if array::length(q_in.wheres) > 0 { `\{s1} WHERE \{join_strs(q_in.wheres, " AND ")}` } else { s1 };
+                        let d_inner = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                            ctes: q_in.ctes,
+                            distinct: True,
+                            select_exprs: q_in.select_exprs,
+                            from: q_in.from,
+                            joins: q_in.joins,
+                            wheres: q_in.wheres,
+                        });
                         empty_query_cfg(cfg, param_state_of(q_in)) <~ {
-                            from_sql: `(\{s2}) AS _d`,
+                            from: sql_ast::FromSource::Subquery((d_inner, "_d")),
                             pred_reqs: q_in.pred_reqs,
                             codec_reqs: q_in.codec_reqs,
                             time_params: q_in.time_params,
@@ -3068,7 +3137,8 @@ def apply_reduce_many_cond_query: Fn(proof::ProofCtx, proof::RelState, (Int, Arr
                                         Err(e) => Err(e),
                                         Ok(cst) => match render_sql_pred(ctx, parent_rel, cst.0, csp.0) {
                                             Err(e) => Err(e),
-                                            Ok((nq, psql)) => {
+                                            Ok((nq, wpred)) => {
+                                                let psql = sql_ast::render_where_str(wpred);
                                                 let qc = quote_sql_ident(csp.2);
                                                 let raw_c = `COUNT(CASE WHEN \{psql} THEN 1 ELSE NULL END)`;
                                                 let ex = `\{wrap_uql_ungrouped_count(raw_c, is_uql, array::length(all_gcols) == 0)} AS \{qc}`;
@@ -3110,8 +3180,8 @@ def apply_reduce_column_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, I
         let input_slot = info.2;
         let out_slot = info.3;
         let out_alias = info.4;
-        match build_and_render_cfg(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps) {
-            Ok((inner_q, inner_tmpl)) => {
+        match build_and_ast_cfg(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps) {
+            Ok((inner_q, inner_node)) => {
                 let col_res = slot_output_col_name(ctx, inner_q.out_aliases, inner_q.synth_aliases, input_slot);
                 match col_res {
                     Err(e) => Err(e),
@@ -3120,13 +3190,13 @@ def apply_reduce_column_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, I
                         let q_out = quote_sql_ident(out_alias);
                         let q0 = empty_query_cfg(cfg, param_state_of(inner_q));
                         Ok(q0 <~ {
-                            from_sql: `(\{inner_tmpl.sql}) AS sub`,
+                            from: sql_ast::FromSource::Subquery((inner_node, "sub")),
                             select_exprs: [`\{fn_nm}(sub.\{col_nm}) AS \{q_out}`],
                             has_agg: True,
                             narrowed_arm_ds: narrowed_arm_ds,
-                            pred_reqs: inner_tmpl.pred_reqs,
-                            codec_reqs: inner_tmpl.codec_reqs,
-                            time_params: inner_tmpl.time_params,
+                            pred_reqs: inner_q.pred_reqs,
+                            codec_reqs: inner_q.codec_reqs,
+                            time_params: inner_q.time_params,
                             synth_aliases: [(out_slot, q_out)],
                             out_aliases: [(out_slot, q_out)],
                         })
@@ -3224,13 +3294,13 @@ def apply_project_scalars_query: Fn(proof::ProofCtx, proof::RelState, (Int, Arra
                                             let req_wheres0 = array::fold(reqs, cur_wheres, fn(wacc, req) {
                                                 array::fold(collect_req_nonnull_slots(req), wacc, fn(inner_w, rsid) {
                                                     match (slot_sql_fn)(rsid) {
-                                                        Ok(rs) => array::push(inner_w, `(\{rs}) IS NOT NULL`),
+                                                        Ok(rs) => push_where_raw(inner_w, `(\{rs}) IS NOT NULL`),
                                                         Err(_) => inner_w,
                                                     }
                                                 })
                                             });
                                             let req_wheres = if expr_has_deny_none(expr) {
-                                                array::push(req_wheres0, `(\{expr_sql}) IS NOT NULL`)
+                                                push_where_raw(req_wheres0, `(\{expr_sql}) IS NOT NULL`)
                                             } else {
                                                 req_wheres0
                                             };
@@ -3314,10 +3384,10 @@ def build_query_cfg: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                     match build_query_cfg(ctx, parent_rel, next_arm, eff_arms, cfg, ps) {
                         Err(e) => Err(e),
                         Ok(q_in) => {
-                            let q = unwrap_raw_sql(q_in);
+                            let q = unwrap_raw_node(q_in);
                             if guard_cb >= 0 {
                                 let req = push_pred_req(q, guard_cb, "t0");
-                                Ok(req.0 <~ { wheres: array::push(req.0.wheres, req.1) })
+                                Ok(req.0 <~ { wheres: push_where_raw(req.0.wheres, req.1) })
                             } else {
                                 Ok(q)
                             }
@@ -3331,7 +3401,7 @@ def build_query_cfg: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                             Err(e) => Err(e),
                             Ok(q) => match slot_ref_synth(ctx, q.synth_aliases, info.1) {
                                 Err(e) => Err(e),
-                                Ok(col) => Ok(q <~ { wheres: array::push(q.wheres, `\{col} IS NOT NULL`) }),
+                                Ok(col) => Ok(q <~ { wheres: push_where_raw(q.wheres, `\{col} IS NOT NULL`) }),
                             },
                         },
                     }
@@ -3343,7 +3413,7 @@ def build_query_cfg: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                             Err(e) => Err(e),
                             Ok(q) => match slot_ref_synth(ctx, q.synth_aliases, info.1) {
                                 Err(e) => Err(e),
-                                Ok(col) => Ok(q <~ { wheres: array::push(q.wheres, `\{col} IS NULL`) }),
+                                Ok(col) => Ok(q <~ { wheres: push_where_raw(q.wheres, `\{col} IS NULL`) }),
                             },
                         },
                     }
@@ -3354,7 +3424,7 @@ def build_query_cfg: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                         Ok(q_in) => match wrap_query_for_slice_stage(ctx, info.0, q_in) {
                             Err(e) => Err(e),
                             Ok(q) => match (slot_ref_synth(ctx, q.synth_aliases, info.1), slot_ref_synth(ctx, q.synth_aliases, info.3)) {
-                                (Ok(lc), Ok(rc)) => Ok(q <~ { wheres: array::push(q.wheres, `\{lc} \{info.2} \{rc}`) }),
+                                (Ok(lc), Ok(rc)) => Ok(q <~ { wheres: push_where_raw(q.wheres, `\{lc} \{info.2} \{rc}`) }),
                                 (Err(e), _) => Err(e),
                                 (_, Err(e)) => Err(e),
                             },
@@ -3437,9 +3507,9 @@ def build_query_cfg: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                     if is_pruned_empty {
                         let q0 = empty_query_cfg(cfg, ps);
                         Ok(q0 <~ {
-                            from_sql: "",
+                            from: sql_ast::FromSource::Empty,
                             select_exprs: ["NULL"],
-                            wheres: ["0"],
+                            wheres: [sql_ast::WherePred::Raw("0")],
                         })
                     } else {
                         build_query_cfg(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps)
@@ -3488,137 +3558,132 @@ def build_query: Fn(proof::ProofCtx, Int, Int, Option(Array(Int))) -> Result(Sql
         build_query_cfg(ctx, rel_id, narrowed_arm_ds, active_arms_in, legacy_emit_cfg(Dialect::Sqlite), empty_param_state())
     };
 
-def render_query_to_template: Fn(proof::ProofCtx, proof::RelState, SqlQuery) -> Result(SqlTemplate, String) =
+def query_to_ast: Fn(proof::ProofCtx, proof::RelState, SqlQuery) -> Result(sql_ast::QueryNode, String) =
     fn(ctx, rel, q) {
-        match q.raw_sql {
-                    Some(raw) => if array::length(q.synth_aliases) > array::length(q.out_aliases) && array::length(q.out_aliases) > 0 {
-                        let cols = visible_select_for_raw(q);
-                        Ok({
-                            sql: `SELECT \{join_strs(cols, ", ")} FROM (\{raw}) AS t0`,
-                            pred_reqs: q.pred_reqs,
-                            codec_reqs: q.codec_reqs,
-                            time_params: q.time_params,
-                        })
-                    } else {
-                        Ok({
-                            sql: raw,
-                            pred_reqs: q.pred_reqs,
-                            codec_reqs: q.codec_reqs,
-                            time_params: q.time_params,
-                        })
-                    },
-                    None => {
-                    let select_list_res = if array::length(q.select_exprs) > 0 {
-                        Ok(q.select_exprs)
-                    } else {
-                        array::fold(rel.features.visible_slots, Ok([].ty!(Array(String))), fn(acc, sid) {
-                            match acc {
-                                Err(e) => Err(e),
-                                Ok(out) => match array::find(q.synth_aliases, fn(p) { p.0 == sid }) {
-                                    Some(p) => Ok(array::push(out, p.1)),
-                                    None => match slot_ref(ctx, sid) {
-                                        Err(e) => Err(e),
-                                        Ok(expr) => {
-                                            let fid = proof::slot_field_id(ctx, sid);
-                                            if fid >= 0 && string::contains(table::field_col(ctx.model, fid), "$a.") {
-                                                Ok(array::push(out, `(\{expr}) AS \{quote_sql_ident(table::field_name(ctx.model, fid))}`))
-                                            } else {
-                                                Ok(array::push(out, expr))
-                                            }
-                                        },
+        match q.raw_node {
+            Some(raw_ast) => if array::length(q.synth_aliases) > array::length(q.out_aliases) && array::length(q.out_aliases) > 0 {
+                let cols = visible_select_for_raw(q);
+                Ok(sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                    select_exprs: cols,
+                    from: sql_ast::FromSource::Subquery((raw_ast, "t0")),
+                }))
+            } else {
+                Ok(raw_ast)
+            },
+            None => {
+                let select_list_res = if array::length(q.select_exprs) > 0 {
+                    Ok(q.select_exprs)
+                } else {
+                    array::fold(rel.features.visible_slots, Ok([].ty!(Array(String))), fn(acc, sid) {
+                        match acc {
+                            Err(e) => Err(e),
+                            Ok(out) => match array::find(q.synth_aliases, fn(p) { p.0 == sid }) {
+                                Some(p) => Ok(array::push(out, p.1)),
+                                None => match slot_ref(ctx, sid) {
+                                    Err(e) => Err(e),
+                                    Ok(expr) => {
+                                        let fid = proof::slot_field_id(ctx, sid);
+                                        if fid >= 0 && string::contains(table::field_col(ctx.model, fid), "$a.") {
+                                            Ok(array::push(out, `(\{expr}) AS \{quote_sql_ident(table::field_name(ctx.model, fid))}`))
+                                        } else {
+                                            Ok(array::push(out, expr))
+                                        }
                                     },
                                 },
-                            }
-                        })
-                    };
-                    match select_list_res {
-                        Err(e) => Err(e),
-                        Ok(base_sel_cols) => {
-                            let extra_scan_cols = if array::length(q.select_exprs) == 0
-                                && !q.distinct
-                                && !q.has_agg
-                                && !q.has_scalar_proj
-                                && array::length(q.joins) == 0
-                                && q.from_sql != ""
-                                && (table::ds_view_sql_at(ctx.model, rel.features.active_ds) != "" || table::ds_kind(ctx.model, rel.features.active_ds) == table::DS_UNIONSET) {
-                                let vis_cols_lc = array::map(rel.features.visible_slots, fn(sid) {
-                                    let fid = proof::slot_field_id(ctx, sid);
-                                    if fid >= 0 { ascii_lower(table::field_name(ctx.model, fid)) } else { "" }
-                                });
-                                array::flat_map(table::ds_via_boundary_cols(ctx.model, rel.features.active_ds), fn(ec) {
-                                    let lc = ascii_lower(ec);
-                                    if array::any(vis_cols_lc, fn(v) { v == lc }) {
-                                        [].ty!(Array(String))
-                                    } else {
-                                        [`t0.\{quote_sql_ident(ec)}`]
-                                    }
-                                })
-                            } else {
-                                [].ty!(Array(String))
-                            };
-                            let sel_cols = array::concat([base_sel_cols, extra_scan_cols]);
-                            let sel_kw = if q.distinct { "SELECT DISTINCT " } else { "SELECT " };
-                            let sel_str = if array::length(sel_cols) > 0 { join_strs(sel_cols, ", ") } else { "*" };
-                            let s0 = if q.from_sql == "" {
-                                `\{sel_kw}\{sel_str}`
-                            } else {
-                                `\{sel_kw}\{sel_str} FROM \{q.from_sql}`
-                            };
-                            let s1 = if array::length(q.joins) > 0 {
-                                `\{s0} \{join_strs(q.joins, " ")}`
-                            } else {
-                                s0
-                            };
-                            let s2 = if array::length(q.wheres) > 0 {
-                                `\{s1} WHERE \{join_strs(q.wheres, " AND ")}`
-                            } else {
-                                s1
-                            };
-                            let s3 = if array::length(q.group_bys) > 0 {
-                                `\{s2} GROUP BY \{join_strs(q.group_bys, ", ")}`
-                            } else {
-                                s2
-                            };
-                            let s4 = if array::length(q.order_bys) > 0 {
-                                `\{s3} ORDER BY \{join_strs(q.order_bys, ", ")}`
-                            } else {
-                                s3
-                            };
-                            let s5 = match (q.limit, q.offset) {
-                                (Some(lim), Some(off)) => `\{s4} LIMIT \{lim} OFFSET \{off}`,
-                                _ => s4,
-                            };
-                            Ok({
-                                sql: s5,
-                                pred_reqs: q.pred_reqs,
-                                codec_reqs: q.codec_reqs,
-                                time_params: q.time_params,
+                            },
+                        }
+                    })
+                };
+                match select_list_res {
+                    Err(e) => Err(e),
+                    Ok(base_sel_cols) => {
+                        let extra_scan_cols = if array::length(q.select_exprs) == 0
+                            && !q.distinct
+                            && !q.has_agg
+                            && !q.has_scalar_proj
+                            && array::length(q.joins) == 0
+                            && !sql_ast::is_empty_from(q.from)
+                            && (table::ds_view_sql_at(ctx.model, rel.features.active_ds) != "" || table::ds_kind(ctx.model, rel.features.active_ds) == table::DS_UNIONSET) {
+                            let vis_cols_lc = array::map(rel.features.visible_slots, fn(sid) {
+                                let fid = proof::slot_field_id(ctx, sid);
+                                if fid >= 0 { ascii_lower(table::field_name(ctx.model, fid)) } else { "" }
+                            });
+                            array::flat_map(table::ds_via_boundary_cols(ctx.model, rel.features.active_ds), fn(ec) {
+                                let lc = ascii_lower(ec);
+                                if array::any(vis_cols_lc, fn(v) { v == lc }) {
+                                    [].ty!(Array(String))
+                                } else {
+                                    [`t0.\{quote_sql_ident(ec)}`]
+                                }
                             })
-                        },
-                    }
+                        } else {
+                            [].ty!(Array(String))
+                        };
+                        let sel_cols = array::concat([base_sel_cols, extra_scan_cols]);
+                        let lim = match (q.limit, q.offset) {
+                            (Some(l), Some(o)) => sql_ast::LimitSpec::Const((l, o)),
+                            _ => sql_ast::LimitSpec::None,
+                        };
+                        Ok(sql_ast::QueryNode::Select({
+                            ctes: q.ctes,
+                            distinct: q.distinct,
+                            select_exprs: sel_cols,
+                            from: q.from,
+                            joins: q.joins,
+                            wheres: q.wheres,
+                            group_bys: q.group_bys,
+                            order_bys: q.order_bys,
+                            limit: lim,
+                        }))
                     },
                 }
+            },
+        }
     };
 
-def build_and_render_cfg: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCfg, ParamState) -> Result((SqlQuery, SqlTemplate), String) =
+def build_and_ast_cfg: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCfg, ParamState) -> Result((SqlQuery, sql_ast::QueryNode), String) =
     fn(ctx, rel_id, narrowed_arm_ds, eff_arms, cfg, ps) {
         match proof::rel_at(ctx, rel_id) {
             Err(e) => Err(e),
             Ok(rel) => match build_query_cfg(ctx, rel_id, narrowed_arm_ds, eff_arms, cfg, ps) {
                 Err(e) => Err(e),
-                Ok(q) => match render_query_to_template(ctx, rel, q) {
+                Ok(q) => match query_to_ast(ctx, rel, q) {
                     Err(e) => Err(e),
-                    Ok(tmpl) => Ok((q, tmpl)),
+                    Ok(ast) => Ok((q, ast)),
                 },
             },
         }
     };
 
+def emit_sql_ast_cfg: Fn(proof::ProofCtx, Int, SqlEmitCfg, ParamState) -> Result(BoundSqlAst, String) =
+    fn(ctx, rel_id, cfg, ps) {
+        match build_and_ast_cfg(ctx, rel_id, -1, None.ty!(Option(Array(Int))), cfg, ps) {
+            Err(e) => Err(e),
+            Ok((q, ast)) => Ok({
+                ast,
+                pred_reqs: q.pred_reqs,
+                codec_reqs: q.codec_reqs,
+                time_params: q.time_params,
+                bindings: q.bindings,
+                pg_idx: q.pg_idx,
+            }),
+        }
+    };
+
 def emit_sql_template_cfg: Fn(proof::ProofCtx, Int, SqlEmitCfg, ParamState) -> Result(BoundSqlTemplate, String) =
     fn(ctx, rel_id, cfg, ps) {
-        match build_and_render_cfg(ctx, rel_id, -1, None.ty!(Option(Array(Int))), cfg, ps) {
+        match emit_sql_ast_cfg(ctx, rel_id, cfg, ps) {
             Err(e) => Err(e),
-            Ok((q, tmpl)) => Ok({ tmpl, bindings: q.bindings, pg_idx: q.pg_idx }),
+            Ok(ba) => Ok({
+                tmpl: {
+                    sql: sql_ast::render(sql_ast::optimize(ba.ast)),
+                    pred_reqs: ba.pred_reqs,
+                    codec_reqs: ba.codec_reqs,
+                    time_params: ba.time_params,
+                },
+                bindings: ba.bindings,
+                pg_idx: ba.pg_idx,
+            }),
         }
     };
 
@@ -3688,13 +3753,13 @@ def emit_sql: Fn(proof::ProofCtx, Int, callback::CallbackTable) -> Result(String
         }
     };
 
-def emit_viewport_templates_cfg: Fn(proof::ProofCtx, proof::ViewportSpec, SqlEmitCfg, ParamState) -> Result((BoundSqlTemplate, BoundSqlTemplate), String) =
+def emit_viewport_ast_cfg: Fn(proof::ProofCtx, proof::ViewportSpec, SqlEmitCfg, ParamState) -> Result((BoundSqlAst, BoundSqlAst), String) =
     fn(ctx, vp, cfg, ps) {
         let is_uql = cfg.dialect == Dialect::Uql;
         match (proof::rel_at(ctx, vp.rel_id), build_query_cfg(ctx, vp.rel_id, -1, None.ty!(Option(Array(Int))), cfg, ps)) {
             (Ok(rel), Ok(q_in)) => {
-                let q = match q_in.raw_sql {
-                    Some(_) => unwrap_raw_sql(q_in) <~ { select_exprs: visible_select_for_raw(q_in) },
+                let q = match q_in.raw_node {
+                    Some(_) => unwrap_raw_node(q_in) <~ { select_exprs: visible_select_for_raw(q_in) },
                     None => q_in,
                 };
                 let order_bys_res = array::fold(vp.tie_slots, Ok(q.order_bys), fn(acc, tsid) {
@@ -3719,37 +3784,80 @@ def emit_viewport_templates_cfg: Fn(proof::ProofCtx, proof::ViewportSpec, SqlEmi
                     (Err(e), _) => Err(e),
                     (_, Err(e)) => Err(e),
                     (Ok(sel_cols), Ok(full_order_bys)) => {
-                        let sel_kw = if q.distinct { "SELECT DISTINCT " } else { "SELECT " };
-                        let sel_str = if array::length(sel_cols) > 0 { join_strs(sel_cols, ", ") } else { "*" };
-                        let s0 = if q.from_sql == "" { `\{sel_kw}\{sel_str}` } else { `\{sel_kw}\{sel_str} FROM \{q.from_sql}` };
-                        let s1 = if array::length(q.joins) > 0 { `\{s0} \{join_strs(q.joins, " ")}` } else { s0 };
-                        let s2 = if array::length(q.wheres) > 0 { `\{s1} WHERE \{join_strs(q.wheres, " AND ")}` } else { s1 };
-                        let s3 = if array::length(q.group_bys) > 0 { `\{s2} GROUP BY \{join_strs(q.group_bys, ", ")}` } else { s2 };
-                        let s4 = if array::length(full_order_bys) > 0 { `\{s3} ORDER BY \{join_strs(full_order_bys, ", ")}` } else { s3 };
+                        let base_stmt: sql_ast::SelectStmt = sql_ast::empty_select() <~ {
+                            ctes: q.ctes,
+                            distinct: q.distinct,
+                            select_exprs: sel_cols,
+                            from: q.from,
+                            joins: q.joins,
+                            wheres: q.wheres,
+                            group_bys: q.group_bys,
+                        };
                         let lim_tok = if cfg.dari_mode { ":__dari_viewport_limit" } else { "?" };
                         let off_tok = if cfg.dari_mode { ":__dari_viewport_offset" } else { "?" };
                         let tot_alias = if cfg.dari_mode { "total" } else { "n" };
-                        let page_tmpl: SqlTemplate = {
-                            sql: `\{s4} LIMIT \{lim_tok} OFFSET \{off_tok}`,
-                            pred_reqs: q.pred_reqs,
-                            codec_reqs: q.codec_reqs,
-                            time_params: q.time_params,
-                        };
-                        let total_tmpl: SqlTemplate = {
-                            sql: if is_uql { `SELECT COALESCE(COUNT(*), 0) AS \{tot_alias} FROM (\{s3}) AS viewport_rows` } else { `SELECT COUNT(*) AS \{tot_alias} FROM (\{s3}) AS viewport_rows` },
-                            pred_reqs: q.pred_reqs,
-                            codec_reqs: q.codec_reqs,
-                            time_params: q.time_params,
-                        };
+                        let page_node = sql_ast::QueryNode::Select(base_stmt <~ {
+                            order_bys: full_order_bys,
+                            limit: sql_ast::LimitSpec::Tokens((lim_tok, off_tok)),
+                        });
+                        let total_node = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                            select_exprs: [
+                                if is_uql { `COALESCE(COUNT(*), 0) AS \{tot_alias}` } else { `COUNT(*) AS \{tot_alias}` },
+                            ],
+                            from: sql_ast::FromSource::Subquery((sql_ast::QueryNode::Select(base_stmt), "viewport_rows")),
+                        });
                         Ok((
-                            { tmpl: page_tmpl, bindings: q.bindings, pg_idx: q.pg_idx },
-                            { tmpl: total_tmpl, bindings: q.bindings, pg_idx: q.pg_idx },
+                            {
+                                ast: page_node,
+                                pred_reqs: q.pred_reqs,
+                                codec_reqs: q.codec_reqs,
+                                time_params: q.time_params,
+                                bindings: q.bindings,
+                                pg_idx: q.pg_idx,
+                            },
+                            {
+                                ast: total_node,
+                                pred_reqs: q.pred_reqs,
+                                codec_reqs: q.codec_reqs,
+                                time_params: q.time_params,
+                                bindings: q.bindings,
+                                pg_idx: q.pg_idx,
+                            },
                         ))
                     },
                 }
             },
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(e),
+        }
+    };
+
+def emit_viewport_templates_cfg: Fn(proof::ProofCtx, proof::ViewportSpec, SqlEmitCfg, ParamState) -> Result((BoundSqlTemplate, BoundSqlTemplate), String) =
+    fn(ctx, vp, cfg, ps) {
+        match emit_viewport_ast_cfg(ctx, vp, cfg, ps) {
+            Err(e) => Err(e),
+            Ok((p, t)) => Ok((
+                {
+                    tmpl: {
+                        sql: sql_ast::render(sql_ast::optimize(p.ast)),
+                        pred_reqs: p.pred_reqs,
+                        codec_reqs: p.codec_reqs,
+                        time_params: p.time_params,
+                    },
+                    bindings: p.bindings,
+                    pg_idx: p.pg_idx,
+                },
+                {
+                    tmpl: {
+                        sql: sql_ast::render(sql_ast::optimize(t.ast)),
+                        pred_reqs: t.pred_reqs,
+                        codec_reqs: t.codec_reqs,
+                        time_params: t.time_params,
+                    },
+                    bindings: t.bindings,
+                    pg_idx: t.pg_idx,
+                },
+            )),
         }
     };
 
@@ -4551,8 +4659,9 @@ def collect_plan_params_cfg: Fn(proof::ProofCtx, Int, SqlEmitCfg, ParamState) ->
 
 pub use self::{
     SqlQuery, SqlTemplate, Dialect,
-    SqlBinding, SqlExternal, SqlEmitCfg, ParamState, BoundSqlTemplate,
+    SqlBinding, SqlExternal, SqlEmitCfg, ParamState, BoundSqlTemplate, BoundSqlAst,
     legacy_emit_cfg, dari_emit_cfg, empty_param_state,
+    emit_sql_ast_cfg, emit_viewport_ast_cfg,
     emit_sql_template_cfg, emit_viewport_templates_cfg, collect_plan_params_cfg,
     bare_col_ident, dedup_or_parts,
     apply_sql_template, emit_sql, emit_viewport_templates, emit_viewport,

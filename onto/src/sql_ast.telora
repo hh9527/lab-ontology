@@ -1,0 +1,615 @@
+// Thin, recursive SQL AST for onto::sql, with single-pass fmt rendering
+// and structural utilities (re-aliasing, placeholder shifting, optimize hook).
+
+use std::array as array;
+use std::fmt as fmt;
+use std::string as string;
+
+type Cte = struct {
+    name: String,
+    materialized: Bool,
+    body: QueryNode,
+};
+
+type UnionArm = struct {
+    distinct: Bool,
+    body: QueryNode,
+};
+
+type FromSource = enum {
+    Empty,
+    Table((String, String)),
+    Subquery((QueryNode, String)),
+    CteRef((String, String)),
+    RawView((String, String)),
+    Union((Array(UnionArm), String)),
+};
+
+type JoinKind = enum {
+    Inner,
+    Left,
+    Cross,
+};
+
+type JoinClause = struct {
+    kind: JoinKind,
+    source: FromSource,
+    on: Option(String),
+};
+
+type WherePred = enum {
+    Raw(String),
+    Exists((Bool, QueryNode)),
+    SubqueryPred((String, QueryNode, String)),
+    Not(WherePred),
+    And((WherePred, WherePred)),
+    Or((WherePred, WherePred)),
+};
+
+type LimitSpec = enum {
+    None,
+    Const((Int, Int)),
+    Tokens((String, String)),
+    LimitOnly(Int),
+};
+
+type SelectStmt = struct {
+    ctes: Array(Cte),
+    distinct: Bool,
+    select_exprs: Array(String),
+    from: FromSource,
+    joins: Array(JoinClause),
+    wheres: Array(WherePred),
+    group_bys: Array(String),
+    order_bys: Array(String),
+    limit: LimitSpec,
+};
+
+type QueryNode = enum {
+    Select(SelectStmt),
+    Union(Array(UnionArm)),
+    Raw(String),
+};
+
+def empty_select: Fn() -> SelectStmt = fn() {
+    {
+        ctes: [].ty!(Array(Cte)),
+        distinct: False,
+        select_exprs: [].ty!(Array(String)),
+        from: FromSource::Empty,
+        joins: [].ty!(Array(JoinClause)),
+        wheres: [].ty!(Array(WherePred)),
+        group_bys: [].ty!(Array(String)),
+        order_bys: [].ty!(Array(String)),
+        limit: LimitSpec::None,
+    }
+};
+
+def is_empty_from: Fn(FromSource) -> Bool = fn(src) {
+    match src {
+        FromSource::Empty => True,
+        _ => False,
+    }
+};
+
+def re_alias_source: Fn(FromSource, String) -> FromSource = fn(src, new_alias) {
+    match src {
+        FromSource::Empty => FromSource::Empty,
+        FromSource::Table(p) => FromSource::Table((p.0, new_alias)),
+        FromSource::Subquery(p) => FromSource::Subquery((p.0, new_alias)),
+        FromSource::CteRef(p) => FromSource::CteRef((p.0, new_alias)),
+        FromSource::RawView(p) => FromSource::RawView((p.0, new_alias)),
+        FromSource::Union(p) => FromSource::Union((p.0, new_alias)),
+    }
+};
+
+def source_binds_alias: Fn(FromSource, String) -> Bool = fn(src, alias) {
+    match src {
+        FromSource::Empty => False,
+        FromSource::Table(p) => p.1 == alias,
+        FromSource::Subquery(p) => p.1 == alias,
+        FromSource::CteRef(p) => p.1 == alias,
+        FromSource::RawView(p) => p.1 == alias,
+        FromSource::Union(p) => p.1 == alias,
+    }
+};
+
+def strip_trailing_dot: Fn(String) -> String = fn(s) {
+    let n = string::byte_len(s);
+    if n > 0 && string::byte_at(s, n - 1) == 46 {
+        match string::slice_bytes(s, 0, n - 1) {
+            Some(prefix) => prefix,
+            None => s,
+        }
+    } else {
+        s
+    }
+};
+
+def rewrite_node_alias: Fn(QueryNode, String, String, String) -> QueryNode =
+    fn(node, old_alias, old_prefix, new_prefix) {
+        match node {
+            QueryNode::Raw(s) => QueryNode::Raw(string::replace(s, old_prefix, new_prefix)),
+            QueryNode::Union(arms) => QueryNode::Union(array::map(arms, fn(arm) {
+                {
+                    distinct: arm.distinct,
+                    body: rewrite_node_alias(arm.body, old_alias, old_prefix, new_prefix),
+                }
+            })),
+            QueryNode::Select(stmt) => {
+                let shadowed = old_alias != "" && (
+                    source_binds_alias(stmt.from, old_alias)
+                    || array::any(stmt.joins, fn(j) { source_binds_alias(j.source, old_alias) })
+                );
+                if shadowed {
+                    QueryNode::Select(stmt)
+                } else {
+                    QueryNode::Select(stmt <~ {
+                        select_exprs: array::map(stmt.select_exprs, fn(s) { string::replace(s, old_prefix, new_prefix) }),
+                        from: match stmt.from {
+                            FromSource::Subquery(p) => FromSource::Subquery((rewrite_node_alias(p.0, old_alias, old_prefix, new_prefix), p.1)),
+                            FromSource::Union(p) => FromSource::Union((array::map(p.0, fn(arm) {
+                                { distinct: arm.distinct, body: rewrite_node_alias(arm.body, old_alias, old_prefix, new_prefix) }
+                            }), p.1)),
+                            other => other,
+                        },
+                        joins: array::map(stmt.joins, fn(j) {
+                            {
+                                kind: j.kind,
+                                source: j.source,
+                                on: match j.on {
+                                    Some(s) => Some(string::replace(s, old_prefix, new_prefix)),
+                                    None => None.ty!(Option(String)),
+                                },
+                            }
+                        }),
+                        wheres: array::map(stmt.wheres, fn(w) { rewrite_where_alias(w, old_prefix, new_prefix) }),
+                        group_bys: array::map(stmt.group_bys, fn(s) { string::replace(s, old_prefix, new_prefix) }),
+                        order_bys: array::map(stmt.order_bys, fn(s) { string::replace(s, old_prefix, new_prefix) }),
+                    })
+                }
+            },
+        }
+    };
+
+def rewrite_where_alias: Fn(WherePred, String, String) -> WherePred = fn(w, old_prefix, new_prefix) {
+    let old_alias = strip_trailing_dot(old_prefix);
+    match w {
+        WherePred::Raw(s) => WherePred::Raw(string::replace(s, old_prefix, new_prefix)),
+        WherePred::Exists(p) => WherePred::Exists((
+            p.0,
+            rewrite_node_alias(p.1, old_alias, old_prefix, new_prefix),
+        )),
+        WherePred::SubqueryPred(t) => WherePred::SubqueryPred((
+            string::replace(t.0, old_prefix, new_prefix),
+            rewrite_node_alias(t.1, old_alias, old_prefix, new_prefix),
+            string::replace(t.2, old_prefix, new_prefix),
+        )),
+        WherePred::Not(inner) => WherePred::Not(rewrite_where_alias(inner, old_prefix, new_prefix)),
+        WherePred::And(p) => WherePred::And((
+            rewrite_where_alias(p.0, old_prefix, new_prefix),
+            rewrite_where_alias(p.1, old_prefix, new_prefix),
+        )),
+        WherePred::Or(p) => WherePred::Or((
+            rewrite_where_alias(p.0, old_prefix, new_prefix),
+            rewrite_where_alias(p.1, old_prefix, new_prefix),
+        )),
+    }
+};
+
+def join_strs_fmt: Fn(fmt::Fmt, Array(String), String) -> fmt::Fmt = fn(acc, xs, sep) {
+    array::fold(array::enumerate(xs), acc, fn(f, p) {
+        let f1 = if p.0 == 0 { f } else { fmt::write_str(f, sep) };
+        fmt::write_str(f1, p.1)
+    })
+};
+
+def shift_time_params_str: Fn(String, Int, Int) -> String = fn(s, time_off, time_cnt) {
+    if time_off == 0 || time_cnt == 0 || !string::contains(s, "__ONTO_TPARAM_") {
+        s
+    } else {
+        let parts = string::split(s, "'");
+        let idxs = array::init(time_cnt, fn(i) { time_cnt - 1 - i });
+        let out_parts = array::map(array::enumerate(parts), fn(entry) {
+            if entry.0 % 2 == 0 {
+                array::fold(idxs, entry.1, fn(cur, i) {
+                    string::replace(cur, `__ONTO_TPARAM_\{i}__`, `__ONTO_TPARAM_\{i + time_off}__`)
+                })
+            } else {
+                entry.1
+            }
+        });
+        fmt::render(join_strs_fmt(fmt::empty(), out_parts, "'"))
+    }
+};
+
+def shift_str_placeholders: Fn(String, Int, Int, Int, Int, Int, Int) -> String =
+    fn(s, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+        let s1 = if p_off > 0 && p_cnt > 0 {
+            let p_idxs = array::init(p_cnt, fn(i) { p_cnt - 1 - i });
+            array::fold(p_idxs, s, fn(cur, i) {
+                string::replace(cur, `__ONTO_PRED_\{i}__`, `__ONTO_PRED_\{i + p_off}__`)
+            })
+        } else {
+            s
+        };
+        let s2 = if c_off > 0 && c_cnt > 0 {
+            let c_idxs = array::init(c_cnt, fn(i) { c_cnt - 1 - i });
+            array::fold(c_idxs, s1, fn(cur, i) {
+                string::replace(cur, `__ONTO_CODEC_\{i}__`, `__ONTO_CODEC_\{i + c_off}__`)
+            })
+        } else {
+            s1
+        };
+        shift_time_params_str(s2, t_off, t_cnt)
+    };
+
+def has_shift: Fn(Int, Int, Int, Int, Int, Int) -> Bool =
+    fn(p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+        (p_off > 0 && p_cnt > 0) || (c_off > 0 && c_cnt > 0) || (t_off > 0 && t_cnt > 0)
+    };
+
+def shift_union_arm: Fn(UnionArm, Int, Int, Int, Int, Int, Int) -> UnionArm =
+    fn(arm, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+        {
+            distinct: arm.distinct,
+            body: shift_query_node(arm.body, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+        }
+    };
+
+def shift_from_source: Fn(FromSource, Int, Int, Int, Int, Int, Int) -> FromSource =
+    fn(src, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+        if !has_shift(p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+            src
+        } else {
+            match src {
+                FromSource::Empty => FromSource::Empty,
+                FromSource::Table(p) => FromSource::Table(p),
+                FromSource::CteRef(p) => FromSource::CteRef(p),
+                FromSource::RawView(p) => FromSource::RawView((
+                    shift_str_placeholders(p.0, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                    p.1,
+                )),
+                FromSource::Subquery(p) => FromSource::Subquery((
+                    shift_query_node(p.0, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                    p.1,
+                )),
+                FromSource::Union(p) => FromSource::Union((
+                    array::map(p.0, fn(arm) { shift_union_arm(arm, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) }),
+                    p.1,
+                )),
+            }
+        }
+    };
+
+def shift_join_clause: Fn(JoinClause, Int, Int, Int, Int, Int, Int) -> JoinClause =
+    fn(j, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+        if !has_shift(p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+            j
+        } else {
+            {
+                kind: j.kind,
+                source: shift_from_source(j.source, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                on: match j.on {
+                    Some(s) => Some(shift_str_placeholders(s, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt)),
+                    None => None.ty!(Option(String)),
+                },
+            }
+        }
+    };
+
+def shift_where_pred: Fn(WherePred, Int, Int, Int, Int, Int, Int) -> WherePred =
+    fn(w, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+        if !has_shift(p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+            w
+        } else {
+            match w {
+                WherePred::Raw(s) => WherePred::Raw(
+                    shift_str_placeholders(s, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt)
+                ),
+                WherePred::Exists(p) => WherePred::Exists((
+                    p.0,
+                    shift_query_node(p.1, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                )),
+                WherePred::SubqueryPred(t) => WherePred::SubqueryPred((
+                    shift_str_placeholders(t.0, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                    shift_query_node(t.1, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                    shift_str_placeholders(t.2, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                )),
+                WherePred::Not(inner) => WherePred::Not(
+                    shift_where_pred(inner, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt)
+                ),
+                WherePred::And(p) => WherePred::And((
+                    shift_where_pred(p.0, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                    shift_where_pred(p.1, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                )),
+                WherePred::Or(p) => WherePred::Or((
+                    shift_where_pred(p.0, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                    shift_where_pred(p.1, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                )),
+            }
+        }
+    };
+
+def shift_select_stmt: Fn(SelectStmt, Int, Int, Int, Int, Int, Int) -> SelectStmt =
+    fn(stmt, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+        if !has_shift(p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+            stmt
+        } else {
+            {
+                ctes: array::map(stmt.ctes, fn(c) {
+                    {
+                        name: c.name,
+                        materialized: c.materialized,
+                        body: shift_query_node(c.body, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                    }
+                }),
+                distinct: stmt.distinct,
+                select_exprs: array::map(stmt.select_exprs, fn(s) {
+                    shift_str_placeholders(s, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt)
+                }),
+                from: shift_from_source(stmt.from, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt),
+                joins: array::map(stmt.joins, fn(j) {
+                    shift_join_clause(j, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt)
+                }),
+                wheres: array::map(stmt.wheres, fn(w) {
+                    shift_where_pred(w, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt)
+                }),
+                group_bys: array::map(stmt.group_bys, fn(s) {
+                    shift_str_placeholders(s, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt)
+                }),
+                order_bys: array::map(stmt.order_bys, fn(s) {
+                    shift_str_placeholders(s, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt)
+                }),
+                limit: stmt.limit,
+            }
+        }
+    };
+
+def shift_query_node: Fn(QueryNode, Int, Int, Int, Int, Int, Int) -> QueryNode =
+    fn(node, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+        if !has_shift(p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) {
+            node
+        } else {
+            match node {
+                QueryNode::Select(stmt) => QueryNode::Select(
+                    shift_select_stmt(stmt, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt)
+                ),
+                QueryNode::Union(arms) => QueryNode::Union(
+                    array::map(arms, fn(arm) { shift_union_arm(arm, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt) })
+                ),
+                QueryNode::Raw(s) => QueryNode::Raw(
+                    shift_str_placeholders(s, p_off, p_cnt, c_off, c_cnt, t_off, t_cnt)
+                ),
+            }
+        }
+    };
+
+def node_count_from: Fn(FromSource) -> Int = fn(src) {
+    match src {
+        FromSource::Subquery(p) => node_count(p.0),
+        FromSource::Union(p) => array::fold(p.0, 0, fn(acc, arm) { acc + node_count(arm.body) }),
+        _ => 0,
+    }
+};
+
+def node_count_where: Fn(WherePred) -> Int = fn(w) {
+    match w {
+        WherePred::Raw(_) => 0,
+        WherePred::Exists(p) => node_count(p.1),
+        WherePred::SubqueryPred(t) => node_count(t.1),
+        WherePred::Not(inner) => node_count_where(inner),
+        WherePred::And(p) => node_count_where(p.0) + node_count_where(p.1),
+        WherePred::Or(p) => node_count_where(p.0) + node_count_where(p.1),
+    }
+};
+
+def node_count: Fn(QueryNode) -> Int = fn(node) {
+    match node {
+        QueryNode::Raw(_) => 1,
+        QueryNode::Union(arms) => array::fold(arms, 1, fn(acc, arm) { acc + node_count(arm.body) }),
+        QueryNode::Select(stmt) => {
+            let c_cnt = array::fold(stmt.ctes, 0, fn(acc, c) { acc + node_count(c.body) });
+            let f_cnt = node_count_from(stmt.from);
+            let j_cnt = array::fold(stmt.joins, 0, fn(acc, j) { acc + node_count_from(j.source) });
+            let w_cnt = array::fold(stmt.wheres, 0, fn(acc, w) { acc + node_count_where(w) });
+            1 + c_cnt + f_cnt + j_cnt + w_cnt
+        },
+    }
+};
+
+// Rewrite hook for future SQL optimization passes (CTE hoisting,
+// redundant subquery folding, UNION ALL predicate/column pushdown).
+def optimize: Fn(QueryNode) -> QueryNode = fn(node) { node };
+
+// ---------- Single-pass fmt::Fmt renderer ----------
+
+def write_alias_fmt: Fn(fmt::Fmt, String) -> fmt::Fmt = fn(f, alias) {
+    if alias == "" {
+        f
+    } else {
+        fmt::write_str(fmt::write_str(f, " AS "), alias)
+    }
+};
+
+def render_union_fmt: Fn(fmt::Fmt, Array(UnionArm)) -> fmt::Fmt = fn(f, arms) {
+    array::fold(array::enumerate(arms), f, fn(acc, p) {
+        let acc1 = if p.0 == 0 {
+            acc
+        } else if p.1.distinct {
+            fmt::write_str(acc, " UNION ")
+        } else {
+            fmt::write_str(acc, " UNION ALL ")
+        };
+        render_node_fmt(acc1, p.1.body)
+    })
+};
+
+def render_from_fmt: Fn(fmt::Fmt, FromSource) -> fmt::Fmt = fn(f, src) {
+    match src {
+        FromSource::Empty => f,
+        FromSource::Table(p) => write_alias_fmt(fmt::write_str(f, p.0), p.1),
+        FromSource::CteRef(p) => write_alias_fmt(fmt::write_str(f, p.0), p.1),
+        FromSource::RawView(p) => {
+            let f1 = fmt::write_str(f, "(");
+            let f2 = fmt::write_str(f1, p.0);
+            write_alias_fmt(fmt::write_str(f2, ")"), p.1)
+        },
+        FromSource::Subquery(p) => {
+            let f1 = fmt::write_str(f, "(");
+            let f2 = render_node_fmt(f1, p.0);
+            write_alias_fmt(fmt::write_str(f2, ")"), p.1)
+        },
+        FromSource::Union(p) => {
+            let f1 = fmt::write_str(f, "(");
+            let f2 = render_union_fmt(f1, p.0);
+            write_alias_fmt(fmt::write_str(f2, ")"), p.1)
+        },
+    }
+};
+
+def render_join_fmt: Fn(fmt::Fmt, JoinClause) -> fmt::Fmt = fn(f, j) {
+    let kw = match j.kind {
+        JoinKind::Inner => "INNER JOIN ",
+        JoinKind::Left => "LEFT JOIN ",
+        JoinKind::Cross => "CROSS JOIN ",
+    };
+    let f1 = render_from_fmt(fmt::write_str(f, kw), j.source);
+    match j.on {
+        Some(cond) => fmt::write_str(fmt::write_str(f1, " ON "), cond),
+        None => f1,
+    }
+};
+
+def render_where_fmt: Fn(fmt::Fmt, WherePred) -> fmt::Fmt = fn(f, w) {
+    match w {
+        WherePred::Raw(s) => fmt::write_str(f, s),
+        WherePred::Exists(p) => {
+            let f1 = fmt::write_str(f, if p.0 { "EXISTS (" } else { "NOT EXISTS (" });
+            let f2 = render_node_fmt(f1, p.1);
+            fmt::write_str(f2, ")")
+        },
+        WherePred::SubqueryPred(t) => {
+            let f1 = fmt::write_str(f, t.0);
+            let f2 = fmt::write_str(f1, "(");
+            let f3 = render_node_fmt(f2, t.1);
+            let f4 = fmt::write_str(f3, ")");
+            fmt::write_str(f4, t.2)
+        },
+        WherePred::Not(inner) => {
+            let f1 = fmt::write_str(f, "(NOT ");
+            let f2 = render_where_fmt(f1, inner);
+            fmt::write_str(f2, ")")
+        },
+        WherePred::And(p) => {
+            let f1 = fmt::write_str(f, "(");
+            let f2 = render_where_fmt(f1, p.0);
+            let f3 = fmt::write_str(f2, " AND ");
+            let f4 = render_where_fmt(f3, p.1);
+            fmt::write_str(f4, ")")
+        },
+        WherePred::Or(p) => {
+            let f1 = fmt::write_str(f, "(");
+            let f2 = render_where_fmt(f1, p.0);
+            let f3 = fmt::write_str(f2, " OR ");
+            let f4 = render_where_fmt(f3, p.1);
+            fmt::write_str(f4, ")")
+        },
+    }
+};
+
+def render_select_fmt: Fn(fmt::Fmt, SelectStmt) -> fmt::Fmt = fn(f, stmt) {
+    let f_cte = if array::length(stmt.ctes) == 0 {
+        f
+    } else {
+        let fc0 = fmt::write_str(f, "WITH ");
+        let fc1 = array::fold(array::enumerate(stmt.ctes), fc0, fn(acc, p) {
+            let acc1 = if p.0 == 0 { acc } else { fmt::write_str(acc, ", ") };
+            let acc2 = fmt::write_str(acc1, p.1.name);
+            let acc3 = fmt::write_str(acc2, if p.1.materialized { " AS MATERIALIZED (" } else { " AS (" });
+            let acc4 = render_node_fmt(acc3, p.1.body);
+            fmt::write_str(acc4, ")")
+        });
+        fmt::write_str(fc1, " ")
+    };
+    let f_sel0 = fmt::write_str(f_cte, if stmt.distinct { "SELECT DISTINCT " } else { "SELECT " });
+    let f_sel = if array::length(stmt.select_exprs) > 0 {
+        join_strs_fmt(f_sel0, stmt.select_exprs, ", ")
+    } else {
+        fmt::write_str(f_sel0, "*")
+    };
+    let f_from = if is_empty_from(stmt.from) {
+        f_sel
+    } else {
+        render_from_fmt(fmt::write_str(f_sel, " FROM "), stmt.from)
+    };
+    let f_joins = array::fold(stmt.joins, f_from, fn(acc, j) {
+        render_join_fmt(fmt::write_str(acc, " "), j)
+    });
+    let f_wheres = if array::length(stmt.wheres) == 0 {
+        f_joins
+    } else {
+        let fw0 = fmt::write_str(f_joins, " WHERE ");
+        array::fold(array::enumerate(stmt.wheres), fw0, fn(acc, p) {
+            let acc1 = if p.0 == 0 { acc } else { fmt::write_str(acc, " AND ") };
+            render_where_fmt(acc1, p.1)
+        })
+    };
+    let f_grp = if array::length(stmt.group_bys) == 0 {
+        f_wheres
+    } else {
+        join_strs_fmt(fmt::write_str(f_wheres, " GROUP BY "), stmt.group_bys, ", ")
+    };
+    let f_ord = if array::length(stmt.order_bys) == 0 {
+        f_grp
+    } else {
+        join_strs_fmt(fmt::write_str(f_grp, " ORDER BY "), stmt.order_bys, ", ")
+    };
+    match stmt.limit {
+        LimitSpec::None => f_ord,
+        LimitSpec::Const(p) => {
+            let fl1 = fmt::write_str(f_ord, " LIMIT ");
+            let fl2 = fmt::write_str(fl1, `\{p.0}`);
+            let fl3 = fmt::write_str(fl2, " OFFSET ");
+            fmt::write_str(fl3, `\{p.1}`)
+        },
+        LimitSpec::Tokens(p) => {
+            let fl1 = fmt::write_str(f_ord, " LIMIT ");
+            let fl2 = fmt::write_str(fl1, p.0);
+            let fl3 = fmt::write_str(fl2, " OFFSET ");
+            fmt::write_str(fl3, p.1)
+        },
+        LimitSpec::LimitOnly(l) => {
+            let fl1 = fmt::write_str(f_ord, " LIMIT ");
+            fmt::write_str(fl1, `\{l}`)
+        },
+    }
+};
+
+def render_node_fmt: Fn(fmt::Fmt, QueryNode) -> fmt::Fmt = fn(f, node) {
+    match node {
+        QueryNode::Select(stmt) => render_select_fmt(f, stmt),
+        QueryNode::Union(arms) => render_union_fmt(f, arms),
+        QueryNode::Raw(s) => fmt::write_str(f, s),
+    }
+};
+
+def render: Fn(QueryNode) -> String = fn(node) {
+    fmt::render(render_node_fmt(fmt::empty(), node))
+};
+
+def render_from_source_str: Fn(FromSource) -> String = fn(src) {
+    fmt::render(render_from_fmt(fmt::empty(), src))
+};
+
+def render_where_str: Fn(WherePred) -> String = fn(w) {
+    fmt::render(render_where_fmt(fmt::empty(), w))
+};
+
+pub use self::{
+    Cte, UnionArm, FromSource, JoinKind, JoinClause, WherePred, LimitSpec, SelectStmt, QueryNode,
+    empty_select, is_empty_from, re_alias_source, rewrite_where_alias,
+    shift_str_placeholders, shift_from_source, shift_join_clause, shift_where_pred, shift_select_stmt, shift_query_node,
+    node_count, optimize,
+    render, render_from_source_str, render_where_str,
+};
