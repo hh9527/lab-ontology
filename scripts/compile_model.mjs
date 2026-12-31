@@ -55,69 +55,33 @@ const ONTO_FILE = OPTS.input;
 const OUT_FILE = OPTS.out;
 const SOURCE_NAME = path.basename(ONTO_FILE);
 
-// --- 1. Lower .onto via ontoc CLI (or reuse previously lowered StaticModel with --reuse-lower) ---
+// --- 1. Lower .onto via ontoc CLI (or reuse previously lowered StaticModel + manifest) ---
 const ontoSrc = fs.readFileSync(ONTO_FILE, "utf8");
-function stripOntoComments(src) {
-  let out = "";
-  let i = 0;
-  let inStr = false;
-  let esc = false;
-  let depth = 0;
-  while (i < src.length) {
-    const ch = src[i];
-    const next = src[i + 1];
-    if (depth > 0) {
-      if (ch === "/" && next === "*") { depth++; i += 2; }
-      else if (ch === "*" && next === "/") { depth--; i += 2; }
-      else { if (ch === "\n") out += "\n"; i++; }
-    } else if (inStr) {
-      out += ch;
-      if (esc) esc = false;
-      else if (ch === "\\") esc = true;
-      else if (ch === '"') inStr = false;
-      i++;
-    } else if (ch === '"') {
-      inStr = true;
-      out += ch;
-      i++;
-    } else if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < src.length && src[i] !== "\n") i++;
-    } else if (ch === "/" && next === "*") {
-      depth = 1;
-      i += 2;
-    } else {
-      out += ch;
-      i++;
-    }
-  }
-  return out;
-}
-const strippedOntoSrc = stripOntoComments(ontoSrc);
-const nsMatch = strippedOntoSrc.match(/^\s*ontology\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/m);
-const NS = OPTS.namespace ?? (nsMatch ? nsMatch[1] : "");
-const NS_PREFIX = NS ? `${NS}::` : "";
+const PUBLICATION_HELP_VERSION = "v2";
 const reuseLower = OPTS.reuseLower;
 let lowerMs = "0.0";
 let m;
+let manifest;
 let preds;
 if (reuseLower && fs.existsSync(OUT_FILE)) {
   const existing = fs.readFileSync(OUT_FILE, "utf8");
   const mm = existing.match(/(?:def|static) MODEL_STATIC:[^=]+=\s*match json::decode@\[table::StaticModel\]\(("(?:\\.|[^"\\])*")\)/);
+  const mf = existing.match(/\/\/\s*MANIFEST_JSON:(\{.*\})\s*$/m);
   const pm = existing.match(/(?:def|static) MODEL_PRED_IDS:[^=]+=\s*match json::decode@\[Array\(Int\)\]\(("(?:\\.|[^"\\])*")\)/);
   const sm = existing.match(/(?:def|static) MODEL_PRED_SQLS:[^=]+=\s*match json::decode@\[Array\(String\)\]\(("(?:\\.|[^"\\])*")\)/);
-  if (!mm || !pm || !sm) {
-    console.error("[compile_model] --reuse-lower failed: could not parse existing generated file");
+  if (!mm || !mf || !pm || !sm) {
+    console.error("[compile_model] --reuse-lower failed: missing cached model/manifest; re-run without --reuse-lower");
     process.exit(1);
   }
   m = JSON.parse(JSON.parse(mm[1]));
+  manifest = JSON.parse(mf[1]);
   const predIds = JSON.parse(JSON.parse(pm[1]));
   const predSqls = JSON.parse(JSON.parse(sm[1]));
   preds = predIds.map((id, idx) => ["", id, predSqls[idx]]);
   console.log(`[compile_model] Reused lowered model: datasets=${m.datasets.length / 8}, fields=${m.fields.length / 6}, relations=${m.relations.length / 7}, enum_maps=${m.enum_maps.length / 4}, predicates=${preds.length}`);
 } else {
   const tLower = performance.now();
-  console.log(`[compile_model] Lowering ${SOURCE_NAME} (${ontoSrc.length} chars, ns=${NS || "<none>"}) via ${TELORA_BIN}...`);
+  console.log(`[compile_model] Lowering ${SOURCE_NAME} (${ontoSrc.length} chars) via ${TELORA_BIN}...`);
 
   const reqPayload = JSON.stringify({
     method: "compile",
@@ -136,30 +100,52 @@ if (reuseLower && fs.existsSync(OUT_FILE)) {
   const cliLines = cliOut.trim().split("\n").filter(Boolean);
   const parsedCli = JSON.parse(cliLines[cliLines.length - 1]);
   const reply = parsedCli.result ?? parsedCli.output ?? parsedCli;
-  if (!reply || reply.ok !== true || !reply.lowered) {
+  if (!reply || reply.ok !== true || !reply.lowered || !reply.lowered.manifest) {
     console.error("[compile_model] ontoc CLI failed:", JSON.stringify(parsedCli).slice(0, 1000));
     process.exit(1);
   }
 
   lowerMs = (performance.now() - tLower).toFixed(1);
   m = reply.lowered.model;
+  manifest = reply.lowered.manifest;
   preds = reply.lowered.predicates;
   console.log(
     `[compile_model] Lowered in ${lowerMs}ms: datasets=${m.datasets.length / 8}, fields=${m.fields.length / 6}, relations=${m.relations.length / 7}, enum_maps=${m.enum_maps.length / 4}, predicates=${preds.length}`
   );
 }
 
-// --- 2. Read optional metadata catalogs & domain extra metadata ---
-function loadJsonIfExists(filePath) {
-  if (!filePath || !fs.existsSync(filePath)) return null;
+const NS = OPTS.namespace ?? (manifest.ontology_name && manifest.ontology_name !== "unnamed" ? manifest.ontology_name : "");
+const NS_PREFIX = NS ? `${NS}::` : "";
+
+// --- 2. Read optional metadata catalogs & domain extra metadata (with cache-key digest) ---
+function readRawIfExists(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return "";
+  return fs.readFileSync(filePath, "utf8");
+}
+
+function parseJsonOrNull(raw) {
+  if (!raw) return null;
   try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return JSON.parse(raw);
   } catch {
     return null;
   }
 }
 
-const sourceCatalog = loadJsonIfExists(OPTS.catalog);
+const rawCatalog = readRawIfExists(OPTS.catalog);
+const rawTermMappings = readRawIfExists(OPTS.termMappings);
+const rawExtraMeta = readRawIfExists(OPTS.extraMeta);
+const dictDigest = createHash("sha256")
+  .update(PUBLICATION_HELP_VERSION)
+  .update("\0")
+  .update(rawCatalog)
+  .update("\0")
+  .update(rawTermMappings)
+  .update("\0")
+  .update(rawExtraMeta)
+  .digest("hex");
+
+const sourceCatalog = parseJsonOrNull(rawCatalog);
 const catalogByTable = new Map();
 if (sourceCatalog && Array.isArray(sourceCatalog.datasets)) {
   for (const ds of sourceCatalog.datasets) {
@@ -167,321 +153,126 @@ if (sourceCatalog && Array.isArray(sourceCatalog.datasets)) {
     if (ds.name && !catalogByTable.has(ds.name)) catalogByTable.set(ds.name, ds);
   }
 }
-const termMappings = loadJsonIfExists(OPTS.termMappings);
-const extraMeta = loadJsonIfExists(OPTS.extraMeta) ?? {};
+const termMappings = parseJsonOrNull(rawTermMappings);
+const extraMeta = parseJsonOrNull(rawExtraMeta) ?? {};
 
-// --- 3. Parse .onto declarations for publication metadata ---
-function stripComment(line) {
-  let inStr = false;
-  let esc = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (inStr) {
-      if (esc) { esc = false; continue; }
-      if (ch === "\\") { esc = true; continue; }
-      if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') { inStr = true; continue; }
-    if (ch === "/" && line[i + 1] === "/") return line.slice(0, i);
+// --- 3. Adapt authoritative ontoc PublicationManifest into lookup maps ---
+const DS_BASE = 0;
+const DS_SUBSET = 1;
+const DS_UNIONSET = 2;
+
+const ic = {
+  domains: new Map(),
+  datasets: new Map(),
+  subsets: [],
+  traits: new Map(),
+  impls: [],
+  unionsets: [],
+  relations: [],
+};
+
+for (const d of manifest.domains ?? []) {
+  const storage = d.codec_storage === "Int" ? "Int" : "String";
+  const map = new Map();
+  for (const [termId, rawWires] of d.codec_entries ?? []) {
+    const wires = (rawWires ?? []).map((w) => {
+      if (storage === "Int") {
+        const n = Number(w);
+        return Number.isSafeInteger(n) ? n : w;
+      }
+      return String(w);
+    });
+    if (wires.length > 0) map.set(termId, wires);
   }
-  return line;
+  const hasCodec = (d.codec_entries ?? []).length > 0;
+  ic.domains.set(d.name, {
+    name: d.name,
+    base: d.base,
+    isNominal: Boolean(d.is_nominal),
+    isComplete: Boolean(d.is_complete),
+    terms: (d.terms ?? []).map(([id, zh]) => ({ id, label: zh || id })),
+    termParents: d.term_parents ?? [],
+    orderTerms: d.order_terms ?? [],
+    codec: hasCodec ? { storage, map, otherwise: d.codec_otherwise || "" } : null,
+  });
 }
 
-function readBraceBlock(lines, startIdx, raw) {
-  let i = startIdx;
-  const openIdx = raw.indexOf("{");
-  let body = raw.slice(openIdx + 1);
-  let depth = 1;
-  let inStr = false;
-  let esc = false;
-  const scan = (text) => {
-    for (let k = 0; k < text.length; k++) {
-      const ch = text[k];
-      if (inStr) {
-        if (esc) { esc = false; continue; }
-        if (ch === "\\") { esc = true; continue; }
-        if (ch === '"') inStr = false;
-        continue;
-      }
-      if (ch === '"') { inStr = true; continue; }
-      if (ch === "{") depth++;
-      else if (ch === "}") {
-        depth--;
-        if (depth === 0) return k;
-      }
-    }
-    return -1;
+for (const ds of manifest.datasets ?? []) {
+  const dsObj = {
+    sym: ds.name,
+    id: ds.name.toLowerCase(),
+    table: ds.sql_table,
+    kind: ds.kind,
+    parentSym: ds.parent_name || "",
+    parentId: ds.parent_name ? ds.parent_name.toLowerCase() : "",
+    predKind: ds.pred_kind,
+    predTrait: ds.pred_trait || "",
+    predField: ds.pred_field || "",
+    predVal: ds.pred_val || "",
+    unionsetTrait: ds.unionset_trait || "",
+    grain: ds.grain ?? [],
+    subjects: ds.subjects ?? [],
+    candidateKeys: ds.candidate_keys ?? [],
+    assertUniques: ds.assert_uniques ?? [],
+    fields: ds.fields ?? [],
+    arms: ds.arms ?? [],
+    viaMembers: ds.via_members ?? [],
   };
-  const sameEnd = scan(body);
-  if (sameEnd >= 0) {
-    return { inner: body.slice(0, sameEnd), nextIdx: i + 1 };
+  if (ds.kind === DS_BASE) {
+    ic.datasets.set(ds.name, dsObj);
+  } else if (ds.kind === DS_SUBSET) {
+    ic.subsets.push(dsObj);
+  } else if (ds.kind === DS_UNIONSET) {
+    ic.unionsets.push({
+      sym: ds.name,
+      id: ds.name.toLowerCase(),
+      rowType: ds.unionset_trait || null,
+      members: (ds.arms ?? []).map((a) => a[0]),
+      viaMembers: ds.via_members ?? [],
+      fields: ds.fields ?? [],
+    });
   }
-  while (depth > 0 && i + 1 < lines.length) {
-    i++;
-    const cl = stripComment(lines[i]);
-    const endPos = scan(cl);
-    if (endPos >= 0) {
-      body += "\n" + cl.slice(0, endPos);
-      break;
-    }
-    body += "\n" + cl;
-  }
-  return { inner: body, nextIdx: i + 1 };
 }
 
-function parseIcOnto(src) {
-  const lines = src.split(/\r?\n/);
-  const domains = new Map(); // name -> { name, terms: [{id, label}], codec: { storage: 'String'|'Int', map: Map<id, wires[]> } | null }
-  const datasets = new Map(); // SYM -> { sym, id, table, fields: [], grain: [], units: Map }
-  const subsets = []; // { sym, id, parentSym, parentId, member, equals, isTrait }
-  const traits = new Map(); // name -> { name, fields: [{name, type, nullable}] }
-  const impls = []; // { trait, targetSym, targetId, mappings: Map }
-  const unionsets = []; // { sym, id, rowType, members: [] }
-  const relations = []; // { sym, id, kind, fromSym, toSym, fromRole, toRole, optional, hops }
-
-  let i = 0;
-  while (i < lines.length) {
-    const raw = stripComment(lines[i]).trim();
-    if (!raw) { i++; continue; }
-
-    // domain Name { ... }
-    let match = raw.match(/^domain\s+(\w+)\s*\{/);
-    if (match) {
-      const name = match[1];
-      const { inner, nextIdx } = readBraceBlock(lines, i, raw);
-      const terms = [];
-      for (const tm of inner.matchAll(/term\s+(\w+)(?:\s+of\s+(\w+)::(\w+))?(?:\s+zh="([^"]*)")?\s*;/g)) {
-        terms.push({ id: tm[1], label: tm[4] || tm[1] });
-      }
-      domains.set(name, { name, terms, codec: null });
-      i = nextIdx;
-      continue;
-    }
-
-    // default codec for Name : Text|Integer { ... }
-    match = raw.match(/^default\s+codec\s+for\s+(\w+)\s*:\s*(Text|Integer|String|Int)\s*\{/);
-    if (match) {
-      const name = match[1];
-      const storage = match[2] === "Integer" || match[2] === "Int" ? "Int" : "String";
-      const { inner, nextIdx } = readBraceBlock(lines, i, raw);
-      const map = new Map();
-      for (const stmt of inner.split(";")) {
-        const cm = stmt.trim().match(/^(\w+)\s*=\s*(.+)$/);
-        if (!cm) continue;
-        const termId = cm[1];
-        const parts = cm[2].split("|").map((p) => p.trim()).filter(Boolean);
-        const wires = [];
-        for (const p of parts) {
-          if (storage === "Int") {
-            const n = Number(p);
-            if (Number.isSafeInteger(n)) wires.push(n);
-          } else {
-            const sm = p.match(/^"(.*)"$/);
-            wires.push(sm ? sm[1] : p);
-          }
-        }
-        if (wires.length > 0) map.set(termId, wires);
-      }
-      if (domains.has(name)) {
-        domains.get(name).codec = { storage, map };
-      }
-      i = nextIdx;
-      continue;
-    }
-
-    // dataset SYM from "TABLE" { ... }
-    match = raw.match(/^dataset\s+(\w+)\s+from\s+"([^"]+)"\s*\{/);
-    if (match) {
-      const sym = match[1];
-      const table = match[2];
-      const { inner, nextIdx } = readBraceBlock(lines, i, raw);
-      const fields = [];
-      const grain = [];
-      const privates = new Set();
-      const policies = new Map();
-      const unitMap = new Map();
-      for (const stmtRaw of inner.split(";")) {
-        const stmt = stmtRaw.trim();
-        if (!stmt) continue;
-        let fm = stmt.match(/^grain\s*\(([^)]*)\)$/);
-        if (fm) {
-          for (const g of fm[1].split(",")) {
-            const gn = g.trim();
-            if (gn) grain.push(gn);
-          }
-          continue;
-        }
-        fm = stmt.match(/^private\s+(\w+)$/);
-        if (fm) { privates.add(fm[1]); continue; }
-        fm = stmt.match(/^policy\s+(\w+)\s*\(([^)]*)\)$/);
-        if (fm) {
-          policies.set(fm[1], fm[2].split(",").map((x) => x.trim()).filter(Boolean));
-          continue;
-        }
-        fm = stmt.match(/^(\w+)\s*:\s*([A-Za-z_]\w*(?:\([^)]*\))?)(\?)?\s+from\s+"([^"]+)"(.*)$/);
-        if (fm) {
-          const fname = fm[1];
-          let rawType = fm[2];
-          let nullable = !!fm[3];
-          const optM = rawType.match(/^Option\(([^)]+)\)$/);
-          if (optM) { rawType = optM[1].trim(); nullable = true; }
-          const col = fm[4];
-          const rest = fm[5] || "";
-          const usingM = rest.match(/using\s+(\w+)/);
-          const unitM = rest.match(/unit\s+(\w+)/);
-          if (unitM) unitMap.set(fname, unitM[1]);
-          fields.push({
-            name: fname,
-            type: rawType,
-            nullable,
-            column: col,
-            using: usingM ? usingM[1] : null,
-            unit: unitM ? unitM[1] : null,
-          });
-          continue;
-        }
-        fm = stmt.match(/^(\w+)\s*:\s*([A-Za-z_]\w*(?:\([^)]*\))?)(\?)?\s+=\s+(.+)$/);
-        if (fm) {
-          const fname = fm[1];
-          let rawType = fm[2];
-          let nullable = !!fm[3];
-          const optM = rawType.match(/^Option\(([^)]+)\)$/);
-          if (optM) { rawType = optM[1].trim(); nullable = true; }
-          fields.push({ name: fname, type: rawType, nullable, column: fname, using: null, unit: null, derived: true });
-          continue;
-        }
-      }
-      datasets.set(sym, { sym, id: sym.toLowerCase(), table, fields, grain, privates, policies, unitMap });
-      i = nextIdx;
-      continue;
-    }
-
-    // trait Name { ... }
-    match = raw.match(/^trait\s+(\w+)\s*\{/);
-    if (match) {
-      const name = match[1];
-      const { inner, nextIdx } = readBraceBlock(lines, i, raw);
-      const fields = [];
-      for (const stmtRaw of inner.split(";")) {
-        const stmt = stmtRaw.trim();
-        const fm = stmt.match(/^(\w+)\s*:\s*([A-Za-z_]\w*(?:\([^)]*\))?)(\?)?$/);
-        if (!fm) continue;
-        let rawType = fm[2];
-        let nullable = !!fm[3];
-        const optM = rawType.match(/^Option\(([^)]+)\)$/);
-        if (optM) { rawType = optM[1].trim(); nullable = true; }
-        fields.push({ name: fm[1], type: rawType, nullable });
-      }
-      traits.set(name, { name, fields });
-      i = nextIdx;
-      continue;
-    }
-
-    // impl Trait for Target { ... }
-    match = raw.match(/^impl\s+(\w+)\s+for\s+(\w+)\s*\{/);
-    if (match) {
-      const trait = match[1];
-      const targetSym = match[2];
-      const { inner, nextIdx } = readBraceBlock(lines, i, raw);
-      const mappings = new Map();
-      for (const stmtRaw of inner.split(";")) {
-        const mm = stmtRaw.trim().match(/^(\w+)\s*=\s*(.+)$/);
-        if (mm) mappings.set(mm[1], mm[2].trim());
-      }
-      impls.push({ trait, targetSym, targetId: targetSym.toLowerCase(), mappings });
-      i = nextIdx;
-      continue;
-    }
-
-    // unionset SYM [of Trait] { ... }
-    match = raw.match(/^unionset\s+(\w+)(?:\s+of\s+(\w+))?\s*\{/);
-    if (match) {
-      const sym = match[1];
-      const rowType = match[2] || null;
-      const { inner, nextIdx } = readBraceBlock(lines, i, raw);
-      const members = [];
-      for (const mm of inner.matchAll(/member\s+(\w+)(?:\s+via\s+\w+)?/g)) {
-        members.push(mm[1]);
-      }
-      unionsets.push({ sym, id: sym.toLowerCase(), rowType, members });
-      i = nextIdx;
-      continue;
-    }
-
-    // subset SYM of PARENT where ...;
-    match = raw.match(/^subset\s+(\w+)\s+of\s+(\w+)\s+where\s+(.+)$/);
-    if (match) {
-      let full = raw;
-      while (!full.includes(";") && i + 1 < lines.length) {
-        i++;
-        full += " " + stripComment(lines[i]).trim();
-      }
-      const sm = full.match(/^subset\s+(\w+)\s+of\s+(\w+)\s+where\s+([^;{]+)/);
-      if (sm) {
-        const sym = sm[1];
-        const parentSym = sm[2];
-        const cond = sm[3].trim();
-        const implM = cond.match(/^implements\((\w+)\)$/);
-        const eqM = cond.match(/^(\w+)\s*==\s*(\w+)$/);
-        if (implM) {
-          subsets.push({ sym, id: sym.toLowerCase(), parentSym, parentId: parentSym.toLowerCase(), isTrait: true, trait: implM[1] });
-        } else if (eqM) {
-          subsets.push({ sym, id: sym.toLowerCase(), parentSym, parentId: parentSym.toLowerCase(), isTrait: false, member: eqM[1], value: eqM[2] });
-        }
-      }
-      i++;
-      continue;
-    }
-
-    // relation SYM: ... roles(a, b);
-    match = raw.match(/^relation\s+(\w+)\s*:\s*(.*)$/);
-    if (match) {
-      let full = raw;
-      while (!full.includes(";") && i + 1 < lines.length) {
-        i++;
-        full += " " + stripComment(lines[i]).trim();
-      }
-      full = full.slice(0, full.indexOf(";")).trim();
-      const rm = full.match(/^relation\s+(\w+)\s*:\s*(.+)$/);
-      if (rm) {
-        const sym = rm[1];
-        const body = rm[2].trim();
-        const rolesM = body.match(/roles\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*$/);
-        const fromRole = rolesM && rolesM[1] !== "none" ? rolesM[1] : null;
-        const toRole = rolesM && rolesM[2] !== "none" ? rolesM[2] : null;
-        const optional = /\boptional\b/.test(body);
-        const viaM = body.match(/^via\s+(\w+)\s*->\s*(\w+)\s*\((.+)\)\s*(?:roles|$)/);
-        if (viaM) {
-          const branches = [];
-          const bodyPaths = body.slice(body.indexOf("->") + 2, rolesM ? rolesM.index : body.length).trim();
-          const withoutTarget = bodyPaths.replace(/^\w+\s*/, "").trim();
-          for (const bm of withoutTarget.matchAll(/\(([^()]+)\)/g)) {
-            const hops = bm[1].split(",").map((h) => h.trim()).filter(Boolean);
-            branches.push(hops);
-          }
-          relations.push({ sym, id: sym.toLowerCase(), kind: "via", fromSym: viaM[1], toSym: viaM[2], fromRole, toRole, optional, branches });
-        } else {
-          const firstArm = body.split("|")[0];
-          const dm = firstArm.match(/^(\w+)\.(?:\([^)]*\)|\w+)\s*->\s*(\w+)\.(?:\([^)]*\)|\w+)/);
-          if (dm) {
-            relations.push({ sym, id: sym.toLowerCase(), kind: body.includes("|") ? "disj" : "direct", fromSym: dm[1], toSym: dm[2], fromRole, toRole, optional, branches: [] });
-          }
-        }
-      }
-      i++;
-      continue;
-    }
-
-    i++;
-  }
-
-  return { domains, datasets, subsets, traits, impls, unionsets, relations };
+for (const tr of manifest.traits ?? []) {
+  ic.traits.set(tr.name, {
+    name: tr.name,
+    grain: tr.grain ?? [],
+    fields: (tr.fields ?? []).map(([name, type, nullable]) => ({ name, type, nullable: Boolean(nullable) })),
+  });
 }
 
-const ic = parseIcOnto(strippedOntoSrc);
+for (const im of manifest.impls ?? []) {
+  const mappings = new Map();
+  for (const [tf, df] of im.mappings ?? []) {
+    mappings.set(tf, df);
+  }
+  ic.impls.push({
+    trait: im.trait_name,
+    targetSym: im.ds_name,
+    targetId: im.ds_name.toLowerCase(),
+    mappings,
+  });
+}
+
+for (const rel of manifest.relations ?? []) {
+  ic.relations.push({
+    sym: rel.name,
+    id: rel.name.toLowerCase(),
+    kind: rel.kind,
+    fromSym: rel.from_ds,
+    toSym: rel.to_ds,
+    cardName: rel.card_name || "",
+    fromRole: rel.from_role || null,
+    toRole: rel.to_role || null,
+    optional: Boolean(rel.optional),
+    hasGuard: Boolean(rel.has_guard),
+    branches: rel.branches ?? [],
+  });
+}
+
 console.log(
-  `[compile_model] Parsed ${SOURCE_NAME}: domains=${ic.domains.size}, datasets=${ic.datasets.size}, subsets=${ic.subsets.length}, traits=${ic.traits.size}, impls=${ic.impls.length}, unionsets=${ic.unionsets.length}, relations=${ic.relations.length}`
+  `[compile_model] Manifest ${SOURCE_NAME} (ns=${NS || "<none>"}): domains=${ic.domains.size}, datasets=${ic.datasets.size}, subsets=${ic.subsets.length}, traits=${ic.traits.size}, impls=${ic.impls.length}, unionsets=${ic.unionsets.length}, relations=${ic.relations.length}`
 );
 
 // --- 4. Build quantity_units (matching shared-types.ts & legacy ontology/src/quantity.telora) ---
@@ -625,10 +416,7 @@ function ensureCodec(logical, storage) {
         : [storage === "Int" ? idx : term.id];
       const wire = wires[0];
       const wireKey = `${typeof wire}:${wire}`;
-      if (usedWires.has(wireKey)) {
-        // Keep case list bijective per codec-descriptors.ts makeCodec
-        continue;
-      }
+      if (usedWires.has(wireKey)) continue;
       usedWires.add(wireKey);
       const shortId = shortVariantName(dom.name, term.id);
       cases.push({ name: shortId, wire });
@@ -665,24 +453,21 @@ function toPascalCase(id) {
     .join("");
 }
 
-// Register all domains up front
 for (const dom of ic.domains.values()) {
   const storage = dom.codec ? dom.codec.storage : "String";
   registerPublishedType(dom.name, storage);
 }
 
-// Register nominal entity identity types (*ById) for single-grain concrete datasets
 const nominalIdTypes = [];
 for (const ds of ic.datasets.values()) {
   if (ds.grain.length !== 1) continue;
   const gname = ds.grain[0];
   const gf = ds.fields.find((f) => f.name === gname);
-  const storage = gf && (gf.type === "Integer" || gf.type === "Int") ? "Int" : "String";
+  const storage = gf && (gf.ty_name === "Integer" || gf.ty_name === "Int") ? "Int" : "String";
   const logical = `${toPascalCase(ds.id)}ById`;
   registerPublishedType(logical, storage);
   nominalIdTypes.push({ logical, storage });
 }
-// Also register trait *_id primary identity types (e.g., AbstractDevice.device_id -> DeviceById)
 for (const tr of ic.traits.values()) {
   for (const tf of tr.fields) {
     if (!tf.name.endsWith("_id") || tf.nullable) continue;
@@ -697,16 +482,78 @@ for (const tr of ic.traits.values()) {
   }
 }
 
+const FINE_FILTER_MAP = {
+  filter_eq: ["Eq"],
+  filter_ne: ["Ne"],
+  filter_lt: ["Lt"],
+  filter_lte: ["Lte"],
+  filter_gt: ["Gt"],
+  filter_gte: ["Gte"],
+  filter_contains: ["Contains"],
+  filter_contains_exact: ["Contains"],
+  filter_starts_with: ["StartsWith"],
+  filter_starts_with_exact: ["StartsWith"],
+  filter_ends_with: ["EndsWith"],
+  filter_ends_with_exact: ["EndsWith"],
+  filter_null: ["IsNull", "NotNull"],
+};
+
+function computeFilters(f, logical, storage) {
+  const ptoks = Array.isArray(f.policy_tokens) ? f.policy_tokens : [];
+  const hasBroadFilter = ptoks.includes("filter");
+  const fineTokens = ptoks.filter((t) => Object.hasOwn(FINE_FILTER_MAP, t));
+  if (fineTokens.length > 0 && !hasBroadFilter) {
+    const out = [];
+    for (const t of fineTokens) {
+      for (const op of FINE_FILTER_MAP[t]) {
+        if (!out.includes(op)) out.push(op);
+      }
+    }
+    return out;
+  }
+  const canFilter = hasBroadFilter || (ptoks.length === 0 && ((f.caps_mask & 1) !== 0));
+  if (!canFilter) return [];
+  const filters = ["Eq", "Ne"];
+  if (storage === "String" && logical === "String") {
+    filters.push("Contains", "StartsWith", "EndsWith");
+  }
+  if (storage === "Int" || storage === "Float" || instantTypeSet.has(logical)) {
+    filters.push("Lt", "Lte", "Gt", "Gte");
+  }
+  if (f.nullable) {
+    filters.push("IsNull", "NotNull");
+  }
+  return filters;
+}
+
+const REDUCTION_BITS = [
+  [8, "Sum"],
+  [16, "Mean"],
+  [32, "Min"],
+  [64, "Max"],
+  [128, "Count"],
+];
+
+function computeAllowedReductions(f) {
+  const out = [];
+  for (const [bit, name] of REDUCTION_BITS) {
+    if ((f.caps_mask & bit) !== 0) out.push(name);
+  }
+  return out;
+}
+
 const contractDatasets = [];
 const concreteDatasetIds = new Set();
 const knowledgeDatasets = [];
 const preparedEntities = [];
+const knowledgeEntities = [];
 
 function buildDatasetMembers(ds) {
   const members = [];
   const kFields = [];
   const kDims = [];
   const kMeasures = [];
+  const extensionFields = [];
   const catTable = catalogByTable.get(ds.table);
   const catColMap = new Map();
   if (catTable && Array.isArray(catTable.fields)) {
@@ -716,26 +563,26 @@ function buildDatasetMembers(ds) {
   }
   const fieldNotes = [];
   for (const f of ds.fields) {
-    if (ds.privates.has(f.name)) continue;
-    const { logical, storage } = mapOntoType(f.type, f.using);
+    if (f.is_private) continue;
+    if (f.is_extension) extensionFields.push(f.name);
+    const { logical, storage } = mapOntoType(f.ty_name, f.using_target || null);
     if (!primaryTypeSet.has(logical) && !instantTypeSet.has(logical) && !sharedQuantNames.has(logical) && logical !== "LocalDate" && logical !== "TimeZone") {
       ensureCodec(logical, storage);
     }
-    const unitName = mapUnitName(f.unit);
-    const isMeasure = !!unitName || (storage === "Float" && /usage|rate|ratio|speed|power|temp|percent|count|bytes|latency|util/i.test(f.name));
-    const measure = unitName ? { metric: f.name, quant: unitName, calculations: null } : null;
-    const caps = ds.policies.get(f.name) || [];
-    const filterable = caps.length === 0 || caps.some((c) => c.startsWith("filter"));
-    const groupable = caps.length === 0 || caps.includes("group");
-    const orderable = caps.length === 0 || caps.includes("sort");
+    const rawUnit = f.unit_name || (sharedQuantNames.has(f.ty_name) ? f.ty_name : null);
+    const unitName = mapUnitName(rawUnit);
+    const allowToks = Array.isArray(f.allow_tokens) ? f.allow_tokens : [];
+    const isMeasure = Boolean(f.metric_name || unitName || f.additive || allowToks.length > 0);
+    const metricName = f.metric_name || f.name;
+    const allowedReductions = computeAllowedReductions(f);
+    const measure = isMeasure && unitName
+      ? { metric: metricName, quant: unitName, calculations: allowToks.length > 0 ? allowToks : null }
+      : null;
 
-    const filters = [];
-    if (filterable) {
-      filters.push("Eq", "Ne");
-      if (storage === "String" && logical === "String") filters.push("Contains", "StartsWith", "EndsWith");
-      if (storage === "Int" || storage === "Float" || instantTypeSet.has(logical)) filters.push("Lt", "Lte", "Gt", "Gte");
-      if (f.nullable) filters.push("IsNull", "NotNull");
-    }
+    const filters = computeFilters(f, logical, storage);
+    const filterable = filters.length > 0;
+    const groupable = (f.caps_mask & 2) !== 0;
+    const orderable = (f.caps_mask & 4) !== 0;
 
     members.push({
       id: f.name,
@@ -743,7 +590,7 @@ function buildDatasetMembers(ds) {
       kind: isMeasure ? "measure" : "dimension",
       logical,
       storage,
-      nullable: f.nullable,
+      nullable: Boolean(f.nullable),
       projectable: true,
       groupable,
       orderable,
@@ -751,10 +598,10 @@ function buildDatasetMembers(ds) {
       ...(measure ? { measure } : {}),
     });
 
-    const catCol = catColMap.get(f.column);
+    const catCol = catColMap.get(f.sql_col);
     const cnLabel = catCol?.businessName_cn || catCol?.businessName || "";
     const cnDoc = catCol?.description_cn || catCol?.description || "";
-    const mappedMeasure = termMappings?.measures?.[`${ds.table}.${f.column}`];
+    const mappedMeasure = termMappings?.measures?.[`${ds.table}.${f.sql_col}`];
     const finalLabel = mappedMeasure?.published_cn || cnLabel || "";
     const aliases = [];
     const descriptions = [];
@@ -773,17 +620,19 @@ function buildDatasetMembers(ds) {
     const kDeclaredType = ic.domains.has(logical) ? `${NS_PREFIX}${logical}` : logical;
     kFields.push({
       name: f.name,
-      column: f.column,
-      nullable: f.nullable,
+      column: f.sql_col,
+      nullable: Boolean(f.nullable),
       declared_type: kDeclaredType,
+      ...(f.is_ref_only ? { reference_only: true } : {}),
+      ...(f.is_extension ? { extension: true } : {}),
       ...(timeRole ? { time: timeRole } : {}),
     });
 
     kDims.push({
       id: f.name,
       field_name: f.name,
-      computed: !!f.derived,
-      nullable: f.nullable,
+      computed: Boolean(f.derived),
+      nullable: Boolean(f.nullable),
       projectable: true,
       filterable,
       groupable,
@@ -793,23 +642,42 @@ function buildDatasetMembers(ds) {
     });
 
     if (isMeasure) {
+      const agg = allowedReductions.includes("Mean")
+        ? "Avg"
+        : allowedReductions.includes("Sum")
+          ? "Sum"
+          : allowedReductions[0] || "Avg";
       kMeasures.push({
         id: f.name,
         field_name: f.name,
-        aggregate: "Avg",
+        aggregate: agg,
         distinct: false,
+        metric: metricName,
+        allowed_reductions: allowedReductions,
+        additive: Boolean(f.additive),
+        additive_axes: f.additive_axes ?? [],
+        unit: unitName || null,
       });
     }
   }
-  return { members, kFields, kDims, kMeasures, fieldNotes, catTable };
+  return { members, kFields, kDims, kMeasures, fieldNotes, catTable, extensionFields };
 }
 
-const knowledgeEntities = [];
+function chooseKeys(ds, kFields, members) {
+  const nonRef = new Set(kFields.filter((f) => !f.reference_only).map((f) => f.name));
+  const rawGrain = ds.grain.length > 0 ? ds.grain : (members[0] ? [members[0].id] : []);
+  const filteredGrain = rawGrain.filter((g) => nonRef.has(g));
+  const grainKeys = filteredGrain.length > 0 ? filteredGrain : rawGrain;
+  const subj = (ds.subjects ?? []).find((s) => Array.isArray(s) && s.length > 0);
+  const identityKeys = subj && subj.length > 0 ? subj : grainKeys;
+  return { grainKeys, identityKeys };
+}
+
 for (const ds of ic.datasets.values()) {
   concreteDatasetIds.add(ds.id);
-  const { members, kFields, kDims, kMeasures, fieldNotes, catTable } = buildDatasetMembers(ds);
-  const grainKeys = ds.grain.length > 0 ? ds.grain : (members[0] ? [members[0].id] : []);
-  const subjectField = grainKeys.find((g) => kFields.some((f) => f.name === g)) || kFields[0]?.name || null;
+  const { members, kFields, kDims, kMeasures, fieldNotes, catTable, extensionFields } = buildDatasetMembers(ds);
+  const { grainKeys, identityKeys } = chooseKeys(ds, kFields, members);
+  const subjectField = identityKeys.find((g) => kFields.some((f) => f.name === g)) || kFields[0]?.name || null;
   const entityId = ds.sym;
   if (subjectField) {
     knowledgeEntities.push({ entity: entityId, name: `${entityId}Id`, representation: "String" });
@@ -818,7 +686,7 @@ for (const ds of ic.datasets.values()) {
     id: ds.id,
     symbol: `${NS_PREFIX}${ds.sym}`,
     row_type: null,
-    identity_keys: grainKeys,
+    identity_keys: identityKeys,
     grain_keys: grainKeys,
     identity_attributes: [],
     identity_targets: [],
@@ -833,6 +701,7 @@ for (const ds of ic.datasets.values()) {
     fields: kFields,
     dimensions: kDims,
     measures: kMeasures,
+    ...(extensionFields.length > 0 ? { extension: { fields: extensionFields } } : {}),
   });
   const label = catTable?.label_zh || catTable?.label || ds.sym;
   const summary = catTable?.description_zh || catTable?.description || "";
@@ -845,37 +714,66 @@ for (const ds of ic.datasets.values()) {
   });
 }
 
-// Concrete single-field equality virtual subdatasets
+// Concrete single-field equality virtual subdatasets (including merged Extension fields from ontoc!)
 const virtualSubdatasets = [];
 const subsetIdSet = new Set();
 for (const sub of ic.subsets) {
-  if (sub.isTrait) continue;
+  if (sub.predKind !== 2) continue;
   if (!concreteDatasetIds.has(sub.parentId)) continue;
   const parentDs = ic.datasets.get(sub.parentSym);
-  const memberField = parentDs?.fields.find((f) => f.name === sub.member);
+  const memberField = parentDs?.fields.find((f) => f.name === sub.predField)
+    || sub.fields.find((f) => f.name === sub.predField);
   if (!memberField) continue;
   let equalsStr = null;
-  if (sub.value === "true" || sub.value === "false") {
-    equalsStr = sub.value;
-  } else if (ic.domains.has(memberField.type)) {
-    equalsStr = `${NS_PREFIX}${memberField.type}::${sub.value}`;
+  if (sub.predVal === "true" || sub.predVal === "false") {
+    equalsStr = sub.predVal;
+  } else if (ic.domains.has(memberField.ty_name)) {
+    equalsStr = `${NS_PREFIX}${memberField.ty_name}::${sub.predVal}`;
   } else {
-    // Skip non-enum equality predicates that fail readSubsets regex
     continue;
   }
   virtualSubdatasets.push({
     dataset: sub.id,
     parent: sub.parentId,
-    predicate: { member: sub.member, equals: equalsStr },
+    predicate: { member: sub.predField, equals: equalsStr },
   });
   subsetIdSet.add(sub.id);
   concreteDatasetIds.add(sub.id);
 
-  // Publish subset as a contract dataset inheriting parent members
   const parentContract = contractDatasets.find((d) => d.id === sub.parentId);
   const parentPrepared = preparedEntities.find((p) => p.id === sub.parentId);
   const parentKnowledge = knowledgeDatasets.find((k) => k.id === sub.parentId);
-  if (parentContract && parentPrepared && parentKnowledge) {
+  if (sub.fields && sub.fields.length > 0) {
+    const { members, kFields, kDims, kMeasures, fieldNotes, extensionFields } = buildDatasetMembers(sub);
+    const { grainKeys, identityKeys } = chooseKeys(sub, kFields, members);
+    contractDatasets.push({
+      id: sub.id,
+      symbol: `${NS_PREFIX}${sub.sym}`,
+      row_type: null,
+      identity_keys: identityKeys.length > 0 ? identityKeys : (parentContract?.identity_keys ?? []),
+      grain_keys: grainKeys.length > 0 ? grainKeys : (parentContract?.grain_keys ?? []),
+      identity_attributes: [],
+      identity_targets: [],
+      identity_lifts: [],
+      dimensions: [],
+      members,
+    });
+    preparedEntities.push({
+      id: sub.id,
+      table: sub.table || (parentPrepared?.table ?? sub.id),
+      grain: grainKeys.length > 0 ? grainKeys : (parentPrepared?.grain ?? []),
+      fields: kFields,
+      dimensions: kDims,
+      measures: kMeasures,
+      ...(extensionFields.length > 0 ? { extension: { fields: extensionFields } } : {}),
+    });
+    knowledgeDatasets.push({
+      ...(parentKnowledge ?? { subjects: [], relation_sources: [] }),
+      id: sub.id,
+      fields: fieldNotes.length > 0 ? fieldNotes : (parentKnowledge?.fields ?? []),
+      description: { label: sub.sym, summary: `Subset of ${sub.parentSym} where ${sub.predField} == ${sub.predVal}` },
+    });
+  } else if (parentContract && parentPrepared && parentKnowledge) {
     contractDatasets.push({
       ...parentContract,
       id: sub.id,
@@ -888,7 +786,7 @@ for (const sub of ic.subsets) {
     knowledgeDatasets.push({
       ...parentKnowledge,
       id: sub.id,
-      description: { label: sub.sym, summary: `Subset of ${parentDs.sym} where ${sub.member} == ${sub.value}` },
+      description: { label: sub.sym, summary: `Subset of ${sub.parentSym} where ${sub.predField} == ${sub.predVal}` },
     });
   }
 }
@@ -928,6 +826,8 @@ for (const rel of ic.relations) {
     to_dataset: toId,
     from_cardinality: fromCard,
     to_cardinality: toCard,
+    kind: rel.kind,
+    has_guard: rel.hasGuard,
     ...(rel.fromRole ? { nav_from_role: rel.fromRole } : {}),
     ...(rel.toRole ? { nav_to_role: rel.toRole } : {}),
   });
@@ -939,7 +839,6 @@ for (const rel of ic.relations) {
   }
 }
 
-// Relation paths: only 2-hop forward chains with valid concrete endpoints
 const relationPaths = [];
 for (const rel of ic.relations) {
   if (rel.kind !== "via") continue;
@@ -947,13 +846,12 @@ for (const rel of ic.relations) {
   const toId = rel.toSym.toLowerCase();
   if (!concreteDatasetIds.has(fromId) || !concreteDatasetIds.has(toId)) continue;
   const validPaths = [];
-  for (const hops of rel.branches) {
-    if (hops.length !== 2) continue;
-    if (hops[0].startsWith("reverse ") || hops[1].startsWith("reverse ")) continue;
-    const h0 = hops[0].split(/\s+/)[0];
-    const h1 = hops[1].split(/\s+/)[0];
-    const r0 = relationBySym.get(h0);
-    const r1 = relationBySym.get(h1);
+  for (const branch of rel.branches) {
+    if (branch.length !== 2) continue;
+    const [s0, s1] = branch;
+    if (s0[0] || s1[0]) continue;
+    const r0 = relationBySym.get(s0[1]);
+    const r1 = relationBySym.get(s1[1]);
     if (!r0 || !r1) continue;
     if (r0.from !== fromId || r1.to !== toId || r0.to !== r1.from) continue;
     validPaths.push([r0.symbol, r1.symbol]);
@@ -1010,7 +908,6 @@ for (const u of ic.unionsets) {
     return { dataset: id, fields };
   });
 
-  // Compute traitCoverage from concrete members implementing secondary traits
   const traitCoverage = [];
   if (u.rowType) {
     for (const [tName] of ic.traits) {
@@ -1081,7 +978,11 @@ const contractBody = {
   abstract_dataset_unions: abstractDatasetUnions.map(({ traitCoverage: _, ...rest }) => rest),
   relation_paths: relationPaths,
 };
-const contractId = createHash("sha256").update(JSON.stringify(contractBody)).digest("hex");
+const contractId = createHash("sha256")
+  .update(JSON.stringify(contractBody))
+  .update("\0")
+  .update(dictDigest)
+  .digest("hex");
 const contractPayload = {
   contract_id: contractId,
   cast_targets: castTargets,
@@ -1115,7 +1016,7 @@ const knowledgeEnvelope = {
   knowledge: {
     knowledge_contract: "ontology-knowledge-data-v1",
     data: {
-      revision: `onto-${NS || "model"}-${contractId.slice(0, 12)}`,
+      revision: `onto-${NS || "model"}-${contractId.slice(0, 12)}-${dictDigest.slice(0, 8)}`,
       entities: knowledgeEntities,
       enums: knowledgeEnums,
       quantities: quantityUnits.map((q) => ({ name: q.name, kind: "Newtype", unit: q.quantity, calculations: q.operations })),
@@ -1133,7 +1034,7 @@ const knowledgeEnvelope = {
 };
 
 console.log(
-  `[compile_model] Contract id=${contractId.slice(0, 12)} datasets=${contractDatasets.length} relations=${contractRelations.length} types=${publishedTypes.length} codecs=${codecList.length} unions=${abstractDatasetUnions.length} subsets=${virtualSubdatasets.length} rel_paths=${relationPaths.length} nav_edges=${navEdges.length}`
+  `[compile_model] Contract id=${contractId.slice(0, 12)} dict=${dictDigest.slice(0, 8)} datasets=${contractDatasets.length} relations=${contractRelations.length} types=${publishedTypes.length} codecs=${codecList.length} unions=${abstractDatasetUnions.length} subsets=${virtualSubdatasets.length} rel_paths=${relationPaths.length} nav_edges=${navEdges.length}`
 );
 
 // --- 10. Build type_symbols & scalar_types for DARI frontend typechecker ---
@@ -1148,14 +1049,12 @@ const addTypeSym = (name, preferred, logical, storage) => {
   publishedTypeSymbolsTuples.push([name, Boolean(preferred), logical, st]);
 };
 
-// All published domain types (ns::Domain preferred, bare Domain fallback)
 for (const pt of publishedTypes) {
   addTypeSym(pt.name, pt.preferred, pt.logical, pt.storage);
   if (NS_PREFIX && pt.name.startsWith(NS_PREFIX)) {
     addTypeSym(pt.name.slice(NS_PREFIX.length), false, pt.logical, pt.storage);
   }
 }
-// Builtin scalars
 for (const [nm, lg, st] of [
   ["Int", "Int", "Int"],
   ["Float", "Float", "Float"],
@@ -1291,6 +1190,7 @@ const navEdgesJson = JSON.stringify(navEdges);
 const unionFieldsJson = JSON.stringify({});
 
 const generatedCode = `// Generated from ${SOURCE_NAME} by onto/scripts/compile_model.mjs — do not edit by hand.
+// MANIFEST_JSON:${JSON.stringify(manifest)}
 use std::array as array;
 use std::json as json;
 use std::string as string;
