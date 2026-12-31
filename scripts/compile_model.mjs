@@ -227,7 +227,10 @@ for (const ds of manifest.datasets ?? []) {
       sym: ds.name,
       id: ds.name.toLowerCase(),
       rowType: ds.unionset_trait || null,
-      members: (ds.arms ?? []).map((a) => a[0]),
+      members: [...new Set([
+        ...(ds.arms ?? []).map((a) => a[0]),
+        ...(ds.via_members ?? []).map((v) => v[0]),
+      ])],
       viaMembers: ds.via_members ?? [],
       fields: ds.fields ?? [],
     });
@@ -636,6 +639,7 @@ function buildDatasetMembers(ds) {
       projectable: true,
       filterable,
       groupable,
+      orderable,
       ops: filters,
       canonical_order: [],
       ty: kDeclaredType,
