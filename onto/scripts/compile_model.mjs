@@ -1,8 +1,12 @@
-// Generate model_ic/src/ic_model.telora from model_ic/ic.onto via ontoc CLI (lower_json)
-// AND emit full dari-model/v5 contract, ontology-knowledge-data-v1 knowledge payload,
-// and resolve_navigation edge table for WasmGC `ontology/model` RPC.
+// Domain-agnostic model compiler: lowers a `.onto` specification via ontoc CLI (lower_json)
+// AND emits dari-model/v5 contract, ontology-knowledge-data-v1 knowledge payload,
+// type_symbols/scalar_types tables, and resolve_navigation edge table as a Telora module.
 //
-// Usage: node scripts/generate_ic_model.mjs
+// Usage:
+//   node scripts/compile_model.mjs --input <model.onto> --out <generated.telora>
+//     [--namespace <ns>] [--catalog <source_catalog.json>]
+//     [--term-mappings <knowledge_term_mappings.json>] [--extra-meta <extra_meta.json>]
+//     [--reuse-lower]
 // Override compiler path with TELORA_BIN.
 
 import { execFileSync } from "node:child_process";
@@ -14,38 +18,74 @@ import { performance } from "node:perf_hooks";
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const DEFAULT_TELORA = path.resolve(ROOT, "../../telora/target/release/telora");
 const TELORA_BIN = process.env.TELORA_BIN || DEFAULT_TELORA;
-const ONTO_FILE = path.join(ROOT, "model_ic", "ic.onto");
-const OUT_FILE = path.join(ROOT, "model_ic", "src", "ic_model.telora");
-const LEGACY_DATA_DIR = path.resolve(ROOT, "../model_ic/data");
 
-// --- 1. Lower ic.onto via ontoc CLI (or reuse previously lowered StaticModel with --reuse-lower) ---
+function parseArgs(argv) {
+  const opts = {
+    input: null,
+    out: null,
+    namespace: null,
+    catalog: null,
+    termMappings: null,
+    extraMeta: null,
+    reuseLower: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--input") opts.input = path.resolve(argv[++i]);
+    else if (a === "--out") opts.out = path.resolve(argv[++i]);
+    else if (a === "--namespace") opts.namespace = argv[++i];
+    else if (a === "--catalog") opts.catalog = path.resolve(argv[++i]);
+    else if (a === "--term-mappings") opts.termMappings = path.resolve(argv[++i]);
+    else if (a === "--extra-meta") opts.extraMeta = path.resolve(argv[++i]);
+    else if (a === "--reuse-lower") opts.reuseLower = true;
+    else {
+      console.error(`[compile_model] Unknown argument: ${a}`);
+      process.exit(1);
+    }
+  }
+  if (!opts.input || !opts.out) {
+    console.error("[compile_model] Usage: node compile_model.mjs --input <model.onto> --out <generated.telora> [--namespace <ns>] [--catalog <file>] [--term-mappings <file>] [--extra-meta <file>] [--reuse-lower]");
+    process.exit(1);
+  }
+  return opts;
+}
+
+const OPTS = parseArgs(process.argv.slice(2));
+const ONTO_FILE = OPTS.input;
+const OUT_FILE = OPTS.out;
+const SOURCE_NAME = path.basename(ONTO_FILE);
+
+// --- 1. Lower .onto via ontoc CLI (or reuse previously lowered StaticModel with --reuse-lower) ---
 const ontoSrc = fs.readFileSync(ONTO_FILE, "utf8");
-const reuseLower = process.argv.includes("--reuse-lower");
+const nsMatch = ontoSrc.match(/^\s*ontology\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/m);
+const NS = OPTS.namespace ?? (nsMatch ? nsMatch[1] : "");
+const NS_PREFIX = NS ? `${NS}::` : "";
+const reuseLower = OPTS.reuseLower;
 let lowerMs = "0.0";
 let m;
 let preds;
 if (reuseLower && fs.existsSync(OUT_FILE)) {
   const existing = fs.readFileSync(OUT_FILE, "utf8");
-  const mm = existing.match(/def REAL_IC_MODEL:[^=]+=\s*match json::decode@\[table::StaticModel\]\(("(?:\\.|[^"\\])*")\)/);
-  const pm = existing.match(/def REAL_IC_PRED_IDS:[^=]+=\s*match json::decode@\[Array\(Int\)\]\(("(?:\\.|[^"\\])*")\)/);
-  const sm = existing.match(/def REAL_IC_PRED_SQLS:[^=]+=\s*match json::decode@\[Array\(String\)\]\(("(?:\\.|[^"\\])*")\)/);
+  const mm = existing.match(/def MODEL_STATIC:[^=]+=\s*match json::decode@\[table::StaticModel\]\(("(?:\\.|[^"\\])*")\)/);
+  const pm = existing.match(/def MODEL_PRED_IDS:[^=]+=\s*match json::decode@\[Array\(Int\)\]\(("(?:\\.|[^"\\])*")\)/);
+  const sm = existing.match(/def MODEL_PRED_SQLS:[^=]+=\s*match json::decode@\[Array\(String\)\]\(("(?:\\.|[^"\\])*")\)/);
   if (!mm || !pm || !sm) {
-    console.error("[generate_ic_model] --reuse-lower failed: could not parse existing ic_model.telora");
+    console.error("[compile_model] --reuse-lower failed: could not parse existing generated file");
     process.exit(1);
   }
   m = JSON.parse(JSON.parse(mm[1]));
   const predIds = JSON.parse(JSON.parse(pm[1]));
   const predSqls = JSON.parse(JSON.parse(sm[1]));
   preds = predIds.map((id, idx) => ["", id, predSqls[idx]]);
-  console.log(`[generate_ic_model] Reused lowered model: datasets=${m.datasets.length / 8}, fields=${m.fields.length / 6}, relations=${m.relations.length / 7}, enum_maps=${m.enum_maps.length / 4}, predicates=${preds.length}`);
+  console.log(`[compile_model] Reused lowered model: datasets=${m.datasets.length / 8}, fields=${m.fields.length / 6}, relations=${m.relations.length / 7}, enum_maps=${m.enum_maps.length / 4}, predicates=${preds.length}`);
 } else {
   const tLower = performance.now();
-  console.log(`[generate_ic_model] Lowering model_ic/ic.onto (${ontoSrc.length} chars) via ${TELORA_BIN}...`);
+  console.log(`[compile_model] Lowering ${SOURCE_NAME} (${ontoSrc.length} chars, ns=${NS || "<none>"}) via ${TELORA_BIN}...`);
 
   const reqPayload = JSON.stringify({
     method: "compile",
     input: {
-      source_name: "ic.onto",
+      source_name: SOURCE_NAME,
       target: "lower_json",
       source: ontoSrc,
     },
@@ -60,7 +100,7 @@ if (reuseLower && fs.existsSync(OUT_FILE)) {
   const parsedCli = JSON.parse(cliLines[cliLines.length - 1]);
   const reply = parsedCli.result ?? parsedCli.output ?? parsedCli;
   if (!reply || reply.ok !== true || !reply.lowered) {
-    console.error("[generate_ic_model] ontoc CLI failed:", JSON.stringify(parsedCli).slice(0, 1000));
+    console.error("[compile_model] ontoc CLI failed:", JSON.stringify(parsedCli).slice(0, 1000));
     process.exit(1);
   }
 
@@ -68,13 +108,13 @@ if (reuseLower && fs.existsSync(OUT_FILE)) {
   m = reply.lowered.model;
   preds = reply.lowered.predicates;
   console.log(
-    `[generate_ic_model] Lowered in ${lowerMs}ms: datasets=${m.datasets.length / 8}, fields=${m.fields.length / 6}, relations=${m.relations.length / 7}, enum_maps=${m.enum_maps.length / 4}, predicates=${preds.length}`
+    `[compile_model] Lowered in ${lowerMs}ms: datasets=${m.datasets.length / 8}, fields=${m.fields.length / 6}, relations=${m.relations.length / 7}, enum_maps=${m.enum_maps.length / 4}, predicates=${preds.length}`
   );
 }
 
-// --- 2. Read optional read-only Chinese metadata catalogs ---
+// --- 2. Read optional metadata catalogs & domain extra metadata ---
 function loadJsonIfExists(filePath) {
-  if (!fs.existsSync(filePath)) return null;
+  if (!filePath || !fs.existsSync(filePath)) return null;
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf8"));
   } catch {
@@ -82,7 +122,7 @@ function loadJsonIfExists(filePath) {
   }
 }
 
-const sourceCatalog = loadJsonIfExists(path.join(LEGACY_DATA_DIR, "source_catalog.json"));
+const sourceCatalog = loadJsonIfExists(OPTS.catalog);
 const catalogByTable = new Map();
 if (sourceCatalog && Array.isArray(sourceCatalog.datasets)) {
   for (const ds of sourceCatalog.datasets) {
@@ -90,9 +130,10 @@ if (sourceCatalog && Array.isArray(sourceCatalog.datasets)) {
     if (ds.name && !catalogByTable.has(ds.name)) catalogByTable.set(ds.name, ds);
   }
 }
-const termMappings = loadJsonIfExists(path.join(LEGACY_DATA_DIR, "knowledge_term_mappings.json"));
+const termMappings = loadJsonIfExists(OPTS.termMappings);
+const extraMeta = loadJsonIfExists(OPTS.extraMeta) ?? {};
 
-// --- 3. Parse ic.onto declarations for publication metadata ---
+// --- 3. Parse .onto declarations for publication metadata ---
 function stripComment(line) {
   let inStr = false;
   let esc = false;
@@ -403,7 +444,7 @@ function parseIcOnto(src) {
 
 const ic = parseIcOnto(ontoSrc);
 console.log(
-  `[generate_ic_model] Parsed ic.onto: domains=${ic.domains.size}, datasets=${ic.datasets.size}, subsets=${ic.subsets.length}, traits=${ic.traits.size}, impls=${ic.impls.length}, unionsets=${ic.unionsets.length}, relations=${ic.relations.length}`
+  `[compile_model] Parsed ${SOURCE_NAME}: domains=${ic.domains.size}, datasets=${ic.datasets.size}, subsets=${ic.subsets.length}, traits=${ic.traits.size}, impls=${ic.impls.length}, unionsets=${ic.unionsets.length}, relations=${ic.relations.length}`
 );
 
 // --- 4. Build quantity_units (matching shared-types.ts & legacy ontology/src/quantity.telora) ---
@@ -560,7 +601,7 @@ function ensureCodec(logical, storage) {
 }
 
 function registerPublishedType(logical, storage) {
-  const name = `ic::${logical}`;
+  const name = `${NS_PREFIX}${logical}`;
   if (publishedTypeKeys.has(name)) return;
   publishedTypeKeys.add(name);
   ensureCodec(logical, storage);
@@ -646,7 +687,7 @@ function buildDatasetMembers(ds) {
       ? { encoding: storage === "EpochMillis" ? "EpochMillis" : "DateTimeUtc", semantics: "EventTime" }
       : null;
 
-    const kDeclaredType = ic.domains.has(logical) ? `ic::${logical}` : logical;
+    const kDeclaredType = ic.domains.has(logical) ? `${NS_PREFIX}${logical}` : logical;
     kFields.push({
       name: f.name,
       column: f.column,
@@ -692,7 +733,7 @@ for (const ds of ic.datasets.values()) {
   }
   contractDatasets.push({
     id: ds.id,
-    symbol: `ic::${ds.sym}`,
+    symbol: `${NS_PREFIX}${ds.sym}`,
     row_type: null,
     identity_keys: grainKeys,
     grain_keys: grainKeys,
@@ -734,7 +775,7 @@ for (const sub of ic.subsets) {
   if (sub.value === "true" || sub.value === "false") {
     equalsStr = sub.value;
   } else if (ic.domains.has(memberField.type)) {
-    equalsStr = `ic::${memberField.type}::${sub.value}`;
+    equalsStr = `${NS_PREFIX}${memberField.type}::${sub.value}`;
   } else {
     // Skip non-enum equality predicates that fail readSubsets regex
     continue;
@@ -755,7 +796,7 @@ for (const sub of ic.subsets) {
     contractDatasets.push({
       ...parentContract,
       id: sub.id,
-      symbol: `ic::${sub.sym}`,
+      symbol: `${NS_PREFIX}${sub.sym}`,
     });
     preparedEntities.push({
       ...parentPrepared,
@@ -780,7 +821,7 @@ for (const rel of ic.relations) {
   const fromId = rel.fromSym.toLowerCase();
   const toId = rel.toSym.toLowerCase();
   if (!concreteDatasetIds.has(fromId) || !concreteDatasetIds.has(toId)) continue;
-  const fullSym = `ic::relations::${rel.sym}`;
+  const fullSym = `${NS_PREFIX}relations::${rel.sym}`;
   const toCard = rel.optional ? "Optional" : "One";
   const fromCard = "Many0";
   const entry = {
@@ -835,7 +876,7 @@ for (const rel of ic.relations) {
     validPaths.push([r0.symbol, r1.symbol]);
   }
   if (validPaths.length === 0) continue;
-  const fullSym = `ic::relations::${rel.sym}`;
+  const fullSym = `${NS_PREFIX}relations::${rel.sym}`;
   relationPaths.push({
     symbol: fullSym,
     from: fromId,
@@ -865,7 +906,7 @@ for (const u of ic.unionsets) {
   const memberIds = u.members.map((sym) => sym.toLowerCase()).filter((id) => concreteDatasetIds.has(id));
   if (memberIds.length === 0) continue;
   const trait = u.rowType ? ic.traits.get(u.rowType) : null;
-  const rowType = u.rowType ? `ic::${u.rowType}` : undefined;
+  const rowType = u.rowType ? `${NS_PREFIX}${u.rowType}` : undefined;
   const members = memberIds.map((id) => {
     const dsSym = id.toUpperCase();
     const impl = u.rowType ? implsByTraitAndTarget.get(`${u.rowType}:${dsSym}`) : null;
@@ -894,7 +935,7 @@ for (const u of ic.unionsets) {
       const providers = memberIds.filter((id) => implsByTraitAndTarget.has(`${tName}:${id.toUpperCase()}`));
       if (providers.length > 0) {
         traitCoverage.push({
-          symbol: `ic::${tName}`,
+          symbol: `${NS_PREFIX}${tName}`,
           member: tName.toLowerCase(),
           datasets: providers,
         });
@@ -904,7 +945,7 @@ for (const u of ic.unionsets) {
 
   abstractDatasetUnions.push({
     id: u.id,
-    all: `ic::${u.sym}`,
+    all: `${NS_PREFIX}${u.sym}`,
     ...(rowType ? { rowType } : {}),
     names: [u.sym],
     datasets: memberIds,
@@ -917,7 +958,7 @@ for (const u of ic.unionsets) {
       const dsSym = id.toUpperCase();
       castTargets.push({
         target: rowType,
-        source: `ic::${dsSym}`,
+        source: `${NS_PREFIX}${dsSym}`,
         dimensions: trait.fields.map((tf) => ({
           name: tf.name,
           type_name: tf.nullable ? `Option(${tf.type === "Text" ? "String" : tf.type})` : (tf.type === "Text" ? "String" : tf.type),
@@ -928,36 +969,10 @@ for (const u of ic.unionsets) {
   }
 }
 
-// --- 8. Polymorphic references (terminal_device.access_device_id) ---
-const polymorphicReferences = [];
-if (
-  concreteDatasetIds.has("terminal_device") &&
-  concreteDatasetIds.has("network_device") &&
-  concreteDatasetIds.has("pon_device")
-) {
-  polymorphicReferences.push({
-    datasetId: "terminal_device",
-    dataset: "ic::TERMINAL_DEVICE",
-    member: "access_device_id",
-    discriminator: "access_resource_domain",
-    resolved: "access_target_id",
-    description: "仅唯一命中确定接入设备。原始引用为空、无匹配或跨域歧义时，解析域与身份均为空。",
-    targets: [
-      {
-        relation: "ic::relations::TERMINAL_DEVICE_ACCESSED_THROUGH_NETWORK_DEVICE",
-        dataset: "ic::NETWORK_DEVICE",
-        identity: "id",
-        kind: "ic::ResourceDomain::NetworkDevice",
-      },
-      {
-        relation: "ic::relations::TERMINAL_DEVICE_ACCESSED_THROUGH_PON_DEVICE",
-        dataset: "ic::PON_DEVICE",
-        identity: "id",
-        kind: "ic::ResourceDomain::PonElement",
-      },
-    ],
-  });
-}
+// --- 8. Optional domain-supplied polymorphic references (via --extra-meta) ---
+const polymorphicReferences = Array.isArray(extraMeta.polymorphic_references)
+  ? extraMeta.polymorphic_references
+  : [];
 
 // --- 9. Assemble contract & knowledge payloads ---
 const contractBody = {
@@ -1009,14 +1024,14 @@ for (const dom of ic.domains.values()) {
     });
     idx++;
   }
-  knowledgeEnums.push({ name: `ic::${dom.name}`, order_by_itag: false, members });
+  knowledgeEnums.push({ name: `${NS_PREFIX}${dom.name}`, order_by_itag: false, members });
 }
 
 const knowledgeEnvelope = {
   knowledge: {
     knowledge_contract: "ontology-knowledge-data-v1",
     data: {
-      revision: `onto-ic-${contractId.slice(0, 12)}`,
+      revision: `onto-${NS || "model"}-${contractId.slice(0, 12)}`,
       entities: knowledgeEntities,
       enums: knowledgeEnums,
       quantities: quantityUnits.map((q) => ({ name: q.name, kind: "Newtype", unit: q.quantity, calculations: q.operations })),
@@ -1034,10 +1049,99 @@ const knowledgeEnvelope = {
 };
 
 console.log(
-  `[generate_ic_model] Contract id=${contractId.slice(0, 12)} datasets=${contractDatasets.length} relations=${contractRelations.length} types=${publishedTypes.length} codecs=${codecList.length} unions=${abstractDatasetUnions.length} subsets=${virtualSubdatasets.length} rel_paths=${relationPaths.length} nav_edges=${navEdges.length}`
+  `[compile_model] Contract id=${contractId.slice(0, 12)} datasets=${contractDatasets.length} relations=${contractRelations.length} types=${publishedTypes.length} codecs=${codecList.length} unions=${abstractDatasetUnions.length} subsets=${virtualSubdatasets.length} rel_paths=${relationPaths.length} nav_edges=${navEdges.length}`
 );
 
-// --- 10. Serialize ic_model.telora ---
+// --- 10. Build type_symbols & scalar_types for DARI frontend typechecker ---
+const publishedTypeSymbolsTuples = [];
+const seenTypeSymNames = new Set();
+const addTypeSym = (name, preferred, logical, storage) => {
+  if (seenTypeSymNames.has(name)) return;
+  seenTypeSymNames.add(name);
+  const st = ["String", "Int", "Float", "Bool", "DateTimeUtc", "EpochMillis", "DateTime"].includes(storage)
+    ? storage
+    : "String";
+  publishedTypeSymbolsTuples.push([name, Boolean(preferred), logical, st]);
+};
+
+// All published domain types (ns::Domain preferred, bare Domain fallback)
+for (const pt of publishedTypes) {
+  addTypeSym(pt.name, pt.preferred, pt.logical, pt.storage);
+  if (NS_PREFIX && pt.name.startsWith(NS_PREFIX)) {
+    addTypeSym(pt.name.slice(NS_PREFIX.length), false, pt.logical, pt.storage);
+  }
+}
+// Builtin scalars
+for (const [nm, lg, st] of [
+  ["Int", "Int", "Int"],
+  ["Float", "Float", "Float"],
+  ["String", "String", "String"],
+  ["Bool", "Bool", "Bool"],
+  ["DateTimeUtc", "DateTimeUtc", "DateTimeUtc"],
+  ["EpochMillis", "EpochMillis", "EpochMillis"],
+  ["DateTime", "DateTime", "DateTime"],
+  ["Duration", "Duration", "Int"],
+  ["TimeZone", "TimeZone", "String"],
+  ["IpV4", "IpV4", "String"],
+  ["Ratio", "Ratio", "Float"],
+  ["Percent", "Percent", "Float"],
+]) {
+  addTypeSym(nm, true, lg, st);
+}
+for (const q of quantityUnits) {
+  addTypeSym(q.name, true, q.name, q.base);
+}
+
+const scalarTypeTuples = [];
+const seenScalarKeys = new Set();
+const addScalarType = (logical, storage, ordered, equalityInjective, isIpv4, variants) => {
+  const st = ["String", "Int", "Float", "Bool", "DateTimeUtc", "EpochMillis", "DateTime"].includes(storage)
+    ? storage
+    : "String";
+  const key = `${logical}@${st}`;
+  if (seenScalarKeys.has(key)) return;
+  seenScalarKeys.add(key);
+  scalarTypeTuples.push([logical, st, Boolean(ordered), Boolean(equalityInjective), Boolean(isIpv4), variants]);
+};
+
+for (const dom of ic.domains.values()) {
+  const storage = dom.codec ? dom.codec.storage : "String";
+  const variants = [];
+  let idx = 0;
+  for (const term of dom.terms) {
+    const wires = dom.codec && dom.codec.map.has(term.id)
+      ? dom.codec.map.get(term.id)
+      : [storage === "Int" ? idx : term.id];
+    const wire = wires[0];
+    variants.push([term.id, String(wire)]);
+    idx++;
+  }
+  addScalarType(dom.name, storage, false, true, false, variants);
+}
+for (const [lg, st, ord, eqi, ipv4] of [
+  ["Int", "Int", true, true, false],
+  ["Float", "Float", true, true, false],
+  ["String", "String", true, true, false],
+  ["Bool", "Bool", true, true, false],
+  ["DateTimeUtc", "DateTimeUtc", true, true, false],
+  ["EpochMillis", "EpochMillis", true, true, false],
+  ["DateTime", "DateTime", true, true, false],
+  ["Duration", "Int", true, true, false],
+  ["TimeZone", "String", false, true, false],
+  ["IpV4", "String", true, true, true],
+  ["Ratio", "Float", true, true, false],
+  ["Percent", "Float", true, true, false],
+]) {
+  addScalarType(lg, st, ord, eqi, ipv4, []);
+}
+for (const q of quantityUnits) {
+  addScalarType(q.name, q.base, true, true, false, []);
+}
+
+const typeSymbolsJson = JSON.stringify(publishedTypeSymbolsTuples);
+const scalarTypesJson = JSON.stringify(scalarTypeTuples);
+
+// --- 11. Serialize generated Telora module ---
 const modelJson = JSON.stringify({
   strings: m.strings ?? [],
   datasets: m.datasets ?? [],
@@ -1094,7 +1198,7 @@ const knowledgeJson = JSON.stringify(knowledgeEnvelope);
 const navEdgesJson = JSON.stringify(navEdges);
 const unionFieldsJson = JSON.stringify({});
 
-const icModelCode = `// Generated from model_ic/ic.onto by scripts/generate_ic_model.mjs — do not edit by hand.
+const generatedCode = `// Generated from ${SOURCE_NAME} by onto/scripts/compile_model.mjs — do not edit by hand.
 use std::array as array;
 use std::json as json;
 use std::string as string;
@@ -1107,30 +1211,33 @@ pub trait CompiledOntology {
     decl callbacks: Fn(Self) -> callback::CallbackTable;
 };
 
-pub type IcModel = struct {
+pub type GeneratedModel = struct {
     _tag: Int,
 };
 
-def REAL_IC_MODEL: table::StaticModel = match json::decode@[table::StaticModel](${JSON.stringify(modelJson)}) {
+def MODEL_STATIC: table::StaticModel = match json::decode@[table::StaticModel](${JSON.stringify(modelJson)}) {
     Ok(v) => v,
     Err(_) => table::empty_model(),
 };
 
-def REAL_IC_PRED_IDS: Array(Int) = match json::decode@[Array(Int)](${JSON.stringify(predIdsJson)}) {
+def MODEL_PRED_IDS: Array(Int) = match json::decode@[Array(Int)](${JSON.stringify(predIdsJson)}) {
     Ok(v) => v,
     Err(_) => [].ty!(Array(Int)),
 };
 
-def REAL_IC_PRED_SQLS: Array(String) = match json::decode@[Array(String)](${JSON.stringify(predSqlsJson)}) {
+def MODEL_PRED_SQLS: Array(String) = match json::decode@[Array(String)](${JSON.stringify(predSqlsJson)}) {
     Ok(v) => v,
     Err(_) => [].ty!(Array(String)),
 };
 
-pub def REAL_IC_CONTRACT_ID: String = ${JSON.stringify(contractId)};
-pub def REAL_IC_CONTRACT_JSON: String = ${JSON.stringify(contractJson)};
-pub def REAL_IC_KNOWLEDGE_JSON: String = ${JSON.stringify(knowledgeJson)};
-pub def REAL_IC_UNION_FIELDS_JSON: String = ${JSON.stringify(unionFieldsJson)};
-pub def REAL_IC_NAV_EDGES: Array(publication::Navigation) = match json::decode@[Array(publication::Navigation)](${JSON.stringify(navEdgesJson)}) {
+pub def MODEL_NAMESPACE: String = ${JSON.stringify(NS)};
+pub def MODEL_CONTRACT_ID: String = ${JSON.stringify(contractId)};
+pub def MODEL_CONTRACT_JSON: String = ${JSON.stringify(contractJson)};
+pub def MODEL_KNOWLEDGE_JSON: String = ${JSON.stringify(knowledgeJson)};
+pub def MODEL_UNION_FIELDS_JSON: String = ${JSON.stringify(unionFieldsJson)};
+pub def MODEL_TYPE_SYMBOLS_JSON: String = ${JSON.stringify(typeSymbolsJson)};
+pub def MODEL_SCALAR_TYPES_JSON: String = ${JSON.stringify(scalarTypesJson)};
+pub def MODEL_NAV_EDGES: Array(publication::Navigation) = match json::decode@[Array(publication::Navigation)](${JSON.stringify(navEdgesJson)}) {
     Ok(v) => v,
     Err(_) => [].ty!(Array(publication::Navigation)),
 };
@@ -1138,8 +1245,8 @@ pub def REAL_IC_NAV_EDGES: Array(publication::Navigation) = match json::decode@[
 def lookup_pred_sql: Fn(Int, Int, Int) -> Option(String) = fn(idx, n, cb_id) {
     if idx >= n {
         None
-    } else if table::int_at(REAL_IC_PRED_IDS, idx, -1) == cb_id {
-        array::get(REAL_IC_PRED_SQLS, idx)
+    } else if table::int_at(MODEL_PRED_IDS, idx, -1) == cb_id {
+        array::get(MODEL_PRED_SQLS, idx)
     } else {
         lookup_pred_sql(idx + 1, n, cb_id)
     }
@@ -1149,9 +1256,9 @@ def lookup_codec_entry: Fn(Int, Int, String) -> Result(String, String) = fn(idx,
     if idx >= end_idx {
         Err("unknown enum value")
     } else {
-        let k = table::str_at(REAL_IC_MODEL, table::int_at(REAL_IC_MODEL.enum_entries, idx * 2, -1));
+        let k = table::str_at(MODEL_STATIC, table::int_at(MODEL_STATIC.enum_entries, idx * 2, -1));
         if k == logical {
-            Ok(table::str_at(REAL_IC_MODEL, table::int_at(REAL_IC_MODEL.enum_entries, idx * 2 + 1, -1)))
+            Ok(table::str_at(MODEL_STATIC, table::int_at(MODEL_STATIC.enum_entries, idx * 2 + 1, -1)))
         } else {
             lookup_codec_entry(idx + 1, end_idx, logical)
         }
@@ -1163,9 +1270,9 @@ def lookup_codec_map: Fn(Int, Int, Int, String) -> Result(String, String) = fn(m
         Err("unknown codec callback id")
     } else {
         let base = mi * table::ENUM_MAP_STRIDE;
-        if table::int_at(REAL_IC_MODEL.enum_maps, base + 3, -1) == cb_id {
-            let e_start = table::int_at(REAL_IC_MODEL.enum_maps, base + 1, 0);
-            let e_len = table::int_at(REAL_IC_MODEL.enum_maps, base + 2, 0);
+        if table::int_at(MODEL_STATIC.enum_maps, base + 3, -1) == cb_id {
+            let e_start = table::int_at(MODEL_STATIC.enum_maps, base + 1, 0);
+            let e_len = table::int_at(MODEL_STATIC.enum_maps, base + 2, 0);
             lookup_codec_entry(e_start, e_start + e_len, logical)
         } else {
             lookup_codec_map(mi + 1, em_count, cb_id, logical)
@@ -1173,8 +1280,8 @@ def lookup_codec_map: Fn(Int, Int, Int, String) -> Result(String, String) = fn(m
     }
 };
 
-impl CompiledOntology for IcModel {
-    def model = fn(_self) { REAL_IC_MODEL };
+impl CompiledOntology for GeneratedModel {
+    def model = fn(_self) { MODEL_STATIC };
     def callbacks = fn(_self) {
         {
             predicate_sql: fn(cb_id, args) {
@@ -1186,7 +1293,7 @@ impl CompiledOntology for IcModel {
                     Some(b) => b,
                     None => left_a,
                 };
-                match lookup_pred_sql(0, array::length(REAL_IC_PRED_IDS), cb_id) {
+                match lookup_pred_sql(0, array::length(MODEL_PRED_IDS), cb_id) {
                     Some(tmpl) => {
                         let s1 = string::replace(tmpl, "$alias", left_a);
                         let s2 = string::replace(s1, "$left", left_a);
@@ -1196,7 +1303,7 @@ impl CompiledOntology for IcModel {
                 }
             },
             codec_encode: fn(cb_id, logical) {
-                lookup_codec_map(0, table::enum_map_count(REAL_IC_MODEL), cb_id, logical)
+                lookup_codec_map(0, table::enum_map_count(MODEL_STATIC), cb_id, logical)
             },
             custom_guard: fn(_cb_id, _args) { Ok(True) },
         }
@@ -1204,7 +1311,8 @@ impl CompiledOntology for IcModel {
 };
 `;
 
-fs.writeFileSync(OUT_FILE, icModelCode);
+fs.mkdirSync(path.dirname(OUT_FILE), { recursive: true });
+fs.writeFileSync(OUT_FILE, generatedCode);
 console.log(
-  `[generate_ic_model] Wrote ${OUT_FILE} (${fs.statSync(OUT_FILE).size} B; contract=${contractJson.length} B, knowledge=${knowledgeJson.length} B, nav=${navEdgesJson.length} B)`
+  `[compile_model] Wrote ${OUT_FILE} (${fs.statSync(OUT_FILE).size} B; contract=${contractJson.length} B, knowledge=${knowledgeJson.length} B, nav=${navEdgesJson.length} B)`
 );
