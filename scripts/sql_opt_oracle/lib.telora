@@ -15,7 +15,9 @@ use std::transform_service as service;
 use std::value::{ Value };
 use onto::capability as cap;
 use onto::order as order;
+use onto::predicate as pred;
 use onto::proof as proof;
+use onto::scalar as scalar;
 use onto::sql as sql;
 use onto::sql_ast as ast;
 use onto::table as table;
@@ -875,6 +877,91 @@ def build_viewport_cases: Fn() -> Array(OracleCase) = fn() {
     })
 };
 
+// ===========================================================================
+// 8. scalar_chain: Least/Greatest/CaseWhen/Coalesce/DenyNone + chained
+//    ProjectScalars (ref vs opt) across BASE_A, UNION_ALL_AB, UNION_DIST_AB, SUB_VIEW
+// ===========================================================================
+
+def proj_one_scalar: Fn(proof::ProofCtx, Int, String, scalar::ScalarExpr) -> Result((proof::ProofCtx, Int, Int), String) =
+    fn(ctx, rel_id, nm, expr) {
+        match proof::rel_at(ctx, rel_id) {
+            Err(e) => Err(e),
+            Ok(rel) => {
+                let sid = proof::slot_count(ctx);
+                let keep = array::push(rel.features.visible_slots, sid);
+                match proof::project_scalars(ctx, rel_id, [(nm, expr)], keep) {
+                    Err(e) => Err(e),
+                    Ok((nc, nr)) => Ok((nc, nr, sid)),
+                }
+            },
+        }
+    };
+
+def build_scalar_chain_cases: Fn() -> Array(OracleCase) = fn() {
+    let m = build_oracle_model();
+    let cfg = sql::dari_emit_cfg(sql::Dialect::Sqlite, None.ty!(Option(String)), False, "", [].ty!(Array(sql::SqlExternal)));
+    let srcs = [0, 2, 3, 4];
+    let stage1_kinds = [0, 1, 2, 3, 4]; // least, greatest, case_when, coalesce, deny_none(least)
+    let tails = [0, 1, 2, 3, 4, 5]; // none, project([lo]), group_count([lo,hi]), distinct, filter_scalar(lo!=hi), order+slice
+    array::fold(srcs, empty_cases(), fn(acc0, ds_id) {
+        match proof::scan(proof::new_ctx(m), ds_id) {
+            Err(_) => acc0,
+            Ok((c0, r0)) => match (
+                slot_of_opt(c0, r0, ds_city_fid(ds_id)),
+                slot_of_opt(c0, r0, ds_seq_fid(ds_id)),
+                slot_of_opt(c0, r0, ds_grp_fid(ds_id)),
+            ) {
+                (Some(city), Some(seq), Some(grp)) => array::fold(stage1_kinds, acc0, fn(acc1, k1) {
+                    let e1 = match k1 {
+                        0 => scalar::ScalarExpr::Least((scalar::ScalarExpr::SlotRef(city), scalar::ScalarExpr::SlotRef(grp))),
+                        1 => scalar::ScalarExpr::Greatest((scalar::ScalarExpr::SlotRef(city), scalar::ScalarExpr::SlotRef(grp))),
+                        2 => scalar::ScalarExpr::CaseWhen((
+                            scalar::ScalarExpr::IsSome(scalar::ScalarExpr::SlotRef(city)),
+                            scalar::ScalarExpr::SlotRef(city),
+                            scalar::ScalarExpr::SlotRef(grp),
+                        )),
+                        3 => scalar::ScalarExpr::Coalesce((scalar::ScalarExpr::SlotRef(city), scalar::ScalarExpr::SlotRef(grp))),
+                        _ => scalar::ScalarExpr::DenyNone(scalar::ScalarExpr::Least((scalar::ScalarExpr::SlotRef(city), scalar::ScalarExpr::SlotRef(grp)))),
+                    };
+                    match proj_one_scalar(c0, r0, "lo", e1) {
+                        Err(_) => acc1,
+                        Ok((c1, r1, lo_sid)) => {
+                            let e2 = scalar::ScalarExpr::Greatest((scalar::ScalarExpr::SlotRef(city), scalar::ScalarExpr::SlotRef(grp)));
+                            match proj_one_scalar(c1, r1, "hi", e2) {
+                                Err(_) => acc1,
+                                Ok((c2, r2, hi_sid)) => array::fold(tails, acc1, fn(acc2, tl) {
+                                    let (st_res, ord) = match tl {
+                                        0 => (Ok((c2, r2)), False),
+                                        1 => (proof::project(c2, r2, [lo_sid]), False),
+                                        2 => (proof::group_count(c2, r2, [lo_sid, hi_sid], "cnt"), False),
+                                        3 => (proof::distinct(c2, r2), False),
+                                        4 => (proof::filter_scalar(c2, r2, scalar::ScalarExpr::Cmp((pred::Comparison::Ne, scalar::ScalarExpr::SlotRef(lo_sid), scalar::ScalarExpr::SlotRef(hi_sid)))), False),
+                                        _ => match proof::order_by(c2, r2, [(lo_sid, True), (hi_sid, True), (city, True), (seq, True), (grp, True)]) {
+                                            Err(e) => (Err(e), True),
+                                            Ok((co, ro)) => (proof::slice(co, ro, 3, 0), True),
+                                        },
+                                    };
+                                    match st_res {
+                                        Err(_) => acc2,
+                                        Ok((cf, rf)) => {
+                                            let id = `scalar_chain/ds=\{ds_id}/k1=\{k1}/t=\{tl}`;
+                                            match emit_pair_case(cf, rf, cfg, id, ord, empty_arr_str()) {
+                                                Some(oc) => array::push(acc2, oc),
+                                                None => acc2,
+                                            }
+                                        },
+                                    }
+                                }),
+                            }
+                        },
+                    }
+                }),
+                _ => acc0,
+            },
+        }
+    })
+};
+
 type OracleService = struct { _tag: Int };
 
 impl service::TransformService for OracleService {
@@ -889,6 +976,7 @@ impl service::TransformService for OracleService {
             "plan_linear" => build_plan_linear_cases(),
             "plan_dag" => build_plan_dag_cases(),
             "viewport" => build_viewport_cases(),
+            "scalar_chain" => build_scalar_chain_cases(),
             _ => fail!("unknown sql_opt_oracle method", req.method),
         };
         Value::Object({

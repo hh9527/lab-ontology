@@ -1,0 +1,703 @@
+// Small-scope exhaustive proof-vs-SQLite soundness oracle service.
+// Extracts REAL onto::proof::RelFeatures claims (FDs, unique_keys, nullable_slots,
+// known_null_slots, bounds.upper, into_one/into_opt, ordered_total) and emits
+// both raw SQL and positional-alias observation SQL (c0..c{k-1}) across 3 P0 families:
+//   1. fd_join_ref  - INNER/LEFT joins, single & disjunctive resolve_reference,
+//                     associate_priority, associate_via_dir (N:1 and M:N),
+//                     hidden group keys in reduce_many, distinct
+//   2. scalar_chain - 1/2/3-stage chained project_scalars with Least/Greatest/
+//                     Coalesce/CaseWhen/Add/Div/IsSome/IsNone/DenyNone + post stages
+//   3. bounds_order - DEV (grain 1), KPI (grain 2), NO_GRAIN across filters,
+//                     closed-enum/open group_by, distinct, order_by, slice, top_per
+
+use std::array as array;
+use std::codec as codec;
+use std::transform_service as service;
+use std::value::{ Value };
+use onto::capability as cap;
+use onto::order as order;
+use onto::predicate as pred;
+use onto::proof as proof;
+use onto::reference as reference;
+use onto::scalar as scalar;
+use onto::sql as sql;
+use onto::table as table;
+
+type Request = struct {
+    method: String,
+    input: Value,
+};
+
+type FdClaim = struct {
+    lhs: Array(Int),
+    rhs: Array(Int),
+};
+
+type ProofCase = struct {
+    id: String,
+    sql_raw: String,
+    sql_obs: String,
+    obs_error: String,
+    num_cols: Int,
+    fds: Array(FdClaim),
+    unique_keys: Array(Array(Int)),
+    nonnull_cols: Array(Int),
+    known_null_cols: Array(Int),
+    has_bound_upper: Bool,
+    bound_upper: Int,
+    into_one_ok: Bool,
+    into_opt_ok: Bool,
+    ordered_total: Bool,
+    order_cols: Array(Int),
+    has_row_key: Bool,
+    check_extremum: Bool,
+    ext_lo_col: Int,
+    ext_hi_col: Int,
+};
+
+def bstr: Fn(Bool) -> String = fn(b) { if b { "T" } else { "F" } };
+def empty_ints: Fn() -> Array(Int) = fn() { [].ty!(Array(Int)) };
+def empty_cases: Fn() -> Array(ProofCase) = fn() { [].ty!(Array(ProofCase)) };
+
+def find_col_idx: Fn(Array(Int), Int) -> Int = fn(vis, sid) {
+    match array::find(array::enumerate(vis), fn(p) { p.1 == sid }) {
+        Some(p) => p.0,
+        None => -1,
+    }
+};
+
+def map_slots_visible: Fn(Array(Int), Array(Int)) -> Option(Array(Int)) = fn(vis, slots) {
+    array::fold(slots, Some(empty_ints()), fn(acc, sid) {
+        match acc {
+            None => None.ty!(Option(Array(Int))),
+            Some(out) => {
+                let idx = find_col_idx(vis, sid);
+                if idx >= 0 { Some(array::push(out, idx)) } else { None.ty!(Option(Array(Int))) }
+            },
+        }
+    })
+};
+
+def contains_int: Fn(Array(Int), Int) -> Bool = fn(xs, target) {
+    array::any(xs, fn(x) { x == target })
+};
+
+def emit_proof_case_ext: Fn(proof::ProofCtx, Int, sql::SqlEmitCfg, String, Int, Int) -> Option(ProofCase) =
+    fn(ctx, rel_id, cfg, id, ext_lo_sid, ext_hi_sid) {
+        match proof::rel_at(ctx, rel_id) {
+            Err(_) => None.ty!(Option(ProofCase)),
+            Ok(rel) => {
+                let f = rel.features;
+                let vis = f.visible_slots;
+                let k = array::length(vis);
+                if k == 0 {
+                    None.ty!(Option(ProofCase))
+                } else {
+                    match sql::emit_sql_template_cfg(ctx, rel_id, cfg, sql::empty_param_state()) {
+                        Err(e) => Some({
+                            id,
+                            sql_raw: "",
+                            sql_obs: "",
+                            obs_error: `raw emit_sql failed: \{e}`,
+                            num_cols: k,
+                            fds: [].ty!(Array(FdClaim)),
+                            unique_keys: [].ty!(Array(Array(Int))),
+                            nonnull_cols: empty_ints(),
+                            known_null_cols: empty_ints(),
+                            has_bound_upper: False,
+                            bound_upper: 0,
+                            into_one_ok: False,
+                            into_opt_ok: False,
+                            ordered_total: False,
+                            order_cols: empty_ints(),
+                            has_row_key: False,
+                            check_extremum: False,
+                            ext_lo_col: -1,
+                            ext_hi_col: -1,
+                        }),
+                        Ok(braw) => {
+                            let alias_items = array::map(array::enumerate(vis), fn(p) {
+                                (p.1, `c\{p.0}`)
+                            });
+                            let (sql_obs, obs_error) = match proof::project_aliased(ctx, rel_id, alias_items) {
+                                Err(e) => ("", `project_aliased failed: \{e}`),
+                                Ok((cobs, robs)) => match sql::emit_sql_template_cfg(cobs, robs, cfg, sql::empty_param_state()) {
+                                    Err(e) => ("", `obs emit_sql failed: \{e}`),
+                                    Ok(bobs) => (bobs.tmpl.sql, ""),
+                                },
+                            };
+                            let fd_claims = array::flat_map(f.fds, fn(rule) {
+                                match (map_slots_visible(vis, rule.lhs), map_slots_visible(vis, rule.rhs)) {
+                                    (Some(l), Some(r)) => if array::length(r) > 0 {
+                                        [{ lhs: l, rhs: r }]
+                                    } else {
+                                        [].ty!(Array(FdClaim))
+                                    },
+                                    _ => [].ty!(Array(FdClaim)),
+                                }
+                            });
+                            let uk_claims = array::flat_map(f.unique_keys, fn(uk) {
+                                match map_slots_visible(vis, uk) {
+                                    Some(cols) => if array::length(cols) > 0 {
+                                        [cols]
+                                    } else {
+                                        [].ty!(Array(Array(Int)))
+                                    },
+                                    None => [].ty!(Array(Array(Int))),
+                                }
+                            });
+                            let nonnull_cols = array::flat_map(array::enumerate(vis), fn(p) {
+                                if !contains_int(f.nullable_slots, p.1) { [p.0] } else { empty_ints() }
+                            });
+                            let known_null_cols = array::flat_map(array::enumerate(vis), fn(p) {
+                                if contains_int(f.known_null_slots, p.1) { [p.0] } else { empty_ints() }
+                            });
+                            let (has_bu, bu) = match f.bounds.upper {
+                                Some(u) => (True, u),
+                                None => (False, 0),
+                            };
+                            let into_one_ok = match proof::into_one(ctx, rel_id) {
+                                Ok(_) => True,
+                                Err(_) => False,
+                            };
+                            let into_opt_ok = has_bu && bu <= 1;
+                            let eff_ord_slots = array::concat([f.order_slots, f.order_tie_slots]);
+                            let ord_cols = match map_slots_visible(vis, eff_ord_slots) {
+                                Some(cs) => cs,
+                                None => empty_ints(),
+                            };
+                            let has_rk = array::length(uk_claims) > 0;
+                            let lo_col = if ext_lo_sid >= 0 { find_col_idx(vis, ext_lo_sid) } else { -1 };
+                            let hi_col = if ext_hi_sid >= 0 { find_col_idx(vis, ext_hi_sid) } else { -1 };
+                            let chk_ext = lo_col >= 0 && hi_col >= 0;
+                            Some({
+                                id,
+                                sql_raw: braw.tmpl.sql,
+                                sql_obs,
+                                obs_error,
+                                num_cols: k,
+                                fds: fd_claims,
+                                unique_keys: uk_claims,
+                                nonnull_cols,
+                                known_null_cols,
+                                has_bound_upper: has_bu,
+                                bound_upper: bu,
+                                into_one_ok,
+                                into_opt_ok,
+                                ordered_total: f.ordered_total && array::length(ord_cols) > 0,
+                                order_cols: ord_cols,
+                                has_row_key: has_rk,
+                                check_extremum: chk_ext,
+                                ext_lo_col: lo_col,
+                                ext_hi_col: hi_col,
+                            })
+                        },
+                    }
+                }
+            },
+        }
+    };
+
+def emit_proof_case: Fn(proof::ProofCtx, Int, sql::SqlEmitCfg, String) -> Option(ProofCase) =
+    fn(ctx, rel_id, cfg, id) {
+        emit_proof_case_ext(ctx, rel_id, cfg, id, -1, -1)
+    };
+
+def push_opt_case: Fn(Array(ProofCase), Option(ProofCase)) -> Array(ProofCase) = fn(acc, oc) {
+    match oc {
+        Some(c) => array::push(acc, c),
+        None => acc,
+    }
+};
+
+// ===========================================================================
+// Shared StaticModel
+//   DS 0 SITE    ("p_site"): fid 0=site_id(PK), 1=site_name?, 2=region?
+//   DS 1 DEV     ("p_dev"):  fid 3=dev_id(PK), 4=p_site?, 5=b_site?, 6=grp?, 7=val?, 8=status?(enum 0)
+//   DS 2 KPI     ("p_kpi"):  fid 9=dev_id, 10=ts, 11=val? (grain: 9,10)
+//   DS 3 EDGE    ("p_edge"): fid 12=dev_id, 13=site_id (grain: 12,13)
+//   DS 4 NO_GRAIN("p_raw"):  fid 14=k?, 15=v? (no grain)
+// Relations:
+//   rel 0: DEV.p_site -> SITE.site_id (M:1, nullable_right=1)
+//   rel 1: DEV.dev_id -> KPI.dev_id   (1:N, nullable_right=1)
+//   rel 2: KPI.dev_id -> DEV.dev_id   (M:1, nullable_right=1)
+//   rel 3: DEV.dev_id -> EDGE.dev_id  (1:N, nullable_right=1)
+//   rel 4: EDGE.site_id -> SITE.site_id (M:1, nullable_right=1)
+// Via:
+//   via 0: KPI -> DEV -> SITE (rel 2, rel 0)
+//   via 1: DEV -> EDGE -> SITE (rel 3, rel 4)
+// ===========================================================================
+
+def build_model: Fn() -> table::StaticModel = fn() {
+    table::empty_model() <~ {
+        strings: [
+            "SITE", "p_site",       // 0, 1
+            "DEV", "p_dev",         // 2, 3
+            "KPI", "p_kpi",         // 4, 5
+            "EDGE", "p_edge",       // 6, 7
+            "NO_GRAIN", "p_raw",    // 8, 9
+            "site_id", "site_name", "region", // 10, 11, 12
+            "dev_id", "p_site", "b_site", "grp", "val", "status", // 13..18
+            "ts", "k", "v",         // 19, 20, 21
+            "DevStatus", "up", "down", "maint", // 22..25
+            "DEV_SITE", "DEV_KPI", "KPI_DEV", "DEV_EDGE", "EDGE_SITE", // 26..30
+            "VIA_KPI_SITE", "VIA_DEV_SITE", // 31, 32
+        ],
+        datasets: [
+            0, 1, table::DS_BASE, -1, 0, 1, 0, 3,
+            2, 3, table::DS_BASE, -1, 1, 1, 3, 6,
+            4, 5, table::DS_BASE, -1, 2, 2, 9, 3,
+            6, 7, table::DS_BASE, -1, 4, 2, 12, 2,
+            8, 9, table::DS_BASE, -1, 6, 0, 14, 2,
+        ],
+        dataset_keys: [
+            0,      // SITE
+            3,      // DEV
+            9, 10,  // KPI
+            12, 13, // EDGE
+        ],
+        fields: [
+            // SITE (0..2)
+            0, 10, 10, table::TY_TEXT, 0, 0,
+            0, 11, 11, table::TY_TEXT, 1, 0,
+            0, 12, 12, table::TY_TEXT, 1, 0,
+            // DEV (3..8)
+            1, 13, 13, table::TY_TEXT, 0, 0,
+            1, 14, 14, table::TY_TEXT, 1, 0,
+            1, 15, 15, table::TY_TEXT, 1, 0,
+            1, 16, 16, table::TY_TEXT, 1, 0,
+            1, 17, 17, table::TY_INT,  1, 0,
+            1, 18, 18, table::TY_TEXT, 1, 0,
+            // KPI (9..11)
+            2, 13, 13, table::TY_TEXT, 0, 0,
+            2, 19, 19, table::TY_INT,  0, 0,
+            2, 17, 17, table::TY_INT,  1, 0,
+            // EDGE (12..13)
+            3, 13, 13, table::TY_TEXT, 0, 0,
+            3, 10, 10, table::TY_TEXT, 0, 0,
+            // NO_GRAIN (14..15)
+            4, 20, 20, table::TY_TEXT, 1, 0,
+            4, 21, 21, table::TY_INT,  1, 0,
+        ],
+        field_caps: array::init(16, fn(_) { cap::CAP_ALL_DEFAULT }),
+        field_cmp: [
+            order::CMP_TEXT, order::CMP_TEXT, order::CMP_TEXT,
+            order::CMP_TEXT, order::CMP_TEXT, order::CMP_TEXT, order::CMP_TEXT, order::CMP_INT, order::CMP_TEXT,
+            order::CMP_TEXT, order::CMP_INT, order::CMP_INT,
+            order::CMP_TEXT, order::CMP_TEXT,
+            order::CMP_TEXT, order::CMP_INT,
+        ],
+        field_enum_map: [
+            -1, -1, -1,
+            -1, -1, -1, -1, -1, 0,
+            -1, -1, -1,
+            -1, -1,
+            -1, -1,
+        ],
+        enum_maps: [22, 0, 3, -1],
+        enum_entries: [23, 23, 24, 24, 25, 25],
+        enum_map_closed: [3],
+        relations: [
+            26, 1, 0, table::CARD_MANY_TO_ONE, 0, 1, 1,
+            27, 1, 2, table::CARD_ONE_TO_MANY, 1, 1, 1,
+            28, 2, 1, table::CARD_MANY_TO_ONE, 2, 1, 1,
+            29, 1, 3, table::CARD_ONE_TO_MANY, 3, 1, 1,
+            30, 3, 0, table::CARD_MANY_TO_ONE, 4, 1, 1,
+        ],
+        rel_join_pairs: [
+            4, 0,
+            3, 9,
+            9, 3,
+            3, 12,
+            13, 0,
+        ],
+        rel_via_specs: [
+            31, 2, 0, 0, 1,
+            32, 1, 0, 1, 1,
+        ],
+        rel_via_branches: [
+            0, 2,
+            2, 2,
+        ],
+        rel_via_hops: [
+            0, 2, 0, -1, -1,
+            0, 0, 0, -1, -1,
+            0, 3, 0, -1, -1,
+            0, 4, 0, -1, -1,
+        ],
+        ds_obs_unique: [1, 1, 1, 1, 0],
+    }
+};
+
+def sqlite_cfg: Fn() -> sql::SqlEmitCfg = fn() {
+    sql::dari_emit_cfg(sql::Dialect::Sqlite, None.ty!(Option(String)), False, "", [].ty!(Array(sql::SqlExternal)))
+};
+
+// ===========================================================================
+// Family 1: fd_join_ref
+// ===========================================================================
+
+def apply_fd_post: Fn(proof::ProofCtx, Int, Int, Int, Int, Int, sql::SqlEmitCfg, String) -> Option(ProofCase) =
+    fn(c0, r0, key_sid, grp_sid, right_key_sid, right_name_sid, cfg, tag) {
+        let res = match tag {
+            "none" => Ok((c0, r0)),
+            "f_rnn" => if right_key_sid >= 0 { proof::filter_nonnull(c0, r0, right_key_sid) } else { Err("no rkey") },
+            "f_alpha" => if right_name_sid >= 0 { proof::filter_const(c0, r0, right_name_sid, "=", "Alpha", -1) } else { Err("no rname") },
+            "gc_k" => proof::group_count(c0, r0, [key_sid], "cnt"),
+            "rm_all" => if grp_sid >= 0 {
+                proof::reduce_many(c0, r0, [key_sid, grp_sid], [].ty!(Array((Int, String))), [(cap::CAP_COUNT, None.ty!(Option(Int)), "n")])
+            } else { Err("no grp") },
+            "rm_hide_k" => if grp_sid >= 0 {
+                match proof::reduce_many(c0, r0, [key_sid, grp_sid], [].ty!(Array((Int, String))), [(cap::CAP_COUNT, None.ty!(Option(Int)), "n")]) {
+                    Err(e) => Err(e),
+                    Ok((cr, rr)) => proof::project(cr, rr, [key_sid]),
+                }
+            } else { Err("no grp") },
+            "rm_hide_g" => if grp_sid >= 0 {
+                match proof::reduce_many(c0, r0, [key_sid, grp_sid], [].ty!(Array((Int, String))), [(cap::CAP_COUNT, None.ty!(Option(Int)), "n")]) {
+                    Err(e) => Err(e),
+                    Ok((cr, rr)) => proof::project(cr, rr, [grp_sid]),
+                }
+            } else { Err("no grp") },
+            _ => proof::distinct(c0, r0),
+        };
+        match res {
+            Err(_) => None.ty!(Option(ProofCase)),
+            Ok((cf, rf)) => emit_proof_case(cf, rf, cfg, tag),
+        }
+    };
+
+def run_post_batch: Fn(Array(ProofCase), proof::ProofCtx, Int, Int, Int, Int, Int, sql::SqlEmitCfg, String) -> Array(ProofCase) =
+    fn(acc0, c0, r0, key_sid, grp_sid, right_key_sid, right_name_sid, cfg, prefix) {
+        let posts = ["none", "f_rnn", "f_alpha", "gc_k", "rm_all", "rm_hide_k", "rm_hide_g", "distinct"];
+        array::fold(posts, acc0, fn(acc, pt) {
+            match apply_fd_post(c0, r0, key_sid, grp_sid, right_key_sid, right_name_sid, cfg, pt) {
+                None => acc,
+                Some(oc) => array::push(acc, oc <~ { id: `\{prefix}/\{pt}` }),
+            }
+        })
+    };
+
+def build_fd_join_ref_cases: Fn() -> Array(ProofCase) = fn() {
+    let m = build_model();
+    let cfg = sqlite_cfg();
+
+    // 1a. DEV -> SITE (rel 0, N:1) & DEV -> KPI (rel 1, 1:N)
+    let c_assoc = array::fold([0, 1], empty_cases(), fn(acc0, rel_spec) {
+        array::fold([False, True], acc0, fn(acc1, is_left) {
+            match proof::scan(proof::new_ctx(m), 1) {
+                Err(_) => acc1,
+                Ok((c0, r0)) => match (proof::find_slot(c0, r0, 3), proof::find_slot(c0, r0, 6)) {
+                    (Some(dev_id), Some(grp)) => match proof::associate_exact_dir(c0, r0, rel_spec, is_left, False) {
+                        Err(_) => acc1,
+                        Ok((cj, rj)) => {
+                            let rkey = match proof::find_slot(cj, rj, if rel_spec == 0 { 0 } else { 10 }) { Some(s) => s, None => -1 };
+                            let rname = match proof::find_slot(cj, rj, 1) { Some(s) => s, None => -1 };
+                            run_post_batch(acc1, cj, rj, dev_id, grp, rkey, rname, cfg, `assoc/r=\{rel_spec}/L=\{bstr(is_left)}`)
+                        },
+                    },
+                    _ => acc1,
+                },
+            }
+        })
+    });
+
+    // 1b. resolve_reference_mode: single branch & disjunctive 2-branch
+    let c_res = array::fold([False, True], c_assoc, fn(acc0, is_disj) {
+        array::fold([False, True], acc0, fn(acc1, is_left) {
+            match proof::scan(proof::new_ctx(m), 1) {
+                Err(_) => acc1,
+                Ok((c0, r0)) => match proof::scan(c0, 0) {
+                    Err(_) => acc1,
+                    Ok((c1, rs)) => match (
+                        proof::find_slot(c1, r0, 3),
+                        proof::find_slot(c1, r0, 4),
+                        proof::find_slot(c1, r0, 5),
+                        proof::find_slot(c1, r0, 6),
+                        proof::find_slot(c1, rs, 0),
+                        proof::find_slot(c1, rs, 1),
+                    ) {
+                        (Some(dev_id), Some(p_site), Some(b_site), Some(grp), Some(s_id), Some(s_nm)) => {
+                            let alts = if is_disj {
+                                [[(p_site, s_id, False)], [(b_site, s_id, False)]]
+                            } else {
+                                [[(p_site, s_id, False)]]
+                            };
+                            match proof::resolve_reference_mode(c1, r0, rs, alts, [s_id, s_nm], is_left) {
+                                Err(_) => acc1,
+                                Ok((cj, rj)) => {
+                                    let rkey = match proof::find_slot(cj, rj, 0) { Some(s) => s, None => -1 };
+                                    let rname = match proof::find_slot(cj, rj, 1) { Some(s) => s, None => -1 };
+                                    run_post_batch(acc1, cj, rj, dev_id, grp, rkey, rname, cfg, `resolve/disj=\{bstr(is_disj)}/L=\{bstr(is_left)}`)
+                                },
+                            }
+                        },
+                        _ => acc1,
+                    },
+                },
+            }
+        })
+    });
+
+    // 1c. associate_priority: DEV -> SITE (primary p_site, secondary b_site)
+    let c_prio = array::fold([False, True], c_res, fn(acc0, is_left) {
+        match proof::scan(proof::new_ctx(m), 1) {
+            Err(_) => acc0,
+            Ok((c0, r0)) => match proof::scan(c0, 0) {
+                Err(_) => acc0,
+                Ok((c1, rs)) => match (
+                    proof::find_slot(c1, r0, 3),
+                    proof::find_slot(c1, r0, 4),
+                    proof::find_slot(c1, r0, 5),
+                    proof::find_slot(c1, r0, 6),
+                    proof::find_slot(c1, rs, 0),
+                    proof::find_slot(c1, rs, 1),
+                ) {
+                    (Some(dev_id), Some(p_site), Some(b_site), Some(grp), Some(s_id), Some(s_nm)) => {
+                        match proof::associate_priority(
+                            c1, r0, rs, s_id, p_site, b_site,
+                            False, None.ty!(Option(Array(reference::PrimaryScope))),
+                            True, True, is_left, [s_id, s_nm],
+                        ) {
+                            Err(_) => acc0,
+                            Ok((cj, rj)) => {
+                                let rkey = match proof::find_slot(cj, rj, 0) { Some(s) => s, None => -1 };
+                                let rname = match proof::find_slot(cj, rj, 1) { Some(s) => s, None => -1 };
+                                run_post_batch(acc0, cj, rj, dev_id, grp, rkey, rname, cfg, `priority/L=\{bstr(is_left)}`)
+                            },
+                        }
+                    },
+                    _ => acc0,
+                },
+            },
+        }
+    });
+
+    // 1d. associate_via_dir: via 0 (KPI->DEV->SITE, N:1) & via 1 (DEV->EDGE->SITE, M:N)
+    array::fold([0, 1], c_prio, fn(acc0, via_id) {
+        let base_ds = if via_id == 0 { 2 } else { 1 };
+        let key_fid = if via_id == 0 { 9 } else { 3 };
+        let grp_fid = if via_id == 0 { 10 } else { 6 };
+        array::fold([False, True], acc0, fn(acc1, is_left) {
+            match proof::scan(proof::new_ctx(m), base_ds) {
+                Err(_) => acc1,
+                Ok((c0, r0)) => match (proof::find_slot(c0, r0, key_fid), proof::find_slot(c0, r0, grp_fid)) {
+                    (Some(ks), Some(gs)) => match proof::associate_via_dir(c0, r0, 0, via_id, is_left, False) {
+                        Err(_) => acc1,
+                        Ok((cj, rj)) => {
+                            let rkey = match proof::find_slot(cj, rj, 0) { Some(s) => s, None => -1 };
+                            let rname = match proof::find_slot(cj, rj, 1) { Some(s) => s, None => -1 };
+                            run_post_batch(acc1, cj, rj, ks, gs, rkey, rname, cfg, `via/v=\{via_id}/L=\{bstr(is_left)}`)
+                        },
+                    },
+                    _ => acc1,
+                },
+            }
+        })
+    })
+};
+
+// ===========================================================================
+// Family 2: scalar_chain
+// ===========================================================================
+
+def push_scalar_with_post: Fn(Array(ProofCase), proof::ProofCtx, Int, Int, Int, Int, Int, Int, sql::SqlEmitCfg, String) -> Array(ProofCase) =
+    fn(acc0, c0, r0, dev_id, lo_sid, hi_sid, ext_lo, ext_hi, cfg, prefix) {
+        let a1 = push_opt_case(acc0, emit_proof_case_ext(c0, r0, cfg, `\{prefix}/none`, ext_lo, ext_hi));
+        let a2 = match proof::group_count(c0, r0, [lo_sid, hi_sid], "cnt") {
+            Err(_) => a1,
+            Ok((cg, rg)) => push_opt_case(a1, emit_proof_case_ext(cg, rg, cfg, `\{prefix}/gc_lh`, ext_lo, ext_hi)),
+        };
+        let a3 = match proof::filter_scalar(c0, r0, scalar::ScalarExpr::Cmp((pred::Comparison::Ne, scalar::ScalarExpr::SlotRef(lo_sid), scalar::ScalarExpr::SlotRef(hi_sid)))) {
+            Err(_) => a2,
+            Ok((cf, rf)) => push_opt_case(a2, emit_proof_case_ext(cf, rf, cfg, `\{prefix}/flt_ne`, ext_lo, ext_hi)),
+        };
+        match proof::order_by(c0, r0, [(lo_sid, True), (hi_sid, True), (dev_id, True)]) {
+            Err(_) => a3,
+            Ok((co, ro)) => push_opt_case(a3, emit_proof_case_ext(co, ro, cfg, `\{prefix}/ord`, ext_lo, ext_hi)),
+        }
+    };
+
+def project_keep_one: Fn(proof::ProofCtx, Int, String, scalar::ScalarExpr) -> Result((proof::ProofCtx, Int, Int), String) =
+    fn(ctx, rel_id, nm, expr) {
+        match proof::rel_at(ctx, rel_id) {
+            Err(e) => Err(e),
+            Ok(rel) => {
+                let sid = proof::slot_count(ctx);
+                let keep = array::push(rel.features.visible_slots, sid);
+                match proof::project_scalars(ctx, rel_id, [(nm, expr)], keep) {
+                    Err(e) => Err(e),
+                    Ok((nc, nr)) => Ok((nc, nr, sid)),
+                }
+            },
+        }
+    };
+
+def build_scalar_chain_cases: Fn() -> Array(ProofCase) = fn() {
+    let m = build_model();
+    let cfg = sqlite_cfg();
+    match proof::scan(proof::new_ctx(m), 1) {
+        Err(_) => empty_cases(),
+        Ok((c0, r0)) => match (
+            proof::find_slot(c0, r0, 3),
+            proof::find_slot(c0, r0, 4),
+            proof::find_slot(c0, r0, 5),
+            proof::find_slot(c0, r0, 7),
+        ) {
+            (Some(dev_id), Some(p_site), Some(b_site), Some(val)) => {
+                let singles: Array((String, scalar::ScalarExpr)) = [
+                    ("least_pb", scalar::ScalarExpr::Least((scalar::ScalarExpr::SlotRef(p_site), scalar::ScalarExpr::SlotRef(b_site)))),
+                    ("great_pb", scalar::ScalarExpr::Greatest((scalar::ScalarExpr::SlotRef(p_site), scalar::ScalarExpr::SlotRef(b_site)))),
+                    ("least_dd", scalar::ScalarExpr::Least((scalar::ScalarExpr::SlotRef(dev_id), scalar::ScalarExpr::SlotRef(dev_id)))),
+                    ("coal_fb", scalar::ScalarExpr::Coalesce((scalar::ScalarExpr::SlotRef(p_site), scalar::ScalarExpr::LitStr("fb")))),
+                    ("coal_pb", scalar::ScalarExpr::Coalesce((scalar::ScalarExpr::SlotRef(p_site), scalar::ScalarExpr::SlotRef(b_site)))),
+                    ("case_nn", scalar::ScalarExpr::CaseWhen((scalar::ScalarExpr::IsSome(scalar::ScalarExpr::SlotRef(p_site)), scalar::ScalarExpr::SlotRef(p_site), scalar::ScalarExpr::SlotRef(dev_id)))),
+                    ("add_1", scalar::ScalarExpr::Add((scalar::ScalarExpr::SlotRef(val), scalar::ScalarExpr::LitInt(1)))),
+                    ("div_0", scalar::ScalarExpr::Div((scalar::ScalarExpr::SlotRef(val), scalar::ScalarExpr::LitInt(0)))),
+                    ("is_some", scalar::ScalarExpr::IsSome(scalar::ScalarExpr::SlotRef(p_site))),
+                    ("is_none", scalar::ScalarExpr::IsNone(scalar::ScalarExpr::SlotRef(p_site))),
+                    ("deny_p", scalar::ScalarExpr::DenyNone(scalar::ScalarExpr::SlotRef(p_site))),
+                    ("deny_least", scalar::ScalarExpr::DenyNone(scalar::ScalarExpr::Least((scalar::ScalarExpr::SlotRef(p_site), scalar::ScalarExpr::SlotRef(b_site))))),
+                ];
+                let c_single = array::fold(singles, empty_cases(), fn(acc, sp) {
+                    match project_keep_one(c0, r0, sp.0, sp.1) {
+                        Err(_) => acc,
+                        Ok((cs, rs, _)) => push_opt_case(acc, emit_proof_case(cs, rs, cfg, `scalar/single/\{sp.0}`)),
+                    }
+                });
+
+                // 2-stage chain: lo = least(p_site, b_site) -> hi = greatest(p_site, b_site)
+                let c_2 = match project_keep_one(c0, r0, "lo", scalar::ScalarExpr::Least((scalar::ScalarExpr::SlotRef(p_site), scalar::ScalarExpr::SlotRef(b_site)))) {
+                    Err(_) => c_single,
+                    Ok((c1, r1, lo_sid)) => match project_keep_one(c1, r1, "hi", scalar::ScalarExpr::Greatest((scalar::ScalarExpr::SlotRef(p_site), scalar::ScalarExpr::SlotRef(b_site)))) {
+                        Err(_) => c_single,
+                        Ok((c2, r2, hi_sid)) => {
+                            let a1 = push_scalar_with_post(c_single, c2, r2, dev_id, lo_sid, hi_sid, lo_sid, hi_sid, cfg, "scalar/chain2");
+                            // 3-stage chain: tag = coalesce(lo, dev_id)
+                            match project_keep_one(c2, r2, "tag", scalar::ScalarExpr::Coalesce((scalar::ScalarExpr::SlotRef(lo_sid), scalar::ScalarExpr::SlotRef(dev_id)))) {
+                                Err(_) => a1,
+                                Ok((c3, r3, tag_sid)) => {
+                                    let a2 = push_scalar_with_post(a1, c3, r3, dev_id, lo_sid, hi_sid, lo_sid, hi_sid, cfg, "scalar/chain3");
+                                    match proof::project(c3, r3, [tag_sid]) {
+                                        Err(_) => a2,
+                                        Ok((cp, rp)) => push_opt_case(a2, emit_proof_case(cp, rp, cfg, "scalar/chain3/proj_tag")),
+                                    }
+                                },
+                            }
+                        },
+                    },
+                };
+
+                // 2-stage chain with CaseWhen depending on stage-1 lo
+                match project_keep_one(c0, r0, "lo", scalar::ScalarExpr::Least((scalar::ScalarExpr::SlotRef(p_site), scalar::ScalarExpr::SlotRef(b_site)))) {
+                    Err(_) => c_2,
+                    Ok((c1, r1, lo_sid)) => {
+                        let cw = scalar::ScalarExpr::CaseWhen((
+                            scalar::ScalarExpr::IsSome(scalar::ScalarExpr::SlotRef(lo_sid)),
+                            scalar::ScalarExpr::SlotRef(lo_sid),
+                            scalar::ScalarExpr::SlotRef(dev_id),
+                        ));
+                        match project_keep_one(c1, r1, "label", cw) {
+                            Err(_) => c_2,
+                            Ok((c2, r2, lbl_sid)) => push_scalar_with_post(c_2, c2, r2, dev_id, lo_sid, lbl_sid, -1, -1, cfg, "scalar/chain_cw"),
+                        }
+                    },
+                }
+            },
+            _ => empty_cases(),
+        }
+    }
+};
+
+// ===========================================================================
+// Family 3: bounds_order
+// ===========================================================================
+
+def apply_bounds_pipe: Fn(proof::ProofCtx, Int, Int, Int, Int, Int, String) -> Result((proof::ProofCtx, Int), String) =
+    fn(c0, r0, key_sid, grp_sid, val_sid, status_sid, pipe) {
+        match pipe {
+            "none" => Ok((c0, r0)),
+            "f_k1" => proof::filter_const(c0, r0, key_sid, "=", "d1", -1),
+            "f_g1" => if grp_sid >= 0 { proof::filter_const(c0, r0, grp_sid, "=", "g1", -1) } else { Err("no grp") },
+            "f_knull" => proof::filter_null(c0, r0, key_sid),
+            "f_gnn" => if grp_sid >= 0 { proof::filter_nonnull(c0, r0, grp_sid) } else { Err("no grp") },
+            "gc_empty" => proof::group_count(c0, r0, empty_ints(), "n"),
+            "gc_status" => if status_sid >= 0 { proof::group_count(c0, r0, [status_sid], "n") } else { Err("no status") },
+            "gc_grp" => if grp_sid >= 0 { proof::group_count(c0, r0, [grp_sid], "n") } else { Err("no grp") },
+            "distinct" => proof::distinct(c0, r0),
+            "ord_g" => if grp_sid >= 0 { proof::order_by(c0, r0, [(grp_sid, True)]) } else { Err("no grp") },
+            "ord_gk" => if grp_sid >= 0 { proof::order_by(c0, r0, [(grp_sid, True), (key_sid, True)]) } else { Err("no grp") },
+            "slice_1" => match proof::order_by(c0, r0, [(key_sid, True)]) {
+                Err(e) => Err(e),
+                Ok((co, ro)) => proof::slice(co, ro, 1, 0),
+            },
+            "slice_2" => match proof::order_by(c0, r0, [(key_sid, True)]) {
+                Err(e) => Err(e),
+                Ok((co, ro)) => proof::slice(co, ro, 2, 0),
+            },
+            _ => if grp_sid >= 0 && val_sid >= 0 {
+                proof::top_per(c0, r0, [grp_sid], [(val_sid, False), (key_sid, True)], 1)
+            } else {
+                Err("no grp/val")
+            },
+        }
+    };
+
+def build_bounds_order_cases: Fn() -> Array(ProofCase) = fn() {
+    let m = build_model();
+    let cfg = sqlite_cfg();
+    let pipes = [
+        "none", "f_k1", "f_g1", "f_knull", "f_gnn",
+        "gc_empty", "gc_status", "gc_grp", "distinct",
+        "ord_g", "ord_gk", "slice_1", "slice_2", "top_per",
+    ];
+    // DS 1 (DEV), DS 2 (KPI), DS 4 (NO_GRAIN)
+    array::fold([1, 2, 4], empty_cases(), fn(acc0, ds_id) {
+        let key_fid = match ds_id { 1 => 3, 2 => 9, _ => 14 };
+        let grp_fid = match ds_id { 1 => 6, 2 => 10, _ => 15 };
+        let val_fid = match ds_id { 1 => 7, 2 => 11, _ => 15 };
+        let status_fid = if ds_id == 1 { 8 } else { -1 };
+        match proof::scan(proof::new_ctx(m), ds_id) {
+            Err(_) => acc0,
+            Ok((c0, r0)) => match proof::find_slot(c0, r0, key_fid) {
+                None => acc0,
+                Some(ks) => {
+                    let gs = match proof::find_slot(c0, r0, grp_fid) { Some(s) => s, None => -1 };
+                    let vs = match proof::find_slot(c0, r0, val_fid) { Some(s) => s, None => -1 };
+                    let ss = if status_fid >= 0 { match proof::find_slot(c0, r0, status_fid) { Some(s) => s, None => -1 } } else { -1 };
+                    array::fold(pipes, acc0, fn(acc1, p) {
+                        match apply_bounds_pipe(c0, r0, ks, gs, vs, ss, p) {
+                            Err(_) => acc1,
+                            Ok((cf, rf)) => push_opt_case(acc1, emit_proof_case(cf, rf, cfg, `bounds/ds=\{ds_id}/\{p}`)),
+                        }
+                    })
+                },
+            },
+        }
+    })
+};
+
+type ProofOracleService = struct { _tag: Int };
+
+impl service::TransformService for ProofOracleService {
+    def init = fn(_ctx) { { _tag: 0 }.ty!(Self) };
+    def transform = fn(_self, input) {
+        let req = codec::decode@[Request](input).unwrap!();
+        let cases = match req.method {
+            "fd_join_ref" => build_fd_join_ref_cases(),
+            "scalar_chain" => build_scalar_chain_cases(),
+            "bounds_order" => build_bounds_order_cases(),
+            _ => fail!("unknown proof_oracle method", req.method),
+        };
+        Value::Object({
+            family: Value::String(req.method),
+            cases: codec::encode(cases),
+        })
+    };
+};
+
+@service::ServiceCollection
+pub type MainService = struct {
+    @service::ServiceCollection::slot("oracle/proof")
+    svc: ProofOracleService,
+};
