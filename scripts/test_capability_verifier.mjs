@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { evaluateCaseOutcome } from "./run_capability_cases.mjs";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { computeRunVerdict, evaluateCaseOutcome } from "./run_capability_cases.mjs";
 
 const src = "data result = query! { from(depot::WH as w) |> filter(w.bad == 1) };";
 const badStart = src.indexOf("w.bad");
@@ -108,4 +111,54 @@ const okAccept = evaluateCaseOutcome(
 );
 assert.equal(okAccept.status, "OK-ACCEPT");
 
-console.log("[cap-verifier] ALL 5 FAULT-INJECTION + 2 POSITIVE CONTROLS PASSED");
+// Fault 6: two half-broken diagnostics must NOT combine into OK-REJECT
+const splitCodeSpan = evaluateCaseOutcome(
+  { file: "reject-split.dari", proof: "reject", obligation: "sem", at: "w.bad", strict_span: true, expect_code: "query-filter" },
+  {
+    issues: [
+      { severity: "Error", code: "query-filter", message: "right code wrong span", start_byte: otherStart, end_byte: otherEnd },
+      { severity: "Error", code: "syntax", message: "wrong code right span", start_byte: badStart, end_byte: badEnd },
+    ],
+    batch: { accepted: false, queries: [] },
+  },
+  src,
+);
+assert.equal(splitCodeSpan.status, "FAIL-SPAN-MISMATCH");
+
+// Fault 7: runtime Error diagnostic with batch.accepted=true must NOT pass as OK-ACCEPT
+const runtimeDiagAccept = evaluateCaseOutcome(
+  { file: "accept-rt-diag.dari", proof: "accept", obligation: "rt" },
+  {
+    issues: [],
+    diagnostics: [{ severity: "Error", code: "runtime-error", message: "boom" }],
+    batch: {
+      accepted: true,
+      queries: [{ name: "result", diagnostics: [], result: { plan: { sql: "SELECT 1", bindings: [] } } }],
+    },
+  },
+  src,
+);
+assert.equal(runtimeDiagAccept.status, "FAIL-FALSE-REJECT");
+
+// Fault 8: lengthAudit-only failure must flip computeRunVerdict to exitCode=1
+const zeroTotals = {
+  total: 1, ok_accept: 1, ok_reject: 0, ok_reject_span_match: 0,
+  false_reject: 0, false_accept: 0, blocked_query: 0, blocked_onto: 0,
+  missing_result: 0, missing_diag: 0, wrong_reason: 0, span_mismatch: 0,
+  sql_mismatch: 0, binding_mismatch: 0, internal_error: 0,
+};
+const lenFail = computeRunVerdict(zeroTotals, { total: 10, passed: 9, results: [] });
+assert.equal(lenFail.ok, false);
+assert.equal(lenFail.exitCode, 1);
+assert.equal(lenFail.hasLengthFail, true);
+assert.equal(computeRunVerdict(zeroTotals, { total: 10, passed: 10, results: [] }).exitCode, 0);
+
+// Fault 9: CLI --json mode must propagate failure exit code (05-trait has 1 known optional-Trait failure)
+const runnerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "run_capability_cases.mjs");
+const cli = spawnSync(process.execPath, [runnerPath, "--groups", "05-trait", "--json"], { encoding: "utf8" });
+assert.equal(cli.status, 1, `expected exit code 1 under --json, got ${cli.status}: ${cli.stderr}`);
+const parsed = JSON.parse(cli.stdout);
+assert.equal(parsed.verdict?.exitCode, 1);
+assert.equal(parsed.verdict?.ok, false);
+
+console.log("[cap-verifier] ALL 9 FAULT-INJECTION + 2 POSITIVE CONTROLS PASSED");

@@ -377,7 +377,7 @@ export function evaluateCaseOutcome(e, r, source = "", opts = {}) {
   const hasQueryDiag = queryEntries.some((q) => (q.diagnostics ?? []).some((d) => !d.severity || d.severity === "Error"));
   const hasRuntimeDiag = (r.diagnostics ?? []).some((d) => !d.severity || d.severity === "Error");
   const queryAccept = Boolean(r.batch?.accepted) && queryEntries.length > 0 && hasSql && !hasQueryDiag;
-  const actualAccept = queryAccept && errorIssues.length === 0;
+  const actualAccept = queryAccept && errorIssues.length === 0 && !hasRuntimeDiag;
   const diag = primaryDiagnostic(r, source);
 
   const checkAcceptExtras = () => {
@@ -432,12 +432,17 @@ export function evaluateCaseOutcome(e, r, source = "", opts = {}) {
     const expectedCodes = e.expect_code
       ? (Array.isArray(e.expect_code) ? e.expect_code : [e.expect_code])
       : null;
-    const codeOk = !expectedCodes || diag.all.some((d) => expectedCodes.includes(d.code));
-    const stageOk = !e.reject_stage || diag.all.some((d) => (d.code ?? "").includes(e.reject_stage));
+    const matchesReason = (d) => {
+      const cOk = !expectedCodes || expectedCodes.includes(d.code);
+      const sOk = !e.reject_stage || (d.code ?? "").includes(e.reject_stage);
+      return cOk && sOk;
+    };
+    const matchesSpan = (d) => Boolean(d.snippet && (d.snippet.includes(e.at) || e.at.includes(d.snippet)));
+    const reasonMatch = diag.all.some(matchesReason);
     if (e.at && diag) {
-      spanMatch = diag.all.some((d) => d.snippet && (d.snippet.includes(e.at) || e.at.includes(d.snippet)));
+      spanMatch = diag.all.some((d) => matchesReason(d) && matchesSpan(d));
     }
-    if (!codeOk || !stageOk) {
+    if (!reasonMatch) {
       status = "FAIL-WRONG-REASON";
     } else if (e.strict_span && e.at && spanMatch === false) {
       status = "FAIL-SPAN-MISMATCH";
@@ -460,6 +465,26 @@ export function evaluateCaseOutcome(e, r, source = "", opts = {}) {
     parameters,
     diag: finalDiag,
   };
+}
+
+export function computeRunVerdict(totals, lengthAudit = null) {
+  const hasExtraFail =
+    (totals.missing_result ?? 0) > 0 ||
+    (totals.missing_diag ?? 0) > 0 ||
+    (totals.wrong_reason ?? 0) > 0 ||
+    (totals.span_mismatch ?? 0) > 0 ||
+    (totals.sql_mismatch ?? 0) > 0 ||
+    (totals.binding_mismatch ?? 0) > 0 ||
+    (totals.internal_error ?? 0) > 0;
+  const hasLengthFail = Boolean(lengthAudit && lengthAudit.passed !== lengthAudit.total);
+  const failed =
+    (totals.false_reject ?? 0) > 0 ||
+    (totals.false_accept ?? 0) > 0 ||
+    (totals.blocked_onto ?? 0) > 0 ||
+    (totals.blocked_query ?? 0) > 0 ||
+    hasExtraFail ||
+    hasLengthFail;
+  return { ok: !failed, exitCode: failed ? 1 : 0, hasExtraFail, hasLengthFail };
 }
 
 function main() {
@@ -632,8 +657,11 @@ async function run() {
     }
   }
 
+  const verdict = computeRunVerdict(totals, lengthAudit);
+  process.exitCode = verdict.exitCode;
+
   if (opts.json) {
-    console.log(JSON.stringify({ dialect: opts.dialectExplicit ? opts.dialect : "auto", totals, groups: groupReports, length_audit: lengthAudit }, null, 2));
+    console.log(JSON.stringify({ dialect: opts.dialectExplicit ? opts.dialect : "auto", verdict, totals, groups: groupReports, length_audit: lengthAudit }, null, 2));
     return;
   }
 
@@ -727,10 +755,7 @@ async function run() {
     }
   }
 
-  const hasExtraFail = totals.missing_result > 0 || totals.missing_diag > 0 || totals.wrong_reason > 0 || totals.span_mismatch > 0 || totals.sql_mismatch > 0 || totals.binding_mismatch > 0 || totals.internal_error > 0;
-  if (totals.false_reject > 0 || totals.false_accept > 0 || totals.blocked_onto > 0 || totals.blocked_query > 0 || hasExtraFail) {
-    process.exitCode = 1;
-  }
+  process.exitCode = verdict.exitCode;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

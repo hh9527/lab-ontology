@@ -1,0 +1,344 @@
+// End-to-end Review-20 soundness verification suite.
+// Uses real node:sqlite, capability_runner.wasm (ontoc+daric+onto), finalizeBoundaryTie,
+// and routesByDatasetSymbol.
+//
+// Usage: node vendors/lab-ontology/scripts/test_review20_soundness.mjs
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+const LAB_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const UMBRELLA = path.resolve(LAB_ROOT, "../..");
+const HOST_WASM_PATH = process.env.TELORA_HOST_WASM || path.join(UMBRELLA, "dist", "telora", "telora-host.wasm");
+const RUNNER_WASM = path.join(LAB_ROOT, "dist", "capability_runner.wasm");
+
+const { TeloraWasmGc } = await import(path.join(UMBRELLA, "vendors", "dari", "packages", "dari-model", "src", "telora-wasm-gc.mjs"));
+const { finalizeBoundaryTie } = await import(path.join(UMBRELLA, "vendors", "dari", "packages", "dari-model", "src", "dari-integration.ts"));
+const { routesByDatasetSymbol } = await import(path.join(UMBRELLA, "vendors", "dari", "packages", "dari-model", "src", "dataset-routes.ts"));
+
+const rt = new TeloraWasmGc(fs.readFileSync(RUNNER_WASM), fs.readFileSync(HOST_WASM_PATH));
+
+function compileGroup(namespace, ontoSource, cases, dialect = "Sqlite") {
+  const resp = rt.request("cap/run", {
+    method: "run_group",
+    input: { namespace, onto_source: ontoSource.trimStart(), dialect, cases },
+  });
+  const payload = resp.ok ?? resp;
+  assert.equal(payload?.ok, true, `ontoc failed: ${payload?.onto_error ?? JSON.stringify(payload)}`);
+  return new Map((payload.results ?? []).map((r) => [r.file, r]));
+}
+
+function getPlan(res, name = "result") {
+  assert.equal(res?.batch?.accepted, true, `query ${name} rejected: ${JSON.stringify(res?.issues ?? res?.diagnostics ?? res)}`);
+  const q = (res.batch.queries ?? []).find((x) => x.name === name) ?? res.batch.queries?.[0];
+  assert.ok(q?.result?.plan?.sql, `missing SQL for ${name}`);
+  return q.result;
+}
+
+// =========================================================================
+// 1. P0: is_member subset directionality, 3VL-safe complement, scope guard,
+//    and pruned-empty column shape preservation on real SQLite.
+// =========================================================================
+{
+  const ontoSrc = `
+ontology r20;
+
+domain PonCls {
+  term OLT;
+  term ONU;
+}
+
+default codec for PonCls : Text {
+  OLT = "OLT";
+  ONU = "ONU";
+}
+
+dataset NET_DEV from "t_net" {
+  id: Text from "id";
+  sortable id;
+  name: Text from "name";
+  policy name(filter, group, sort);
+  grain(id);
+}
+
+dataset PON_DEV from "t_pon" {
+  id: Text from "id";
+  sortable id;
+  name: Text from "name";
+  policy name(filter, group, sort);
+  classification: PonCls? from "cls";
+  policy classification(filter, group);
+  grain(id);
+}
+
+subset PON_OLT of PON_DEV where classification == OLT;
+subset PON_ONU of PON_DEV where classification == ONU;
+
+trait Device {
+  id: Text;
+  name: Text;
+  grain(id);
+}
+
+impl Device for NET_DEV {
+  id = id;
+  name = name;
+}
+
+impl Device for PON_DEV {
+  id = id;
+  name = name;
+}
+
+unionset ALL_DEVICES of Device {
+  member NET_DEV;
+  member PON_DEV;
+}
+`;
+  const results = compileGroup("r20", ontoSrc, [
+    {
+      file: "pos.dari",
+      source: `data result = query! { from(r20::ALL_DEVICES as d) |> filter(is_member(r20::PON_OLT)) |> project({ id: d.id, name: d.name }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "neg.dari",
+      source: `data result = query! { from(r20::ALL_DEVICES as d) |> filter(!is_member(r20::PON_OLT)) |> project({ id: d.id, name: d.name }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "after_slice.dari",
+      source: `data result = query! { from(r20::ALL_DEVICES as d) |> order_by(asc(d.id)) |> top(1) |> filter(is_member(r20::PON_OLT)) };`,
+    },
+    {
+      file: "empty_proj.dari",
+      source: `data result = query! { from(r20::ALL_DEVICES as d) |> filter(is_member(r20::PON_OLT)) |> filter(!is_member(r20::PON_OLT)) |> project({ id: d.id, name: d.name }) };`,
+    },
+    {
+      file: "empty_grp.dari",
+      source: `data result = query! { from(r20::ALL_DEVICES as d) |> filter(is_member(r20::PON_OLT)) |> filter(!is_member(r20::PON_OLT)) |> group_by({ name: d.name }) |> project({ name: $.name, n: count() }) };`,
+    },
+    {
+      file: "empty_cnt.dari",
+      source: `data result = query! { from(r20::ALL_DEVICES as d) |> filter(is_member(r20::PON_OLT)) |> filter(!is_member(r20::PON_OLT)) |> group_by({}) |> project({ n: count() }) };`,
+    },
+  ]);
+
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE t_net (id TEXT PRIMARY KEY, name TEXT);
+    CREATE TABLE t_pon (id TEXT PRIMARY KEY, name TEXT, cls TEXT);
+    INSERT INTO t_net VALUES ('net-1', 'SW-1');
+    INSERT INTO t_pon VALUES ('olt-1', 'OLT-1', 'OLT');
+    INSERT INTO t_pon VALUES ('onu-1', 'ONU-1', 'ONU');
+    INSERT INTO t_pon VALUES ('null-1', 'UNK-1', NULL);
+  `);
+
+  const posPlan = getPlan(results.get("pos.dari"));
+  const negPlan = getPlan(results.get("neg.dari"));
+  const posRows = db.prepare(posPlan.plan.sql).all();
+  const negRows = db.prepare(negPlan.plan.sql).all();
+
+  const posIds = posRows.map((r) => r.id);
+  const negIds = negRows.map((r) => r.id);
+  assert.deepEqual(posIds, ["olt-1"], `is_member(PON_OLT) wrong rows: ${JSON.stringify(posIds)}`);
+  assert.deepEqual(negIds, ["net-1", "null-1", "onu-1"], `!is_member(PON_OLT) must keep ONU, NULL-cls, and NET: ${JSON.stringify(negIds)}`);
+
+  const overlap = posIds.filter((x) => negIds.includes(x));
+  assert.deepEqual(overlap, [], "positive and negative partitions must be disjoint");
+  assert.deepEqual([...posIds, ...negIds].sort(), ["net-1", "null-1", "olt-1", "onu-1"], "union must recover all 4 input rows");
+
+  // Scope guard: top(1) |> filter(is_member(...)) must be rejected.
+  const sliceRes = results.get("after_slice.dari");
+  assert.equal(sliceRes?.batch?.accepted, false, "is_member after top(1) MUST be rejected");
+  const sliceMsg = JSON.stringify(sliceRes?.issues ?? sliceRes?.diagnostics ?? sliceRes);
+  assert.match(sliceMsg, /slice/i, `expected slice guard message, got: ${sliceMsg}`);
+
+  // Pruned-empty column shape into project, group_by, and global count().
+  const emptyProjRows = db.prepare(getPlan(results.get("empty_proj.dari")).plan.sql).all();
+  assert.deepEqual(emptyProjRows, [], "empty project must return 0 rows");
+  const emptyGrpRows = db.prepare(getPlan(results.get("empty_grp.dari")).plan.sql).all();
+  assert.deepEqual(emptyGrpRows, [], "empty group_by must return 0 rows");
+  const emptyCntRows = db.prepare(getPlan(results.get("empty_cnt.dari")).plan.sql).all();
+  assert.equal(emptyCntRows.length, 1, "empty global count must return 1 row");
+  assert.equal(Number(emptyCntRows[0].n), 0, "empty global count must equal 0");
+
+  db.close();
+  console.log("[review20] 1. is_member subset partition + 3VL NULL + slice guard + empty shape: PASS");
+}
+
+// =========================================================================
+// 2. P1: include_empty chunking (500, 501, 1000 pass on SQLite; 1001 rejected)
+//    & 3. P1: 101-value viewport bounds (0 <= min_rows <= max_rows === 100).
+// =========================================================================
+function makeEnumOnto(n) {
+  const terms = Array.from({ length: n }, (_, i) => `  term V${i};`).join("\n");
+  const maps = Array.from({ length: n }, (_, i) => `  V${i} = "V${i}";`).join("\n");
+  return `
+ontology e${n};
+
+domain Code {
+  complete;
+${terms}
+}
+
+default codec for Code : Text {
+${maps}
+}
+
+dataset ITEM from "t_item" {
+  id: Text from "id";
+  sortable id;
+  code: Code? from "code";
+  policy code(filter, group, sort);
+  grain(id);
+}
+`;
+}
+
+for (const n of [101, 500, 501, 1000, 1001]) {
+  const ns = `e${n}`;
+  const cases = [
+    {
+      file: "ie.dari",
+      source: `data result = query! { from(${ns}::ITEM as x) |> group_by({ code: x.code }) |> project({ code: $.code, n: count() }) |> include_empty() |> order_by(asc($.code)) };`,
+    },
+  ];
+  if (n === 101) {
+    cases.push({
+      file: "vp.dari",
+      source: `data result = query! { from(${ns}::ITEM as x) |> group_by({ code: x.code }) |> project({ code: $.code, n: count() }) |> include_empty() |> order_by(asc($.code)) |> fit_to_view() };`,
+    });
+  }
+  const results = compileGroup(ns, makeEnumOnto(n), cases);
+  if (n === 1001) {
+    assert.equal(results.get("ie.dari")?.batch?.accepted, false, "1001-value include_empty must be rejected");
+    continue;
+  }
+  const iePlan = getPlan(results.get("ie.dari"));
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE t_item (id TEXT PRIMARY KEY, code TEXT);`);
+  db.prepare(`INSERT INTO t_item VALUES ('a', 'V0'), ('b', 'V0'), ('c', NULL);`).run();
+  const rows = db.prepare(iePlan.plan.sql).all();
+  assert.equal(rows.length, n + 1, `expected ${n + 1} rows (incl. NULL group) for n=${n}, got ${rows.length}`);
+  const rowV0 = rows.find((r) => r.code === "V0");
+  const rowV1 = rows.find((r) => r.code === "V1");
+  const rowNull = rows.find((r) => r.code === null);
+  assert.equal(Number(rowV0?.n), 2, `n=${n}: V0 count should be 2`);
+  assert.equal(Number(rowV1?.n), 0, `n=${n}: V1 count should be 0`);
+  assert.equal(Number(rowNull?.n), 1, `n=${n}: NULL group count should be 1`);
+  db.close();
+
+  if (n === 101) {
+    const vpRes = getPlan(results.get("vp.dari"));
+    assert.equal(vpRes.plan.container, "viewport", "expected viewport container");
+    assert.equal(vpRes.plan.min_rows, 0, `viewport min_rows must be 0, got ${vpRes.plan.min_rows}`);
+    assert.equal(vpRes.plan.max_rows, 100, `viewport max_rows must be 100, got ${vpRes.plan.max_rows}`);
+    assert.ok(0 <= vpRes.plan.min_rows && vpRes.plan.min_rows <= vpRes.plan.max_rows, "must satisfy 0 <= min_rows <= max_rows");
+    assert.ok(typeof vpRes.plan.total_sql === "string" && vpRes.plan.total_sql.length > 0, "viewport must preserve total_sql");
+  }
+}
+console.log("[review20] 2. include_empty 101/500/501/1000 SQLite + 1001 reject: PASS");
+console.log("[review20] 3. 101-value viewport bounds 0 <= min_rows(0) <= max_rows(100): PASS");
+
+// =========================================================================
+// 4. P2: finalizeBoundaryTie distinguishes real NULL from missing column.
+// =========================================================================
+{
+  const nullTie = finalizeBoundaryTie(
+    [{ score: null, name: "a" }, { score: null, name: "b" }],
+    [{ name: "score" }, { name: "name" }],
+    { limit: 1, keys: ["score"], display_keys: ["score"] },
+  );
+  assert.equal(nullTie.boundaryTie?.tied, true, "two real nulls must tie");
+  assert.equal(nullTie.rows.length, 1);
+
+  assert.throws(
+    () => finalizeBoundaryTie(
+      [{ name: "a" }, { score: null, name: "b" }],
+      [{ name: "name" }],
+      { limit: 1, keys: ["score"], display_keys: ["score"] },
+    ),
+    /score/,
+    "missing probe column on row A must throw naming 'score'",
+  );
+  assert.throws(
+    () => finalizeBoundaryTie(
+      [{ score: 1, name: "a" }, { score: undefined, name: "b" }],
+      [{ name: "name" }],
+      { limit: 1, keys: ["score"], display_keys: ["score"] },
+    ),
+    /score/,
+    "undefined probe column on row B must throw naming 'score'",
+  );
+  console.log("[review20] 4. finalizeBoundaryTie real null vs missing column: PASS");
+}
+
+// =========================================================================
+// 5. P2: dataset-routes unionCoverage isolated per union for same relation name.
+// =========================================================================
+{
+  const graph = {
+    points: [],
+    datasets: {
+      M1: { symbol: "demo::M1" },
+      M2: { symbol: "demo::M2" },
+      M3: { symbol: "demo::M3" },
+      M4: { symbol: "demo::M4" },
+      TGT: { symbol: "demo::TGT" },
+    },
+    abstractDatasetUnions: new Map([
+      ["unions/UA", {
+        id: "unions/UA",
+        all: "demo::UNION_A",
+        datasets: ["M1", "M2"],
+        relations: [
+          {
+            symbol: "shared_rel",
+            peer: "TGT",
+            fromRole: "shared_rel",
+            toRole: "src_a",
+            cardinality: { from: "Many0", to: "One" },
+            members: [
+              { dataset: "M1", absent: false },
+              { dataset: "M2", absent: true },
+            ],
+          },
+        ],
+      }],
+      ["unions/UB", {
+        id: "unions/UB",
+        all: "demo::UNION_B",
+        datasets: ["M3", "M4"],
+        relations: [
+          {
+            symbol: "shared_rel",
+            peer: "TGT",
+            fromRole: "shared_rel",
+            toRole: "src_b",
+            cardinality: { from: "Many0", to: "One" },
+            members: [
+              { dataset: "M3", absent: false },
+              { dataset: "M4", absent: false },
+            ],
+          },
+        ],
+      }],
+    ]),
+  };
+  const inspect = async (pts) => Object.fromEntries(
+    pts.map((p) => {
+      if (p.symbol) return [p.symbol, { knowledgeId: "datasets/" + p.symbol.split("::")[1] }];
+      return [p.id, { symbol: "demo::" + p.id.replace(/^datasets\//, "") }];
+    }),
+  );
+  const resA = await routesByDatasetSymbol(graph, { from: "demo::UNION_A", to: "demo::TGT" }, inspect);
+  const resB = await routesByDatasetSymbol(graph, { from: "demo::UNION_B", to: "demo::TGT" }, inspect);
+
+  assert.deepEqual(resA.unionCoverage?.["unions/UA\0shared_rel"]?.absent, ["demo::M2"], "UNION_A must report M2 absent");
+  assert.equal(resB.unionCoverage?.["unions/UB\0shared_rel"], undefined, "UNION_B has complete coverage; must not inherit UNION_A absent member");
+  assert.deepEqual(resB.pathSummaries?.[0]?.absentMembers, [], "UNION_B pathSummary must not leak UNION_A absent member");
+  console.log("[review20] 5. dataset-routes cross-union same-name relation isolation: PASS");
+}
+
+console.log("[review20] ALL 5 REVIEW-20 SOUNDNESS CHECKS PASSED");
