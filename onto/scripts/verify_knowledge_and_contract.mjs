@@ -112,7 +112,11 @@ const relIds = Object.keys(graph.relations);
 const { semanticId, encodePart } = dariModel;
 const catalogPoints = [
   ...dsIds.map((dataset) => ({ id: semanticId("datasets/" + encodePart(dataset)), kind: "Dataset", dataset })),
-  ...tyIds.map((type) => ({ id: semanticId("types/" + encodePart(type)), kind: "Type", type })),
+  ...tyIds.map((t) => {
+    const key = semanticId("types/" + encodePart(t));
+    const canonical = index.canonicalTypeIds?.get(key);
+    return { id: key, kind: "Type", type: canonical ? "types/" + encodePart(canonical) : key };
+  }),
   ...relIds.map((relation) => ({ id: semanticId("relations/" + encodePart(relation)), kind: "Relation", relation })),
 ];
 const contracts = infoContracts(index.contractModel, catalogPoints);
@@ -121,20 +125,28 @@ const tyCat = typeCatalog(graph, "ic", contracts);
 const relCat = relationCatalog(graph, "ic", contracts);
 const unitCat = unitCatalog("ic");
 assert.ok(dsCat && dsCat.includes("NETWORK_DEVICE"), "datasetCatalog must list NETWORK_DEVICE");
-assert.ok(tyCat && tyCat.length > 0, "typeCatalog must be non-empty");
+assert.ok(tyCat && tyCat.length > 1000, `typeCatalog expected >1000B listing enum types, got ${tyCat?.length}`);
 assert.ok(relCat && relCat.length > 0, "relationCatalog must be non-empty");
 assert.ok(unitCat && unitCat.includes("Watts"), "unitCatalog must list Watts");
 
 const concepts = discoverConcepts(graph, {
   queries: [
-    { entity: "ic::NETWORK_DEVICE", member: ["ip_address"] },
-    { entity: "ic::CURRENT_ALARM" },
-    { entity: "ic::SITE" },
-    { entity: "ic::PHYSICAL_LINK" },
+    { entity: "NETWORK_DEVICE", member: ["ip_address"] },
+    { entity: "CURRENT_ALARM" },
+    { entity: "SITE" },
+    { entity: "PHYSICAL_LINK" },
+    { entity: "网络设备" },
+    { entity: "告警" },
+    { entity: "站点" },
   ],
 });
-assert.ok(concepts && Array.isArray(concepts.queries) && concepts.queries.length === 4, "discoverConcepts must return 4 query results");
-assert.ok(concepts.queries.every((q) => (q.datasets?.length ?? 0) > 0 || (q.results?.length ?? 0) > 0 || (q.nearCandidates?.length ?? 0) > 0), `discoverConcepts missing hits: ${JSON.stringify(concepts.queries).slice(0, 600)}`);
+assert.ok(concepts && Array.isArray(concepts.queries) && concepts.queries.length === 7, "discoverConcepts must return 7 query results");
+for (const q of concepts.queries) {
+  const hits = (q.datasets?.length ?? 0) + (q.results?.length ?? 0);
+  if (["NETWORK_DEVICE", "CURRENT_ALARM", "SITE", "PHYSICAL_LINK"].includes(q.query.entity)) {
+    assert.ok(hits > 0, `discoverConcepts expected direct hits for ${q.query.entity}, got ${JSON.stringify(q).slice(0, 400)}`);
+  }
+}
 console.log(`[verify] discoverConcepts hits: ${concepts.queries.map((q) => `${q.query.entity}=ds:${q.datasets.length}/res:${q.results.length}/near:${q.nearCandidates?.length ?? 0}`).join(", ")}`);
 
 const sampleIds = ["datasets/network_device", "datasets/site", "datasets/current_alarm"].map(semanticId);

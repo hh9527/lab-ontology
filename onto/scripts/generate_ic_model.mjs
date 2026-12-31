@@ -646,11 +646,12 @@ function buildDatasetMembers(ds) {
       ? { encoding: storage === "EpochMillis" ? "EpochMillis" : "DateTimeUtc", semantics: "EventTime" }
       : null;
 
+    const kDeclaredType = ic.domains.has(logical) ? `ic::${logical}` : logical;
     kFields.push({
       name: f.name,
       column: f.column,
       nullable: f.nullable,
-      declared_type: logical,
+      declared_type: kDeclaredType,
       ...(timeRole ? { time: timeRole } : {}),
     });
 
@@ -664,7 +665,7 @@ function buildDatasetMembers(ds) {
       groupable,
       ops: filters,
       canonical_order: [],
-      ty: logical,
+      ty: kDeclaredType,
     });
 
     if (isMeasure) {
@@ -679,10 +680,16 @@ function buildDatasetMembers(ds) {
   return { members, kFields, kDims, kMeasures, fieldNotes, catTable };
 }
 
+const knowledgeEntities = [];
 for (const ds of ic.datasets.values()) {
   concreteDatasetIds.add(ds.id);
   const { members, kFields, kDims, kMeasures, fieldNotes, catTable } = buildDatasetMembers(ds);
   const grainKeys = ds.grain.length > 0 ? ds.grain : (members[0] ? [members[0].id] : []);
+  const subjectField = grainKeys.find((g) => kFields.some((f) => f.name === g)) || kFields[0]?.name || null;
+  const entityId = ds.sym;
+  if (subjectField) {
+    knowledgeEntities.push({ entity: entityId, name: `${entityId}Id`, representation: "String" });
+  }
   contractDatasets.push({
     id: ds.id,
     symbol: `ic::${ds.sym}`,
@@ -708,7 +715,7 @@ for (const ds of ic.datasets.values()) {
   knowledgeDatasets.push({
     id: ds.id,
     description: { label, summary },
-    subjects: [],
+    subjects: subjectField ? [{ entity: entityId, field: subjectField }] : [],
     fields: fieldNotes,
     relation_sources: [],
   });
@@ -1002,7 +1009,7 @@ for (const dom of ic.domains.values()) {
     });
     idx++;
   }
-  knowledgeEnums.push({ name: dom.name, order_by_itag: false, members });
+  knowledgeEnums.push({ name: `ic::${dom.name}`, order_by_itag: false, members });
 }
 
 const knowledgeEnvelope = {
@@ -1010,7 +1017,7 @@ const knowledgeEnvelope = {
     knowledge_contract: "ontology-knowledge-data-v1",
     data: {
       revision: `onto-ic-${contractId.slice(0, 12)}`,
-      entities: [],
+      entities: knowledgeEntities,
       enums: knowledgeEnums,
       quantities: quantityUnits.map((q) => ({ name: q.name, kind: "Newtype", unit: q.quantity, calculations: q.operations })),
       datasets: knowledgeDatasets,
