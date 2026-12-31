@@ -893,6 +893,114 @@ def same_str_list: Fn(Array(String), Array(String)) -> Bool = fn(a, b) {
         && array::all(array::enumerate(a), fn(p) { p.1 == b[p.0] })
 };
 
+def has_dup_nonempty_lower: Fn(Array(Option(String))) -> Bool = fn(names) {
+    let lowers = array::flat_map(names, fn(onm) {
+        match onm {
+            Some(nm) => [ascii_lower(nm)],
+            None => [].ty!(Array(String)),
+        }
+    });
+    let uniq = array::fold(lowers, [].ty!(Array(String)), fn(acc, s) {
+        if array::any(acc, fn(x) { x == s }) { acc } else { array::push(acc, s) }
+    });
+    array::length(uniq) < array::length(lowers)
+};
+
+def node_output_names: Fn(QueryNode) -> Option(Array(Option(String))) = fn(node) {
+    match node {
+        QueryNode::Raw(_) => None.ty!(Option(Array(Option(String)))),
+        QueryNode::Union(arms) => {
+            if array::length(arms) == 0 {
+                None.ty!(Option(Array(Option(String))))
+            } else {
+                node_output_names(arms[0].body)
+            }
+        },
+        QueryNode::Select(stmt) => {
+            let has_star = array::any(stmt.select_items, fn(si) {
+                match si.expr {
+                    Expr::Star(_) => True,
+                    _ => False,
+                }
+            });
+            if has_star {
+                None.ty!(Option(Array(Option(String))))
+            } else {
+                Some(array::map(stmt.select_items, fn(si) { select_item_output_name(si) }))
+            }
+        },
+    }
+};
+
+def select_unsafe_for_prune: Fn(SelectStmt) -> Bool = fn(stmt) {
+    let has_star = array::any(stmt.select_items, fn(si) {
+        match si.expr {
+            Expr::Star(_) => True,
+            _ => False,
+        }
+    });
+    let ungrouped_agg_or_raw = array::length(stmt.group_bys) == 0
+        && array::any(stmt.select_items, fn(si) { expr_contains_agg(si.expr) || expr_contains_raw(si.expr) });
+    let has_unqual_ord_or_grp = array::any(stmt.order_bys, fn(oi) { expr_has_unqualified_col_or_raw(oi.expr) })
+        || array::any(stmt.group_bys, fn(g) { expr_has_unqualified_col_or_raw(g) });
+    stmt.distinct || has_star || ungrouped_agg_or_raw || has_unqual_ord_or_grp
+};
+
+def try_prune_select_by_positions: Fn(SelectStmt, Array(Int), Int) -> Option(QueryNode) =
+    fn(stmt, positions, expected_arity) {
+        if array::length(stmt.select_items) != expected_arity || select_unsafe_for_prune(stmt) {
+            None.ty!(Option(QueryNode))
+        } else {
+            let partitioned = array::fold(array::enumerate(stmt.select_items), ([].ty!(Array(SelectItem)), False), fn(acc, p) {
+                let keep = array::any(positions, fn(pos) { pos == p.0 });
+                if keep {
+                    (array::push(acc.0, p.1), acc.1)
+                } else {
+                    let bad_drop = expr_contains_param(p.1.expr) || expr_contains_raw(p.1.expr);
+                    (acc.0, acc.1 || bad_drop)
+                }
+            });
+            if partitioned.1 {
+                None.ty!(Option(QueryNode))
+            } else {
+                let final_items = if array::length(partitioned.0) == 0 {
+                    [item(lit_int(1))]
+                } else {
+                    partitioned.0
+                };
+                Some(QueryNode::Select(stmt <~ { select_items: final_items }))
+            }
+        }
+    };
+
+def try_prune_node_by_positions: Fn(QueryNode, Array(Int), Int) -> Option(QueryNode) =
+    fn(node, positions, expected_arity) {
+        match node {
+            QueryNode::Raw(_) => None.ty!(Option(QueryNode)),
+            QueryNode::Select(stmt) => try_prune_select_by_positions(stmt, positions, expected_arity),
+            QueryNode::Union(arms) => {
+                let n = array::length(arms);
+                if n == 0 || (n > 1 && array::any(arms, fn(a) { a.distinct })) {
+                    None.ty!(Option(QueryNode))
+                } else {
+                    let res = array::fold(arms, Some([].ty!(Array(UnionArm))), fn(acc, arm) {
+                        match acc {
+                            None => None.ty!(Option(Array(UnionArm))),
+                            Some(out) => match try_prune_node_by_positions(arm.body, positions, expected_arity) {
+                                None => None.ty!(Option(Array(UnionArm))),
+                                Some(pb) => Some(array::push(out, { distinct: arm.distinct, body: pb })),
+                            },
+                        }
+                    });
+                    match res {
+                        Some(pruned_arms) => Some(QueryNode::Union(pruned_arms)),
+                        None => None.ty!(Option(QueryNode)),
+                    }
+                }
+            },
+        }
+    };
+
 def try_prune_node_cols: Fn(QueryNode, Array(String)) -> Option((QueryNode, Array(String))) =
     fn(node, needed_lc) {
         match node {
@@ -910,40 +1018,53 @@ def try_prune_node_cols: Fn(QueryNode, Array(String)) -> Option((QueryNode, Arra
                     // UNION (distinct) deduplicates across ALL output columns before projection.
                     None.ty!(Option((QueryNode, Array(String))))
                 } else {
-                    let res = array::fold(arms, Some(([].ty!(Array(UnionArm)), None.ty!(Option(Array(String))))), fn(acc, arm) {
-                        match acc {
-                            None => None.ty!(Option((Array(UnionArm), Option(Array(String))))),
-                            Some((out_arms, ref_cols)) => match try_prune_node_cols(arm.body, needed_lc) {
-                                None => None.ty!(Option((Array(UnionArm), Option(Array(String))))),
-                                Some((pruned_body, cols_i)) => match ref_cols {
-                                    None => Some((array::push(out_arms, { distinct: arm.distinct, body: pruned_body }), Some(cols_i))),
-                                    Some(cols_0) => if same_str_list(cols_0, cols_i) {
-                                        Some((array::push(out_arms, { distinct: arm.distinct, body: pruned_body }), Some(cols_0)))
-                                    } else {
-                                        None.ty!(Option((Array(UnionArm), Option(Array(String)))))
+                    // SQL UNION ALL resolves output column names from arm 0 and aligns all arms BY POSITION.
+                    match node_output_names(arms[0].body) {
+                        None => None.ty!(Option((QueryNode, Array(String)))),
+                        Some(names0) => {
+                            let arity = array::length(names0);
+                            if arity == 0 || has_dup_nonempty_lower(names0) {
+                                None.ty!(Option((QueryNode, Array(String))))
+                            } else {
+                                let positions = array::flat_map(array::enumerate(names0), fn(p) {
+                                    let keep = match p.1 {
+                                        Some(nm) => array::any(needed_lc, fn(want) { want == ascii_lower(nm) }),
+                                        None => True,
+                                    };
+                                    if keep { [p.0] } else { [].ty!(Array(Int)) }
+                                });
+                                let res = array::fold(arms, Some([].ty!(Array(UnionArm))), fn(acc, arm) {
+                                    match acc {
+                                        None => None.ty!(Option(Array(UnionArm))),
+                                        Some(out_arms) => match try_prune_node_by_positions(arm.body, positions, arity) {
+                                            None => None.ty!(Option(Array(UnionArm))),
+                                            Some(pruned_body) => Some(array::push(out_arms, { distinct: arm.distinct, body: pruned_body })),
+                                        },
+                                    }
+                                });
+                                match res {
+                                    None => None.ty!(Option((QueryNode, Array(String)))),
+                                    Some(pruned_arms) => {
+                                        let kept_names = if array::length(positions) == 0 {
+                                            ["__anon"]
+                                        } else {
+                                            array::map(positions, fn(pos) {
+                                                match names0[pos] {
+                                                    Some(nm) => ascii_lower(nm),
+                                                    None => "__anon",
+                                                }
+                                            })
+                                        };
+                                        Some((QueryNode::Union(pruned_arms), kept_names))
                                     },
-                                },
-                            },
-                        }
-                    });
-                    match res {
-                        Some((pruned_arms, Some(cols_0))) => Some((QueryNode::Union(pruned_arms), cols_0)),
-                        _ => None.ty!(Option((QueryNode, Array(String)))),
+                                }
+                            }
+                        },
                     }
                 }
             },
             QueryNode::Select(stmt) => {
-                let has_star = array::any(stmt.select_items, fn(si) {
-                    match si.expr {
-                        Expr::Star(_) => True,
-                        _ => False,
-                    }
-                });
-                let ungrouped_agg_or_raw = array::length(stmt.group_bys) == 0
-                    && array::any(stmt.select_items, fn(si) { expr_contains_agg(si.expr) || expr_contains_raw(si.expr) });
-                let has_unqual_ord_or_grp = array::any(stmt.order_bys, fn(oi) { expr_has_unqualified_col_or_raw(oi.expr) })
-                    || array::any(stmt.group_bys, fn(g) { expr_has_unqualified_col_or_raw(g) });
-                if stmt.distinct || has_star || ungrouped_agg_or_raw || has_unqual_ord_or_grp {
+                if select_unsafe_for_prune(stmt) {
                     None.ty!(Option((QueryNode, Array(String))))
                 } else {
                     let partitioned = array::fold(stmt.select_items, ([].ty!(Array(SelectItem)), False), fn(acc, si) {

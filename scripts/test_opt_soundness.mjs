@@ -352,4 +352,36 @@ function runRows(db, qObj, label) {
   console.log("[opt-soundness] #6 least/greatest symmetric NULL + unordered pair PASSED");
 }
 
+// ---------------------------------------------------------------------------
+// #7 Review-11: UNION ALL column pruning by position (swapped arm-1 names)
+// ---------------------------------------------------------------------------
+{
+  const optWasm = path.join(LAB_ROOT, "dist", "sql_opt_oracle_runner.wasm");
+  if (!fs.existsSync(optWasm)) {
+    throw new Error(`Missing ${optWasm}; run node scripts/oracle_sql_optimizer.mjs --rebuild first`);
+  }
+  const { TeloraWasmGc } = await import(
+    path.join(UMBRELLA, "vendors", "dari", "packages", "dari-model", "src", "telora-wasm-gc.mjs")
+  );
+  const rt = new TeloraWasmGc(fs.readFileSync(optWasm), fs.readFileSync(HOST_WASM));
+  const resp = rt.request("oracle/sql", { method: "prune", input: {} });
+  assert.equal(Boolean(resp.error), false, `sql_opt prune failed: ${JSON.stringify(resp.diagnostics)}`);
+  const c = (resp.ok.cases ?? []).find((x) => x.id === "prune/union_pos/pk=1/n=0");
+  assert.ok(c, "Expected case prune/union_pos/pk=1/n=0");
+  assert.notEqual(c.sql_opt, c.sql_ref, "Expected positional UNION ALL pruning to fire on pk=1/n=0");
+
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE t_a (city TEXT, grp TEXT);
+    CREATE TABLE t_b (city TEXT, grp TEXT);
+    INSERT INTO t_a VALUES ('A', '1');
+    INSERT INTO t_b VALUES ('B', '2');
+  `);
+  const refVals = db.prepare(c.sql_ref).all().map((r) => String(Object.values(r)[0])).sort();
+  const optVals = db.prepare(c.sql_opt).all().map((r) => String(Object.values(r)[0])).sort();
+  assert.deepEqual(refVals, ["2", "A"], `Expected ref multiset [2, A], got ${JSON.stringify(refVals)}`);
+  assert.deepEqual(optVals, ["2", "A"], `Expected opt multiset [2, A], got ${JSON.stringify(optVals)}\nOPT: ${c.sql_opt}`);
+  console.log("[opt-soundness] #7 UNION ALL swapped column positions PASSED");
+}
+
 console.log("[opt-soundness] ALL CHECKS PASSED");
