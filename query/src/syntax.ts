@@ -14,7 +14,7 @@ export function tokenize(source:string):Token[]{
 export function scanTokens(source:string,start:number,block:boolean):Token[]{
  let depth=0;
  const ts:Token[]=[];
- const re=/\s+|#[^\n]*|"(?:\\.|[^"\\])*"|\d+(?:\.\d+)?|[A-Za-z_][A-Za-z_0-9]*|::|\|>|->|==|!=|<=|>=|&&|\|\||[{}()[\],;:.$?=<>!&+*/%-]/gy;
+ const re=/\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|\d+(?:\.\d+)?|[A-Za-z_][A-Za-z_0-9]*|::|\|>|->|==|!=|<=|>=|&&|\|\||[{}()[\],;:.$?=<>!&+*/%-]/gy;
  let offset=start;
  while(offset<source.length){
   re.lastIndex=offset;
@@ -23,9 +23,10 @@ export function scanTokens(source:string,start:number,block:boolean):Token[]{
    if(source[offset]==='"')throw new Fault('Unterminated string literal',offset,{code:'unterminated-string',stage:'syntax',suggestion:'请补全缺失的双引号 "，字符串不能直接换行；如需换行请使用 \\n。'});
    throw new Fault('Unexpected character',offset,{stage:'syntax'});
   }
-  offset=re.lastIndex;
   const text=m[0];
-  if(/^\s|^#/.test(text))continue;
+  if(text==='/'&&source[offset+1]==='*')throw new Fault('Unterminated block comment',offset,{code:'unterminated-comment',stage:'syntax',suggestion:'请补全缺失的块注释结束符 */。'});
+  offset=re.lastIndex;
+  if(/^\s|^\/\/|^\/\*/.test(text))continue;
   const kind=text[0]==='"'?'string':/^\d/.test(text)?'number':/^[A-Za-z_]/.test(text)?'id':'symbol';
   ts.push({text,at:m.index,kind});
   if(block){
