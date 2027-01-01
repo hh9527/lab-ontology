@@ -1204,6 +1204,8 @@ const modelJson = JSON.stringify({
   ds_pred_chain_ds: m.ds_pred_chain_ds ?? [],
   ds_resolved_trait_impls: m.ds_resolved_trait_impls ?? [],
   ds_resolved_rel_roles: m.ds_resolved_rel_roles ?? [],
+  ds_resolved_trait_spans: m.ds_resolved_trait_spans ?? [],
+  ds_resolved_role_spans: m.ds_resolved_role_spans ?? [],
 });
 const predIdsJson = JSON.stringify(preds.map((p) => p[1]));
 const predSqlsJson = JSON.stringify(preds.map((p) => p[2]));
