@@ -52,7 +52,7 @@ trait IsManaged { ref_a: Text; ref_b: Text?; assert unique(ref_a, ref_b); }
 dataset D1 = table "d1" { id: Text from "id"; sn: Text? from "sn"; grain(id); };
 dataset D2 = table "d2" { id: Text from "id"; sn: Text? from "sn"; grain(id); };
 dataset D3 = table "d3" { id: Text from "id"; grain(id); };
-dataset ALL_D = unionset of Base { member D1; member D2; member D3; };
+dataset ALL_D = unionset of Base { member D1; member D2; member D3; assert unique(id); };
 impl Base for D1 { id = id; }
 impl Base for D2 { id = id; }
 impl Base for D3 { id = id; }
@@ -72,7 +72,7 @@ trait Dev { id: Text; grain(id); assert unique(id); }
 dataset NET_DEV = table "nd" { id: Text from "id"; grain(id); };
 dataset PON_DEVICE = table "pd" { id: Text from "id"; kind: Kind from "kind"; grain(id); };
 dataset PON_OLT = subset PON_DEVICE where kind == Olt;
-dataset ALL_DEV = unionset of Dev { member NET_DEV; member PON_DEVICE; };
+dataset ALL_DEV = unionset of Dev { member NET_DEV; member PON_DEVICE; assert unique(id); };
 impl Dev for NET_DEV { id = id; }
 impl Dev for PON_DEVICE { id = id; }
 dataset ITEM = table "it" { id: Text from "id"; dev_id: Text from "dev_id"; grain(id); };
@@ -93,8 +93,8 @@ dataset C0 = table "c0" { id: Text from "id"; pid: Text from "pid"; grain(id); }
 dataset C1 = table "c1" { id: Text from "id"; pid: Text from "pid"; grain(id); };
 dataset C2 = table "c2" { id: Text from "id"; pid: Text from "pid"; grain(id); };
 dataset C3 = table "c3" { id: Text from "id"; pid: Text from "pid"; grain(id); };
-dataset AD = unionset of D { member D0; member D1; member D2; member D3; };
-dataset AC = unionset of C { member C0; member C1; member C2; member C3; };
+dataset AD = unionset of D { member D0; member D1; member D2; member D3; assert unique(id); };
+dataset AC = unionset of C { member C0; member C1; member C2; member C3; assert unique(id); };
 impl D for D0 { id = id; }
 impl D for D1 { id = id; }
 impl D for D2 { id = id; }
