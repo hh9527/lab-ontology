@@ -29,11 +29,26 @@ def FULL_ENUM_OPTIONS: PublicViewOptions = {
     include_labels: False,
 };
 
-type RoleDecl = struct {
+type DirectedRoleFact = struct {
     name: String,
     target_ds: String,
-    mult: String,
+    min_card: Int,
+    max_card: Int, // 1 for to-one, -1 for unbounded (*)
     conditional: Bool,
+};
+
+type DimPub = enum {
+    None,
+    Time(String),
+    Independent,
+    Prereqs(Array(String)),
+    Restricted(Array(String)),
+};
+
+def mult_from_bounds: Fn(Int, Int) -> String = fn(min_card, max_card) {
+    if max_card < 0 { "*" }
+    else if min_card == 0 { "?" }
+    else { "" }
 };
 
 type RenderedDataset = struct {
@@ -78,7 +93,7 @@ def str_lt: Fn(String, String) -> Bool = fn(a, b) {
     str_lt_loop(a, b, 0, string::byte_len(a), string::byte_len(b))
 };
 
-def insert_role_sorted: Fn(Array(RoleDecl), RoleDecl) -> Array(RoleDecl) = fn(xs, item) {
+def insert_role_sorted: Fn(Array(DirectedRoleFact), DirectedRoleFact) -> Array(DirectedRoleFact) = fn(xs, item) {
     let n = array::length(xs);
     let pos = array::fold(array::enumerate(xs), n, fn(acc, p) {
         if acc < n { acc }
@@ -279,23 +294,73 @@ def classify_ds_trait: Fn(table::StaticModel, Int, Int) -> Int = fn(m, ds_id, ti
     classify_ds_trait_depth(m, ds_id, tid, table::ds_max_depth(m) + 2)
 };
 
-def hop_is_to_one: Fn(table::StaticModel, (Int, Int, Bool, Int, Int)) -> Bool = fn(m, hop) {
-    let hk = hop.0;
-    let hr = hop.1;
-    let is_rev = hop.2;
-    if hk == 0 {
-        let card = table::rel_card(m, hr);
-        if is_rev {
-            card == table::CARD_ONE_TO_ONE || card == table::CARD_ONE_TO_MANY
+def hop_is_to_one_dir: Fn(table::StaticModel, (Int, Int, Bool, Int, Int), Bool) -> Bool =
+    fn(m, hop, outer_rev) {
+        let hk = hop.0;
+        let hr = hop.1;
+        let eff_rev = hop.2 != outer_rev;
+        if hk == 0 {
+            let card = table::rel_card(m, hr);
+            if eff_rev {
+                card == table::CARD_ONE_TO_ONE || card == table::CARD_ONE_TO_MANY
+            } else {
+                card == table::CARD_ONE_TO_ONE || card == table::CARD_MANY_TO_ONE
+            }
+        } else if hk == 1 {
+            !eff_rev
+        } else if hk == 2 {
+            !eff_rev && table::rel_disj_to_one(m, hr)
         } else {
-            card == table::CARD_ONE_TO_ONE || card == table::CARD_MANY_TO_ONE
+            False
         }
-    } else if hk == 1 {
-        !is_rev
-    } else if hk == 2 {
-        !is_rev && table::rel_disj_to_one(m, hr)
+    };
+
+def branch_entry_ds: Fn(table::StaticModel, Array((Int, Int, Bool, Int, Int)), Bool) -> Int =
+    fn(m, br, outer_rev) {
+        let n = array::length(br);
+        if n == 0 {
+            -1
+        } else {
+            let hop = if outer_rev { br[n - 1] } else { br[0] };
+            if outer_rev && hop.3 >= 0 {
+                hop.3
+            } else {
+                let hk = hop.0;
+                let hr = hop.1;
+                let eff_rev = hop.2 != outer_rev;
+                if hk == 0 {
+                    if eff_rev { table::rel_to_ds(m, hr) } else { table::rel_from_ds(m, hr) }
+                } else if hk == 1 {
+                    if eff_rev { table::rel_priority_to_ds(m, hr) } else { table::rel_priority_from_ds(m, hr) }
+                } else if hk == 2 {
+                    if eff_rev { table::rel_disj_to_ds(m, hr) } else { table::rel_disj_from_ds(m, hr) }
+                } else {
+                    -1
+                }
+            }
+        }
+    };
+
+def via_branches_pairwise_disjoint: Fn(
+    table::StaticModel,
+    Array(Array((Int, Int, Bool, Int, Int))),
+    Bool,
+) -> Bool = fn(m, branches, outer_rev) {
+    let nb = array::length(branches);
+    if nb <= 1 {
+        True
     } else {
-        False
+        let entries = array::map(branches, fn(br) { branch_entry_ds(m, br, outer_rev) });
+        if array::any(entries, fn(e) { e < 0 }) {
+            False
+        } else {
+            let idxs = array::init(nb, fn(i) { i });
+            array::all(idxs, fn(i) {
+                array::all(idxs, fn(j) {
+                    j <= i || table::ds_disjoint(m, entries[i], entries[j])
+                })
+            })
+        }
     }
 };
 
@@ -313,7 +378,7 @@ def hop_has_guard: Fn(table::StaticModel, (Int, Int, Bool, Int, Int)) -> Bool = 
     }
 };
 
-def resolved_role_to_decl: Fn(table::StaticModel, Int, Int, Int, Int, Int) -> Option(RoleDecl) =
+def resolve_directed_role_fact: Fn(table::StaticModel, Int, Int, Int, Int, Int) -> Option(DirectedRoleFact) =
     fn(m, ds_id, r_str_idx, rk, tid, is_rev_int) {
         let rname = table::str_at(m, r_str_idx);
         let is_rev = is_rev_int != 0;
@@ -324,46 +389,51 @@ def resolved_role_to_decl: Fn(table::StaticModel, Int, Int, Int, Int, Int) -> Op
                 let target_id = if is_rev { table::rel_from_ds(m, tid) } else { table::rel_to_ds(m, tid) };
                 let card = table::rel_card(m, tid);
                 let opt = table::rel_nullable_right(m, tid);
-                let mult = if is_rev {
+                let (min_c, max_c) = if is_rev {
                     if card == table::CARD_ONE_TO_ONE || card == table::CARD_ONE_TO_MANY {
-                        if opt { "?" } else { "" }
+                        (0, 1)
                     } else {
-                        "*"
+                        (0, -1)
                     }
                 } else {
                     if card == table::CARD_ONE_TO_ONE || card == table::CARD_MANY_TO_ONE {
-                        if opt { "?" } else { "" }
+                        (if opt { 0 } else { 1 }, 1)
                     } else {
-                        "*"
+                        (0, -1)
                     }
                 };
                 let cond = table::rel_pred_cb_id(m, tid) >= 0;
-                Some((target_id, mult, cond))
+                Some((target_id, min_c, max_c, cond))
             } else if rk == 1 {
                 let target_id = if is_rev { table::rel_priority_from_ds(m, tid) } else { table::rel_priority_to_ds(m, tid) };
-                let mult = if is_rev { "*" } else if table::rel_priority_optional(m, tid) { "?" } else { "" };
-                Some((target_id, mult, True))
+                let (min_c, max_c) = if is_rev {
+                    (0, -1)
+                } else {
+                    (if table::rel_priority_optional(m, tid) { 0 } else { 1 }, 1)
+                };
+                Some((target_id, min_c, max_c, True))
             } else if rk == 2 {
                 let target_id = if is_rev { table::rel_disj_from_ds(m, tid) } else { table::rel_disj_to_ds(m, tid) };
-                let mult = if is_rev {
-                    "*"
+                let (min_c, max_c) = if is_rev {
+                    (0, -1)
                 } else if table::rel_disj_to_one(m, tid) {
-                    if table::rel_disj_optional(m, tid) { "?" } else { "" }
+                    (if table::rel_disj_optional(m, tid) { 0 } else { 1 }, 1)
                 } else {
-                    "*"
+                    (0, -1)
                 };
-                Some((target_id, mult, True))
+                Some((target_id, min_c, max_c, True))
             } else if rk == 3 {
                 let target_id = if is_rev { table::rel_via_from_ds(m, tid) } else { table::rel_via_to_ds(m, tid) };
                 let branches = table::rel_via_branches_of(m, tid);
-                let all_single_to_one = array::length(branches) > 0 && array::all(branches, fn(br) {
-                    array::length(br) == 1 && hop_is_to_one(m, br[0])
+                let every_branch_to_one = array::length(branches) > 0 && array::all(branches, fn(br) {
+                    array::length(br) > 0 && array::all(br, fn(h) { hop_is_to_one_dir(m, h, is_rev) })
                 });
+                let branches_disjoint = via_branches_pairwise_disjoint(m, branches, is_rev);
                 let any_guarded = array::length(branches) > 1
                     || table::ds_kind(m, ds_id) == table::DS_UNIONSET
                     || array::any(branches, fn(br) { array::any(br, fn(h) { hop_has_guard(m, h) }) });
-                let mult = if all_single_to_one { "?" } else { "*" };
-                Some((target_id, mult, any_guarded))
+                let max_c = if every_branch_to_one && branches_disjoint { 1 } else { -1 };
+                Some((target_id, 0, max_c, any_guarded))
             } else {
                 None
             };
@@ -377,8 +447,9 @@ def resolved_role_to_decl: Fn(table::StaticModel, Int, Int, Int, Int, Int) -> Op
                         Some({
                             name: rname,
                             target_ds: tname,
-                            mult: sp.1,
-                            conditional: sp.2,
+                            min_card: sp.1,
+                            max_card: sp.2,
+                            conditional: sp.3,
                         })
                     }
                 },
@@ -386,17 +457,17 @@ def resolved_role_to_decl: Fn(table::StaticModel, Int, Int, Int, Int, Int) -> Op
         }
     };
 
-def collect_ds_roles: Fn(table::StaticModel, Int) -> Array((String, String)) = fn(m, ds_id) {
-    let raw_decls = if (ds_id * 2 + 1) < array::length(m.ds_resolved_role_spans) {
+def collect_ds_role_facts: Fn(table::StaticModel, Int) -> Array(DirectedRoleFact) = fn(m, ds_id) {
+    if (ds_id * 2 + 1) < array::length(m.ds_resolved_role_spans) {
         let start = table::int_at(m.ds_resolved_role_spans, ds_id * 2, 0);
         let len = table::int_at(m.ds_resolved_role_spans, ds_id * 2 + 1, 0);
-        array::fold(array::init(len, fn(i) { start + i }), [].ty!(Array(RoleDecl)), fn(acc, idx) {
+        array::fold(array::init(len, fn(i) { start + i }), [].ty!(Array(DirectedRoleFact)), fn(acc, idx) {
             let base = idx * table::REL_ROLE_STRIDE;
             let r_str_idx = table::int_at(m.ds_resolved_rel_roles, base + 1, -1);
             let rk = table::int_at(m.ds_resolved_rel_roles, base + 2, 0);
             let tid = table::int_at(m.ds_resolved_rel_roles, base + 3, -1);
             let irev = table::int_at(m.ds_resolved_rel_roles, base + 4, 0);
-            match resolved_role_to_decl(m, ds_id, r_str_idx, rk, tid, irev) {
+            match resolve_directed_role_fact(m, ds_id, r_str_idx, rk, tid, irev) {
                 None => acc,
                 Some(rd) => if array::any(acc, fn(x) { x.name == rd.name }) {
                     acc
@@ -406,12 +477,51 @@ def collect_ds_roles: Fn(table::StaticModel, Int) -> Array((String, String)) = f
             }
         })
     } else {
-        [].ty!(Array(RoleDecl))
-    };
-    array::map(raw_decls, fn(rd) {
+        [].ty!(Array(DirectedRoleFact))
+    }
+};
+
+def collect_ds_roles: Fn(table::StaticModel, Int) -> Array((String, String)) = fn(m, ds_id) {
+    array::map(collect_ds_role_facts(m, ds_id), fn(rd) {
         let prefix = if rd.conditional { "@conditional " } else { "" };
-        (rd.name, `\{prefix}role \{rd.name}: \{rd.target_ds}\{rd.mult};`)
+        let mult = mult_from_bounds(rd.min_card, rd.max_card);
+        (rd.name, `\{prefix}role \{rd.name}: \{rd.target_ds}\{mult};`)
     })
+};
+
+def classify_dim_pub: Fn(table::StaticModel, Int, String) -> DimPub = fn(m, fid, raw_ty) {
+    let caps = table::field_caps_at(m, fid);
+    if !capability::can_group(caps) {
+        DimPub::None
+    } else {
+        let is_time = table::field_time_enc_at(m, fid) > 0 || raw_ty == "Instant" || raw_ty == "Date";
+        if is_time {
+            DimPub::Time(time_grain_label(table::field_time_min_grain_at(m, fid)))
+        } else {
+            let prereq_fids = table::field_dim_prereqs_at(m, fid);
+            if array::length(prereq_fids) == 0 {
+                DimPub::Independent
+            } else {
+                let st = array::fold(prereq_fids, ([].ty!(Array(String)), False), fn(acc, pfid) {
+                    let pnm = table::field_name(m, pfid);
+                    if pnm == "" || is_private_name(pnm) || table::field_is_private(m, pfid) {
+                        (acc.0, True)
+                    } else {
+                        (push_unique_str(acc.0, pnm), acc.1)
+                    }
+                });
+                if st.1 {
+                    DimPub::Restricted(st.0)
+                } else {
+                    DimPub::Prereqs(st.0)
+                }
+            }
+        }
+    }
+};
+
+def allow_tokens_has_sum: Fn(Array(String)) -> Bool = fn(toks) {
+    array::any(toks, fn(t) { t == "sum" || t == "Sum" })
 };
 
 def render_field_line: Fn(
@@ -422,8 +532,8 @@ def render_field_line: Fn(
 ) -> (String, String, Array(String)) = fn(m, manifest, mds_opt, fid) {
     let fname = table::field_name(m, fid);
     let mf_opt = find_manifest_field(mds_opt, fname);
-    let (raw_ty, unit_name, metric_name, allow_decl, add_axes) = match mf_opt {
-        Some(mf) => (mf.ty_name, mf.unit_name, mf.metric_name, mf.allow_declared, mf.additive_axes),
+    let (raw_ty, unit_name, metric_name, allow_decl, allow_toks, mf_additive, add_axes) = match mf_opt {
+        Some(mf) => (mf.ty_name, mf.unit_name, mf.metric_name, mf.allow_declared, mf.allow_tokens, mf.additive, mf.additive_axes),
         None => (
             match table::field_type(m, fid) {
                 0 => "Text",
@@ -434,6 +544,8 @@ def render_field_line: Fn(
             },
             "",
             "",
+            False,
+            [].ty!(Array(String)),
             False,
             [].ty!(Array(String)),
         ),
@@ -458,34 +570,20 @@ def render_field_line: Fn(
     } else {
         a1
     };
-    let a3 = if capability::can_group(caps) {
-        let is_time = table::field_time_enc_at(m, fid) > 0 || raw_ty == "Instant" || raw_ty == "Date";
-        if is_time {
-            let tg = table::field_time_min_grain_at(m, fid);
-            let tgl = time_grain_label(tg);
-            if tgl != "" {
-                array::push(a2, `@time_dimension(min: \{tgl})`)
-            } else {
-                array::push(a2, "@time_dimension")
-            }
+    let a3 = match classify_dim_pub(m, fid, raw_ty) {
+        DimPub::None => a2,
+        DimPub::Time(tgl) => if tgl != "" {
+            array::push(a2, `@time_dimension(min: \{tgl})`)
         } else {
-            let prereq_fids = table::field_dim_prereqs_at(m, fid);
-            let prereq_names = array::fold(prereq_fids, [].ty!(Array(String)), fn(acc, pfid) {
-                let pnm = table::field_name(m, pfid);
-                if pnm == "" || is_private_name(pnm) || table::field_is_private(m, pfid) {
-                    acc
-                } else {
-                    push_unique_str(acc, pnm)
-                }
-            });
-            if array::length(prereq_names) > 0 {
-                array::push(a2, `@dimension(\{join_strings(prereq_names, ", ")})`)
-            } else {
-                array::push(a2, "@dimension")
-            }
-        }
-    } else {
-        a2
+            array::push(a2, "@time_dimension")
+        },
+        DimPub::Independent => array::push(a2, "@dimension"),
+        DimPub::Prereqs(pnames) => array::push(a2, `@dimension(\{join_strings(pnames, ", ")})`),
+        DimPub::Restricted(pnames) => if array::length(pnames) == 0 {
+            array::push(a2, "@dimension(restricted)")
+        } else {
+            array::push(a2, `@dimension(\{join_strings(pnames, ", ")}, restricted)`)
+        },
     };
     let a4 = if capability::can_sort(caps) { array::push(a3, "@orderable") } else { a3 };
     let a5 = if unit_name != "" && !use_builtin_unit_ty {
@@ -499,7 +597,16 @@ def render_field_line: Fn(
         a5
     };
     let a7 = if is_measure {
-        let allows = format_allow_list(caps);
+        let raw_allows = format_allow_list(caps);
+        let hide_derived_sum = mf_additive
+            && array::length(add_axes) > 0
+            && allow_decl
+            && !allow_tokens_has_sum(allow_toks);
+        let allows = if hide_derived_sum {
+            array::filter(raw_allows, fn(tk) { tk != "sum" })
+        } else {
+            raw_allows
+        };
         if array::length(allows) > 0 {
             array::push(a6, `@allow(\{join_strings(allows, ", ")})`)
         } else {
@@ -509,9 +616,15 @@ def render_field_line: Fn(
         a6
     };
     let a8 = if is_measure {
-        let pub_axes = array::filter(add_axes, fn(ax) { !is_private_name(ax) });
-        if array::length(pub_axes) > 0 {
-            array::push(a7, `@additive(\{join_strings(pub_axes, ", ")})`)
+        if array::length(add_axes) > 0 {
+            let pub_axes = array::filter(add_axes, fn(ax) { !is_private_name(ax) });
+            if array::length(pub_axes) == array::length(add_axes) {
+                array::push(a7, `@additive(\{join_strings(pub_axes, ", ")})`)
+            } else if array::length(pub_axes) > 0 {
+                array::push(a7, `@additive(\{join_strings(pub_axes, ", ")}, restricted)`)
+            } else {
+                array::push(a7, "@additive(restricted)")
+            }
         } else if table::field_additive(m, fid) {
             array::push(a7, "@additive")
         } else {
@@ -863,8 +976,13 @@ def emit_public_onto_default: Fn(lower::LoweredOntology) -> String = fn(lo) {
 
 pub use self::{
     PublicViewOptions,
+    DirectedRoleFact,
+    DimPub,
     DEFAULT_PROMPT_OPTIONS,
     FULL_ENUM_OPTIONS,
+    resolve_directed_role_fact,
+    collect_ds_role_facts,
+    classify_dim_pub,
     emit_public_onto,
     emit_public_onto_default,
 };
