@@ -105,6 +105,8 @@ function makeDb(name, data) {
     CREATE TABLE p_edge (dev_id TEXT NOT NULL, site_id TEXT NOT NULL, PRIMARY KEY (dev_id, site_id));
     CREATE TABLE p_raw (k TEXT, v INTEGER);
     CREATE TABLE p_power (dev_id TEXT NOT NULL, ts INTEGER NOT NULL, watts INTEGER, cpu_pct INTEGER, avg_watts INTEGER, PRIMARY KEY (dev_id, ts));
+    CREATE TABLE t_mnet (id TEXT PRIMARY KEY, grp TEXT, score INTEGER);
+    CREATE TABLE t_mpon (id TEXT PRIMARY KEY, grp TEXT, score INTEGER, cls TEXT, tier TEXT);
   `);
   const insSite = db.prepare("INSERT INTO p_site VALUES (?, ?, ?)");
   const insDev = db.prepare("INSERT INTO p_dev VALUES (?, ?, ?, ?, ?, ?)");
@@ -112,12 +114,16 @@ function makeDb(name, data) {
   const insEdge = db.prepare("INSERT INTO p_edge VALUES (?, ?)");
   const insRaw = db.prepare("INSERT INTO p_raw VALUES (?, ?)");
   const insPower = db.prepare("INSERT INTO p_power VALUES (?, ?, ?, ?, ?)");
+  const insMnet = db.prepare("INSERT INTO t_mnet VALUES (?, ?, ?)");
+  const insMpon = db.prepare("INSERT INTO t_mpon VALUES (?, ?, ?, ?, ?)");
   for (const r of data.sites) insSite.run(...r);
   for (const r of data.devs) insDev.run(...r);
   for (const r of data.kpis) insKpi.run(...r);
   for (const r of data.edges) insEdge.run(...r);
   for (const r of data.raws) insRaw.run(...r);
   for (const r of data.powers) insPower.run(...r);
+  for (const r of data.mnets ?? []) insMnet.run(...r);
+  for (const r of data.mpons ?? []) insMpon.run(...r);
   return { name, db };
 }
 
@@ -168,6 +174,18 @@ const DBS = [
       ["d2", 1, 200, null, 180],
       ["d3", 1, null, 30, null],
       ["d5", 1, 50, 80, 50],
+    ],
+    mnets: [
+      ["net1", "G1", 100],
+      ["net2", "G2", 50],
+    ],
+    mpons: [
+      ["core_olt1", "G1", 80, "OLT", "CORE"],
+      ["edge_olt1", "G2", 40, "OLT", "EDGE"],
+      ["core_onu1", "G1", 70, "ONU", "CORE"],
+      ["null_cls_core", "G2", 30, null, "CORE"],
+      ["olt_null_tier", "G2", 20, "OLT", null],
+      ["null_both", "G2", 10, null, null],
     ],
   }),
   makeDb("ambiguous_disj_and_dups", {
@@ -741,6 +759,61 @@ function runIndependentGoldenChecks(casesByFamily) {
     const rows = emptyDb.prepare(sumGrouped.sql_obs).all();
     if (rows.length !== 0) errs.push(`golden: empty grouped SUM expected 0 rows, got ${JSON.stringify(rows)}`);
   } else errs.push("golden: missing measure/base/sum_watts_by_ts");
+
+  // Multi-level member_barrier exact partition, ancestor predicate conjunction, and 3VL NULL assertions
+  const mbCases = casesByFamily.member_barrier ?? [];
+  const mbById = new Map(mbCases.map((c) => [c.id, c]));
+  const advDb = DBS.find((d) => d.name === "nulls_and_ties")?.db;
+  if (advDb && mbCases.length > 0) {
+    const allIds = ["core_olt1", "core_onu1", "edge_olt1", "net1", "net2", "null_both", "null_cls_core", "olt_null_tier"];
+    const getIds = (id) => {
+      const c = mbById.get(id);
+      if (!c || !c.sql_obs) { errs.push(`golden: missing ${id}`); return null; }
+      return advDb.prepare(c.sql_obs).all().map((r) => String(r.c0)).sort();
+    };
+    const expectIds = (id, expected) => {
+      const got = getIds(id);
+      if (!got) return;
+      if (JSON.stringify(got) !== JSON.stringify(expected)) {
+        errs.push(`golden: ${id} expected=${JSON.stringify(expected)} got=${JSON.stringify(got)}`);
+      }
+    };
+    expectIds("mb/pos/is_net", ["net1", "net2"]);
+    expectIds("mb/pos/not_net", ["core_olt1", "core_onu1", "edge_olt1", "null_both", "null_cls_core", "olt_null_tier"]);
+    expectIds("mb/pos/is_pon", ["core_olt1", "core_onu1", "edge_olt1", "null_both", "null_cls_core", "olt_null_tier"]);
+    expectIds("mb/pos/not_pon", ["net1", "net2"]);
+    expectIds("mb/pos/is_olt", ["core_olt1", "edge_olt1", "olt_null_tier"]);
+    expectIds("mb/pos/not_olt", ["core_onu1", "net1", "net2", "null_both", "null_cls_core"]);
+    expectIds("mb/pos/is_core", ["core_olt1"]);
+    expectIds("mb/pos/not_core", ["core_onu1", "edge_olt1", "net1", "net2", "null_both", "null_cls_core", "olt_null_tier"]);
+    expectIds("mb/pos/is_onu", ["core_onu1"]);
+    expectIds("mb/pos/not_onu", ["core_olt1", "edge_olt1", "net1", "net2", "null_both", "null_cls_core", "olt_null_tier"]);
+    expectIds("mb/pos/olt_then_core", ["core_olt1"]);
+    expectIds("mb/pos/core_then_olt", ["core_olt1"]);
+    expectIds("mb/pos/olt_then_not_core", ["edge_olt1", "olt_null_tier"]);
+    expectIds("mb/pos/not_core_then_olt", ["edge_olt1", "olt_null_tier"]);
+    expectIds("mb/pos/narrow_olt_then_core", ["core_olt1"]);
+    expectIds("mb/pos/narrow_core_then_olt", ["core_olt1"]);
+    expectIds("mb/pos/narrow_managed_then_is_core", ["core_olt1"]);
+    expectIds("mb/pos/not_core_then_narrow_managed", ["core_onu1", "edge_olt1", "net1", "net2", "olt_null_tier"]);
+    expectIds("mb/pos/contradiction_empty", []);
+    expectIds("mb/pos/noop_distinct_then_is_core", ["core_olt1"]);
+    expectIds("mb/pos/pre_top_per_is_core", ["core_olt1"]);
+    expectIds("mb/pos/pre_slice_is_core", ["core_olt1"]);
+    // Disjointness + union recovery for CORE_OLT
+    const posCore = getIds("mb/pos/is_core") ?? [];
+    const negCore = getIds("mb/pos/not_core") ?? [];
+    if (posCore.some((x) => negCore.includes(x))) errs.push("golden: CORE_OLT pos/neg overlap");
+    if (JSON.stringify([...posCore, ...negCore].sort()) !== JSON.stringify(allIds)) errs.push("golden: CORE_OLT union did not recover all rows");
+    // pre_gc_not_core: G1 has net1, core_onu1 (2); G2 has net2, edge_olt1, null_cls_core, olt_null_tier, null_both (5)
+    const gcC = mbById.get("mb/pos/pre_gc_not_core");
+    if (gcC && gcC.sql_obs) {
+      const gcRows = advDb.prepare(gcC.sql_obs).all().map((r) => [r.c0, Number(r.c1)]).sort();
+      if (JSON.stringify(gcRows) !== JSON.stringify([["G1", 2], ["G2", 5]])) {
+        errs.push(`golden: mb/pos/pre_gc_not_core expected [["G1",2],["G2",5]] got ${JSON.stringify(gcRows)}`);
+      }
+    } else errs.push("golden: missing mb/pos/pre_gc_not_core");
+  }
   return errs;
 }
 
@@ -825,6 +898,26 @@ const EXPECTED_COVERAGE = {
       "p0_via_fanned/neg/": 1,
       "p0_via_fanned/recover_distinct/": 1,
       "p0_via_fanned/recover_fixed_site/": 1,
+    },
+  },
+  member_barrier: {
+    minTotal: 33,
+    requiredIds: [
+      "mb/pos/is_core",
+      "mb/pos/not_core",
+      "mb/pos/olt_then_core",
+      "mb/pos/core_then_olt",
+      "mb/pos/narrow_olt_then_core",
+      "mb/pos/narrow_core_then_olt",
+      "mb/neg/top_per_then_is_member",
+      "mb/neg/wide_per_then_is_member",
+      "mb/neg/slice_then_is_member",
+      "mb/neg/distinct_then_is_member",
+      "mb/neg/group_count_then_narrow",
+    ],
+    prefixes: {
+      "mb/pos/": 23,
+      "mb/neg/": 10,
     },
   },
 };
@@ -986,6 +1079,20 @@ function runVerifierSelfTest() {
     return checkCoverageDegradation(swapped);
   });
 
+  // 7 (9th injection): drop a member_barrier anchor ID
+  expectFail("member_barrier_anchor_missing", () => {
+    const baseline = buildBaselineCoverageCases();
+    const swapped = {
+      ...baseline,
+      member_barrier: baseline.member_barrier.map((c) =>
+        c.id === "mb/neg/top_per_then_is_member"
+          ? { id: "mb/neg/unrelated_filler" }
+          : c
+      ),
+    };
+    return checkCoverageDegradation(swapped);
+  });
+
   console.log("\nProof Oracle Verifier Fault-Injection Self-Test");
   let failed = 0;
   for (const r of results) {
@@ -1008,7 +1115,7 @@ const { TeloraWasmGc } = await import(
 );
 const rt = new TeloraWasmGc(fs.readFileSync(ORACLE_WASM), fs.readFileSync(HOST_WASM));
 
-const FAMILIES = ["fd_join_ref", "scalar_chain", "bounds_order", "measure_fanout"];
+const FAMILIES = ["fd_join_ref", "scalar_chain", "bounds_order", "measure_fanout", "member_barrier"];
 const counters = {
   fdChecks: 0, fdRepeatedLhs: 0, fdAllNullCollision: 0, fdNonTrivialRhs: 0,
   ukChecks: 0, nullChecks: 0, boundChecks: 0, orderChecks: 0, orderDirChecks: 0,

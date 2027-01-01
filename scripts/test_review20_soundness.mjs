@@ -341,4 +341,128 @@ console.log("[review20] 3. 101-value viewport bounds 0 <= min_rows(0) <= max_row
   console.log("[review20] 5. dataset-routes cross-union same-name relation isolation: PASS");
 }
 
-console.log("[review20] ALL 5 REVIEW-20 SOUNDNESS CHECKS PASSED");
+// =========================================================================
+// 6. Multi-level subset chain (PON_DEV -> PON_OLT -> CORE_OLT) & top_per barrier.
+// =========================================================================
+{
+  const ontoSrc = `
+ontology r20ml;
+
+domain PonCls {
+  term OLT;
+  term ONU;
+}
+
+default codec for PonCls : Text {
+  OLT = "OLT";
+  ONU = "ONU";
+}
+
+domain Tier {
+  term CORE;
+  term EDGE;
+}
+
+default codec for Tier : Text {
+  CORE = "CORE";
+  EDGE = "EDGE";
+}
+
+dataset NET_DEV from "t_net" {
+  id: Text from "id";
+  sortable id;
+  grp: Text from "grp";
+  policy grp(filter, group, sort);
+  score: Integer from "score";
+  policy score(filter, group, sort);
+  grain(id);
+}
+
+dataset PON_DEV from "t_pon" {
+  id: Text from "id";
+  sortable id;
+  grp: Text from "grp";
+  policy grp(filter, group, sort);
+  score: Integer from "score";
+  policy score(filter, group, sort);
+  classification: PonCls? from "cls";
+  policy classification(filter, group);
+  tier: Tier? from "tier";
+  policy tier(filter, group);
+  grain(id);
+}
+
+subset PON_OLT of PON_DEV where classification == OLT;
+subset CORE_OLT of PON_OLT where tier == CORE;
+subset PON_ONU of PON_DEV where classification == ONU;
+
+trait Device {
+  id: Text;
+  grp: Text;
+  score: Integer;
+  grain(id);
+}
+
+impl Device for NET_DEV {
+  id = id;
+  grp = grp;
+  score = score;
+}
+
+impl Device for PON_DEV {
+  id = id;
+  grp = grp;
+  score = score;
+}
+
+unionset ALL_DEVICES of Device {
+  member NET_DEV;
+  member PON_DEV;
+}
+`;
+  const results = compileGroup("r20ml", ontoSrc, [
+    {
+      file: "olt_then_core.dari",
+      source: `data result = query! { from(r20ml::ALL_DEVICES as d) |> filter(is_member(r20ml::PON_OLT)) |> filter(is_member(r20ml::CORE_OLT)) |> project({ id: d.id }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "core_then_olt.dari",
+      source: `data result = query! { from(r20ml::ALL_DEVICES as d) |> filter(is_member(r20ml::CORE_OLT)) |> filter(is_member(r20ml::PON_OLT)) |> project({ id: d.id }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "not_core.dari",
+      source: `data result = query! { from(r20ml::ALL_DEVICES as d) |> filter(!is_member(r20ml::CORE_OLT)) |> project({ id: d.id }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "top_per_then_member.dari",
+      source: `data result = query! { from(r20ml::ALL_DEVICES as d) |> top_per({ grp: d.grp }, desc(d.score), 1, asc(d.id)) |> filter(is_member(r20ml::CORE_OLT)) |> project({ id: d.id }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+  ]);
+
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE t_net (id TEXT PRIMARY KEY, grp TEXT, score INTEGER);
+    CREATE TABLE t_pon (id TEXT PRIMARY KEY, grp TEXT, score INTEGER, cls TEXT, tier TEXT);
+    INSERT INTO t_net VALUES ('net-b', 'G', 100);
+    INSERT INTO t_pon VALUES ('core-olt', 'G', 80, 'OLT', 'CORE');
+    INSERT INTO t_pon VALUES ('edge-olt', 'G', 60, 'OLT', 'EDGE');
+    INSERT INTO t_pon VALUES ('core-onu', 'G', 70, 'ONU', 'CORE');
+    INSERT INTO t_pon VALUES ('null-cls-core', 'G', 50, NULL, 'CORE');
+  `);
+
+  const ids12 = db.prepare(getPlan(results.get("olt_then_core.dari")).plan.sql).all().map((r) => r.id);
+  const ids21 = db.prepare(getPlan(results.get("core_then_olt.dari")).plan.sql).all().map((r) => r.id);
+  const idsNeg = db.prepare(getPlan(results.get("not_core.dari")).plan.sql).all().map((r) => r.id);
+  assert.deepEqual(ids12, ["core-olt"], `OLT |> CORE_OLT wrong: ${JSON.stringify(ids12)}`);
+  assert.deepEqual(ids21, ["core-olt"], `CORE_OLT |> OLT wrong: ${JSON.stringify(ids21)}`);
+  assert.deepEqual(idsNeg, ["core-onu", "edge-olt", "net-b", "null-cls-core"], `!CORE_OLT wrong: ${JSON.stringify(idsNeg)}`);
+
+  const tpRes = results.get("top_per_then_member.dari");
+  assert.equal(tpRes?.batch?.accepted, false, "top_per |> is_member MUST be rejected");
+  assert.match(JSON.stringify(tpRes?.issues ?? tpRes?.diagnostics ?? tpRes), /barrier/i);
+
+  db.close();
+  console.log("[review20] 6. multi-level PON_OLT->CORE_OLT chain + top_per barrier: PASS");
+}
+
+console.log("[review20] ALL 6 REVIEW-20 SOUNDNESS CHECKS PASSED");

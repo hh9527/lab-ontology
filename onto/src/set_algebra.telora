@@ -1,0 +1,197 @@
+// Unified dataset/subset set algebra over StaticModel.
+// Single authoritative implementation for containment, disjointness, ancestor
+// predicate chains, subset list normalization, intersection, subtraction,
+// and transitive trait lookup — consumed by proof::narrow, proof::filter_member,
+// sql::merge_narrow_arm_subsets, and sql::apply_arm_subset_wheres.
+
+use std::array as array;
+use onto::fd as fd;
+use onto::table as table;
+
+type DsRel = enum {
+    Contained,       // a <= b
+    StrictSuperset,  // b < a
+    Disjoint,        // proven distinct concrete base datasets
+    Unknown,         // same concrete base (or nested union), neither contains the other
+};
+
+def classify_ds_rel: Fn(table::StaticModel, Int, Int) -> DsRel = fn(m, a, b) {
+    if table::ds_is_or_sub(m, a, b, 8) {
+        DsRel::Contained
+    } else if table::ds_is_or_sub(m, b, a, 8) {
+        DsRel::StrictSuperset
+    } else if table::ds_disjoint(m, a, b) {
+        DsRel::Disjoint
+    } else {
+        DsRel::Unknown
+    }
+};
+
+// Collect all DS_SUBSET nodes from `sds` up to (excluding) `ancestor_ds`.
+// Returns None if `ancestor_ds` is not reachable along the subset parent chain.
+def subset_chain_loop: Fn(table::StaticModel, Int, Int, Int, Array(Int)) -> Option(Array(Int)) =
+    fn(m, cur, ancestor_ds, depth, acc) {
+        if cur < 0 || depth < 0 {
+            None.ty!(Option(Array(Int)))
+        } else if cur == ancestor_ds {
+            if array::length(acc) > 0 { Some(acc) } else { None.ty!(Option(Array(Int))) }
+        } else if table::ds_kind(m, cur) == table::DS_SUBSET {
+            let parent = table::ds_parent(m, cur);
+            if parent < 0 {
+                None.ty!(Option(Array(Int)))
+            } else {
+                subset_chain_loop(m, parent, ancestor_ds, depth - 1, array::push(acc, cur))
+            }
+        } else {
+            None.ty!(Option(Array(Int)))
+        }
+    };
+
+def subset_chain_to_ancestor: Fn(table::StaticModel, Int, Int) -> Option(Array(Int)) =
+    fn(m, sds, ancestor_ds) {
+        subset_chain_loop(m, sds, ancestor_ds, 8, [].ty!(Array(Int)))
+    };
+
+// Transitive trait implementation lookup walking up DS_SUBSET ancestors (up to depth 8).
+def resolve_trait_impl_chain_depth: Fn(table::StaticModel, Int, Int, Int) -> Option((Int, Int, Int)) =
+    fn(m, ds_id, trait_id, depth) {
+        if ds_id < 0 || depth < 0 {
+            None.ty!(Option((Int, Int, Int)))
+        } else {
+            match table::find_trait_impl(m, ds_id, trait_id) {
+                Some(hit) => Some(hit),
+                None => if table::ds_kind(m, ds_id) == table::DS_SUBSET && table::ds_parent(m, ds_id) >= 0 {
+                    resolve_trait_impl_chain_depth(m, table::ds_parent(m, ds_id), trait_id, depth - 1)
+                } else {
+                    None.ty!(Option((Int, Int, Int)))
+                },
+            }
+        }
+    };
+
+def resolve_trait_impl_chain: Fn(table::StaticModel, Int, Int) -> Option((Int, Int, Int)) =
+    fn(m, ds_id, trait_id) {
+        resolve_trait_impl_chain_depth(m, ds_id, trait_id, 8)
+    };
+
+// Dedupe subset IDs and drop any element strictly subsumed by another element in the list.
+def normalize_subset_list: Fn(table::StaticModel, Array(Int)) -> Array(Int) =
+    fn(m, ids) {
+        let uniq = fd::dedup_ints(ids);
+        array::filter(uniq, fn(x) {
+            !array::any(uniq, fn(y) {
+                y != x && table::ds_is_or_sub(m, x, y, 8)
+            })
+        })
+    };
+
+// Find all maximal strict descendant subsets under `root_ds` implementing `trait_id`
+// (directly or inherited from an ancestor subset).
+def descendant_subsets_with_trait: Fn(table::StaticModel, Int, Int) -> Array(Int) =
+    fn(m, root_ds, trait_id) {
+        let n = table::ds_count(m);
+        let hits = array::fold(array::init(n, fn(i) { i }), [].ty!(Array(Int)), fn(acc, ds_id) {
+            if ds_id != root_ds
+                && table::ds_kind(m, ds_id) == table::DS_SUBSET
+                && table::ds_is_or_sub(m, ds_id, root_ds, 8)
+                && resolve_trait_impl_chain(m, ds_id, trait_id) != None {
+                array::push(acc, ds_id)
+            } else {
+                acc
+            }
+        });
+        normalize_subset_list(m, hits)
+    };
+
+// Compute (union list_a) intersect (union list_b).
+// Subsumed elements resolve exactly even if sibling elements exist in the union
+// (e.g. (OLT | ONU) & OLT == OLT and (OLT | ONU) & CORE_OLT == CORE_OLT).
+// Fails closed on any pair with Unknown overlap where neither element is subsumed.
+def intersect_subset_lists: Fn(table::StaticModel, Array(Int), Array(Int)) -> Result(Array(Int), String) =
+    fn(m, list_a, list_b) {
+        let a_norm = normalize_subset_list(m, list_a);
+        let b_norm = normalize_subset_list(m, list_b);
+        let a_sub = array::filter(a_norm, fn(a) {
+            array::any(b_norm, fn(b) { table::ds_is_or_sub(m, a, b, 8) })
+        });
+        let b_sub = array::filter(b_norm, fn(b) {
+            array::any(a_norm, fn(a) { table::ds_is_or_sub(m, b, a, 8) })
+        });
+        let a_rem = array::filter(a_norm, fn(a) { !fd::contains_int(a_sub, a) });
+        let b_rem = array::filter(b_norm, fn(b) { !fd::contains_int(b_sub, b) });
+        let ambig_res = array::fold(a_rem, Ok(()).ty!(Result(Unit, String)), fn(acc, a) {
+            match acc {
+                Err(e) => Err(e),
+                Ok(_) => array::fold(b_rem, Ok(()).ty!(Result(Unit, String)), fn(acc2, b) {
+                    match acc2 {
+                        Err(e) => Err(e),
+                        Ok(_) => match classify_ds_rel(m, a, b) {
+                            DsRel::Disjoint => Ok(()),
+                            DsRel::Contained => Ok(()),
+                            DsRel::StrictSuperset => Ok(()),
+                            DsRel::Unknown => Err(`cannot intersect subsets '\{table::ds_name(m, a)}' and '\{table::ds_name(m, b)}' with unknown overlap`),
+                        },
+                    }
+                }),
+            }
+        });
+        match ambig_res {
+            Err(e) => Err(e),
+            Ok(_) => Ok(normalize_subset_list(m, array::concat([a_sub, b_sub]))),
+        }
+    };
+
+def subtract_subset_from_list: Fn(table::StaticModel, Array(Int), Int) -> Array(Int) =
+    fn(m, cur_pos, target) {
+        array::filter(cur_pos, fn(s) {
+            !table::ds_is_or_sub(m, s, target, 8)
+        })
+    };
+
+// Merge two arm->subset-list maps by intersecting lists for shared arms using set algebra.
+// Fails closed if any shared arm intersection fails or becomes empty.
+def merge_arm_subset_maps: Fn(
+    table::StaticModel,
+    Array((Int, Array(Int))),
+    Array((Int, Array(Int))),
+) -> Result(Array((Int, Array(Int))), String) =
+    fn(m, outer, inner) {
+        let from_outer_res = array::fold(outer, Ok([].ty!(Array((Int, Array(Int))))), fn(acc, po) {
+            match acc {
+                Err(e) => Err(e),
+                Ok(out) => match array::find(inner, fn(pi) { pi.0 == po.0 }) {
+                    None => Ok(array::push(out, po)),
+                    Some(pi) => match intersect_subset_lists(m, po.1, pi.1) {
+                        Err(e) => Err(e),
+                        Ok(inter) => if array::length(inter) == 0 {
+                            Err(`arm #\{po.0} has empty subset intersection`)
+                        } else {
+                            Ok(array::push(out, (po.0, inter)))
+                        },
+                    },
+                },
+            }
+        });
+        match from_outer_res {
+            Err(e) => Err(e),
+            Ok(from_outer) => Ok(array::fold(inner, from_outer, fn(acc, pi) {
+                if array::any(acc, fn(p) { p.0 == pi.0 }) {
+                    acc
+                } else {
+                    array::push(acc, pi)
+                }
+            })),
+        }
+    };
+
+pub use self::{
+    DsRel,
+    classify_ds_rel,
+    subset_chain_to_ancestor,
+    resolve_trait_impl_chain,
+    normalize_subset_list,
+    descendant_subsets_with_trait,
+    intersect_subset_lists,
+    subtract_subset_from_list,
+    merge_arm_subset_maps,
+};

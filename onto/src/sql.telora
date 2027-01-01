@@ -8,6 +8,7 @@ use std::fmt as fmt;
 use std::meta as meta;
 use std::string as string;
 use onto::table as table;
+use onto::set_algebra as set_alg;
 use onto::bounds as bounds;
 use onto::capability as capability;
 use onto::callback as callback;
@@ -127,23 +128,20 @@ def clear_narrow_env: Fn(BuildEnv) -> BuildEnv = fn(env) {
 };
 
 def merge_narrow_arm_subsets: Fn(
+    table::StaticModel,
     Array((Int, Array(Int))),
     Array((Int, Array(Int))),
-) -> Array((Int, Array(Int))) = fn(outer, inner) {
-    let from_outer = array::map(outer, fn(po) {
-        match array::find(inner, fn(pi) { pi.0 == po.0 }) {
-            None => po,
-            Some(pi) => (po.0, array::filter(po.1, fn(s) { fd::contains_int(pi.1, s) })),
-        }
-    });
-    array::fold(inner, from_outer, fn(acc, pi) {
-        if array::any(acc, fn(p) { p.0 == pi.0 }) {
-            acc
-        } else {
-            array::push(acc, pi)
-        }
-    })
+) -> Result(Array((Int, Array(Int))), String) = fn(model, outer, inner) {
+    set_alg::merge_arm_subset_maps(model, outer, inner)
 };
+
+def has_pushed_member_state: Fn(Int, Option(Array(Int)), BuildEnv) -> Bool =
+    fn(narrowed_arm_ds, active_arms_in, env) {
+        narrowed_arm_ds >= 0
+            || active_arms_in != None
+            || array::length(env.narrow_arm_subsets) > 0
+            || array::length(env.narrow_arm_excl_subsets) > 0
+    };
 
 def merge_narrow_arm_excl_subsets: Fn(
     Array((Int, Array(Int))),
@@ -949,26 +947,43 @@ def apply_arm_subset_wheres: Fn(
                     match src_info {
                         Err(e) => Err(e),
                         Ok((next_from, src_alias)) => {
-                            let resolve_preds = fn(ids: Array(Int)) -> Result(Array(sql_ast::Expr), String) {
+                            let resolve_chain_preds = fn(ids: Array(Int)) -> Result(Array(sql_ast::Expr), String) {
                                 array::fold(ids, Ok([].ty!(Array(sql_ast::Expr))), fn(acc, sds) {
                                     match acc {
                                         Err(e) => Err(e),
                                         Ok(out) => {
                                             let s_name = table::ds_name(model, sds);
-                                            let pcb = table::ds_pred_cb_id(model, sds);
-                                            if pcb < 0 {
-                                                Err(`unionset '\{u_name}' arm '\{a_name}' subset '\{s_name}' is missing predicate callback`)
-                                            } else {
-                                                match table::pred_ast_at(model, pcb) {
-                                                    Some(pe) => Ok(array::push(out, sql_ast::rewrite_expr_alias(pe, "$alias", src_alias))),
-                                                    None => Err(`unionset '\{u_name}' arm '\{a_name}' subset '\{s_name}' is missing predicate AST (cb=\{pcb})`),
-                                                }
+                                            match set_alg::subset_chain_to_ancestor(model, sds, arm_ds) {
+                                                None => Err(`unionset '\{u_name}' arm '\{a_name}' subset '\{s_name}' is not a descendant subset of arm '\{a_name}'`),
+                                                Some(chain) => {
+                                                    let c_res = array::fold(chain, Ok([].ty!(Array(sql_ast::Expr))), fn(cacc, cds) {
+                                                        match cacc {
+                                                            Err(e) => Err(e),
+                                                            Ok(cout) => {
+                                                                let c_name = table::ds_name(model, cds);
+                                                                let pcb = table::ds_pred_cb_id(model, cds);
+                                                                if pcb < 0 {
+                                                                    Err(`unionset '\{u_name}' arm '\{a_name}' subset '\{c_name}' (in chain for '\{s_name}') is missing predicate callback`)
+                                                                } else {
+                                                                    match table::pred_ast_at(model, pcb) {
+                                                                        Some(pe) => Ok(array::push(cout, sql_ast::rewrite_expr_alias(pe, "$alias", src_alias))),
+                                                                        None => Err(`unionset '\{u_name}' arm '\{a_name}' subset '\{c_name}' (in chain for '\{s_name}') is missing predicate AST (cb=\{pcb})`),
+                                                                    }
+                                                                }
+                                                            },
+                                                        }
+                                                    });
+                                                    match c_res {
+                                                        Err(e) => Err(e),
+                                                        Ok(chain_preds) => Ok(array::push(out, sql_ast::and_exprs(chain_preds))),
+                                                    }
+                                                },
                                             }
                                         },
                                     }
                                 })
                             };
-                            match (resolve_preds(sub_ds_ids), resolve_preds(excl_sub_ds_ids)) {
+                            match (resolve_chain_preds(sub_ds_ids), resolve_chain_preds(excl_sub_ds_ids)) {
                                 (Err(e), _) => Err(e),
                                 (_, Err(e)) => Err(e),
                                 (Ok(pos_preds), Ok(excl_preds)) => {
@@ -3362,7 +3377,7 @@ def build_pruned_empty_query: Fn(proof::ProofCtx, proof::RelState, SqlEmitCfg, P
     };
 
 def apply_filter_exists_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Int, Int, Bool), Int, Option(Array(Int)), SqlEmitCfg, ParamState, BuildEnv) -> Result(SqlQuery, String) =
-    fn(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env) {
+    fn(ctx, rel, info, narrowed_arm_ds, active_arms_in, cfg, ps, env) {
         let left_rel = info.0;
         let lsid = info.1;
         let right_rel = info.2;
@@ -3375,7 +3390,15 @@ def apply_filter_exists_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, I
         if is_pruned_empty {
             Ok(build_pruned_empty_query(ctx, rel, cfg, ps))
         } else {
-            match build_query_env(ctx, left_rel, narrowed_arm_ds, eff_arms, cfg, ps, env) {
+            let next_arms = if active_arms_in == None && (match proof::rel_at(ctx, left_rel) {
+                Ok(lrel) => lrel.features.member_pushdown_allowed,
+                Err(_) => False,
+            }) {
+                rel.features.active_arms
+            } else {
+                active_arms_in
+            };
+            match build_query_env(ctx, left_rel, narrowed_arm_ds, next_arms, cfg, ps, env) {
                 Err(e) => Err(e),
                 Ok(lq_in) => match wrap_query_for_slice_stage(ctx, left_rel, lq_in) {
                     Err(e) => Err(e),
@@ -4474,48 +4497,60 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                 match proof::rel_at(ctx, rel_id) {
                     Err(e) => Err(e),
                     Ok(rel) => {
-                        let eff_arms = match active_arms_in {
-                            Some(_) => active_arms_in,
-                            None => rel.features.active_arms,
-                        };
+                        let eff_arms = active_arms_in;
                         match rel.plan {
-                            proof::PlanNode::Scan(ds_id) => {
-                                let eff_subsets = merge_narrow_arm_subsets(env.narrow_arm_subsets, rel.features.active_arm_subsets);
-                                let eff_excl_subsets = merge_narrow_arm_excl_subsets(env.narrow_arm_excl_subsets, rel.features.active_arm_excl_subsets);
-                                let eff_tcols = merge_narrow_trait_cols(env.narrow_trait_cols, rel.features.narrow_trait_cols);
-                                emit_scan_query(ctx, ds_id, narrowed_arm_ds, eff_arms, eff_subsets, eff_excl_subsets, eff_tcols, cfg, ps, env)
+                            proof::PlanNode::Scan(ds_id) => match merge_narrow_arm_subsets(ctx.model, env.narrow_arm_subsets, rel.features.active_arm_subsets) {
+                                Err(e) => Err(e),
+                                Ok(eff_subsets) => {
+                                    let eff_excl_subsets = merge_narrow_arm_excl_subsets(env.narrow_arm_excl_subsets, rel.features.active_arm_excl_subsets);
+                                    let eff_tcols = merge_narrow_trait_cols(env.narrow_trait_cols, rel.features.narrow_trait_cols);
+                                    emit_scan_query(ctx, ds_id, narrowed_arm_ds, eff_arms, eff_subsets, eff_excl_subsets, eff_tcols, cfg, ps, env)
+                                },
                             },
                             proof::PlanNode::FromQuery(info) => apply_from_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
                             proof::PlanNode::LookupIdentity(info) => apply_lookup_identity_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
                             proof::PlanNode::AssociatePriority(info) => apply_associate_priority_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
                             proof::PlanNode::ResolveRef(info) => apply_resolve_ref_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
-                            proof::PlanNode::PairReductions(info) => apply_pair_reductions_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
+                            proof::PlanNode::PairReductions(info) => if has_pushed_member_state(narrowed_arm_ds, active_arms_in, env) {
+                                Err("SQL barrier violation: membership restriction cannot be pushed across PairReductions")
+                            } else {
+                                apply_pair_reductions_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env)
+                            },
                             proof::PlanNode::Narrow(info) => {
                                 let parent_rel = info.0;
                                 let arm_ds = info.2;
                                 let guard_cb = info.3;
                                 let next_arm = if arm_ds >= 0 && table::ds_kind(ctx.model, arm_ds) != table::DS_UNIONSET { arm_ds } else { narrowed_arm_ds };
-                                let next_env = env <~ {
-                                    narrow_arm_subsets: merge_narrow_arm_subsets(env.narrow_arm_subsets, rel.features.active_arm_subsets),
-                                    narrow_arm_excl_subsets: merge_narrow_arm_excl_subsets(env.narrow_arm_excl_subsets, rel.features.active_arm_excl_subsets),
-                                    narrow_trait_cols: merge_narrow_trait_cols(env.narrow_trait_cols, rel.features.narrow_trait_cols),
+                                let next_arms = match active_arms_in {
+                                    Some(_) => active_arms_in,
+                                    None => rel.features.active_arms,
                                 };
-                                match build_query_env(ctx, parent_rel, next_arm, eff_arms, cfg, ps, next_env) {
+                                match merge_narrow_arm_subsets(ctx.model, env.narrow_arm_subsets, rel.features.active_arm_subsets) {
                                     Err(e) => Err(e),
-                                    Ok(q_in) => {
-                                        let q = unwrap_raw_node(q_in);
-                                        let with_narrow_cols = array::fold(rel.features.narrow_trait_cols, q.synth_aliases, fn(acc, p) {
-                                            upsert_synth_alias(acc, p.0, sql_ast::col("t0", p.1))
-                                        });
-                                        let with_narrow_out = array::fold(rel.features.narrow_trait_cols, q.out_aliases, fn(acc, p) {
-                                            upsert_out_alias(acc, p.0, p.1)
-                                        });
-                                        let q_n = q <~ { synth_aliases: with_narrow_cols, out_aliases: with_narrow_out };
-                                        if guard_cb >= 0 {
-                                            let (q1, pe) = push_pred_expr(ctx.model, q_n, guard_cb, "t0", "");
-                                            Ok(q1 <~ { wheres: array::push(q1.wheres, pe) })
-                                        } else {
-                                            Ok(q_n)
+                                    Ok(next_subsets) => {
+                                        let next_env = env <~ {
+                                            narrow_arm_subsets: next_subsets,
+                                            narrow_arm_excl_subsets: merge_narrow_arm_excl_subsets(env.narrow_arm_excl_subsets, rel.features.active_arm_excl_subsets),
+                                            narrow_trait_cols: merge_narrow_trait_cols(env.narrow_trait_cols, rel.features.narrow_trait_cols),
+                                        };
+                                        match build_query_env(ctx, parent_rel, next_arm, next_arms, cfg, ps, next_env) {
+                                            Err(e) => Err(e),
+                                            Ok(q_in) => {
+                                                let q = unwrap_raw_node(q_in);
+                                                let with_narrow_cols = array::fold(rel.features.narrow_trait_cols, q.synth_aliases, fn(acc, p) {
+                                                    upsert_synth_alias(acc, p.0, sql_ast::col("t0", p.1))
+                                                });
+                                                let with_narrow_out = array::fold(rel.features.narrow_trait_cols, q.out_aliases, fn(acc, p) {
+                                                    upsert_out_alias(acc, p.0, p.1)
+                                                });
+                                                let q_n = q <~ { synth_aliases: with_narrow_cols, out_aliases: with_narrow_out };
+                                                if guard_cb >= 0 {
+                                                    let (q1, pe) = push_pred_expr(ctx.model, q_n, guard_cb, "t0", "");
+                                                    Ok(q1 <~ { wheres: array::push(q1.wheres, pe) })
+                                                } else {
+                                                    Ok(q_n)
+                                                }
+                                            },
                                         }
                                     },
                                 }
@@ -4673,7 +4708,11 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                                     },
                                 }
                             },
-                            proof::PlanNode::Distinct(info) => apply_distinct_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
+                            proof::PlanNode::Distinct(info) => if !info.1 && has_pushed_member_state(narrowed_arm_ds, active_arms_in, env) {
+                                Err("SQL barrier violation: membership restriction cannot be pushed across Distinct")
+                            } else {
+                                apply_distinct_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env)
+                            },
                             proof::PlanNode::FilterExists(info) => apply_filter_exists_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
                             proof::PlanNode::FilterEdgeExists(info) => apply_filter_edge_exists_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
                             proof::PlanNode::FilterRelExists(info) => apply_filter_rel_exists_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
@@ -4686,29 +4725,78 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                                 if is_pruned_empty {
                                     Ok(build_pruned_empty_query(ctx, rel, cfg, ps))
                                 } else {
-                                    let next_env = env <~ {
-                                        narrow_arm_subsets: merge_narrow_arm_subsets(env.narrow_arm_subsets, rel.features.active_arm_subsets),
-                                        narrow_arm_excl_subsets: merge_narrow_arm_excl_subsets(env.narrow_arm_excl_subsets, rel.features.active_arm_excl_subsets),
+                                    let next_arms = match active_arms_in {
+                                        Some(_) => active_arms_in,
+                                        None => rel.features.active_arms,
                                     };
-                                    build_query_env(ctx, parent_rel, narrowed_arm_ds, eff_arms, cfg, ps, next_env)
+                                    match merge_narrow_arm_subsets(ctx.model, env.narrow_arm_subsets, rel.features.active_arm_subsets) {
+                                        Err(e) => Err(e),
+                                        Ok(next_subsets) => {
+                                            let next_env = env <~ {
+                                                narrow_arm_subsets: next_subsets,
+                                                narrow_arm_excl_subsets: merge_narrow_arm_excl_subsets(env.narrow_arm_excl_subsets, rel.features.active_arm_excl_subsets),
+                                            };
+                                            build_query_env(ctx, parent_rel, narrowed_arm_ds, next_arms, cfg, ps, next_env)
+                                        },
+                                    }
                                 }
                             },
-                            proof::PlanNode::TopPer(info) => apply_top_per_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
-                            proof::PlanNode::WidePer(info) => apply_wide_per_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
-                            proof::PlanNode::GroupSum(info) => apply_group_sum_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
-                            proof::PlanNode::GroupCount(info) => apply_group_count_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
-                            proof::PlanNode::Reduce(info) => apply_reduce_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
-                            proof::PlanNode::ReduceMany(info) => apply_reduce_many_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
-                            proof::PlanNode::ReduceManyCond(info) => apply_reduce_many_cond_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
-                            proof::PlanNode::ReduceColumn(info) => apply_reduce_column_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
-                            proof::PlanNode::IncludeEmpty(info) => apply_include_empty_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
+                            proof::PlanNode::TopPer(info) => if has_pushed_member_state(narrowed_arm_ds, active_arms_in, env) {
+                                Err("SQL barrier violation: membership restriction cannot be pushed across TopPer")
+                            } else {
+                                apply_top_per_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env)
+                            },
+                            proof::PlanNode::WidePer(info) => if has_pushed_member_state(narrowed_arm_ds, active_arms_in, env) {
+                                Err("SQL barrier violation: membership restriction cannot be pushed across WidePer")
+                            } else {
+                                apply_wide_per_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env)
+                            },
+                            proof::PlanNode::GroupSum(info) => if has_pushed_member_state(narrowed_arm_ds, active_arms_in, env) {
+                                Err("SQL barrier violation: membership restriction cannot be pushed across GroupSum")
+                            } else {
+                                apply_group_sum_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env)
+                            },
+                            proof::PlanNode::GroupCount(info) => if has_pushed_member_state(narrowed_arm_ds, active_arms_in, env) {
+                                Err("SQL barrier violation: membership restriction cannot be pushed across GroupCount")
+                            } else {
+                                apply_group_count_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env)
+                            },
+                            proof::PlanNode::Reduce(info) => if has_pushed_member_state(narrowed_arm_ds, active_arms_in, env) {
+                                Err("SQL barrier violation: membership restriction cannot be pushed across Reduce")
+                            } else {
+                                apply_reduce_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env)
+                            },
+                            proof::PlanNode::ReduceMany(info) => if has_pushed_member_state(narrowed_arm_ds, active_arms_in, env) {
+                                Err("SQL barrier violation: membership restriction cannot be pushed across ReduceMany")
+                            } else {
+                                apply_reduce_many_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env)
+                            },
+                            proof::PlanNode::ReduceManyCond(info) => if has_pushed_member_state(narrowed_arm_ds, active_arms_in, env) {
+                                Err("SQL barrier violation: membership restriction cannot be pushed across ReduceManyCond")
+                            } else {
+                                apply_reduce_many_cond_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env)
+                            },
+                            proof::PlanNode::ReduceColumn(info) => if has_pushed_member_state(narrowed_arm_ds, active_arms_in, env) {
+                                Err("SQL barrier violation: membership restriction cannot be pushed across ReduceColumn")
+                            } else {
+                                apply_reduce_column_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env)
+                            },
+                            proof::PlanNode::IncludeEmpty(info) => if has_pushed_member_state(narrowed_arm_ds, active_arms_in, env) {
+                                Err("SQL barrier violation: membership restriction cannot be pushed across IncludeEmpty")
+                            } else {
+                                apply_include_empty_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env)
+                            },
                             proof::PlanNode::OrderBy(info) => match build_query_env(ctx, info.0, narrowed_arm_ds, eff_arms, cfg, ps, env) {
                                 Err(e) => Err(e),
                                 Ok(q_in) => apply_order_by_query(ctx, rel, info.0, q_in, info.1),
                             },
-                            proof::PlanNode::Slice(info) => match build_query_env(ctx, info.0, narrowed_arm_ds, eff_arms, cfg, ps, env) {
-                                Err(e) => Err(e),
-                                Ok(q_in) => apply_slice_query(ctx, rel, q_in, info.1, info.2, info.3),
+                            proof::PlanNode::Slice(info) => if has_pushed_member_state(narrowed_arm_ds, active_arms_in, env) {
+                                Err("SQL barrier violation: membership restriction cannot be pushed across Slice")
+                            } else {
+                                match build_query_env(ctx, info.0, narrowed_arm_ds, eff_arms, cfg, ps, env) {
+                                    Err(e) => Err(e),
+                                    Ok(q_in) => apply_slice_query(ctx, rel, q_in, info.1, info.2, info.3),
+                                }
                             },
                             proof::PlanNode::ProjectScalars(info) => apply_project_scalars_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
                             proof::PlanNode::FilterScalar(info) => match (proof::rel_at(ctx, info.0), build_query_env(ctx, info.0, narrowed_arm_ds, eff_arms, cfg, ps, env)) {
