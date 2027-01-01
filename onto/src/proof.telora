@@ -20,6 +20,7 @@ use onto::reference as reference;
 use onto::pair as pair;
 use onto::scalar as scalar;
 use onto::replay as replay;
+use onto::repr as repr;
 use onto::edge as edge;
 use onto::proof_types::{
     AGG_COUNT_DISTINCT,
@@ -114,6 +115,53 @@ def parse_pred_cmp: Fn(String) -> Option(pred::Comparison) = fn(op) {
 // Centralized localized predicate transfer:
 // consumes narrow derived facts from onto::predicate, feeds onto::join_nullability
 // and onto::bounds, and preserves schema nullability on contradictions.
+def op_touched_slots: Fn(pred::Operand) -> Array(Int) = fn(op) {
+    match op {
+        pred::Operand::Slot(s) => [s.id],
+        _ => [].ty!(Array(Int)),
+    }
+};
+
+def pred_touched_slots: Fn(pred::Predicate) -> Array(Int) = fn(p) {
+    match p {
+        pred::Predicate::Compare(t) => array::concat([op_touched_slots(t.1), op_touched_slots(t.2)]),
+        pred::Predicate::NullSafeEq(t) => array::concat([op_touched_slots(t.0), op_touched_slots(t.1)]),
+        pred::Predicate::IsNull(o) => op_touched_slots(o),
+        pred::Predicate::IsNotNull(o) => op_touched_slots(o),
+        pred::Predicate::In(t) => array::concat([[t.0.id], array::flat_map(t.1, fn(o) { op_touched_slots(o) })]),
+        pred::Predicate::Not(sub) => pred_touched_slots(sub),
+        pred::Predicate::And(t) => array::concat([pred_touched_slots(t.0), pred_touched_slots(t.1)]),
+        pred::Predicate::Or(t) => array::concat([pred_touched_slots(t.0), pred_touched_slots(t.1)]),
+        pred::Predicate::Constant(_) => [].ty!(Array(Int)),
+        pred::Predicate::Opaque => [].ty!(Array(Int)),
+    }
+};
+
+def raw_wire_for_alloc: Fn(table::StaticModel, Int, Array((Int, Int))) -> Array(repr::SlotWireOrigin) =
+    fn(model, ds_id, fid_map) {
+        array::flat_map(fid_map, fn(p) {
+            match table::field_wire_codec_at(model, ds_id, p.0) {
+                Some(_) => [{ slot: p.1, ds_id, fid: p.0 }],
+                None => [].ty!(Array(repr::SlotWireOrigin)),
+            }
+        })
+    };
+
+def remap_raw_wire: Fn(Array((Int, Int)), Array(repr::SlotWireOrigin)) -> Array(repr::SlotWireOrigin) =
+    fn(rmap, raw) {
+        array::flat_map(raw, fn(o) {
+            match remap_slot_id(rmap, o.slot) {
+                Some(ns) => [{ slot: ns, ds_id: o.ds_id, fid: o.fid }],
+                None => [].ty!(Array(repr::SlotWireOrigin)),
+            }
+        })
+    };
+
+def slot_aliases_for_raw: Fn(ProofCtx, Array(repr::SlotWireOrigin)) -> Array((Int, Int)) =
+    fn(ctx, raw) {
+        array::map(raw, fn(o) { (o.slot, slot_alias(ctx, o.slot)) })
+    };
+
 def apply_predicate_features: Fn(ProofCtx, RelFeatures, pred::Predicate) -> RelFeatures =
     fn(ctx, f, predicate) {
         let context = build_pred_context(ctx, f);
@@ -164,6 +212,7 @@ def apply_predicate_features: Fn(ProofCtx, RelFeatures, pred::Predicate) -> RelF
                 bounds: next_bounds,
                 observations: next_obs,
                 include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
+                raw_wire_slots: repr::on_filter(f.raw_wire_slots, pred_touched_slots(predicate)),
             }
         }
     };
@@ -519,6 +568,12 @@ pub def scan: Fn(ProofCtx, Int) -> Result((ProofCtx, Int), String) = fn(ctx, ds_
             narrow_trait_cols: [].ty!(Array((Int, String))),
             include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
             member_pushdown_allowed: True,
+            raw_wire_slots: raw_wire_for_alloc(alloc.0.model, ds_id, alloc.2),
+            alias_unique_keys: if !is_ref_only_key && !key_has_null && array::length(key_slots) > 0 {
+                [(0, key_slots)]
+            } else {
+                [].ty!(Array((Int, Array(Int))))
+            },
         };
         Ok(push_rel(alloc.0, { features: features, plan: PlanNode::Scan(ds_id) }))
     }
@@ -679,6 +734,12 @@ pub def narrow: Fn(ProofCtx, Int, Int) -> Result((ProofCtx, Int), String) = fn(c
                         narrow_trait_cols: [].ty!(Array((Int, String))),
                         include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                         member_pushdown_allowed: f.member_pushdown_allowed,
+                        raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
+                        alias_unique_keys: if !table::ds_key_is_ref_only(alloc.0.model, arm_ds) && !array::any(key_slots, fn(ks) { fd::contains_int(meta.0, ks) }) && array::length(key_slots) > 0 {
+                            [(0, key_slots)]
+                        } else {
+                            [].ty!(Array((Int, Array(Int))))
+                        },
                     };
                     Ok(push_rel(alloc.0, {
                         features: next_f,
@@ -1297,6 +1358,16 @@ def associate_with_join_mode: Fn(ProofCtx, Int, Int, Bool, Bool) -> Result((Proo
                                     narrow_trait_cols: f.narrow_trait_cols,
                                     include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                                     member_pushdown_allowed: f.member_pushdown_allowed,
+                                    raw_wire_slots: repr::on_join(
+                                        f.raw_wire_slots,
+                                        raw_wire_for_alloc(alloc.0.model, to_ds, alloc.2),
+                                        array::flat_map(join_slots, fn(jp) { [jp.0, jp.1] }),
+                                    ),
+                                    alias_unique_keys: if !is_left && !ep.right_is_ref_only && array::length(right_key_slots) > 0 && !array::any(right_key_slots, fn(ks) { fd::contains_int(right_meta.0, ks) }) {
+                                        array::push(f.alias_unique_keys, (right_alias, right_key_slots))
+                                    } else {
+                                        f.alias_unique_keys
+                                    },
                                 };
                                 Ok(push_rel(alloc.0, {
                                     features: next_f,
@@ -1436,6 +1507,18 @@ pub def distinct: Fn(ProofCtx, Int) -> Result((ProofCtx, Int), String) = fn(ctx,
                     hidden_row_key: if no_op { f.hidden_row_key } else { [].ty!(Array(Int)) },
                     include_empty_spec: if no_op { f.include_empty_spec } else { None.ty!(Option(IncludeEmptySpec)) },
                     member_pushdown_allowed: if no_op { f.member_pushdown_allowed } else { False },
+                    raw_wire_slots: if no_op {
+                        f.raw_wire_slots
+                    } else {
+                        repr::on_distinct(
+                            f.raw_wire_slots,
+                            f.visible_slots,
+                            f.fixed_slots,
+                            f.fds,
+                            f.alias_unique_keys,
+                            slot_aliases_for_raw(ctx, f.raw_wire_slots),
+                        )
+                    },
                 };
                 Ok(push_rel(ctx, { features: next_f, plan: PlanNode::Distinct((rel_id, no_op, wrap_subquery)) }))
             }
@@ -1658,6 +1741,10 @@ pub def top_per: Fn(ProofCtx, Int, Array(Int), Array((Int, Bool)), Int) -> Resul
                             replay: None.ty!(Option(replay::ReplayState)),
                             hidden_row_key: [].ty!(Array(Int)),
                             member_pushdown_allowed: False,
+                            raw_wire_slots: repr::drop_slots(
+                                f.raw_wire_slots,
+                                array::concat([partition_slots, array::map(order_specs, fn(p) { p.0 })]),
+                            ),
                         };
                         Ok(push_rel(ctx, {
                             features: next_f,
@@ -2024,6 +2111,8 @@ pub def compose_from: Fn(ProofCtx, Int, Array((Int, String))) -> Result((ProofCt
                         },
                     },
                     member_pushdown_allowed: uf.member_pushdown_allowed,
+                    raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
+                    alias_unique_keys: [].ty!(Array((Int, Array(Int)))),
                 };
                 let ctx_h = array::fold(triples, next_ctx, fn(acc, tr) {
                     match get_slot_hint(acc, tr.0) {
@@ -2470,6 +2559,17 @@ pub def associate_priority: Fn(ProofCtx, Int, Int, Int, Int, Int, Bool, Option(A
                                 pred_different: [].ty!(Array(pred::ValuePair)),
                                 bounds: next_bounds,
                                 replay: None.ty!(Option(replay::ReplayState)),
+                                raw_wire_slots: repr::on_join(
+                                    lf.raw_wire_slots,
+                                    remap_raw_wire(rmap, rf.raw_wire_slots),
+                                    array::concat([[scalar_slot, primary_slot], if secondary_slot >= 0 { [secondary_slot] } else { [].ty!(Array(Int)) }]),
+                                ),
+                                alias_unique_keys: if !is_left && array::length(rf.alias_ds) == 1 && array::length(rf.root_key_slots) > 0 && !array::any(rf.root_key_slots, fn(ks) { fd::contains_int(rf.nullable_slots, ks) }) {
+                                    let mk = remap_slot_list(rmap, rf.root_key_slots);
+                                    if array::length(mk) == array::length(rf.root_key_slots) && fd::subset_ints(mk, new_right_slots) {
+                                        array::push(lf.alias_unique_keys, (right_alias, mk))
+                                    } else { lf.alias_unique_keys }
+                                } else { lf.alias_unique_keys },
                             };
                             Ok(push_rel(picked.0, {
                                 features: next_f,
@@ -2584,6 +2684,19 @@ pub def resolve_reference_mode: Fn(ProofCtx, Int, Int, Array(Array((Int, Int, Bo
                                         bounds::on_associate_inner(lf.bounds, rf.bounds, False, True)
                                     },
                                     replay: None.ty!(Option(replay::ReplayState)),
+                                    raw_wire_slots: repr::on_join(
+                                        lf.raw_wire_slots,
+                                        remap_raw_wire(rmap, rf.raw_wire_slots),
+                                        array::flat_map(alt_slot_pairs, fn(grp) {
+                                            array::flat_map(grp, fn(t) { [t.0, t.1] })
+                                        }),
+                                    ),
+                                    alias_unique_keys: if !is_left && array::length(rf.alias_ds) == 1 && array::length(rf.root_key_slots) > 0 && !array::any(rf.root_key_slots, fn(ks) { fd::contains_int(rf.nullable_slots, ks) }) {
+                                        let mk = remap_slot_list(rmap, rf.root_key_slots);
+                                        if array::length(mk) == array::length(rf.root_key_slots) && fd::subset_ints(mk, new_right_slots) {
+                                            array::push(lf.alias_unique_keys, (right_alias, mk))
+                                        } else { lf.alias_unique_keys }
+                                    } else { lf.alias_unique_keys },
                                 };
                                 Ok(push_rel(picked.0, {
                                     features: next_f,
@@ -2847,6 +2960,8 @@ pub def reduce: Fn(ProofCtx, Int, Int, Array(Int), Option(Int), String) -> Resul
                                 narrow_trait_cols: array::filter(f.narrow_trait_cols, fn(p) { fd::contains_int(groups, p.0) }),
                                 include_empty_spec: compute_include_empty_spec(allocated.0, groups, groups, [(reduction_bit, out_slot)]),
                                 member_pushdown_allowed: False,
+                                raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
+                                alias_unique_keys: [].ty!(Array((Int, Array(Int)))),
                             };
                             let ctx_h = set_slot_hint(allocated.0, out_slot, SlotTypeHint::Reduction((reduction_bit, opt_measure_slot)));
                             Ok(push_rel(ctx_h, {
@@ -2923,6 +3038,8 @@ pub def reduce_column: Fn(ProofCtx, Int, Int, Int, String) -> Result((ProofCtx, 
                         narrow_trait_cols: [].ty!(Array((Int, String))),
                         include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                         member_pushdown_allowed: False,
+                        raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
+                        alias_unique_keys: [].ty!(Array((Int, Array(Int)))),
                     };
                     let ctx_h = set_slot_hint(allocated.0, out_slot, SlotTypeHint::Reduction((reduction_bit, Some(input_slot))));
                     Ok(push_rel(ctx_h, {
@@ -3049,6 +3166,8 @@ pub def group_count: Fn(ProofCtx, Int, Array(Int), String) -> Result((ProofCtx, 
                                 narrow_trait_cols: array::filter(f.narrow_trait_cols, fn(p) { fd::contains_int(groups, p.0) }),
                                 include_empty_spec: compute_include_empty_spec(allocated.0, groups, groups, [(capability::CAP_COUNT, cnt_slot)]),
                                 member_pushdown_allowed: False,
+                                raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
+                                alias_unique_keys: [].ty!(Array((Int, Array(Int)))),
                             };
                             let ctx_h = set_slot_hint(allocated.0, cnt_slot, SlotTypeHint::Count);
                             Ok(push_rel(ctx_h, {
@@ -3139,6 +3258,7 @@ pub def order_by_checked: Fn(ProofCtx, Int, Array((Int, Bool))) -> Result((Proof
                                             ordered_total: next_ordered_total,
                                             sort_certs: certs,
                                             slice_window: if f.sliced { None.ty!(Option((Int, Int))) } else { f.slice_window },
+                                            raw_wire_slots: repr::on_order_by(ctx.model, f.raw_wire_slots, sids),
                                         };
                                         Ok(push_rel(ctx, { features: next_f, plan: PlanNode::OrderBy((rel_id, sort_specs)) }))
                                     },
@@ -3208,6 +3328,8 @@ pub def slice_with_ties: Fn(ProofCtx, Int, Int, Int, Array((Int, Bool))) -> Resu
                                 replay: None.ty!(Option(replay::ReplayState)),
                                 include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                                 member_pushdown_allowed: False,
+                                raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
+                                alias_unique_keys: [].ty!(Array((Int, Array(Int)))),
                             };
                             Ok(push_rel(ctx, { features: next_f, plan: PlanNode::Slice((rel_id, limit, offset, tie_specs)) }))
                         },
@@ -3440,7 +3562,10 @@ pub def filter_pred: Fn(ProofCtx, Int, SqlPred) -> Result((ProofCtx, Int), Strin
                             },
                         }
                     });
-                    let next_f = next_f0 <~ { replay: rep.1 };
+                    let next_f = next_f0 <~ {
+                        replay: rep.1,
+                        raw_wire_slots: repr::on_filter(next_f0.raw_wire_slots, deps),
+                    };
                     Ok(push_rel(rep.0, { features: next_f, plan: PlanNode::FilterPred((rel_id, expr)) }))
                 },
             },
@@ -3650,6 +3775,8 @@ pub def pair_reductions: Fn(ProofCtx, Int, Int, Array(Int), Array(Int), Array(pa
                             narrow_trait_cols: [].ty!(Array((Int, String))),
                             include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                             member_pushdown_allowed: False,
+                            raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
+                            alias_unique_keys: [].ty!(Array((Int, Array(Int)))),
                         };
                         let ctx_h = array::fold(out_meta, final_ctx, fn(acc, sp) {
                             if sp.3 { acc } else { set_slot_hint(acc, sp.0, SlotTypeHint::Reduction((sp.5, Some(sp.4)))) }
@@ -4001,6 +4128,10 @@ pub def project_scalars_result: Fn(ProofCtx, Int, Array((String, scalar::ScalarE
                                         slot_time_enc: next_te,
                                         scalar_outputs: array::push(f_req.scalar_outputs, out_bound),
                                         fds: next_fds,
+                                        raw_wire_slots: match passthrough_src {
+                                            Some(_) => f_req.raw_wire_slots,
+                                            None => repr::drop_slots(f_req.raw_wire_slots, out.deps),
+                                        },
                                     };
                                     let rep_next = match cur_rep {
                                         None => (alloc.0, None.ty!(Option(replay::ReplayState))),
@@ -4144,7 +4275,10 @@ pub def filter_scalar: Fn(ProofCtx, Int, scalar::ScalarExpr) -> Result((ProofCtx
                                 }
                             },
                         };
-                        let next_f = next_f0 <~ { replay: rep.1 };
+                        let next_f = next_f0 <~ {
+                            replay: rep.1,
+                            raw_wire_slots: repr::on_filter(next_f0.raw_wire_slots, out.deps),
+                        };
                         Ok(push_rel(rep.0, {
                             features: next_f,
                             plan: PlanNode::FilterScalar((rel_id, expr, allow_none, out.requirements)),
@@ -4488,6 +4622,7 @@ def reduce_many_core: Fn(
                                         let next_f0 = build_reduction_features(
                                             f, rel_id, groups, keep_sids,
                                             st.1, st.2, st.3, st.4, st.5, dom_upper,
+                                            slot_aliases_for_raw(st.0, f.raw_wire_slots),
                                         );
                                         let next_f = next_f0 <~ {
                                             include_empty_spec: compute_include_empty_spec(st.0, groups, keep_sids, agg_bits_sids),
@@ -5249,6 +5384,23 @@ pub def associate_via_dir: Fn(ProofCtx, Int, Int, Int, Bool, Bool) -> Result((Pr
                                 narrow_trait_cols: f.narrow_trait_cols,
                                 include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                                 member_pushdown_allowed: f.member_pushdown_allowed,
+                                raw_wire_slots: {
+                                    let src_bcols = table::ds_via_boundary_cols(alloc.0.model, src_ds);
+                                    let dst_bcols = table::ds_via_boundary_cols(alloc.0.model, to_ds);
+                                    let left_raw_kept = array::filter(f.raw_wire_slots, fn(o) {
+                                        slot_alias(alloc.0, o.slot) != src_alias_idx
+                                            || !array::any(src_bcols, fn(bc) { bc == table::field_col(alloc.0.model, o.fid) })
+                                    });
+                                    let right_raw_kept = array::filter(raw_wire_for_alloc(alloc.0.model, to_ds, alloc.2), fn(o) {
+                                        !array::any(dst_bcols, fn(bc) { bc == table::field_col(alloc.0.model, o.fid) })
+                                    });
+                                    array::concat([left_raw_kept, right_raw_kept])
+                                },
+                                alias_unique_keys: if !is_left && !right_is_ref_only && array::length(right_key_slots) > 0 && !array::any(right_key_slots, fn(ks) { fd::contains_int(right_orig_null_slots, ks) }) {
+                                    array::push(f.alias_unique_keys, (right_alias, right_key_slots))
+                                } else {
+                                    f.alias_unique_keys
+                                },
                             };
                             Ok(push_rel(alloc.0, {
                                 features: next_f,
@@ -5692,6 +5844,8 @@ pub def wide_per: Fn(ProofCtx, Int, Array(Int), Array((Int, Bool)), Array((Int, 
                                 narrow_trait_cols: [].ty!(Array((Int, String))),
                                 include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                                 member_pushdown_allowed: False,
+                                raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
+                                alias_unique_keys: [].ty!(Array((Int, Array(Int)))),
                             };
                             let pushed = push_rel(allocated.0, {
                                 features: next_f,
@@ -5841,6 +5995,7 @@ pub def include_empty: Fn(ProofCtx, Int) -> Result((ProofCtx, Int), String) =
                                             hidden_row_key: [].ty!(Array(Int)),
                                             include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                                             member_pushdown_allowed: False,
+                                            raw_wire_slots: repr::on_include_empty(f.raw_wire_slots, key_slot),
                                         };
                                         Ok(push_rel(ctx, {
                                             features: next_f,

@@ -65,6 +65,25 @@ def ENUM_MAP_STRIDE: Int = 4;
 // enum_orders: [enum_map_id, level_start, level_len, unknown_policy, nulls_policy]
 def ENUM_ORDER_STRIDE: Int = 5;
 
+// Compile-time EnumMap algebraic certificate bitmask flags
+def EM_FLAG_INJECTIVE: Int = 1;
+def EM_FLAG_IDENTITY: Int = 2;
+def EM_FLAG_ORDER_PRESERVING: Int = 4;
+def EM_FLAG_HAS_OTHERWISE: Int = 8;
+
+type FieldWireCodec = struct {
+    ds_id: Int,
+    fid: Int,
+    col_name: String,
+    wire_kind: String,
+    entries: Array((String, String)),
+    fallback: Option(String),
+    is_injective: Bool,
+    is_identity: Bool,
+    is_order_preserving: Bool,
+    arm_scruts: Array((Int, Option(sql_ast::Expr))),
+};
+
 type StaticModel = struct {
     strings: Array(String),
     datasets: Array(Int),
@@ -132,6 +151,8 @@ type StaticModel = struct {
     ds_resolved_rel_roles: Array(Int),
     ds_resolved_trait_spans: Array(Int),
     ds_resolved_role_spans: Array(Int),
+    enum_map_flags: Array(Int),
+    field_wire_codecs: Array(FieldWireCodec),
 };
 
 def empty_model: Fn() -> StaticModel = fn() {
@@ -202,6 +223,8 @@ def empty_model: Fn() -> StaticModel = fn() {
         ds_resolved_rel_roles: [].ty!(Array(Int)),
         ds_resolved_trait_spans: [].ty!(Array(Int)),
         ds_resolved_role_spans: [].ty!(Array(Int)),
+        enum_map_flags: [].ty!(Array(Int)),
+        field_wire_codecs: [].ty!(Array(FieldWireCodec)),
     }
 };
 
@@ -1305,6 +1328,133 @@ def decode_query_node_map: Fn(String) -> Array((Int, sql_ast::QueryNode)) = fn(s
     }
 };
 
+def decode_field_wire_codecs: Fn(String) -> Array(FieldWireCodec) = fn(s) {
+    match json::decode@[Array(FieldWireCodec)](s) {
+        Ok(v) => v,
+        Err(_) => [].ty!(Array(FieldWireCodec)),
+    }
+};
+
+def compute_enum_map_flags: Fn(StaticModel, Int) -> Int = fn(m, em_id) {
+    if em_id < 0 || em_id >= enum_map_count(m) {
+        0
+    } else {
+        let codes = enum_map_codes(m, em_id);
+        let is_inj = enum_map_is_injective(m, em_id);
+        let has_oth = enum_map_otherwise_name(m, em_id) != "";
+        let is_id = array::length(codes) > 0
+            && array::all(codes, fn(c) { array::length(c.wires) == 1 && c.wires[0] == c.label });
+        let is_ord = is_id && is_inj && !has_oth && find_enum_order(m, em_id) == None;
+        (if is_inj { EM_FLAG_INJECTIVE } else { 0 })
+            + (if is_id { EM_FLAG_IDENTITY } else { 0 })
+            + (if is_ord { EM_FLAG_ORDER_PRESERVING } else { 0 })
+            + (if has_oth { EM_FLAG_HAS_OTHERWISE } else { 0 })
+    }
+};
+
+def enum_map_flags_at: Fn(StaticModel, Int) -> Int = fn(m, em_id) {
+    if array::length(m.enum_map_flags) == enum_map_count(m) && em_id >= 0 && em_id < array::length(m.enum_map_flags) {
+        int_at(m.enum_map_flags, em_id, 0)
+    } else {
+        compute_enum_map_flags(m, em_id)
+    }
+};
+
+def mk_field_wire_codec: Fn(
+    StaticModel, Int, Int, String, String, Array((String, String)), Option(String), Array((Int, Option(sql_ast::Expr)))
+) -> FieldWireCodec = fn(m, ds_id, fid, col_name, wire_kind, entries, fallback, arm_scruts) {
+    let targets_unique = (array::fold(entries, (True, [].ty!(Array(String))), fn(acc, p) {
+        if !acc.0 {
+            acc
+        } else if array::any(acc.1, fn(x) { x == p.1 }) {
+            (False, acc.1)
+        } else {
+            (True, array::push(acc.1, p.1))
+        }
+    })).0;
+    let is_inj = targets_unique && fallback == None;
+    let is_id = array::length(entries) > 0 && array::all(entries, fn(p) { p.0 == p.1 });
+    let em_id = field_enum_map_at(m, fid);
+    let has_custom_order = em_id >= 0 && find_enum_order(m, em_id) != None;
+    let is_ord = is_id && is_inj && fallback == None && !has_custom_order;
+    {
+        ds_id,
+        fid,
+        col_name,
+        wire_kind,
+        entries,
+        fallback,
+        is_injective: is_inj,
+        is_identity: is_id,
+        is_order_preserving: is_ord,
+        arm_scruts,
+    }
+};
+
+def compute_field_wire_codec_dyn: Fn(StaticModel, Int, Int) -> Option(FieldWireCodec) = fn(m, ds_id, fid) {
+    if ds_id < 0 || ds_id >= ds_count(m) || fid < 0 || fid >= field_count(m) {
+        None.ty!(Option(FieldWireCodec))
+    } else {
+        let cname = field_col(m, fid);
+        let fname = field_name(m, fid);
+        let kind = ds_kind(m, ds_id);
+        if kind == DS_UNIONSET {
+            let all_cnt = array::length(m.unionset_arms) / UNION_ARM_STRIDE;
+            let arms = array::fold(array::init(all_cnt, fn(i) { i }), ([].ty!(Array((Int, sql_ast::QueryNode))), True), fn(acc, idx) {
+                let base = idx * UNION_ARM_STRIDE;
+                if int_at(m.unionset_arms, base, -1) != ds_id {
+                    acc
+                } else if !acc.1 || int_at(m.unionset_arms, base + 3, MERGE_UNION_ALL) == MERGE_DISTINCT {
+                    (acc.0, False)
+                } else {
+                    match unionset_arm_ast_at(m, idx) {
+                        Some(ast) => (array::push(acc.0, (idx, ast)), True),
+                        None => (acc.0, False),
+                    }
+                }
+            });
+            if !arms.1 || array::length(arms.0) < 2 {
+                None.ty!(Option(FieldWireCodec))
+            } else {
+                let res_opt = match sql_ast::extract_field_wire_codec_from_union(arms.0, cname) {
+                    Some(r) => Some((cname, r)),
+                    None => if fname != cname {
+                        match sql_ast::extract_field_wire_codec_from_union(arms.0, fname) {
+                            Some(r2) => Some((fname, r2)),
+                            None => None.ty!(Option((String, (String, Array((String, String)), Option(String), Array((Int, Option(sql_ast::Expr))))))),
+                        }
+                    } else {
+                        None.ty!(Option((String, (String, Array((String, String)), Option(String), Array((Int, Option(sql_ast::Expr)))))))
+                    },
+                };
+                match res_opt {
+                    None => None.ty!(Option(FieldWireCodec)),
+                    Some((matched_col, (wk, entries, fb, arm_scruts))) =>
+                        Some(mk_field_wire_codec(m, ds_id, fid, matched_col, wk, entries, fb, arm_scruts)),
+                }
+            }
+        } else {
+            match field_expr_at(m, fid) {
+                Some(fe) => match sql_ast::extract_field_wire_codec_from_expr(fe) {
+                    Some((wk, entries, fb, scrut)) =>
+                        Some(mk_field_wire_codec(m, ds_id, fid, cname, wk, entries, fb, [(-1, Some(scrut))])),
+                    None => None.ty!(Option(FieldWireCodec)),
+                },
+                None => None.ty!(Option(FieldWireCodec)),
+            }
+        }
+    }
+};
+
+def field_wire_codec_at: Fn(StaticModel, Int, Int) -> Option(FieldWireCodec) = fn(m, ds_id, fid) {
+    let is_precomputed = ds_count(m) > 0 && array::length(m.ds_eff_schema) == ds_count(m);
+    if is_precomputed {
+        array::find(m.field_wire_codecs, fn(c) { c.ds_id == ds_id && c.fid == fid })
+    } else {
+        compute_field_wire_codec_dyn(m, ds_id, fid)
+    }
+};
+
 def unionset_arm_list: Fn(StaticModel, Int) -> Array((Int, Int, Int)) = fn(m, unionset_ds_id) {
     let count = array::length(m.unionset_arms) / UNION_ARM_STRIDE;
     array::fold(array::init(count, fn(i) { i }), [].ty!(Array((Int, Int, Int))), fn(acc, idx) {
@@ -1856,9 +2006,24 @@ def populate_inheritance_tables: Fn(StaticModel) -> StaticModel = fn(m) {
         let len_rows = array::length(next_roles) / REL_ROLE_STRIDE - start_row;
         (array::concat([acc.0, [start_row, len_rows]]), next_roles)
     });
-    m_base <~ {
+    let m_roles = m_base <~ {
         ds_resolved_rel_roles: role_pair.1,
         ds_resolved_role_spans: role_pair.0,
+    };
+    let em_flags = array::init(enum_map_count(m_roles), fn(em_id) { compute_enum_map_flags(m_roles, em_id) });
+    let wire_codecs = array::fold(ds_ids, [].ty!(Array(FieldWireCodec)), fn(acc, ds_id) {
+        let s_ds = int_at(ds_eff_schema, ds_id, ds_id);
+        let fids = ds_field_ids(m_roles, s_ds);
+        array::fold(fids, acc, fn(a2, fid) {
+            match compute_field_wire_codec_dyn(m_roles, ds_id, fid) {
+                Some(c) => array::push(a2, c),
+                None => a2,
+            }
+        })
+    });
+    m_roles <~ {
+        enum_map_flags: em_flags,
+        field_wire_codecs: wire_codecs,
     }
 };
 
@@ -1880,6 +2045,9 @@ pub use self::{
     field_cmp_at, field_sem_id_at, field_origin_review_at,
     field_is_private, field_is_ref_only, ds_key_is_ref_only, field_time_enc_at, field_nominal_type_at,
     enum_map_codes, enum_map_is_injective, find_enum_order,
+    EM_FLAG_INJECTIVE, EM_FLAG_IDENTITY, EM_FLAG_ORDER_PRESERVING, EM_FLAG_HAS_OTHERWISE,
+    FieldWireCodec, compute_enum_map_flags, enum_map_flags_at, compute_field_wire_codec_dyn, field_wire_codec_at,
+    decode_field_wire_codecs,
     trait_count, trait_name, find_trait_impl, find_trait_field_id,
     find_ds_by_name, find_trait_by_name, find_trait_field_idx_by_name,
     find_rel_by_name, rel_role_count, ds_max_depth, ds_is_or_sub, ds_is_member_of_ds, ds_disjoint, find_rel_by_role,

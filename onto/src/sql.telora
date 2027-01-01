@@ -21,6 +21,7 @@ use onto::reference as reference;
 use onto::pair as pair;
 use onto::scalar as scalar;
 use onto::proof as proof;
+use onto::repr as repr;
 use onto::sql_ast as sql_ast;
 use sql_ir::{ Dialect as IrDialect, render as ir_render };
 use sql_ir::query as qb;
@@ -74,6 +75,7 @@ type BoundSqlAst = struct {
     time_params: Array((String, String, String)),
     bindings: Array(SqlBinding),
     pg_idx: Int,
+    wire_decodes: Array(sql_ast::ColWireDecode),
 };
 
 type HoistedCteMeta = struct {
@@ -99,6 +101,7 @@ type BuildEnv = struct {
     narrow_arm_subsets: Array((Int, Array(Int))),
     narrow_arm_excl_subsets: Array((Int, Array(Int))),
     narrow_trait_cols: Array((Int, String)),
+    deferred_raw_slots: Array(repr::SlotWireOrigin),
 };
 
 def empty_plan_analysis: Fn() -> PlanAnalysis = fn() {
@@ -118,6 +121,7 @@ def empty_build_env: Fn() -> BuildEnv = fn() {
         narrow_arm_subsets: [].ty!(Array((Int, Array(Int)))),
         narrow_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
         narrow_trait_cols: [].ty!(Array((Int, String))),
+        deferred_raw_slots: [].ty!(Array(repr::SlotWireOrigin)),
     }
 };
 
@@ -245,6 +249,7 @@ type SqlQuery = struct {
     select_items: Array(sql_ast::SelectItem),
     wheres: Array(sql_ast::Expr),
     group_bys: Array(sql_ast::Expr),
+    core_group_bys: Array(sql_ast::Expr),
     order_bys: Array(sql_ast::OrderItem),
     order_by_slots: Array(Int),
     distinct: Bool,
@@ -282,6 +287,7 @@ def empty_query_cfg: Fn(SqlEmitCfg, ParamState) -> SqlQuery = fn(cfg, ps) {
         select_items: [].ty!(Array(sql_ast::SelectItem)),
         wheres: [].ty!(Array(sql_ast::Expr)),
         group_bys: [].ty!(Array(sql_ast::Expr)),
+        core_group_bys: [].ty!(Array(sql_ast::Expr)),
         order_bys: [].ty!(Array(sql_ast::OrderItem)),
         order_by_slots: [].ty!(Array(Int)),
         distinct: False,
@@ -1027,8 +1033,134 @@ def apply_arm_subset_wheres: Fn(
         }
     };
 
-def unionset_arms_filtered: Fn(proof::ProofCtx, Int, Option(Array(Int)), Array((Int, Array(Int))), Array((Int, Array(Int))), Option(Array(String))) -> Result(Array(sql_ast::UnionArm), String) =
-    fn(ctx, ds_id, active_arms, active_arm_subsets, active_arm_excl_subsets, prune_cols_lc) {
+def deferred_codecs_for_alias: Fn(proof::ProofCtx, BuildEnv, Int) -> Array(table::FieldWireCodec) =
+    fn(ctx, env, alias_idx) {
+        if array::length(env.deferred_raw_slots) == 0 {
+            [].ty!(Array(table::FieldWireCodec))
+        } else {
+            array::flat_map(env.deferred_raw_slots, fn(o) {
+                if proof::slot_alias(ctx, o.slot) == alias_idx {
+                    match table::field_wire_codec_at(ctx.model, o.ds_id, o.fid) {
+                        Some(c) => [c],
+                        None => [].ty!(Array(table::FieldWireCodec)),
+                    }
+                } else {
+                    [].ty!(Array(table::FieldWireCodec))
+                }
+            })
+        }
+    };
+
+def apply_raw_codecs_to_arm: Fn(sql_ast::QueryNode, Int, Array(table::FieldWireCodec)) -> sql_ast::QueryNode =
+    fn(body, global_idx, raw_codecs) {
+        if array::length(raw_codecs) == 0 {
+            body
+        } else {
+            match body {
+                sql_ast::QueryNode::Select(st) => {
+                    let next_items = array::map(st.select_items, fn(si) {
+                        match sql_ast::select_item_output_name(si) {
+                            None => si,
+                            Some(nm) => {
+                                let nm_lc = sql_ast::ascii_lower(sql_ast::unquote_ident(nm));
+                                match array::find(raw_codecs, fn(c) { sql_ast::ascii_lower(c.col_name) == nm_lc }) {
+                                    None => si,
+                                    Some(codec) => match array::find(codec.arm_scruts, fn(p) { p.0 == global_idx }) {
+                                        Some((_, Some(scrut))) => { expr: scrut, alias: si.alias },
+                                        _ => si,
+                                    },
+                                }
+                            },
+                        }
+                    });
+                    sql_ast::QueryNode::Select(st <~ { select_items: next_items })
+                },
+                other => other,
+            }
+        }
+    };
+
+def rewrite_deferred_single_table_expr: Fn(proof::ProofCtx, BuildEnv, Int, Int, String) -> Option(sql_ast::Expr) =
+    fn(ctx, env, sid, fid, alias) {
+        match repr::lookup_origin(env.deferred_raw_slots, sid) {
+            None => None.ty!(Option(sql_ast::Expr)),
+            Some(o) => if o.fid != fid {
+                None.ty!(Option(sql_ast::Expr))
+            } else {
+                match table::field_wire_codec_at(ctx.model, o.ds_id, o.fid) {
+                    None => None.ty!(Option(sql_ast::Expr)),
+                    Some(codec) => match array::find(codec.arm_scruts, fn(p) { p.0 == -1 }) {
+                        Some((_, Some(scrut))) => Some(sql_ast::rewrite_expr_alias(scrut, "$a", alias)),
+                        _ => None.ty!(Option(sql_ast::Expr)),
+                    },
+                }
+            },
+        }
+    };
+
+def effective_deferred_raw_slots: Fn(proof::ProofCtx, PlanAnalysis, proof::RelState, SqlEmitCfg) -> Array(repr::SlotWireOrigin) =
+    fn(ctx, plan, rel, cfg) {
+        if !cfg.dari_mode || !cfg.defer_wire_decode {
+            [].ty!(Array(repr::SlotWireOrigin))
+        } else {
+            array::filter(rel.features.raw_wire_slots, fn(o) {
+                fd::contains_int(rel.features.visible_slots, o.slot)
+                    && !array::any(plan.hoisted_meta, fn(hm) {
+                        array::any(hm.out_aliases, fn(p) { p.0 == o.slot })
+                            || array::any(hm.synth_aliases, fn(p) { p.0 == o.slot })
+                    })
+                    && table::field_wire_codec_at(ctx.model, o.ds_id, o.fid) != None
+            })
+        }
+    };
+
+def build_proof_wire_decodes: Fn(
+    proof::ProofCtx,
+    SqlQuery,
+    Array(repr::SlotWireOrigin),
+    Array(sql_ast::SelectItem),
+) -> Array(sql_ast::ColWireDecode) = fn(ctx, q, eff_raw, sel_items) {
+    if array::length(eff_raw) == 0 {
+        [].ty!(Array(sql_ast::ColWireDecode))
+    } else {
+        let sel_names = array::flat_map(sel_items, fn(si) {
+            match sql_ast::select_item_output_name(si) {
+                Some(nm) => [sql_ast::unquote_ident(nm)],
+                None => [].ty!(Array(String)),
+            }
+        });
+        array::fold(eff_raw, [].ty!(Array(sql_ast::ColWireDecode)), fn(acc, o) {
+            match (table::field_wire_codec_at(ctx.model, o.ds_id, o.fid), slot_output_col_name(ctx, q.out_aliases, q.synth_aliases, o.slot)) {
+                (Some(codec), Ok(cname)) => {
+                    let clean_name = sql_ast::unquote_ident(cname);
+                    let present = array::any(sel_names, fn(sn) { sn == clean_name });
+                    let dup = array::any(acc, fn(w) { w.col_name == clean_name });
+                    if present && !dup {
+                        array::push(acc, {
+                            col_name: clean_name,
+                            wire_kind: codec.wire_kind,
+                            entries: codec.entries,
+                            fallback: codec.fallback,
+                        })
+                    } else {
+                        acc
+                    }
+                },
+                _ => acc,
+            }
+        })
+    }
+};
+
+def merge_wire_decodes: Fn(Array(sql_ast::ColWireDecode), Array(sql_ast::ColWireDecode)) -> Array(sql_ast::ColWireDecode) =
+    fn(primary, fallback) {
+        array::fold(fallback, primary, fn(acc, wd) {
+            if array::any(acc, fn(p) { p.col_name == wd.col_name }) { acc } else { array::push(acc, wd) }
+        })
+    };
+
+def unionset_arms_filtered: Fn(proof::ProofCtx, Int, Option(Array(Int)), Array((Int, Array(Int))), Array((Int, Array(Int))), Option(Array(String)), Array(table::FieldWireCodec)) -> Result(Array(sql_ast::UnionArm), String) =
+    fn(ctx, ds_id, active_arms, active_arm_subsets, active_arm_excl_subsets, prune_cols_lc, raw_codecs) {
         let model = ctx.model;
         let all_count = array::length(model.unionset_arms) / table::UNION_ARM_STRIDE;
         let all_arms = array::fold(array::init(all_count, fn(i) { i }), [].ty!(Array((Int, Int, Int, Int, String))), fn(acc, idx) {
@@ -1097,7 +1229,10 @@ def unionset_arms_filtered: Fn(proof::ProofCtx, Int, Option(Array(Int)), Array((
                         };
                         match body_res {
                             Err(e) => Err(e),
-                            Ok(body) => Ok(array::push(out, { distinct: merge == table::MERGE_DISTINCT, body })),
+                            Ok(body0) => {
+                                let body = apply_raw_codecs_to_arm(body0, global_idx, raw_codecs);
+                                Ok(array::push(out, { distinct: merge == table::MERGE_DISTINCT, body }))
+                            },
                         }
                     },
                 }
@@ -1168,8 +1303,8 @@ def push_subset_chain_preds: Fn(
         }
     };
 
-def emit_target_table_source: Fn(proof::ProofCtx, Int, String, Option(Array(String))) -> Result(sql_ast::FromSource, String) =
-    fn(ctx, tgt_ds, alias, prune_cols_lc) {
+def emit_target_table_source: Fn(proof::ProofCtx, Int, String, Option(Array(String)), Array(table::FieldWireCodec)) -> Result(sql_ast::FromSource, String) =
+    fn(ctx, tgt_ds, alias, prune_cols_lc, raw_codecs) {
         let model = ctx.model;
         match table::ds_view_ast_at(model, tgt_ds) {
             Some(vast) => {
@@ -1184,7 +1319,7 @@ def emit_target_table_source: Fn(proof::ProofCtx, Int, String, Option(Array(Stri
                 if view_sql != "" {
                     Ok(sql_ast::FromSource::RawView((view_sql, alias)))
                 } else if table::ds_kind(model, tgt_ds) == table::DS_UNIONSET {
-                    match unionset_arms_filtered(ctx, tgt_ds, None.ty!(Option(Array(Int))), [].ty!(Array((Int, Array(Int)))), [].ty!(Array((Int, Array(Int)))), prune_cols_lc) {
+                    match unionset_arms_filtered(ctx, tgt_ds, None.ty!(Option(Array(Int))), [].ty!(Array((Int, Array(Int)))), [].ty!(Array((Int, Array(Int)))), prune_cols_lc, raw_codecs) {
                         Err(e) => Err(e),
                         Ok(arms) => Ok(sql_ast::FromSource::Union((arms, alias))),
                     }
@@ -2245,7 +2380,7 @@ def emit_via_hops_chain: Fn(
                 if hrev { table::rel_disj_from_ds(model, hr) } else { table::rel_disj_to_ds(model, hr) }
             };
             let mid_alias = `_m\{hi}`;
-            match emit_target_table_source(ctx, mid_ds, mid_alias, None.ty!(Option(Array(String)))) {
+            match emit_target_table_source(ctx, mid_ds, mid_alias, None.ty!(Option(Array(String))), [].ty!(Array(table::FieldWireCodec))) {
                 Err(e) => Err(e),
                 Ok(mid_src) => match emit_prim_edge_pred(model, q, hk, hr, hrev, src_ds, mid_ds, cur_alias, mid_alias, cur_col_map) {
                     Err(e) => Err(e),
@@ -2832,7 +2967,8 @@ def emit_scan_query: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), Array((In
                 },
             }
         } else if kind == table::DS_UNIONSET {
-            match unionset_arms_filtered(ctx, ds_id, eff_arms, eff_arm_subsets, eff_arm_excl_subsets, prune_cols_lc) {
+            let raw_codecs = deferred_codecs_for_alias(ctx, env, 0);
+            match unionset_arms_filtered(ctx, ds_id, eff_arms, eff_arm_subsets, eff_arm_excl_subsets, prune_cols_lc, raw_codecs) {
                 Err(e) => Err(e),
                 Ok(arms) => Ok(empty_query_cfg(cfg, ps) <~ {
                     from: sql_ast::FromSource::Union((arms, "t0")),
@@ -3320,7 +3456,8 @@ def apply_associate_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Int, 
                                 }
                             };
                             let right_alias_s = `t\{right_alias}`;
-                            match emit_target_table_source(ctx, actual_right_ds, right_alias_s, None.ty!(Option(Array(String)))) {
+                            let raw_codecs = deferred_codecs_for_alias(ctx, env, right_alias);
+                            match emit_target_table_source(ctx, actual_right_ds, right_alias_s, None.ty!(Option(Array(String))), raw_codecs) {
                                 Err(e) => Err(e),
                                 Ok(right_src) => {
                                     let sub_res = if table::ds_kind(ctx.model, actual_right_ds) == table::DS_SUBSET && !table::has_ds_view(ctx.model, actual_right_ds) {
@@ -3539,7 +3676,7 @@ def apply_via_assoc_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int, Int, 
                     let src_alias = if src_alias_idx <= q.collapsed_alias_max { "t0" } else { `t\{src_alias_idx}` };
                     let src_col_map = collapsed_col_map_for(q, src_alias_idx);
                     match (
-                        emit_target_table_source(ctx, tgt_ds, right_alias, None.ty!(Option(Array(String)))),
+                        emit_target_table_source(ctx, tgt_ds, right_alias, None.ty!(Option(Array(String))), deferred_codecs_for_alias(ctx, env, right_alias_idx)),
                         emit_edge_match_pred(ctx, q, 3, via_id, is_rev, reachable_brs, src_ds, tgt_ds, src_alias, right_alias, src_col_map),
                     ) {
                         (Ok(tgt_src), Ok((q1, cond))) => {
@@ -4116,6 +4253,7 @@ def apply_reduce_many_query: Fn(proof::ProofCtx, proof::RelState, (Int, Array(In
                                 Ok(ar) => Ok(q <~ {
                                     select_items: array::concat([kst.0, ar.0]),
                                     group_bys: all_gcols,
+                                    core_group_bys: gcols,
                                     distinct: if is_ungrouped { False } else { q.distinct },
                                     has_agg: True,
                                     synth_aliases: ar.1,
@@ -4226,6 +4364,7 @@ def apply_reduce_many_cond_query: Fn(proof::ProofCtx, proof::RelState, (Int, Arr
                                         Ok(cr) => Ok(cr.0 <~ {
                                             select_items: array::concat([kst.0, cr.1]),
                                             group_bys: all_gcols,
+                                            core_group_bys: gcols,
                                             distinct: if is_ungrouped { False } else { cr.0.distinct },
                                             has_agg: True,
                                             synth_aliases: cr.2,
@@ -4926,16 +5065,28 @@ def query_to_ast: Fn(proof::ProofCtx, proof::RelState, SqlQuery, BuildEnv) -> Re
                             Err(e) => Err(e),
                             Ok(out) => match array::find(q.synth_aliases, fn(p) { p.0 == sid }) {
                                 Some(p) => Ok(array::push(out, sql_ast::item(p.1))),
-                                None => match slot_expr(ctx, sid) {
-                                    Err(e) => Err(e),
-                                    Ok(expr) => {
-                                        let fid = proof::slot_field_id(ctx, sid);
-                                        if fid >= 0 && (table::field_expr_at(ctx.model, fid) != None || string::contains(table::field_col(ctx.model, fid), "$a.")) {
-                                            Ok(array::push(out, sql_ast::aliased_item(expr, table::field_name(ctx.model, fid))))
-                                        } else {
-                                            Ok(array::push(out, sql_ast::item(expr)))
+                                None => {
+                                    let fid = proof::slot_field_id(ctx, sid);
+                                    let alias_idx = proof::slot_alias(ctx, sid);
+                                    let alias = `t\{alias_idx}`;
+                                    let expr_res = if fid >= 0 {
+                                        match rewrite_deferred_single_table_expr(ctx, env, sid, fid, alias) {
+                                            Some(re) => Ok(re),
+                                            None => slot_expr(ctx, sid),
                                         }
-                                    },
+                                    } else {
+                                        slot_expr(ctx, sid)
+                                    };
+                                    match expr_res {
+                                        Err(e) => Err(e),
+                                        Ok(expr) => {
+                                            if fid >= 0 && (table::field_expr_at(ctx.model, fid) != None || string::contains(table::field_col(ctx.model, fid), "$a.")) {
+                                                Ok(array::push(out, sql_ast::aliased_item(expr, table::field_name(ctx.model, fid))))
+                                            } else {
+                                                Ok(array::push(out, sql_ast::item(expr)))
+                                            }
+                                        },
+                                    }
                                 },
                             },
                         }
@@ -5017,6 +5168,7 @@ def build_hoisted_ctes: Fn(proof::ProofCtx, PlanAnalysis, SqlEmitCfg, ParamState
             narrow_arm_subsets: [].ty!(Array((Int, Array(Int)))),
             narrow_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
             narrow_trait_cols: [].ty!(Array((Int, String))),
+            deferred_raw_slots: [].ty!(Array(repr::SlotWireOrigin)),
         };
         let init_res = Ok((init_env, [].ty!(Array(sql_ast::Cte)), [].ty!(Array((Int, String))), [].ty!(Array((Int, String))), [].ty!(Array((String, String, String))), ps0));
         array::fold(plan0.hoist_rels, init_res, fn(acc, h_rel) {
@@ -5062,6 +5214,7 @@ def build_hoisted_ctes: Fn(proof::ProofCtx, PlanAnalysis, SqlEmitCfg, ParamState
                             narrow_arm_subsets: [].ty!(Array((Int, Array(Int)))),
                             narrow_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
                             narrow_trait_cols: [].ty!(Array((Int, String))),
+                            deferred_raw_slots: [].ty!(Array(repr::SlotWireOrigin)),
                         };
                         Ok((
                             next_env,
@@ -5101,27 +5254,41 @@ def emit_sql_ast_cfg: Fn(proof::ProofCtx, Int, SqlEmitCfg, ParamState) -> Result
         let plan = analyze_plan(ctx, rel_id, cfg);
         match build_hoisted_ctes(ctx, plan, cfg, ps) {
             Err(e) => Err(e),
-            Ok((env, top_ctes, h_preds, h_codecs, h_tps, ps1)) => match build_and_ast_env(ctx, rel_id, -1, None.ty!(Option(Array(Int))), cfg, ps1, env) {
-                Err(e) => Err(e),
-                Ok((q, ast0)) => {
-                    let shifted_root = sql_ast::shift_query_node(
-                        strip_root_tie_node(ast0),
-                        array::length(h_preds),
-                        array::length(q.pred_reqs),
-                        array::length(h_codecs),
-                        array::length(q.codec_reqs),
-                        array::length(h_tps),
-                        array::length(q.time_params),
-                    );
-                    Ok({
-                        ast: attach_top_ctes(shifted_root, top_ctes),
-                        pred_reqs: array::concat([h_preds, q.pred_reqs]),
-                        codec_reqs: array::concat([h_codecs, q.codec_reqs]),
-                        time_params: array::concat([h_tps, q.time_params]),
-                        bindings: q.bindings,
-                        pg_idx: q.pg_idx,
-                    })
-                },
+            Ok((env0, top_ctes, h_preds, h_codecs, h_tps, ps1)) => {
+                let eff_raw = match proof::rel_at(ctx, rel_id) {
+                    Ok(rel) => effective_deferred_raw_slots(ctx, plan, rel, cfg),
+                    Err(_) => [].ty!(Array(repr::SlotWireOrigin)),
+                };
+                let env = env0 <~ { deferred_raw_slots: eff_raw };
+                match build_and_ast_env(ctx, rel_id, -1, None.ty!(Option(Array(Int))), cfg, ps1, env) {
+                    Err(e) => Err(e),
+                    Ok((q, ast0)) => {
+                        let stripped = strip_root_tie_node(ast0);
+                        let sel_items = match stripped {
+                            sql_ast::QueryNode::Select(st) => st.select_items,
+                            _ => [].ty!(Array(sql_ast::SelectItem)),
+                        };
+                        let proof_wds = build_proof_wire_decodes(ctx, q, eff_raw, sel_items);
+                        let shifted_root = sql_ast::shift_query_node(
+                            stripped,
+                            array::length(h_preds),
+                            array::length(q.pred_reqs),
+                            array::length(h_codecs),
+                            array::length(q.codec_reqs),
+                            array::length(h_tps),
+                            array::length(q.time_params),
+                        );
+                        Ok({
+                            ast: attach_top_ctes(shifted_root, top_ctes),
+                            pred_reqs: array::concat([h_preds, q.pred_reqs]),
+                            codec_reqs: array::concat([h_codecs, q.codec_reqs]),
+                            time_params: array::concat([h_tps, q.time_params]),
+                            bindings: q.bindings,
+                            pg_idx: q.pg_idx,
+                            wire_decodes: proof_wds,
+                        })
+                    },
+                }
             },
         }
     };
@@ -5132,7 +5299,7 @@ def emit_sql_template_cfg: Fn(proof::ProofCtx, Int, SqlEmitCfg, ParamState) -> R
             Err(e) => Err(e),
             Ok(ba) => {
                 let opt0 = sql_ast::optimize_with_cfg(ba.ast, cfg.dari_mode);
-                let (opt, wire_decodes) = if cfg.dari_mode && cfg.defer_wire_decode {
+                let (opt, ast_wds) = if cfg.dari_mode && cfg.defer_wire_decode {
                     sql_ast::defer_term_cases_for_js(opt0)
                 } else {
                     (opt0, [].ty!(Array(sql_ast::ColWireDecode)))
@@ -5146,7 +5313,7 @@ def emit_sql_template_cfg: Fn(proof::ProofCtx, Int, SqlEmitCfg, ParamState) -> R
                     },
                     bindings: ba.bindings,
                     pg_idx: ba.pg_idx,
-                    wire_decodes,
+                    wire_decodes: merge_wire_decodes(ba.wire_decodes, ast_wds),
                 })
             },
         }
@@ -5242,102 +5409,143 @@ def emit_viewport_ast_cfg: Fn(proof::ProofCtx, proof::ViewportSpec, SqlEmitCfg, 
         let plan = analyze_plan_with_extra(ctx, vp.rel_id, cfg, extra_vp_slots);
         match build_hoisted_ctes(ctx, plan, cfg, ps) {
             Err(e) => Err(e),
-            Ok((env, top_ctes, h_preds, h_codecs, h_tps, ps1)) => match (proof::rel_at(ctx, vp.rel_id), build_query_env(ctx, vp.rel_id, -1, None.ty!(Option(Array(Int))), cfg, ps1, env)) {
-                (Ok(rel), Ok(q_in)) => {
-                    let q = match q_in.raw_node {
-                        Some(_) => unwrap_raw_node(q_in) <~ { select_items: visible_select_for_raw(q_in) },
-                        None => q_in,
-                    };
-                    let order_bys_res = match append_tie_order_bys(ctx, q, vp.explicit_tie_specs, vp.tie_slots, q.order_bys) {
-                        Ok(pair) => Ok(pair.0),
-                        Err(e) => Err(`viewport: cannot emit \{e}`),
-                    };
-                    let select_list_res = if array::length(q.select_items) > 0 {
-                        Ok(if q.distinct { q.select_items } else { strip_root_tie_select_items(q.select_items) })
+            Ok((env0, top_ctes, h_preds, h_codecs, h_tps, ps1)) => match proof::rel_at(ctx, vp.rel_id) {
+                Err(e) => Err(e),
+                Ok(rel) => {
+                    let eff_raw = effective_deferred_raw_slots(ctx, plan, rel, cfg);
+                    let env_page = env0 <~ { deferred_raw_slots: eff_raw };
+                    let q_page_res = build_query_env(ctx, vp.rel_id, -1, None.ty!(Option(Array(Int))), cfg, ps1, env_page);
+                    let q_total_res = if array::length(eff_raw) > 0 {
+                        build_query_env(ctx, vp.rel_id, -1, None.ty!(Option(Array(Int))), cfg, ps1, env0)
                     } else {
-                        match slot_exprs_all_synth(ctx, q.synth_aliases, rel.features.visible_slots) {
-                            Err(e) => Err(e),
-                            Ok(es) => Ok(array::map(es, fn(e) { sql_ast::item(e) })),
-                        }
+                        q_page_res
                     };
-                    match (select_list_res, order_bys_res) {
+                    match (q_page_res, q_total_res) {
                         (Err(e), _) => Err(e),
                         (_, Err(e)) => Err(e),
-                        (Ok(sel_items), Ok(full_order_bys)) => {
-                            let base_stmt: sql_ast::SelectStmt = sql_ast::empty_select() <~ {
-                                ctes: q.ctes,
-                                distinct: q.distinct,
-                                select_items: sel_items,
-                                from: q.from,
-                                joins: q.joins,
-                                wheres: q.wheres,
-                                group_bys: q.group_bys,
+                        (Ok(qp_in), Ok(qt_in)) => {
+                            let q = match qp_in.raw_node {
+                                Some(_) => unwrap_raw_node(qp_in) <~ { select_items: visible_select_for_raw(qp_in) },
+                                None => qp_in,
                             };
-                            let lim_p = if cfg.dari_mode { sql_ast::ParamRef::Named(":__dari_viewport_limit") } else { sql_ast::ParamRef::Positional };
-                            let off_p = if cfg.dari_mode { sql_ast::ParamRef::Named(":__dari_viewport_offset") } else { sql_ast::ParamRef::Positional };
-                            let tot_alias = if cfg.dari_mode { "total" } else { "n" };
-                            let page_raw = sql_ast::QueryNode::Select(base_stmt <~ {
-                                order_bys: full_order_bys,
-                                limit: sql_ast::LimitSpec::Tokens((lim_p, off_p)),
-                            });
-                            let page_shifted = sql_ast::shift_query_node(
-                                page_raw,
-                                array::length(h_preds),
-                                array::length(q.pred_reqs),
-                                array::length(h_codecs),
-                                array::length(q.codec_reqs),
-                                array::length(h_tps),
-                                array::length(q.time_params),
-                            );
-                            let total_base_stmt = if !q.distinct && (array::length(q.group_bys) > 0 || !q.has_agg) {
-                                sql_ast::prune_stmt_from_cols(base_stmt <~ { select_items: [sql_ast::item(sql_ast::lit_int(1))] })
+                            let qt = match qt_in.raw_node {
+                                Some(_) => unwrap_raw_node(qt_in) <~ { select_items: visible_select_for_raw(qt_in) },
+                                None => qt_in,
+                            };
+                            let order_bys_res = match append_tie_order_bys(ctx, q, vp.explicit_tie_specs, vp.tie_slots, q.order_bys) {
+                                Ok(pair) => Ok(pair.0),
+                                Err(e) => Err(`viewport: cannot emit \{e}`),
+                            };
+                            let select_list_res = if array::length(q.select_items) > 0 {
+                                Ok(if q.distinct { q.select_items } else { strip_root_tie_select_items(q.select_items) })
                             } else {
-                                base_stmt
+                                match slot_exprs_all_synth(ctx, q.synth_aliases, rel.features.visible_slots) {
+                                    Err(e) => Err(e),
+                                    Ok(es) => Ok(array::map(es, fn(e) { sql_ast::item(e) })),
+                                }
                             };
-                            let total_raw = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
-                                select_items: [
-                                    sql_ast::aliased_item(
-                                        sql_ast::Expr::Agg((sql_ast::AggOp::CountStar, None.ty!(Option(sql_ast::Expr)), True)),
-                                        tot_alias,
-                                    ),
-                                ],
-                                from: sql_ast::FromSource::Subquery((sql_ast::QueryNode::Select(total_base_stmt), "viewport_rows")),
-                            });
-                            let total_shifted = sql_ast::shift_query_node(
-                                total_raw,
-                                array::length(h_preds),
-                                array::length(q.pred_reqs),
-                                array::length(h_codecs),
-                                array::length(q.codec_reqs),
-                                array::length(h_tps),
-                                array::length(q.time_params),
-                            );
-                            let all_preds = array::concat([h_preds, q.pred_reqs]);
-                            let all_codecs = array::concat([h_codecs, q.codec_reqs]);
-                            let all_tps = array::concat([h_tps, q.time_params]);
-                            Ok((
-                                {
-                                    ast: attach_top_ctes(page_shifted, top_ctes),
-                                    pred_reqs: all_preds,
-                                    codec_reqs: all_codecs,
-                                    time_params: all_tps,
-                                    bindings: q.bindings,
-                                    pg_idx: q.pg_idx,
+                            match (select_list_res, order_bys_res) {
+                                (Err(e), _) => Err(e),
+                                (_, Err(e)) => Err(e),
+                                (Ok(sel_items), Ok(full_order_bys)) => {
+                                    let proof_wds = build_proof_wire_decodes(ctx, q, eff_raw, sel_items);
+                                    let base_stmt: sql_ast::SelectStmt = sql_ast::empty_select() <~ {
+                                        ctes: q.ctes,
+                                        distinct: q.distinct,
+                                        select_items: sel_items,
+                                        from: q.from,
+                                        joins: q.joins,
+                                        wheres: q.wheres,
+                                        group_bys: q.group_bys,
+                                    };
+                                    let tot_sel_items = if array::length(qt.select_items) > 0 {
+                                        if qt.distinct { qt.select_items } else { strip_root_tie_select_items(qt.select_items) }
+                                    } else {
+                                        sel_items
+                                    };
+                                    let tot_base_raw: sql_ast::SelectStmt = sql_ast::empty_select() <~ {
+                                        ctes: qt.ctes,
+                                        distinct: qt.distinct,
+                                        select_items: tot_sel_items,
+                                        from: qt.from,
+                                        joins: qt.joins,
+                                        wheres: qt.wheres,
+                                        group_bys: qt.group_bys,
+                                    };
+                                    let lim_p = if cfg.dari_mode { sql_ast::ParamRef::Named(":__dari_viewport_limit") } else { sql_ast::ParamRef::Positional };
+                                    let off_p = if cfg.dari_mode { sql_ast::ParamRef::Named(":__dari_viewport_offset") } else { sql_ast::ParamRef::Positional };
+                                    let tot_alias = if cfg.dari_mode { "total" } else { "n" };
+                                    let page_raw = sql_ast::QueryNode::Select(base_stmt <~ {
+                                        order_bys: full_order_bys,
+                                        limit: sql_ast::LimitSpec::Tokens((lim_p, off_p)),
+                                    });
+                                    let page_shifted = sql_ast::shift_query_node(
+                                        page_raw,
+                                        array::length(h_preds),
+                                        array::length(q.pred_reqs),
+                                        array::length(h_codecs),
+                                        array::length(q.codec_reqs),
+                                        array::length(h_tps),
+                                        array::length(q.time_params),
+                                    );
+                                    let total_base_stmt = if !qt.distinct && (array::length(qt.group_bys) > 0 || !qt.has_agg) {
+                                        let min_grps = if array::length(qt.core_group_bys) > 0 { qt.core_group_bys } else { qt.group_bys };
+                                        sql_ast::prune_stmt_from_cols(tot_base_raw <~ {
+                                            select_items: [sql_ast::item(sql_ast::lit_int(1))],
+                                            group_bys: min_grps,
+                                        })
+                                    } else {
+                                        tot_base_raw
+                                    };
+                                    let total_raw = sql_ast::QueryNode::Select(sql_ast::empty_select() <~ {
+                                        select_items: [
+                                            sql_ast::aliased_item(
+                                                sql_ast::Expr::Agg((sql_ast::AggOp::CountStar, None.ty!(Option(sql_ast::Expr)), True)),
+                                                tot_alias,
+                                            ),
+                                        ],
+                                        from: sql_ast::FromSource::Subquery((sql_ast::QueryNode::Select(total_base_stmt), "viewport_rows")),
+                                    });
+                                    let total_shifted = sql_ast::shift_query_node(
+                                        total_raw,
+                                        array::length(h_preds),
+                                        array::length(qt.pred_reqs),
+                                        array::length(h_codecs),
+                                        array::length(qt.codec_reqs),
+                                        array::length(h_tps),
+                                        array::length(qt.time_params),
+                                    );
+                                    let all_preds = array::concat([h_preds, q.pred_reqs]);
+                                    let all_codecs = array::concat([h_codecs, q.codec_reqs]);
+                                    let all_tps = array::concat([h_tps, q.time_params]);
+                                    let tot_preds = array::concat([h_preds, qt.pred_reqs]);
+                                    let tot_codecs = array::concat([h_codecs, qt.codec_reqs]);
+                                    let tot_tps = array::concat([h_tps, qt.time_params]);
+                                    Ok((
+                                        {
+                                            ast: attach_top_ctes(page_shifted, top_ctes),
+                                            pred_reqs: all_preds,
+                                            codec_reqs: all_codecs,
+                                            time_params: all_tps,
+                                            bindings: q.bindings,
+                                            pg_idx: q.pg_idx,
+                                            wire_decodes: proof_wds,
+                                        },
+                                        {
+                                            ast: attach_top_ctes(total_shifted, top_ctes),
+                                            pred_reqs: tot_preds,
+                                            codec_reqs: tot_codecs,
+                                            time_params: tot_tps,
+                                            bindings: qt.bindings,
+                                            pg_idx: qt.pg_idx,
+                                            wire_decodes: [].ty!(Array(sql_ast::ColWireDecode)),
+                                        },
+                                    ))
                                 },
-                                {
-                                    ast: attach_top_ctes(total_shifted, top_ctes),
-                                    pred_reqs: all_preds,
-                                    codec_reqs: all_codecs,
-                                    time_params: all_tps,
-                                    bindings: q.bindings,
-                                    pg_idx: q.pg_idx,
-                                },
-                            ))
+                            }
                         },
                     }
                 },
-                (Err(e), _) => Err(e),
-                (_, Err(e)) => Err(e),
             },
         }
     };
@@ -5429,7 +5637,7 @@ def emit_viewport_templates_cfg: Fn(proof::ProofCtx, proof::ViewportSpec, SqlEmi
             Err(e) => Err(e),
             Ok((p, t)) => {
                 let p_opt0 = sql_ast::optimize_with_cfg(p.ast, cfg.dari_mode);
-                let (p_opt, p_wds) = if cfg.dari_mode && cfg.defer_wire_decode {
+                let (p_opt, p_ast_wds) = if cfg.dari_mode && cfg.defer_wire_decode {
                     sql_ast::defer_term_cases_for_js(p_opt0)
                 } else {
                     (p_opt0, [].ty!(Array(sql_ast::ColWireDecode)))
@@ -5444,7 +5652,7 @@ def emit_viewport_templates_cfg: Fn(proof::ProofCtx, proof::ViewportSpec, SqlEmi
                         },
                         bindings: p.bindings,
                         pg_idx: p.pg_idx,
-                        wire_decodes: p_wds,
+                        wire_decodes: merge_wire_decodes(p.wire_decodes, p_ast_wds),
                     },
                     {
                         tmpl: {

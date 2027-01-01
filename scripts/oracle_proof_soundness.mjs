@@ -1192,6 +1192,34 @@ function runVerifierSelfTest() {
     };
     return runIndependentGoldenChecks(fakeCases);
   });
+  // 12 (14th injection): illegal RawWire under GROUP BY cls splits NULL and dirty wire
+  expectFailMatch("repr_groupby_without_pk", "repr row mismatch", () => {
+    const rdb = makeReprDb();
+    const errs = checkReprWireCase(rdb, {
+      id: "inj/groupby_cls",
+      sql_canon: `SELECT cls, COUNT(*) AS n FROM (SELECT CASE _b.cls_raw WHEN 'sw1' THEN 'Switch' WHEN 'sw2' THEN 'Switch' ELSE NULL END AS cls FROM t_ra _b) GROUP BY cls`,
+      sql_raw: `SELECT cls_raw AS cls, COUNT(*) AS n FROM t_ra GROUP BY cls_raw`,
+      wire_decodes: [{ col_name: "cls", wire_kind: "String", entries: [["sw1", "Switch"], ["sw2", "Switch"]], fallback: null }],
+      ordered: false,
+      expected_deferred: false,
+    });
+    rdb.close();
+    return errs;
+  });
+  // 13 (15th injection): illegal RawWire under SELECT DISTINCT cls emits duplicate decoded rows
+  expectFailMatch("repr_distinct_without_pk", "repr row mismatch", () => {
+    const rdb = makeReprDb();
+    const errs = checkReprWireCase(rdb, {
+      id: "inj/distinct_cls",
+      sql_canon: `SELECT DISTINCT CASE _b.cls_raw WHEN 'sw1' THEN 'Switch' WHEN 'sw2' THEN 'Switch' ELSE NULL END AS cls FROM t_ra _b`,
+      sql_raw: `SELECT DISTINCT cls_raw AS cls FROM t_ra`,
+      wire_decodes: [{ col_name: "cls", wire_kind: "String", entries: [["sw1", "Switch"], ["sw2", "Switch"]], fallback: null }],
+      ordered: false,
+      expected_deferred: false,
+    });
+    rdb.close();
+    return errs;
+  });
 
   console.log("\nProof Oracle Verifier Fault-Injection Self-Test");
   let failed = 0;
@@ -1202,6 +1230,74 @@ function runVerifierSelfTest() {
   if (failed > 0) process.exit(1);
   console.log(`[proof-oracle] ALL ${results.length}/${results.length} FAULT INJECTIONS CAUGHT!`);
   process.exit(0);
+}
+
+function makeReprDb() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE t_ra (id TEXT PRIMARY KEY, cls_raw TEXT, h INTEGER);
+    CREATE TABLE t_rb (id TEXT PRIMARY KEY, cls_raw TEXT);
+    CREATE TABLE t_rlink (lid TEXT PRIMARY KEY, dev_id TEXT NOT NULL);
+    INSERT INTO t_ra VALUES
+      ('a1', 'sw1', 1),
+      ('a2', 'sw2', 2),
+      ('a3', 'rt1', 99),
+      ('a4', 'unk', NULL),
+      ('a5', 'weird_dirty', 1),
+      ('a6', NULL, 2);
+    INSERT INTO t_rb VALUES
+      ('b1', 'raw_ignored');
+    INSERT INTO t_rlink VALUES
+      ('l1', 'a1'), ('l2', 'a1'), ('l3', 'a5'), ('l4', 'a6'), ('l5', 'b1'), ('l6', 'b1');
+  `);
+  return db;
+}
+
+function applyWireDecodesToRows(rows, wireDecodes) {
+  if (!wireDecodes || wireDecodes.length === 0) return rows;
+  const maps = wireDecodes.map((wd) => {
+    const isInt = wd.wire_kind === "Int";
+    const m = new Map(wd.entries.map(([w, t]) => [isInt ? Number(w) : w, isInt ? Number(t) : t]));
+    const fb = wd.fallback === null ? null : (isInt ? Number(wd.fallback) : wd.fallback);
+    return { col: wd.col_name, isInt, m, fb };
+  });
+  return rows.map((row) => {
+    const out = { ...row };
+    for (const { col, isInt, m, fb } of maps) {
+      if (!(col in out)) continue;
+      const v = out[col];
+      if (v === null) { out[col] = null; continue; }
+      const valid = isInt ? Number.isSafeInteger(v) : typeof v === "string";
+      out[col] = valid && m.has(v) ? m.get(v) : fb;
+    }
+    return out;
+  });
+}
+
+function encReprRows(rows, ordered) {
+  const enc = rows.map((r) => JSON.stringify(Object.keys(r).sort().map((k) => [k, r[k]])));
+  return ordered ? enc : enc.sort();
+}
+
+function checkReprWireCase(db, c) {
+  const errs = [];
+  if (!c.sql_canon || !c.sql_raw || c.sql_canon.startsWith("ERR:") || c.sql_raw.startsWith("ERR:")) {
+    return [`repr SQL error: canon=${c.sql_canon} raw=${c.sql_raw}`];
+  }
+  const rCanon = db.prepare(c.sql_canon).all();
+  const rRaw = applyWireDecodesToRows(db.prepare(c.sql_raw).all(), c.wire_decodes);
+  const ec = encReprRows(rCanon, c.ordered);
+  const er = encReprRows(rRaw, c.ordered);
+  if (JSON.stringify(ec) !== JSON.stringify(er)) {
+    errs.push(`repr row mismatch: canon=${JSON.stringify(ec)} raw=${JSON.stringify(er)}`);
+  }
+  if (c.expected_deferred && (!c.wire_decodes || c.wire_decodes.length === 0)) {
+    errs.push(`expected wire_decodes.length > 0 for ${c.id}`);
+  }
+  if (!c.expected_deferred && c.wire_decodes && c.wire_decodes.length > 0) {
+    errs.push(`expected canonical (0 wire_decodes) for ${c.id}, got ${JSON.stringify(c.wire_decodes)}`);
+  }
+  return errs;
 }
 
 if (args.has("--self-test")) {
@@ -1219,7 +1315,7 @@ const FAMILIES = ["fd_join_ref", "scalar_chain", "bounds_order", "measure_fanout
 const counters = {
   fdChecks: 0, fdRepeatedLhs: 0, fdAllNullCollision: 0, fdNonTrivialRhs: 0,
   ukChecks: 0, nullChecks: 0, boundChecks: 0, orderChecks: 0, orderDirChecks: 0,
-  extChecks: 0, measureChecks: 0, rejectChecks: 0, countIfChecks: 0,
+  extChecks: 0, measureChecks: 0, rejectChecks: 0, countIfChecks: 0, reprWireChecks: 0,
 };
 const summary = [];
 const allFailures = [];
@@ -1276,6 +1372,38 @@ for (const fam of FAMILIES) {
   totalFailed += failed;
 }
 
+// 6th family: repr_wire (canonical CASE vs proof-driven RawWire + JS wire_decode on adversarial dirty/NULL/1:N DB)
+{
+  const t0 = performance.now();
+  const rdb = makeReprDb();
+  const resp = rt.request("oracle/proof", { method: "repr_wire", input: {} });
+  let runs = 0, passed = 0, failed = 0;
+  if (resp.error) {
+    failed = 1;
+    allFailures.push({ fam: "repr_wire", id: "<wasm>", db: "repr_dirty", err: JSON.stringify(resp.diagnostics) });
+    summary.push({ fam: "repr_wire", cases: 0, runs: 0, passed: 0, failed: 1, ms: performance.now() - t0 });
+  } else {
+    const rcases = resp.ok.cases ?? [];
+    for (const c of rcases) {
+      runs++;
+      counters.reprWireChecks++;
+      const errs = checkReprWireCase(rdb, c);
+      if (errs.length > 0) {
+        failed++;
+        allFailures.push({ fam: "repr_wire", id: c.id, db: "repr_dirty", sqlRaw: c.sql_raw, sqlObs: c.sql_canon, err: errs.join("; ") });
+      } else {
+        passed++;
+      }
+    }
+    summary.push({ fam: "repr_wire", cases: rcases.length, runs, passed, failed, ms: performance.now() - t0 });
+    totalCases += rcases.length;
+  }
+  rdb.close();
+  totalRuns += runs;
+  totalPassed += passed;
+  totalFailed += failed;
+}
+
 const coverageErrs = checkCoverageDegradation(casesByFamily);
 for (const ce of coverageErrs) {
   totalFailed++;
@@ -1303,7 +1431,7 @@ console.log(
 console.log(
   `Checks exercised: fd=${counters.fdChecks} (rep=${counters.fdRepeatedLhs} nullCol=${counters.fdAllNullCollision} nonTriv=${counters.fdNonTrivialRhs} dropLhs=${totalDroppedFdLhs}) ` +
   `uk=${counters.ukChecks} null=${counters.nullChecks} bound=${counters.boundChecks} order=${counters.orderChecks} orderDir=${counters.orderDirChecks} ` +
-  `extremum=${counters.extChecks} measure=${counters.measureChecks} reject=${counters.rejectChecks} count_if=${counters.countIfChecks} coverage=${coverageErrs.length === 0 ? "PASS" : "FAIL"} golden=${goldenErrs.length === 0 ? "PASS" : "FAIL"}`
+  `extremum=${counters.extChecks} measure=${counters.measureChecks} reject=${counters.rejectChecks} count_if=${counters.countIfChecks} repr_wire=${counters.reprWireChecks} coverage=${coverageErrs.length === 0 ? "PASS" : "FAIL"} golden=${goldenErrs.length === 0 ? "PASS" : "FAIL"}`
 );
 
 const nonVacuous =
@@ -1320,7 +1448,8 @@ const nonVacuous =
   counters.extChecks > 0 &&
   counters.measureChecks > 0 &&
   counters.rejectChecks > 0 &&
-  counters.countIfChecks > 0;
+  counters.countIfChecks > 0 &&
+  counters.reprWireChecks > 0;
 
 if (allFailures.length > 0) {
   console.log(`\n=== FAILURES (${allFailures.length}) ===`);
