@@ -530,6 +530,7 @@ dataset NET_DEV from "t_net2" {
   flag: FlagTag? from "flag";
   policy flag(filter, group);
   val: Integer? from "val";
+  note: Text? from "note";
   grain(id);
 }
 
@@ -544,17 +545,22 @@ subset GUARDED_NET of NET_DEV where flag == Y;
 trait BaseDev { id: Text; grain(id); }
 trait GuardedCap { gval: Integer?; }
 trait DirectGuardedCap { dgval: Integer?; }
+trait RawLitGuardedCap { rval: Integer?; }
 
 impl BaseDev for NET_DEV { id = id; }
 impl BaseDev for PON_DEV { id = id; }
 impl GuardedCap for GUARDED_NET { gval = val; }
-impl DirectGuardedCap for NET_DEV where "$alias.flag = 'Y'" { dgval = val; }
+impl DirectGuardedCap for NET_DEV where flag == Y { dgval = val; }
+impl RawLitGuardedCap for NET_DEV where "$alias.note = '$alias.example'" { rval = val; }
 
 unionset ALL_DEV of BaseDev { member NET_DEV; member PON_DEV; }
 `;
   const db = new DatabaseSync(":memory:");
-  db.exec(`CREATE TABLE t_net2 (id TEXT PRIMARY KEY, flag TEXT, val INTEGER); CREATE TABLE t_pon2 (id TEXT PRIMARY KEY);`);
-  for (const r of NET_ROWS) db.prepare("INSERT INTO t_net2 VALUES (?, ?, ?)").run(r.id, r.flag, r.val);
+  db.exec(`CREATE TABLE t_net2 (id TEXT PRIMARY KEY, flag TEXT, val INTEGER, note TEXT); CREATE TABLE t_pon2 (id TEXT PRIMARY KEY);`);
+  for (const r of NET_ROWS) {
+    const note = r.id === "n2" ? "$alias.example" : r.id === "n1" ? "other" : null;
+    db.prepare("INSERT INTO t_net2 VALUES (?, ?, ?, ?)").run(r.id, r.flag, r.val, note);
+  }
   db.prepare("INSERT INTO t_pon2 VALUES (?)").run("p1");
 
   const res = compileGroup("eo2", onto, [
@@ -566,12 +572,19 @@ unionset ALL_DEV of BaseDev { member NET_DEV; member PON_DEV; }
     { file: "all_direct_guard_rows.dari", source: `data result = query! { from(eo2::ALL_DEV as x) |> narrow(eo2::DirectGuardedCap) |> project({ id: x.id, dgval: x.dgval }) |> order_by(asc($.id)) |> top(10) };` },
     { file: "all_direct_guard_const.dari", source: `data result = query! { from(eo2::ALL_DEV as x) |> narrow(eo2::DirectGuardedCap) |> project({ c: 1 }) |> count() };` },
     { file: "all_direct_guard_opt.dari", source: `data result = query! { from(eo2::ALL_DEV as x) |> narrow(?eo2::DirectGuardedCap) |> project({ id: x.id, dgval: x.dgval }) |> order_by(asc($.id)) |> top(10) };` },
+    { file: "all_raw_lit_req.dari", source: `data result = query! { from(eo2::ALL_DEV as x) |> narrow(eo2::RawLitGuardedCap) |> project({ id: x.id, rval: x.rval }) |> order_by(asc($.id)) |> top(10) };` },
+    { file: "all_raw_lit_opt.dari", source: `data result = query! { from(eo2::ALL_DEV as x) |> narrow(?eo2::RawLitGuardedCap) |> project({ id: x.id, rval: x.rval }) |> order_by(asc($.id)) |> top(10) };` },
   ]);
 
   // Pure JS 3VL ground truth: guard is strictly row.flag === 'Y' (n4 has flag='Y' AND val=null -> KEPT!)
   const expReq = NET_ROWS.filter((r) => r.flag === "Y").map((r) => [r.id, r.val]).sort((a, b) => a[0].localeCompare(b[0]));
   const expOpt = [
     ...NET_ROWS.map((r) => [r.id, r.flag === "Y" ? r.val : null]),
+    ["p1", null],
+  ].sort((a, b) => a[0].localeCompare(b[0]));
+  const expRawReq = [["n2", 20]];
+  const expRawOpt = [
+    ...NET_ROWS.map((r) => [r.id, r.id === "n2" ? r.val : null]),
     ["p1", null],
   ].sort((a, b) => a[0].localeCompare(b[0]));
 
@@ -584,6 +597,8 @@ unionset ALL_DEV of BaseDev { member NET_DEV; member PON_DEV; }
     ["all_direct_guard_rows", "all_direct_guard_rows.dari", ["id", "dgval"], expReq],
     ["all_direct_guard_const", "all_direct_guard_const.dari", ["count"], [[expReq.length]]],
     ["all_direct_guard_opt", "all_direct_guard_opt.dari", ["id", "dgval"], expOpt],
+    ["all_raw_lit_req", "all_raw_lit_req.dari", ["id", "rval"], expRawReq],
+    ["all_raw_lit_opt", "all_raw_lit_opt.dari", ["id", "rval"], expRawOpt],
   ]) {
     const a = getAccepted(res.get(file));
     if (!a.accepted) {
