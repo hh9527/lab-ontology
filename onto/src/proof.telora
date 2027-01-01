@@ -21,6 +21,7 @@ use onto::pair as pair;
 use onto::scalar as scalar;
 use onto::replay as replay;
 use onto::repr as repr;
+use onto::sql_ast as sql_ast;
 use onto::edge as edge;
 use onto::proof_types::{
     AGG_COUNT_DISTINCT,
@@ -498,6 +499,113 @@ type DsInstanceFacts = struct {
     slot_time_enc: Array((Int, Int)),
     raw_wire_slots: Array(repr::SlotWireOrigin),
     alias_unique_keys: Array((Int, Array(Int))),
+    slot_dim_prereqs: Array((Int, Array(Int))),
+    slot_time_min_grain: Array((Int, Int)),
+    fixed_slots: Array(Int),
+};
+
+def extract_subset_fixed_slot_from_expr: Fn(table::StaticModel, Int, Array((Int, Int)), sql_ast::Expr) -> Option(Int) =
+    fn(model, schema_ds, fid_map, expr) {
+        let col_opt = match expr {
+            sql_ast::Expr::Logical((sql_ast::LogicalOp::Eq, args)) => {
+                if array::length(args) != 2 {
+                    None.ty!(Option(String))
+                } else {
+                    match (args[0], args[1]) {
+                        (sql_ast::Expr::Col((_, col)), sql_ast::Expr::Lit(sql_ast::Lit::Null)) => None.ty!(Option(String)),
+                        (sql_ast::Expr::Col((_, col)), sql_ast::Expr::Lit(_)) => Some(col),
+                        (sql_ast::Expr::Lit(sql_ast::Lit::Null), sql_ast::Expr::Col((_, col))) => None.ty!(Option(String)),
+                        (sql_ast::Expr::Lit(_), sql_ast::Expr::Col((_, col))) => Some(col),
+                        _ => None.ty!(Option(String)),
+                    }
+                }
+            },
+            _ => None.ty!(Option(String)),
+        };
+        match col_opt {
+            None => None.ty!(Option(Int)),
+            Some(col) => match array::find(fid_map, fn(p) {
+                (table::field_name(model, p.0) == col || table::field_col(model, p.0) == col)
+                    && table::field_is_injective(model, p.0)
+            }) {
+                Some(p) => Some(p.1),
+                None => None.ty!(Option(Int)),
+            },
+        }
+    };
+
+def init_subset_fixed_slots: Fn(table::StaticModel, Int, Int, Array((Int, Int))) -> Array(Int) =
+    fn(model, ds_id, schema_ds, fid_map) {
+        if table::ds_kind(model, ds_id) != table::DS_SUBSET {
+            [].ty!(Array(Int))
+        } else {
+            let chain = match table::ds_pred_chain_precomputed(model, ds_id) {
+                Some(pair) => pair.1,
+                None => [ds_id],
+            };
+            array::fold(chain, [].ty!(Array(Int)), fn(acc, sub_ds) {
+                match table::pred_ast_at(model, sub_ds) {
+                    None => acc,
+                    Some(pe) => match extract_subset_fixed_slot_from_expr(model, schema_ds, fid_map, pe) {
+                        Some(sid) => fd::push_unique(acc, sid),
+                        None => acc,
+                    },
+                }
+            })
+        }
+    };
+
+def build_slot_dim_and_time_tables: Fn(table::StaticModel, Array((Int, Int))) -> (Array((Int, Array(Int))), Array((Int, Int))) =
+    fn(model, fid_map) {
+        array::fold(fid_map, ([].ty!(Array((Int, Array(Int)))), [].ty!(Array((Int, Int)))), fn(acc, p) {
+            let pr_fids = table::field_dim_prereqs_at(model, p.0);
+            let next_dp = if array::length(pr_fids) == 0 {
+                acc.0
+            } else {
+                let pr_sids = array::fold(pr_fids, [].ty!(Array(Int)), fn(sacc, pfid) {
+                    match array::find(fid_map, fn(mp) { mp.0 == pfid }) {
+                        Some(mp) => fd::push_unique(sacc, mp.1),
+                        None => sacc,
+                    }
+                });
+                if array::length(pr_sids) > 0 {
+                    array::push(acc.0, (p.1, pr_sids))
+                } else {
+                    acc.0
+                }
+            };
+            let min_g = table::field_time_min_grain_at(model, p.0);
+            let next_tg = if min_g > table::TIME_GRAIN_NONE {
+                array::push(acc.1, (p.1, min_g))
+            } else {
+                acc.1
+            };
+            (next_dp, next_tg)
+        })
+    };
+
+def bucket_kind_to_time_grain: Fn(Int) -> Int = fn(bkind) {
+    if bkind == scalar::BUCKET_HOUR { table::TIME_GRAIN_HOUR }
+    else if bkind == scalar::BUCKET_DAY { table::TIME_GRAIN_DAY }
+    else if bkind == scalar::BUCKET_WEEK { table::TIME_GRAIN_WEEK }
+    else if bkind == scalar::BUCKET_MONTH { table::TIME_GRAIN_MONTH }
+    else if bkind == scalar::BUCKET_QUARTER { table::TIME_GRAIN_QUARTER }
+    else if bkind == scalar::BUCKET_YEAR { table::TIME_GRAIN_YEAR }
+    else { table::TIME_GRAIN_NONE }
+};
+
+def time_bucket_source_and_grain: Fn(scalar::ScalarExpr) -> Option((Int, Int)) = fn(expr) {
+    match expr {
+        scalar::ScalarExpr::UtcBucket((bkind, scalar::ScalarExpr::SlotRef(src_sid))) => {
+            let g = bucket_kind_to_time_grain(bkind);
+            if g > table::TIME_GRAIN_NONE { Some((src_sid, g)) } else { None.ty!(Option((Int, Int))) }
+        },
+        scalar::ScalarExpr::ZonedBucket((bkind, scalar::ScalarExpr::SlotRef(src_sid), _, _)) => {
+            let g = bucket_kind_to_time_grain(bkind);
+            if g > table::TIME_GRAIN_NONE { Some((src_sid, g)) } else { None.ty!(Option((Int, Int))) }
+        },
+        _ => None.ty!(Option((Int, Int))),
+    }
 };
 
 def init_ds_instance_facts: Fn(ProofCtx, Int) -> (ProofCtx, DsInstanceFacts) = fn(ctx, ds_id) {
@@ -549,6 +657,8 @@ def init_ds_instance_facts: Fn(ProofCtx, Int) -> (ProofCtx, DsInstanceFacts) = f
     });
     let obs = build_ds_obs(alloc.0, schema_ds, key_slots, alloc.2);
     let raw_wires = raw_wire_for_alloc(alloc.0.model, ds_id, alloc.2);
+    let dt = build_slot_dim_and_time_tables(alloc.0.model, alloc.2);
+    let init_fixed = init_subset_fixed_slots(alloc.0.model, ds_id, schema_ds, alloc.2);
     let alias_uk = if has_real_key {
         [(0, key_slots)]
     } else {
@@ -571,6 +681,9 @@ def init_ds_instance_facts: Fn(ProofCtx, Int) -> (ProofCtx, DsInstanceFacts) = f
         slot_time_enc: init_time_enc,
         raw_wire_slots: raw_wires,
         alias_unique_keys: alias_uk,
+        slot_dim_prereqs: dt.0,
+        slot_time_min_grain: dt.1,
+        fixed_slots: init_fixed,
     })
 };
 
@@ -635,7 +748,7 @@ pub def scan: Fn(ProofCtx, Int) -> Result((ProofCtx, Int), String) = fn(ctx, ds_
             alias_mult: [1],
             nullable_slots: dsf.nullable_slots,
             known_null_slots: [].ty!(Array(Int)),
-            fixed_slots: [].ty!(Array(Int)),
+            fixed_slots: dsf.fixed_slots,
             slot_caps: dsf.slot_caps,
             slot_stats: dsf.slot_stats,
             join_masks: [].ty!(Array(join_null::Mask)),
@@ -666,6 +779,9 @@ pub def scan: Fn(ProofCtx, Int) -> Result((ProofCtx, Int), String) = fn(ctx, ds_
             single_arm_collapse_allowed: True,
             raw_wire_slots: dsf.raw_wire_slots,
             alias_unique_keys: dsf.alias_unique_keys,
+            slot_dim_prereqs: dsf.slot_dim_prereqs,
+            slot_time_min_grain: dsf.slot_time_min_grain,
+            slot_time_grain: [].ty!(Array((Int, Int))),
         };
         Ok(push_rel(ctx1, { features: features, plan: PlanNode::Scan(ds_id) }))
     }
@@ -1190,7 +1306,7 @@ pub def narrow: Fn(ProofCtx, Int, Int) -> Result((ProofCtx, Int), String) = fn(c
                         alias_mult: f.alias_mult,
                         nullable_slots: dsf.nullable_slots,
                         known_null_slots: [].ty!(Array(Int)),
-                        fixed_slots: [].ty!(Array(Int)),
+                        fixed_slots: dsf.fixed_slots,
                         slot_caps: dsf.slot_caps,
                         slot_stats: dsf.slot_stats,
                         join_masks: [].ty!(Array(join_null::Mask)),
@@ -1221,6 +1337,9 @@ pub def narrow: Fn(ProofCtx, Int, Int) -> Result((ProofCtx, Int), String) = fn(c
                         single_arm_collapse_allowed: False,
                         raw_wire_slots: dsf.raw_wire_slots,
                         alias_unique_keys: dsf.alias_unique_keys,
+                        slot_dim_prereqs: dsf.slot_dim_prereqs,
+                        slot_time_min_grain: dsf.slot_time_min_grain,
+                        slot_time_grain: [].ty!(Array((Int, Int))),
                     };
                     let col_pair = push_rel(ctx1, {
                         features: next_f,
@@ -1832,6 +1951,15 @@ def associate_with_join_mode: Fn(ProofCtx, Int, Int, Bool, Bool) -> Result((Proo
                                     } else {
                                         f.alias_unique_keys
                                     },
+                                    slot_dim_prereqs: array::concat([
+                                        f.slot_dim_prereqs,
+                                        build_slot_dim_and_time_tables(alloc.0.model, alloc.2).0,
+                                    ]),
+                                    slot_time_min_grain: array::concat([
+                                        f.slot_time_min_grain,
+                                        build_slot_dim_and_time_tables(alloc.0.model, alloc.2).1,
+                                    ]),
+                                    slot_time_grain: f.slot_time_grain,
                                 };
                                 Ok(push_rel(alloc.0, {
                                     features: next_f,
@@ -2564,6 +2692,24 @@ pub def compose_from: Fn(ProofCtx, Int, Array((Int, String))) -> Result((ProofCt
                     narrow_trait_cols: array::fold(uf.narrow_trait_cols, [].ty!(Array((Int, String))), fn(acc, p) {
                         match remap_slot_id(smap, p.0) {
                             Some(ns) => array::push(acc, (ns, p.1)),
+                            None => acc,
+                        }
+                    }),
+                    slot_dim_prereqs: array::fold(smap, [].ty!(Array((Int, Array(Int)))), fn(acc, p) {
+                        match array::find(uf.slot_dim_prereqs, fn(dp) { dp.0 == p.0 }) {
+                            Some(dp) => array::push(acc, (p.1, remap_slot_list(smap, dp.1))),
+                            None => acc,
+                        }
+                    }),
+                    slot_time_min_grain: array::fold(smap, [].ty!(Array((Int, Int))), fn(acc, p) {
+                        match array::find(uf.slot_time_min_grain, fn(tg) { tg.0 == p.0 }) {
+                            Some(tg) => array::push(acc, (p.1, tg.1)),
+                            None => acc,
+                        }
+                    }),
+                    slot_time_grain: array::fold(smap, [].ty!(Array((Int, Int))), fn(acc, p) {
+                        match array::find(uf.slot_time_grain, fn(tg) { tg.0 == p.0 }) {
+                            Some(tg) => array::push(acc, (p.1, tg.1)),
                             None => acc,
                         }
                     }),
@@ -3305,19 +3451,10 @@ pub def reduce: Fn(ProofCtx, Int, Int, Array(Int), Option(Int), String) -> Resul
                 let f = rel.features;
                 if f.sliced || f.grain != GRAIN_DETAIL {
                     Err("reduction requires unsliced raw observations")
-                } else if !all_slots_visible_in(rel, group_slots) {
-                    Err("reduce: one or more group_by slots are not visible")
-                } else if (match array::find(group_slots, fn(sid) { !capability::can_group(slot_cap_in_f(f, sid)) }) {
-                    Some(_) => True,
-                    None => False,
-                }) {
-                    let bad_g = match array::find(group_slots, fn(sid) { !capability::can_group(slot_cap_in_f(f, sid)) }) {
-                        Some(s) => s,
-                        None => -1,
-                    };
-                    Err(`reduce: \{slot_display_name(ctx, bad_g)} is not groupable`)
                 } else {
-                    let groups = fd::dedup_ints(group_slots);
+                    match prove_group_keys(f, group_slots) {
+                        Err(pe) => Err(`reduce: \{pe.message}`),
+                        Ok(groups) => {
                     let req: measure::Request = {
                         reduction: reduction_bit,
                         input: opt_measure_slot,
@@ -3441,12 +3578,17 @@ pub def reduce: Fn(ProofCtx, Int, Int, Array(Int), Option(Int), String) -> Resul
                                 single_arm_collapse_allowed: False,
                                 raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
                                 alias_unique_keys: [].ty!(Array((Int, Array(Int)))),
+                                slot_dim_prereqs: array::filter(f.slot_dim_prereqs, fn(p) { fd::contains_int(groups, p.0) }),
+                                slot_time_min_grain: array::filter(f.slot_time_min_grain, fn(p) { fd::contains_int(groups, p.0) }),
+                                slot_time_grain: array::filter(f.slot_time_grain, fn(p) { fd::contains_int(groups, p.0) }),
                             };
                             let ctx_h = set_slot_hint(allocated.0, out_slot, SlotTypeHint::Reduction((reduction_bit, opt_measure_slot)));
                             Ok(push_rel(ctx_h, {
                                 features: next_f,
                                 plan: PlanNode::Reduce((rel_id, reduction_bit, groups, opt_measure_slot, out_slot, out_alias)),
                             }))
+                        },
+                    }
                         },
                     }
                 }
@@ -3522,6 +3664,9 @@ pub def reduce_column: Fn(ProofCtx, Int, Int, Int, String) -> Result((ProofCtx, 
                         single_arm_collapse_allowed: False,
                         raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
                         alias_unique_keys: [].ty!(Array((Int, Array(Int)))),
+                        slot_dim_prereqs: [].ty!(Array((Int, Array(Int)))),
+                        slot_time_min_grain: [].ty!(Array((Int, Int))),
+                        slot_time_grain: [].ty!(Array((Int, Int))),
                     };
                     let ctx_h = set_slot_hint(allocated.0, out_slot, SlotTypeHint::Reduction((reduction_bit, Some(input_slot))));
                     Ok(push_rel(ctx_h, {
@@ -3548,19 +3693,10 @@ pub def group_count: Fn(ProofCtx, Int, Array(Int), String) -> Result((ProofCtx, 
                 let f = rel.features;
                 if (f.sliced && array::length(group_slots) > 0) || f.grain != GRAIN_DETAIL {
                     Err("group_count: requires unsliced detail observations")
-                } else if !all_slots_visible_in(rel, group_slots) {
-                    Err("group_count: one or more group_by slots are not visible")
-                } else if (match array::find(group_slots, fn(sid) { !capability::can_group(slot_cap_in_f(f, sid)) }) {
-                    Some(_) => True,
-                    None => False,
-                }) {
-                    let bad_g = match array::find(group_slots, fn(sid) { !capability::can_group(slot_cap_in_f(f, sid)) }) {
-                        Some(s) => s,
-                        None => -1,
-                    };
-                    Err(`group_count: \{slot_display_name(ctx, bad_g)} is not groupable`)
                 } else {
-                    let groups = fd::dedup_ints(group_slots);
+                    match prove_group_keys(f, group_slots) {
+                        Err(pe) => Err(`group_count: \{pe.message}`),
+                        Ok(groups) => {
                     let req: measure::Request = {
                         reduction: capability::CAP_COUNT,
                         input: None.ty!(Option(Int)),
@@ -3653,12 +3789,17 @@ pub def group_count: Fn(ProofCtx, Int, Array(Int), String) -> Result((ProofCtx, 
                                 single_arm_collapse_allowed: False,
                                 raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
                                 alias_unique_keys: [].ty!(Array((Int, Array(Int)))),
+                                slot_dim_prereqs: array::filter(f.slot_dim_prereqs, fn(p) { fd::contains_int(groups, p.0) }),
+                                slot_time_min_grain: array::filter(f.slot_time_min_grain, fn(p) { fd::contains_int(groups, p.0) }),
+                                slot_time_grain: array::filter(f.slot_time_grain, fn(p) { fd::contains_int(groups, p.0) }),
                             };
                             let ctx_h = set_slot_hint(allocated.0, cnt_slot, SlotTypeHint::Count);
                             Ok(push_rel(ctx_h, {
                                 features: next_f,
                                 plan: PlanNode::GroupCount((rel_id, groups, cnt_slot, out_alias)),
                             }))
+                        },
+                    }
                         },
                     }
                 }
@@ -3844,6 +3985,11 @@ def check_slot_cmp_compat: Fn(ProofCtx, RelFeatures, Int, Int) -> Result(Unit, S
         let r_nom = if r_fid >= 0 { table::field_nominal_type_at(ctx.model, r_fid) } else { "" };
         if (l_nom != "" || r_nom != "") && l_nom != r_nom {
             Err(`filter_pred: cannot compare incompatible nominal types '\{l_nom}' and '\{r_nom}'`)
+        } else if l_nom != "" && l_fid >= 0 && r_fid >= 0
+            && table::field_enum_map_at(ctx.model, l_fid) >= 0
+            && table::field_enum_map_at(ctx.model, r_fid) >= 0
+            && !table::enum_maps_physically_equiv(ctx.model, table::field_enum_map_at(ctx.model, l_fid), table::field_enum_map_at(ctx.model, r_fid)) {
+            Err(`filter_pred: cannot directly compare same-domain fields of '\{l_nom}' with incompatible physical codecs`)
         } else {
             match (build_scalar_field_at(ctx, f, lsid), build_scalar_field_at(ctx, f, rsid)) {
                 (Some(lsf), Some(rsf)) => match (lsf.0.unit, rsf.0.unit) {
@@ -4267,6 +4413,9 @@ pub def pair_reductions: Fn(ProofCtx, Int, Int, Array(Int), Array(Int), Array(pa
                             single_arm_collapse_allowed: False,
                             raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
                             alias_unique_keys: [].ty!(Array((Int, Array(Int)))),
+                            slot_dim_prereqs: [].ty!(Array((Int, Array(Int)))),
+                            slot_time_min_grain: [].ty!(Array((Int, Int))),
+                            slot_time_grain: [].ty!(Array((Int, Int))),
                         };
                         let ctx_h = array::fold(out_meta, final_ctx, fn(acc, sp) {
                             if sp.3 { acc } else { set_slot_hint(acc, sp.0, SlotTypeHint::Reduction((sp.5, Some(sp.4)))) }
@@ -4611,6 +4760,36 @@ pub def project_scalars_result: Fn(ProofCtx, Int, Array((String, scalar::ScalarE
                                         Some(src) => fd::add_unique_rules(base_fds, [{ lhs: [out_slot], rhs: [src] }]),
                                         None => base_fds,
                                     };
+                                    let next_dp = match passthrough_src {
+                                        Some(src) => match array::find(f_req.slot_dim_prereqs, fn(dp) { dp.0 == src }) {
+                                            Some(dp) => array::push(f_req.slot_dim_prereqs, (out_slot, dp.1)),
+                                            None => f_req.slot_dim_prereqs,
+                                        },
+                                        None => f_req.slot_dim_prereqs,
+                                    };
+                                    let (next_tmg, next_tg) = match time_bucket_source_and_grain(expr) {
+                                        Some((src_sid, b_grain)) => {
+                                            let tmg = match array::find(f_req.slot_time_min_grain, fn(p) { p.0 == src_sid }) {
+                                                Some(p) => array::push(f_req.slot_time_min_grain, (out_slot, p.1)),
+                                                None => f_req.slot_time_min_grain,
+                                            };
+                                            (tmg, array::push(f_req.slot_time_grain, (out_slot, b_grain)))
+                                        },
+                                        None => match passthrough_src {
+                                            Some(src) => {
+                                                let tmg = match array::find(f_req.slot_time_min_grain, fn(p) { p.0 == src }) {
+                                                    Some(p) => array::push(f_req.slot_time_min_grain, (out_slot, p.1)),
+                                                    None => f_req.slot_time_min_grain,
+                                                };
+                                                let tg = match array::find(f_req.slot_time_grain, fn(p) { p.0 == src }) {
+                                                    Some(p) => array::push(f_req.slot_time_grain, (out_slot, p.1)),
+                                                    None => f_req.slot_time_grain,
+                                                };
+                                                (tmg, tg)
+                                            },
+                                            None => (f_req.slot_time_min_grain, f_req.slot_time_grain),
+                                        },
+                                    };
                                     let next_f = f_req <~ {
                                         visible_slots: next_vis,
                                         nullable_slots: next_nulls,
@@ -4623,6 +4802,9 @@ pub def project_scalars_result: Fn(ProofCtx, Int, Array((String, scalar::ScalarE
                                             Some(_) => f_req.raw_wire_slots,
                                             None => repr::drop_slots(f_req.raw_wire_slots, out.deps),
                                         },
+                                        slot_dim_prereqs: next_dp,
+                                        slot_time_min_grain: next_tmg,
+                                        slot_time_grain: next_tg,
                                     };
                                     let rep_next = match cur_rep {
                                         None => (alloc.0, None.ty!(Option(replay::ReplayState))),
@@ -5900,6 +6082,15 @@ pub def associate_via_dir: Fn(ProofCtx, Int, Int, Int, Bool, Bool) -> Result((Pr
                                 } else {
                                     f.alias_unique_keys
                                 },
+                                slot_dim_prereqs: array::concat([
+                                    f.slot_dim_prereqs,
+                                    build_slot_dim_and_time_tables(alloc.0.model, alloc.2).0,
+                                ]),
+                                slot_time_min_grain: array::concat([
+                                    f.slot_time_min_grain,
+                                    build_slot_dim_and_time_tables(alloc.0.model, alloc.2).1,
+                                ]),
+                                slot_time_grain: f.slot_time_grain,
                             };
                             Ok(push_rel(alloc.0, {
                                 features: next_f,

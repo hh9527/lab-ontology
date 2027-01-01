@@ -1212,6 +1212,9 @@ const modelJson = JSON.stringify({
   ds_resolved_role_spans: m.ds_resolved_role_spans ?? [],
   enum_map_flags: m.enum_map_flags ?? [],
   field_wire_codecs: m.field_wire_codecs ?? [],
+  term_unions: m.term_unions ?? [],
+  field_dim_prereqs: m.field_dim_prereqs ?? [],
+  field_time_min_grain: m.field_time_min_grain ?? [],
 });
 const predIdsJson = JSON.stringify(preds.map((p) => p[1]));
 const predSqlsJson = JSON.stringify(preds.map((p) => p[2]));

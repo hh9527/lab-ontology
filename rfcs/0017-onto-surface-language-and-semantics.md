@@ -1,7 +1,7 @@
 # RFC 0017 .onto 表层语言与核心语义收敛
 
 - 状态：草案
-- 范围：`ontoc` 语法与降级、`onto` 维度与 `const_slots` 局部证明、`daric` 字面量 `term` 物化绑定，以及 `.onto` 对外精简视图
+- 范围：`ontoc` 语法与降级、`onto` 维度、时间粒度与固定性局部证明、`daric` 字面量 `term` 物化绑定，以及 `.onto` 对外精简视图
 - 关联：为 [RFC 0016](0016-unified-symbol-knowledge-discovery.md) 的知识发布、语义助手（VA）与 Agent-LSP 提供统一的源语言底座
 
 ## 1. 问题与动机
@@ -114,9 +114,10 @@ dataset ALERT = table "tbl_alert" {
 
 表达式绑定、语义并集与比较规则如下：
 
-- **字段与字段比较（`e1 == e2`）**：必须绑定同一具名 `domain`（nominal）；即使 `AlertLevel` 与 `FanHealth` 都引用 `Critical`，也拒绝两列直比
+- **字段与字段比较（`e1 == e2`）**：必须绑定同一具名 `domain`（nominal）；即使 `AlertLevel` 与 `FanHealth` 都引用 `Critical`，也拒绝两列直比；匿名内联值域（如 `kind: KindA | KindB`）仅同一声明的别名保留身份，不同字段各自内联相同集合时不自动兼容（需显式共用具名 `domain`）；即使两列共用同一具名 `domain`，若各自使用不同 `codec`，也须先证明物理比较等价，不得直接比较 wire 值
 - **运算符边界（`is` 与 `==`）**：原子 `term` 使用 `==` / `in`（`status == Fault`、`status in [Fault, Normal]`）；语义并集 `term` 必须使用 `is`（`status is Online`，编译期展开为 `status in [Fault, Normal]`），也可直接用于列或 `domain` 值域组合（`status: Online | Offline` 展开为 `{Fault, Normal, Offline}`）；拒绝 `status == Online`，避免把语义并集误解为存储的单个原子值
-- **立即数物化与严格子集检查（`L <: E`）**：表达式中的原子或并集 `term` 立即数作为字面量类型 `L`，向与之比较的期望 `domain` `E` 物化（覆盖 `e == Critical`、`e in [Critical, Warning]`、`e is Online`、`case_when` 分支、Trait 常量 `= Normal`）；当且仅当 `L <: E` 时合法，并继承 `E` 的类型身份与该列绑定的 `codec`（统一覆盖物理字段、`using` 转换、常量映射与派生表达式，不再依赖 `slot_field_id`）；例如某列值域仅含 `Normal | Offline` 时，`status is Online` 在编译期报错并指出缺失的 `Fault`，不做隐式求交放行
+- **立即数物化与值域子集检查（`L <: E`）**：表达式中的原子或并集 `term` 立即数作为字面量类型 `L`，向与之比较的期望 `domain` `E` 物化（覆盖 `e == Critical`、`e in [Critical, Warning]`、`e is Online`、`case_when` 分支、Trait 常量 `= Normal`）；`L <: E` 允许相等（`⊆`，完整值域判断同样合法），当且仅当满足 `L <: E` 时合法并继承 `E` 的类型身份与该列绑定的 `codec`（统一覆盖物理字段、`using` 转换、常量映射与派生表达式，不再依赖 `slot_field_id`）；例如某列值域仅含 `Normal | Offline` 时，`status is Online` 在编译期报错并指出缺失的 `Fault`，不做隐式求交放行
+- **可空输入保留三值逻辑（3VL）**：并集覆盖整个非空值域并不意味着表达式在 `NULL` 上恒真；可空列的 `status is Online`、`NOT` 与 `CASE` 分支均保留 SQL 三值语义
 - **与派生列互补**：当业务需要按“在线/离线”分组（如 `group_by(is_online)`）或表达跨列、表级差异判据时，可在 `dataset` 或 `trait` 上定义派生列（例如 `is_online: Bool = status is Online;`）
 - **无解诊断**：缺少期望 `domain` 时不得按声明顺序猜测；`L </: E` 时报告目标 `domain`、允许的 `term` 并集及缺失成员
 - **标称标量兼容**：现有 `term BatchCode: Text;`（名义标量 newtype）靠 `: Base` 与字面量 `term Critical;` 语法可区分；过渡期兼容保留，后续可按需另设独立关键字
@@ -126,13 +127,26 @@ dataset ALERT = table "tbl_alert" {
 取消扁平的列级 `groupable` 以及表尾单独的 `dimension` 语句，回到“单列角色标在列上，跨列约束与数据公理留在表尾”的极简结构：
 
 - **`@dimension`（独立维度）**：标在字段上，表达 `required = {col}`，覆盖绝大多数单列分组场景
-- **`@dimension(p1, ...)`（受限与对称复合维度）**：标在字段上，表达依赖 `required = {col, p1, ...}`——既表达不对称子维度（如 `id_in_kind` 依赖 `kind`），也可通过互指自然表达对称复合维度（如 `@dimension(lon_grid) lat_grid` 与 `@dimension(lat_grid) lon_grid`）；静态求 `required` 时只做单步集合取并，避免互指递归
-- **`@time_dimension`（时间维度）**：`@dimension` 的时间特化，天然授权精确时刻分组与 `time_bucket(col, Hour | Day | Month[, tz])` 分桶；可选 `@time_dimension(min: Day)` 限制最细合法分桶粒度；单时间维度（或 `grain` 中的时间列）默认即 `latest(...)` 主时钟，多时间维度时可标 `@time_dimension(primary)` 指定，消除独立的 `time_roles` 平行元数据
+- **`@dimension(p1, ...)`（受限与对称复合维度）**：标在字段上，表达依赖 `required = {col, p1, ...}`——既表达不对称子维度（如 `id_in_kind` 依赖 `kind`），也可通过互指自然表达对称复合维度（如 `@dimension(lon_grid) lat_grid` 与 `@dimension(lat_grid) lon_grid`）；静态求 `required` 时只做单步集合取并，避免互指递归。前置声明本身**绝不自动产生函数依赖**（例如 `@dimension(kind) id_in_kind` 不蕴含 `id_in_kind -> kind`，互指网格维度也不互写 FD，否则单独选纬度即可由自身反推出经度）；链式依赖中，中间前置只要求可确定（属于闭包），而显式出现在 `G` 中的每一项都必须独立获得授权
+- **`@time_dimension`（时间维度）**：`@dimension` 的时间特化，天然授权精确时刻分组与 `time_bucket(col, Hour | Day | Month[, tz])` 分桶；单时间维度（或 `grain` 中的时间列）默认即 `latest(...)` 主时钟，多时间维度时可标 `@time_dimension(primary)` 指定，消除独立的 `time_roles` 平行元数据
+  - **统一最细粒度下限 `@time_dimension(min: Day)`**：适用于**所有时间分组**（不仅限 `time_bucket`），完整 `grain` 也不覆盖显式下限；`latest(...)` 等时钟资格独立检查，不受分组下限自动剥夺
+  - **分桶结果槽血缘**：`time_bucket(ts, Day[, tz])` 生成独立结果槽；`ts -> bucket` 单向成立，日桶不能反推精确 `ts`（前置若依赖精确 `ts`，不得把源列 `ts` 直接塞入分组闭包）；不同时区 `tz` 的分桶不得仅凭源槽相同复用证据
 - **表尾跨列结构只保留两类**：
   - `grain(k1, k2, ...);`：最细行身份，隐含 `grain -> 全列`；整组 `grain` 可作为分组键，但其单个分量不会自动获得独立分组权；当除 `@time_dimension` 外只剩一个 `grain` 键时自动推导为观测主体，多键时可显式标 `@subject`
-  - **`assert <断言>: <目标>;`**：声明物理表本身不强制、由建模者向证明器保证且可在真实库上自动核验的数据公理
+  - **`assert <断言>: <目标>;`**：声明物理表本身不强制、由建模者向证明器保证且可在真实库上独立核验的数据公理
     - `assert unique: (a, b), c;`：单列与联合唯一性统一写法（淘汰 `candidate_key` 与冗余 `@unique`）
     - `assert determined_by(res_id): device_name, parent_id;`：函数依赖断言——冒号右侧各列由 `res_id` 唯一决定（也支持复合左部 `assert determined_by(kind, id_in_kind): owner_site;`），因果方向清晰，淘汰 `subject(...) determines(...)`
+    - **可信边界**：`assert unique` 须区分非空唯一与全行唯一，可空唯一约束不能直接升级为覆盖全体行的实际键；`assert determined_by` 涉及 `NULL` 时，模型核验与证明器必须使用同一等价关系；`@ref_only` 与 `unique` 并存时，唯一性不自动解除引用专用限制；经 `otherwise Unknown` 等有损解码将多个物理 wire 值合并后，物理唯一性不得无条件传导至解码后的槽；实库核验作为独立可选流程运行，常规检查与 SQL 生成保持纯值计算、不连接数据库
+
+以 `@time_dimension(min: Day) ts: Instant` 且 `grain(device_id, ts)` 为例，统一时间粒度决策如下：
+
+| 查询 | 时间粒度检查结果 |
+| --- | --- |
+| `group_by(ts)` | 拒绝精确时刻，提示按日分桶 |
+| `group_by(device_id, ts)` | 同样拒绝，完整 `grain` 不覆盖显式下限 |
+| `group_by(time_bucket(ts, Hour))` | 拒绝过细分桶 |
+| `group_by(time_bucket(ts, Day))` | 时间粒度检查通过 |
+| `latest(value)` 使用 `ts` | 独立检查时钟与并列规则，分组限制不自动剥夺时钟资格 |
 
 ```onto
 dataset ITEM = table "tbl_item" {
@@ -159,21 +173,27 @@ dataset ITEM = table "tbl_item" {
 };
 ```
 
-### 5.1 统一局部证明规则与 `const_slots`
+### 5.1 统一局部证明规则与固定性单一权威
 
-在 `onto` 中，`group_by(G)` 收敛为唯一一条局部检查：
+不另建平行字段，直接复用现有 `RelFeatures` 中的 `fixed_slots`、`known_null_slots` 与 `fd::closure_with_fixed`。分组检查先由共享函数从 `fixed_slots ∪ known_null_slots` 导出分组等价下的固定集合 `group_fixed`，再基于实际分组输出、输入固定事实与已证明 FD 计算一次闭包，逐项查验授权：
 
-> `G` 中的每个分组槽位 `c`，都必须存在一条覆盖它的 `grain`、`@dimension`、`@dimension(p1, ...)` 或 `@time_dimension` 声明，且该声明要求的前置集合满足 `required(c) ⊆ fd::closure(G ∪ const_slots, fds)`。
+> `G` 中的每个分组槽位 `c`，都必须存在一条覆盖它的 `grain`、`@dimension`、`@dimension(p1, ...)` 或 `@time_dimension` 声明，且该声明要求的前置集合满足 `required(c) ⊆ fd::closure_with_fixed(G, group_fixed, fds)`。
 
-为允许 `filter(kind == KindA) |> group_by(id_in_kind)`（以及 `subset` 或传递 FD 锁定 `kind` 的场景）安全放行，在 `RelFeatures` 中局部维护 `const_slots: Array(Int)`（即空左部函数依赖 `∅ -> s`），严禁回看执行计划：
+键、排序、观测与行数上界继续按各自所需等价关系消费 `fixed_slots`，**严禁将 `known_null_slots` 无条件并入全局 `fixed_slots`**（以免把全空可空列升级为行键）。同时区分编译期常量与本次执行内绑定的运行期参数，参数证据必须携带参数身份。
 
-| 算子 | `const_slots` 局部维护规则 |
+谓词合并（含 `OR` 与 `IN`）遵守以下唯一规则：
+
+> 对仍可能成立的分支，只有在所有分支都能证明同一槽在当前比较语义下取同一值时，才发布该槽固定。合并的是值证据，不能仅对槽号求交。分组算子只消费合并后的事实。
+
+各算子对 `fixed_slots` / `known_null_slots` 的局部维护规则如下：
+
+| 算子 | `fixed_slots` 与 `known_null_slots` 局部维护规则 |
 | --- | --- |
-| `Scan(ds)` | 纳入 `subset` 等值谓词锁定的槽位 |
-| `Filter` | 纳入等值 `s == lit`、单元素 `s in [lit]`、`s is null` 及 `And` 两侧并集；`Or` 只保留两支交集；`Not` 不新增 |
-| `Narrow` | 必选窄化可纳入常量映射字段与单臂等值守卫 |
-| `NarrowOptional`（`?Trait`） | 撤销可选 Trait 新增字段的常量性（未实现行补 `NULL`，会形成多值） |
-| `Associate` | 内连接保留左右并集；左外连接只保留左侧，撤销右侧 `const_slots` |
+| `Scan(ds)` | 纳入 `subset` 等值谓词锁定的固定槽；多臂联合中若各臂输出不同常量，联合后不得保留固定性 |
+| `Filter` | 消费 `onto::predicate` 按值证据合并后的 `fixed_slots`（含带身份参数相等）与 `missing_slots -> known_null_slots`；`Not` 不新增固定性 |
+| `Narrow` | 必选窄化可纳入单臂或各臂一致的常量映射字段与等值守卫；多臂常量不一致时撤销固定性 |
+| `NarrowOptional`（`?Trait`） | 部分实现时撤销可选 Trait 新增字段的非空固定性（未实现行补 `NULL`）；当所有臂均未实现时，输出可证全空并进入 `known_null_slots` |
+| `Associate` | 内连接保留左右并集；左外连接仅保留左侧，右侧非空常量因补 `NULL` 一般失效 |
 
 ## 6. `measure`、`@attr` 注解与 `_` 私有规则
 
@@ -230,7 +250,7 @@ dataset ALL_NODES = unionset of BaseNode {
 relation ALL_NODES.id -> ALERT.node_id optional roles(alerts, owner_node);
 ```
 
-对外精简视图（`dari_inspect` 与编辑器 LSP Hover 共用，剥离物理表列、`codec`、`_` 私有与 `impl` 映射体）：
+对外精简视图（`dari_inspect` 与编辑器 LSP Hover 共用，剥离物理表列、`codec`、`_` 私有与 `impl` 映射体，同时保留影响可写性的具名 `domain` 身份与条件授权来源）：
 
 ```onto
 dataset ALL_NODES = unionset(ROUTER, SENSOR) {
@@ -240,14 +260,15 @@ dataset ALL_NODES = unionset(ROUTER, SENSOR) {
     role alerts: ALERT*;      // mapped: ROUTER | unmodeled: SENSOR
 
     @filter @orderable @dimension id: Text;
-    @filter @dimension region: Text; // conditional[ROUTER]
-    @filter @dimension status: Normal | Offline;
+    @filter(conditional[ROUTER]) @orderable(conditional[ROUTER]) @dimension region: Text;
+    @filter @dimension status: NodeState; // Normal | Offline
+    @filter @dimension kind: KindA | KindB; // anonymous local value set
 
     grain(id);
 };
 ```
 
-值域折叠规则：成员数 `<= 10` 时直接展开为 `Normal | Offline`；超过 `10` 项时保留具名折叠（如 `manufacturer: Manufacturer?; // 118 terms`），避免撑爆单张 `dataset` 卡片。
+值域与能力展示规则：具名 `domain` 保留类型名以明确跨列 `==` 比较边界（无需暴露物理 `codec`），成员数 `<= 10` 时在行尾附带展开值列表（`// Normal | Offline`），超过 `10` 项时保留具名折叠（如 `manufacturer: Manufacturer?; // 118 terms`）；匿名内联值域直接展开为 `KindA | KindB`；含条件的过滤、排序与归约授权均显式保留条件来源（如 `conditional[ROUTER]`）。
 
 ## 9. 兼容性、迁移路径与验收判据
 
@@ -255,10 +276,14 @@ dataset ALL_NODES = unionset(ROUTER, SENSOR) {
 
 1. **阶段 A（`ontoc` 表层语法与降级）**：在 `ontoc` 支持 `dataset A = <构造器>`、`= expr`、`@attr(...)`（含 `@ref_only`、`@subject`）、`_` 前缀私有、`T` / `T?` / `T*` / `T+` 与 `assert unique: ...;` / `assert determined_by(...): ...;`，内置量纲免声明，退场 4 个无操作死语法（过渡期保留旧语法解析兼容）
 2. **阶段 B（一等 `term` + 列绑定 `domain` + `daric` 物化）**：实现原子/并集 `term` 与引用 `term` 的 `domain`（含 `codec ... identity;`）；在 `daric` 落地立即数物化（`L <: E`）与同具名 `domain` 字段直比规则，兼容旧 `ic::Domain::Term`
-3. **阶段 C（`grain` / `@dimension` / `@time_dimension` 与 `const_slots`）**：在 `onto` 实现 `const_slots` 局部传递表与统一分组证明（含对称互指 `@dimension` 的单步 `required` 取并），并接入证明预言机与变异测试（重点覆盖 `?Trait`、`LEFT JOIN` 右侧与 `Or` 分支的 `const_slots` 撤销）
+3. **阶段 C（`grain` / `@dimension` / `@time_dimension` 与固定性单一权威）**：在 `onto` 复用 `fixed_slots`、`known_null_slots` 与 `fd::closure_with_fixed` 实现统一分组证明（含对称互指 `@dimension` 的单步 `required` 取并、前置不生成 FD 与时间分桶独立结果槽），并接入证明预言机与变异测试（重点覆盖异参数 `OR`、多臂不同常量、`?Trait` 部分与全未实现、`LEFT JOIN` 右侧撤销及 `known_null_slots` 隔离）
 4. **阶段 D（存量模型收敛与 RFC 0016 对接）**：分批迁移 `ic.onto`（保留 `237` 题参考卷与 `163` 条能力用例全绿），再由 RFC 0016 的 `ontology-catalog-v1` 直接输出精简 `.onto` 视图并退场旧语法
 
 验收门槛：
 
 - 现有 `163/163` 能力套件与 `237/237` 参考卷（SQLite 与 UQL）零回归
-- 新增最小反例覆盖：`@dimension(p)` 缺前置拒绝、对称互指 `@dimension` 单列拒绝与成对放行、经 `filter` / `subset` / `assert determined_by(...)` 锁定前置放行、`@time_dimension(min: Day)` 拒绝过细分桶、`?Trait` / `LEFT JOIN` / `Or` 撤销 `const_slots`、`_` 私有字段与顶层辅助集合拒绝访问、立即数物化 `L <: E` 放行与 `L </: E` 拒绝、并集 `term` 用 `==` 拒绝（必须用 `is`）、列值域缺少 `Fault` 时 `status is Online` 编译期拒绝并报告缺失成员、共用原子 `term` 的不同 `domain` 字段直比拒绝
+- 维度与前置非 FD：仅选纬度且经度不固定时拒绝、纬经度成对出现时放行、仅选纬度但经度经独立过滤固定时放行、`@dimension(p)` 缺前置拒绝、交换字段声明顺序结论不变
+- 时间粒度与分桶血缘：`@time_dimension(min: Day)` 下 `group_by(ts)`、`group_by(device_id, ts)` 与 `group_by(time_bucket(ts, Hour))` 均拒绝，`group_by(time_bucket(ts, Day))` 放行，`latest` 时钟资格独立不受影响；同日两时刻验证日桶不可反推精确 `ts`；不同时区 `tz` 日桶不共享证据
+- 固定性单一权威与值证据合并：异参数 `OR` 不误固定且不推 `Some(1)`、多臂不同常量不保留固定性、`?Trait` 部分实现撤销非空固定而全未实现进入 `known_null_slots`、`LEFT JOIN` 右侧撤销非空固定、`known_null_slots` 不混入键与行数上界的 `fixed_slots`
+- `assert` 边界与私有可见性：可空 `assert unique` 不升级为全行实际键、`@ref_only` 不因 `unique` 自动解除、`otherwise Unknown` 有损解码阻断物理唯一性传导、`_` 私有字段与顶层辅助集合拒绝访问
+- `term` 与 `domain` 边界：立即数物化 `L <: E`（含相等 `⊆`）放行与 `L </: E` 拒绝并报缺失成员、并集 `term` 用 `==` 拒绝（必须用 `is`）、可空列 `status is Online` / `NOT` / `CASE` 保留 3VL、共用原子 `term` 的不同 `domain` 字段直比拒绝、不同字段各自的匿名内联相同集合拒绝直比、同具名 `domain` 不同 `codec` 须证明物理比较等价

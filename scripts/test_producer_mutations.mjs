@@ -64,7 +64,7 @@ const MUTANTS = [
       "                        alias_mult: f.alias_mult,\n" +
       "                        nullable_slots: dsf.nullable_slots,\n" +
       "                        known_null_slots: [].ty!(Array(Int)),\n" +
-      "                        fixed_slots: [].ty!(Array(Int)),\n" +
+      "                        fixed_slots: dsf.fixed_slots,\n" +
       "                        slot_caps: dsf.slot_caps,\n" +
       "                        slot_stats: dsf.slot_stats,\n" +
       "                        join_masks: [].ty!(Array(join_null::Mask)),\n" +
@@ -90,7 +90,7 @@ const MUTANTS = [
       "                        alias_mult: f.alias_mult,\n" +
       "                        nullable_slots: dsf.nullable_slots,\n" +
       "                        known_null_slots: [].ty!(Array(Int)),\n" +
-      "                        fixed_slots: [].ty!(Array(Int)),\n" +
+      "                        fixed_slots: dsf.fixed_slots,\n" +
       "                        slot_caps: dsf.slot_caps,\n" +
       "                        slot_stats: dsf.slot_stats,\n" +
       "                        join_masks: [].ty!(Array(join_null::Mask)),\n" +
