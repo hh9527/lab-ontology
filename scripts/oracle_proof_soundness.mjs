@@ -976,7 +976,7 @@ const EXPECTED_COVERAGE = {
     },
   },
   repr_wire: {
-    minTotal: 16,
+    minTotal: 19,
     requiredIds: [
       "repr/scan_all",
       "repr/groupby_cls_must_canon",
@@ -989,10 +989,32 @@ const EXPECTED_COVERAGE = {
       "repr_vp/explicit_tie_h_only",
       "repr_vp/auto_tie_h",
       "repr_vp/auto_tie_h_only",
+      "repr_vp/paged_ties_h",
+      "repr_vp/left_unique_disp",
+      "repr_vp/left_fanout_disp",
     ],
     prefixes: {
       "repr/": 12,
-      "repr_vp/": 4,
+      "repr_vp/": 7,
+    },
+  },
+  join_cert: {
+    minTotal: 11,
+    requiredIds: [
+      "jcert/p_to_s_fwd_1n",
+      "jcert/s_to_p_rev_n1",
+      "jcert/swapped_rev_1n",
+      "jcert/self_fwd_1n",
+      "jcert/self_rev_n1",
+      "jcert/ref_only_key",
+      "jcert/comp_partial_key",
+      "jcert/chain_on_dep",
+      "jcert/resolve_empty_left",
+      "jcert/resolve_empty_inner",
+      "jcert/resolve_empty_inner_ambig",
+    ],
+    prefixes: {
+      "jcert/": 11,
     },
   },
 };
@@ -1253,7 +1275,63 @@ function runVerifierSelfTest() {
       id: "inj/vp_tie_order_h",
       sql_canon: `SELECT id, CASE h WHEN 1 THEN 1 WHEN 2 THEN 2 ELSE NULL END AS h FROM t_ra ORDER BY CASE h WHEN 1 THEN 1 WHEN 2 THEN 2 ELSE NULL END ASC, id ASC LIMIT :__dari_viewport_limit OFFSET :__dari_viewport_offset`,
       sql_raw: `SELECT id, h FROM t_ra ORDER BY h ASC, id ASC LIMIT :__dari_viewport_limit OFFSET :__dari_viewport_offset`,
+      total_canon: "",
+      total_raw: "",
       wire_decodes: [{ col_name: "h", wire_kind: "Int", entries: [["1", "1"], ["2", "2"]], fallback: null }],
+      ordered: true,
+      expected_deferred: false,
+    });
+    rdb.close();
+    return errs;
+  });
+  // 16 (18th injection): issuer falsely marks a 2-match 1:N edge as LeftUnique
+  expectFailMatch("join_cert_issuer_fanout_m2", "direction=fwd left_id=1", () => {
+    const jdb = makeJoinCertDb();
+    const errs = checkJoinCertCase(jdb, {
+      id: "inj/p_to_s_fwd_1n",
+      direction: "fwd",
+      rel_name: "P_TO_S",
+      is_left: true,
+      issued_left_unique: true,
+      sql_ref: "SELECT id FROM jc_p",
+      sql_opt: "SELECT id FROM jc_p",
+      count_ref: "SELECT COUNT(*) FROM jc_p",
+      count_opt: "SELECT COUNT(*) FROM jc_p",
+      sum_ref: "", sum_opt: "",
+      match_count_sql: "SELECT l.id AS left_id, COUNT(r.id) AS m, COALESCE(GROUP_CONCAT(r.id, ','), '') AS right_ids FROM jc_p l LEFT JOIN jc_p r ON l.id = r.parent_id AND r.kind = 'child' GROUP BY l.id",
+      ordered: false,
+    }, { issued: 0, conservativeKept: 0, pruned: 0 });
+    jdb.close();
+    return errs;
+  });
+  // 17 (19th injection): INNER resolve empty-pick elided right join returns unmatched row 9
+  expectFailMatch("resolve_ref_inner_empty_elide", "join_cert row mismatch", () => {
+    const jdb = makeJoinCertDb();
+    const errs = checkJoinCertCase(jdb, {
+      id: "inj/resolve_empty_inner",
+      direction: "fwd",
+      rel_name: "RESOLVE_EMPTY",
+      is_left: false,
+      issued_left_unique: false,
+      sql_ref: "SELECT l.id FROM jc_l l INNER JOIN jc_r r ON l.fk1 = r.id",
+      sql_opt: "SELECT id FROM jc_l",
+      count_ref: "", count_opt: "", sum_ref: "", sum_opt: "",
+      match_count_sql: "SELECT l.id AS left_id, COUNT(r.id) AS m, COALESCE(GROUP_CONCAT(r.id, ','), '') AS right_ids FROM jc_l l LEFT JOIN jc_r r ON l.fk1 = r.id GROUP BY l.id",
+      ordered: false,
+    }, { issued: 0, conservativeKept: 0, pruned: 0 });
+    jdb.close();
+    return errs;
+  });
+  // 18 (20th injection): viewport total_raw drops 1:N fanout LEFT JOIN -> wrong total count
+  expectFailMatch("repr_vp_total_fanout_mismatch", "total count mismatch", () => {
+    const rdb = makeReprDb();
+    const errs = checkReprWireCase(rdb, {
+      id: "inj/vp_total_fanout",
+      sql_canon: `SELECT l.id FROM t_ra l LEFT JOIN t_rlink r ON l.id = r.dev_id ORDER BY l.id ASC LIMIT :__dari_viewport_limit OFFSET :__dari_viewport_offset`,
+      sql_raw: `SELECT l.id FROM t_ra l LEFT JOIN t_rlink r ON l.id = r.dev_id ORDER BY l.id ASC LIMIT :__dari_viewport_limit OFFSET :__dari_viewport_offset`,
+      total_canon: `SELECT COUNT(*) AS total FROM (SELECT l.id FROM t_ra l LEFT JOIN t_rlink r ON l.id = r.dev_id)`,
+      total_raw: `SELECT COUNT(*) AS total FROM t_ra`,
+      wire_decodes: [],
       ordered: true,
       expected_deferred: false,
     });
@@ -1328,29 +1406,137 @@ function encReprRows(rows, ordered) {
   return ordered ? enc : enc.sort();
 }
 
+const REPR_VP_WINDOWS = [
+  [1, 0], [1, 1], [2, 0], [2, 2], [2, 4], [2, 99],
+];
+
+function makeJoinCertDb() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE jc_p (id TEXT PRIMARY KEY, parent_id TEXT, kind TEXT NOT NULL, val INTEGER NOT NULL, d1_k TEXT);
+    CREATE TABLE jc_ref (rid TEXT PRIMARY KEY);
+    CREATE TABLE jc_comp (k1 TEXT NOT NULL, k2 TEXT NOT NULL, PRIMARY KEY (k1, k2));
+    CREATE TABLE jc_d1 (pk TEXT PRIMARY KEY, pname TEXT);
+    CREATE TABLE jc_d2 (pk TEXT PRIMARY KEY, pname TEXT);
+    CREATE TABLE jc_l (id TEXT PRIMARY KEY, fk1 TEXT, fk2 TEXT);
+    CREATE TABLE jc_r (id TEXT PRIMARY KEY, pname TEXT);
+    INSERT INTO jc_p VALUES
+      ('1', NULL, 'parent', 10, 'd1a'),
+      ('2', '1',  'child',  20, 'd1a'),
+      ('3', '1',  'child',  30, 'd1b'),
+      ('4', '2',  'child',  40, NULL),
+      ('5', NULL, 'parent', 50, 'missing');
+    INSERT INTO jc_ref VALUES ('1'), ('10');
+    INSERT INTO jc_comp VALUES ('1', 'a'), ('1', 'b'), ('2', 'a');
+    INSERT INTO jc_d1 VALUES ('d1a', 'd2a'), ('d1b', 'missing2');
+    INSERT INTO jc_d2 VALUES ('d2a', 'FinalA');
+    INSERT INTO jc_l VALUES ('l1', 'r1', NULL), ('l2', 'r9', NULL), ('l3', 'r1', 'r2');
+    INSERT INTO jc_r VALUES ('r1', 'R1'), ('r2', 'R2');
+  `);
+  return db;
+}
+
+function checkJoinCertCase(db, c, jcStats) {
+  const errs = [];
+  if (!c.sql_ref || !c.sql_opt || c.sql_ref.startsWith("ERR:") || c.sql_opt.startsWith("ERR:")) {
+    return [`join_cert SQL error: ref=${c.sql_ref} opt=${c.sql_opt}`];
+  }
+  if (c.issued_left_unique) jcStats.issued++;
+  else if (c.is_left) jcStats.conservativeKept++;
+  if (c.sql_ref.includes("LEFT JOIN") && !c.sql_opt.includes("LEFT JOIN")) jcStats.pruned++;
+
+  // Independent issuer soundness check via raw match_count_sql (no SUT logic)
+  if (c.issued_left_unique && c.match_count_sql) {
+    const mcRows = db.prepare(c.match_count_sql).all();
+    for (const r of mcRows) {
+      if (Number(r.m) > 1) {
+        errs.push(`unsound LeftUnique issued: direction=${c.direction} left_id=${r.left_id} m=${r.m} right_ids=[${r.right_ids}]`);
+        break;
+      }
+    }
+  }
+
+  // Pruner equivalence check (rows, COUNT, SUM)
+  const rRef = encReprRows(db.prepare(c.sql_ref).all(), c.ordered);
+  const rOpt = encReprRows(db.prepare(c.sql_opt).all(), c.ordered);
+  if (JSON.stringify(rRef) !== JSON.stringify(rOpt)) {
+    errs.push(`join_cert row mismatch: ref=${JSON.stringify(rRef)} opt=${JSON.stringify(rOpt)}`);
+  }
+  if (c.count_ref && c.count_opt && !c.count_ref.startsWith("ERR:") && !c.count_opt.startsWith("ERR:")) {
+    const cRef = Number(Object.values(db.prepare(c.count_ref).get())[0]);
+    const cOpt = Number(Object.values(db.prepare(c.count_opt).get())[0]);
+    if (cRef !== cOpt) errs.push(`join_cert COUNT mismatch: ref=${cRef} opt=${cOpt}`);
+  }
+  if (c.sum_ref && c.sum_opt && !c.sum_ref.startsWith("ERR:") && !c.sum_opt.startsWith("ERR:")) {
+    const sRef = Object.values(db.prepare(c.sum_ref).get())[0];
+    const sOpt = Object.values(db.prepare(c.sum_opt).get())[0];
+    if (sRef !== sOpt) errs.push(`join_cert SUM mismatch: ref=${sRef} opt=${sOpt}`);
+  }
+  return errs;
+}
+
 function checkReprWireCase(db, c) {
   const errs = [];
   if (!c.sql_canon || !c.sql_raw || c.sql_canon.startsWith("ERR:") || c.sql_raw.startsWith("ERR:")) {
     return [`repr SQL error: canon=${c.sql_canon} raw=${c.sql_raw}`];
-  }
-  const sqlCanon = c.sql_canon
-    .replaceAll(":__dari_viewport_limit", "100")
-    .replaceAll(":__dari_viewport_offset", "0");
-  const sqlRaw = c.sql_raw
-    .replaceAll(":__dari_viewport_limit", "100")
-    .replaceAll(":__dari_viewport_offset", "0");
-  const rCanon = db.prepare(sqlCanon).all();
-  const rRaw = applyWireDecodesToRows(db.prepare(sqlRaw).all(), c.wire_decodes);
-  const ec = encReprRows(rCanon, c.ordered);
-  const er = encReprRows(rRaw, c.ordered);
-  if (JSON.stringify(ec) !== JSON.stringify(er)) {
-    errs.push(`repr row mismatch: canon=${JSON.stringify(ec)} raw=${JSON.stringify(er)}`);
   }
   if (c.expected_deferred && (!c.wire_decodes || c.wire_decodes.length === 0)) {
     errs.push(`expected wire_decodes.length > 0 for ${c.id}`);
   }
   if (!c.expected_deferred && c.wire_decodes && c.wire_decodes.length > 0) {
     errs.push(`expected canonical (0 wire_decodes) for ${c.id}, got ${JSON.stringify(c.wire_decodes)}`);
+  }
+  const hasVpTotal = Boolean(c.total_canon || c.total_raw);
+  if (!hasVpTotal) {
+    const sqlCanon = c.sql_canon
+      .replaceAll(":__dari_viewport_limit", "100")
+      .replaceAll(":__dari_viewport_offset", "0");
+    const sqlRaw = c.sql_raw
+      .replaceAll(":__dari_viewport_limit", "100")
+      .replaceAll(":__dari_viewport_offset", "0");
+    const rCanon = db.prepare(sqlCanon).all();
+    const rRaw = applyWireDecodesToRows(db.prepare(sqlRaw).all(), c.wire_decodes);
+    const ec = encReprRows(rCanon, c.ordered);
+    const er = encReprRows(rRaw, c.ordered);
+    if (JSON.stringify(ec) !== JSON.stringify(er)) {
+      errs.push(`repr row mismatch: canon=${JSON.stringify(ec)} raw=${JSON.stringify(er)}`);
+    }
+    return errs;
+  }
+
+  // Viewport multi-window pagination + total_sql verification (Review-22 §5)
+  const fullCanon = encReprRows(
+    db.prepare(c.sql_canon.replaceAll(":__dari_viewport_limit", "100").replaceAll(":__dari_viewport_offset", "0")).all(),
+    true
+  );
+  const tCanon = Number(Object.values(db.prepare(c.total_canon).get())[0]);
+  const tRaw = Number(Object.values(db.prepare(c.total_raw).get())[0]);
+  if (tCanon !== fullCanon.length) {
+    errs.push(`total_canon mismatch: total=${tCanon} full_rows=${fullCanon.length}`);
+  }
+  if (tRaw !== tCanon) {
+    errs.push(`total count mismatch: total_canon=${tCanon} total_raw=${tRaw}`);
+  }
+  for (const [lim, off] of REPR_VP_WINDOWS) {
+    const sc = c.sql_canon.replaceAll(":__dari_viewport_limit", String(lim)).replaceAll(":__dari_viewport_offset", String(off));
+    const sr = c.sql_raw.replaceAll(":__dari_viewport_limit", String(lim)).replaceAll(":__dari_viewport_offset", String(off));
+    const ec = encReprRows(db.prepare(sc).all(), true);
+    const er = encReprRows(applyWireDecodesToRows(db.prepare(sr).all(), c.wire_decodes), true);
+    if (JSON.stringify(ec) !== JSON.stringify(er)) {
+      errs.push(`repr row mismatch @ win(${lim},${off}): canon=${JSON.stringify(ec)} raw=${JSON.stringify(er)}`);
+      break;
+    }
+  }
+  // Stitch non-overlapping limit=2 pages and assert exact equality with unpaged full result
+  const stitched = [];
+  for (let off = 0; off < 20; off += 2) {
+    const sr = c.sql_raw.replaceAll(":__dari_viewport_limit", "2").replaceAll(":__dari_viewport_offset", String(off));
+    const page = encReprRows(applyWireDecodesToRows(db.prepare(sr).all(), c.wire_decodes), true);
+    if (page.length === 0) break;
+    stitched.push(...page);
+  }
+  if (JSON.stringify(stitched) !== JSON.stringify(fullCanon)) {
+    errs.push(`stitched pages mismatch: stitched=${JSON.stringify(stitched)} full=${JSON.stringify(fullCanon)}`);
   }
   return errs;
 }
@@ -1460,6 +1646,39 @@ for (const fam of FAMILIES) {
   totalFailed += failed;
 }
 
+// 7th family: join_cert (independent verification of real issuer + pruner equivalence)
+const jcStats = { issued: 0, conservativeKept: 0, pruned: 0 };
+{
+  const t0 = performance.now();
+  const jdb = makeJoinCertDb();
+  const resp = rt.request("oracle/proof", { method: "join_cert", input: {} });
+  let runs = 0, passed = 0, failed = 0;
+  if (resp.error) {
+    failed = 1;
+    allFailures.push({ fam: "join_cert", id: "<wasm>", db: "join_cert", err: JSON.stringify(resp.diagnostics) });
+    summary.push({ fam: "join_cert", cases: 0, runs: 0, passed: 0, failed: 1, ms: performance.now() - t0 });
+  } else {
+    const jcases = resp.ok.cases ?? [];
+    casesByFamily["join_cert"] = jcases;
+    for (const c of jcases) {
+      runs++;
+      const errs = checkJoinCertCase(jdb, c, jcStats);
+      if (errs.length > 0) {
+        failed++;
+        allFailures.push({ fam: "join_cert", id: c.id, db: "join_cert", sqlRaw: c.sql_opt, sqlObs: c.sql_ref, err: errs.join("; ") });
+      } else {
+        passed++;
+      }
+    }
+    summary.push({ fam: "join_cert", cases: jcases.length, runs, passed, failed, ms: performance.now() - t0 });
+    totalCases += jcases.length;
+  }
+  jdb.close();
+  totalRuns += runs;
+  totalPassed += passed;
+  totalFailed += failed;
+}
+
 const coverageErrs = checkCoverageDegradation(casesByFamily);
 for (const ce of coverageErrs) {
   totalFailed++;
@@ -1487,7 +1706,7 @@ console.log(
 console.log(
   `Checks exercised: fd=${counters.fdChecks} (rep=${counters.fdRepeatedLhs} nullCol=${counters.fdAllNullCollision} nonTriv=${counters.fdNonTrivialRhs} dropLhs=${totalDroppedFdLhs}) ` +
   `uk=${counters.ukChecks} null=${counters.nullChecks} bound=${counters.boundChecks} order=${counters.orderChecks} orderDir=${counters.orderDirChecks} ` +
-  `extremum=${counters.extChecks} measure=${counters.measureChecks} reject=${counters.rejectChecks} count_if=${counters.countIfChecks} repr_wire=${counters.reprWireChecks} coverage=${coverageErrs.length === 0 ? "PASS" : "FAIL"} golden=${goldenErrs.length === 0 ? "PASS" : "FAIL"}`
+  `extremum=${counters.extChecks} measure=${counters.measureChecks} reject=${counters.rejectChecks} count_if=${counters.countIfChecks} repr_wire=${counters.reprWireChecks} join_cert(issued=${jcStats.issued},kept=${jcStats.conservativeKept},pruned=${jcStats.pruned}) coverage=${coverageErrs.length === 0 ? "PASS" : "FAIL"} golden=${goldenErrs.length === 0 ? "PASS" : "FAIL"}`
 );
 
 const nonVacuous =
