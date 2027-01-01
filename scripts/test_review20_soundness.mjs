@@ -368,6 +368,16 @@ default codec for Tier : Text {
   EDGE = "EDGE";
 }
 
+domain RoleTag {
+  term PRIMARY;
+  term BACKUP;
+}
+
+default codec for RoleTag : Text {
+  PRIMARY = "PRIMARY";
+  BACKUP = "BACKUP";
+}
+
 dataset NET_DEV from "t_net" {
   id: Text from "id";
   sortable id;
@@ -389,12 +399,24 @@ dataset PON_DEV from "t_pon" {
   policy classification(filter, group);
   tier: Tier? from "tier";
   policy tier(filter, group);
+  tag: RoleTag? from "tag";
+  policy tag(filter, group);
   grain(id);
 }
 
 subset PON_OLT of PON_DEV where classification == OLT;
 subset CORE_OLT of PON_OLT where tier == CORE;
+subset CORE_OLT_L3 of CORE_OLT where tag == PRIMARY;
 subset PON_ONU of PON_DEV where classification == ONU;
+
+dataset SRC_LINK from "t_src" {
+  src_id: Text from "src_id";
+  sortable src_id;
+  tgt_id: Text from "tgt_id";
+  grain(src_id);
+}
+
+relation CORE_TARGET: SRC_LINK.tgt_id -> CORE_OLT.id optional roles(core_dev, src_links);
 
 trait Device {
   id: Text;
@@ -434,6 +456,26 @@ unionset ALL_DEVICES of Device {
       source: `data result = query! { from(r20ml::ALL_DEVICES as d) |> filter(!is_member(r20ml::CORE_OLT)) |> project({ id: d.id }) |> order_by(asc($.id)) |> top(10) };`,
     },
     {
+      file: "direct_core.dari",
+      source: `data result = query! { from(r20ml::CORE_OLT as d) |> project({ id: d.id }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "direct_l3.dari",
+      source: `data result = query! { from(r20ml::CORE_OLT_L3 as d) |> project({ id: d.id }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "left_join_core.dari",
+      source: `data result = query! { from(r20ml::SRC_LINK as s) |> connect(allow_none(s->core_dev) as c) |> project({ src_id: s.src_id, cid: c.id }) |> order_by(asc($.src_id)) |> top(10) };`,
+    },
+    {
+      file: "cte_iso.dari",
+      source: `
+        data base = query! { from(r20ml::ALL_DEVICES as d) };
+        data olt_q = query! { from(base as b) |> filter(is_member(r20ml::PON_OLT)) |> project({ id: b.id }) |> order_by(asc($.id)) |> top(10) };
+        data onu_q = query! { from(base as b) |> filter(is_member(r20ml::PON_ONU)) |> project({ id: b.id }) |> order_by(asc($.id)) |> top(10) };
+      `,
+    },
+    {
       file: "top_per_then_member.dari",
       source: `data result = query! { from(r20ml::ALL_DEVICES as d) |> top_per({ grp: d.grp }, desc(d.score), 1, asc(d.id)) |> filter(is_member(r20ml::CORE_OLT)) |> project({ id: d.id }) |> order_by(asc($.id)) |> top(10) };`,
     },
@@ -442,27 +484,49 @@ unionset ALL_DEVICES of Device {
   const db = new DatabaseSync(":memory:");
   db.exec(`
     CREATE TABLE t_net (id TEXT PRIMARY KEY, grp TEXT, score INTEGER);
-    CREATE TABLE t_pon (id TEXT PRIMARY KEY, grp TEXT, score INTEGER, cls TEXT, tier TEXT);
+    CREATE TABLE t_pon (id TEXT PRIMARY KEY, grp TEXT, score INTEGER, cls TEXT, tier TEXT, tag TEXT);
+    CREATE TABLE t_src (src_id TEXT PRIMARY KEY, tgt_id TEXT);
     INSERT INTO t_net VALUES ('net-b', 'G', 100);
-    INSERT INTO t_pon VALUES ('core-olt', 'G', 80, 'OLT', 'CORE');
-    INSERT INTO t_pon VALUES ('edge-olt', 'G', 60, 'OLT', 'EDGE');
-    INSERT INTO t_pon VALUES ('core-onu', 'G', 70, 'ONU', 'CORE');
-    INSERT INTO t_pon VALUES ('null-cls-core', 'G', 50, NULL, 'CORE');
+    INSERT INTO t_pon VALUES ('core-olt', 'G', 80, 'OLT', 'CORE', 'PRIMARY');
+    INSERT INTO t_pon VALUES ('core-olt-bk', 'G', 78, 'OLT', 'CORE', 'BACKUP');
+    INSERT INTO t_pon VALUES ('edge-olt', 'G', 60, 'OLT', 'EDGE', 'PRIMARY');
+    INSERT INTO t_pon VALUES ('core-onu', 'G', 70, 'ONU', 'CORE', 'PRIMARY');
+    INSERT INTO t_pon VALUES ('null-cls-core', 'G', 50, NULL, 'CORE', 'PRIMARY');
+    INSERT INTO t_src VALUES ('s1', 'core-olt'), ('s2', 'core-onu'), ('s3', 'edge-olt');
   `);
 
   const ids12 = db.prepare(getPlan(results.get("olt_then_core.dari")).plan.sql).all().map((r) => r.id);
   const ids21 = db.prepare(getPlan(results.get("core_then_olt.dari")).plan.sql).all().map((r) => r.id);
   const idsNeg = db.prepare(getPlan(results.get("not_core.dari")).plan.sql).all().map((r) => r.id);
-  assert.deepEqual(ids12, ["core-olt"], `OLT |> CORE_OLT wrong: ${JSON.stringify(ids12)}`);
-  assert.deepEqual(ids21, ["core-olt"], `CORE_OLT |> OLT wrong: ${JSON.stringify(ids21)}`);
+  const idsDirect = db.prepare(getPlan(results.get("direct_core.dari")).plan.sql).all().map((r) => r.id);
+  const idsL3 = db.prepare(getPlan(results.get("direct_l3.dari")).plan.sql).all().map((r) => r.id);
+  assert.deepEqual(ids12, ["core-olt", "core-olt-bk"], `OLT |> CORE_OLT wrong: ${JSON.stringify(ids12)}`);
+  assert.deepEqual(ids21, ["core-olt", "core-olt-bk"], `CORE_OLT |> OLT wrong: ${JSON.stringify(ids21)}`);
+  assert.deepEqual(idsDirect, ["core-olt", "core-olt-bk"], `direct scan CORE_OLT leaked non-OLT rows: ${JSON.stringify(idsDirect)}`);
+  assert.deepEqual(idsL3, ["core-olt"], `3rd-level subset CORE_OLT_L3 failed: ${JSON.stringify(idsL3)}`);
   assert.deepEqual(idsNeg, ["core-onu", "edge-olt", "net-b", "null-cls-core"], `!CORE_OLT wrong: ${JSON.stringify(idsNeg)}`);
+
+  const ljRows = db.prepare(getPlan(results.get("left_join_core.dari")).plan.sql).all().map((r) => [r.src_id, r.cid]);
+  assert.deepEqual(
+    ljRows,
+    [["s1", "core-olt"], ["s2", null], ["s3", null]],
+    `LEFT JOIN CORE_OLT must keep s2/s3 with NULL right cols: ${JSON.stringify(ljRows)}`,
+  );
+
+  const cteRes = results.get("cte_iso.dari");
+  if (cteRes?.batch?.accepted) {
+    const oltIds = db.prepare(getPlan(cteRes, "olt_q").plan.sql).all().map((r) => r.id);
+    const onuIds = db.prepare(getPlan(cteRes, "onu_q").plan.sql).all().map((r) => r.id);
+    assert.deepEqual(oltIds, ["core-olt", "core-olt-bk", "edge-olt"], `cte olt_q wrong: ${JSON.stringify(oltIds)}`);
+    assert.deepEqual(onuIds, ["core-onu"], `cte onu_q wrong: ${JSON.stringify(onuIds)}`);
+  }
 
   const tpRes = results.get("top_per_then_member.dari");
   assert.equal(tpRes?.batch?.accepted, false, "top_per |> is_member MUST be rejected");
   assert.match(JSON.stringify(tpRes?.issues ?? tpRes?.diagnostics ?? tpRes), /barrier/i);
 
   db.close();
-  console.log("[review20] 6. multi-level PON_OLT->CORE_OLT chain + top_per barrier: PASS");
+  console.log("[review20] 6. multi-level CORE_OLT direct scan/L3/LEFT JOIN/CTE iso + top_per barrier: PASS");
 }
 
 console.log("[review20] ALL 6 REVIEW-20 SOUNDNESS CHECKS PASSED");

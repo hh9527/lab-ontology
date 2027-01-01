@@ -2,7 +2,8 @@
 // Single authoritative implementation for containment, disjointness, ancestor
 // predicate chains, subset list normalization, intersection, subtraction,
 // and transitive trait lookup — consumed by proof::narrow, proof::filter_member,
-// sql::merge_narrow_arm_subsets, and sql::apply_arm_subset_wheres.
+// sql::merge_narrow_arm_subsets, sql::apply_arm_subset_wheres, and all SQL
+// subset scan/join emission paths.
 
 use std::array as array;
 use onto::fd as fd;
@@ -15,10 +16,14 @@ type DsRel = enum {
     Unknown,         // same concrete base (or nested union), neither contains the other
 };
 
+def ds_is_or_sub_full: Fn(table::StaticModel, Int, Int) -> Bool = fn(m, a, b) {
+    table::ds_is_or_sub(m, a, b, table::ds_max_depth(m))
+};
+
 def classify_ds_rel: Fn(table::StaticModel, Int, Int) -> DsRel = fn(m, a, b) {
-    if table::ds_is_or_sub(m, a, b, 8) {
+    if ds_is_or_sub_full(m, a, b) {
         DsRel::Contained
-    } else if table::ds_is_or_sub(m, b, a, 8) {
+    } else if ds_is_or_sub_full(m, b, a) {
         DsRel::StrictSuperset
     } else if table::ds_disjoint(m, a, b) {
         DsRel::Disjoint
@@ -27,20 +32,26 @@ def classify_ds_rel: Fn(table::StaticModel, Int, Int) -> DsRel = fn(m, a, b) {
     }
 };
 
-// Collect all DS_SUBSET nodes from `sds` up to (excluding) `ancestor_ds`.
-// Returns None if `ancestor_ds` is not reachable along the subset parent chain.
-def subset_chain_loop: Fn(table::StaticModel, Int, Int, Int, Array(Int)) -> Option(Array(Int)) =
-    fn(m, cur, ancestor_ds, depth, acc) {
-        if cur < 0 || depth < 0 {
+def reverse_ints: Fn(Array(Int)) -> Array(Int) = fn(xs) {
+    let n = array::length(xs);
+    array::init(n, fn(i) { xs[n - 1 - i] })
+};
+
+// Collect all DS_SUBSET nodes from `ancestor_ds` (exclusive) down to `sds` (inclusive),
+// ordered parent-to-leaf so emitted SQL predicates read naturally `parent AND child`.
+// Returns None if `ancestor_ds` is not reachable along the acyclic subset parent chain.
+def subset_chain_loop: Fn(table::StaticModel, Int, Int, Array(Int), Array(Int)) -> Option(Array(Int)) =
+    fn(m, cur, ancestor_ds, visited, acc) {
+        if cur < 0 || fd::contains_int(visited, cur) {
             None.ty!(Option(Array(Int)))
         } else if cur == ancestor_ds {
-            if array::length(acc) > 0 { Some(acc) } else { None.ty!(Option(Array(Int))) }
+            if array::length(acc) > 0 { Some(reverse_ints(acc)) } else { None.ty!(Option(Array(Int))) }
         } else if table::ds_kind(m, cur) == table::DS_SUBSET {
             let parent = table::ds_parent(m, cur);
             if parent < 0 {
                 None.ty!(Option(Array(Int)))
             } else {
-                subset_chain_loop(m, parent, ancestor_ds, depth - 1, array::push(acc, cur))
+                subset_chain_loop(m, parent, ancestor_ds, array::push(visited, cur), array::push(acc, cur))
             }
         } else {
             None.ty!(Option(Array(Int)))
@@ -49,19 +60,47 @@ def subset_chain_loop: Fn(table::StaticModel, Int, Int, Int, Array(Int)) -> Opti
 
 def subset_chain_to_ancestor: Fn(table::StaticModel, Int, Int) -> Option(Array(Int)) =
     fn(m, sds, ancestor_ds) {
-        subset_chain_loop(m, sds, ancestor_ds, 8, [].ty!(Array(Int)))
+        subset_chain_loop(m, sds, ancestor_ds, [].ty!(Array(Int)), [].ty!(Array(Int)))
     };
 
-// Transitive trait implementation lookup walking up DS_SUBSET ancestors (up to depth 8).
-def resolve_trait_impl_chain_depth: Fn(table::StaticModel, Int, Int, Int) -> Option((Int, Int, Int)) =
-    fn(m, ds_id, trait_id, depth) {
-        if ds_id < 0 || depth < 0 {
+// Collect the physical base dataset and all DS_SUBSET nodes from it (exclusive) down to
+// `ds_id` (inclusive), ordered parent-to-leaf. Explicitly reports cycles, invalid parents,
+// and unionset-rooted subsets lacking a materialized view.
+def subset_chain_to_base_loop: Fn(table::StaticModel, Int, Array(Int), Array(Int)) -> Result((Int, Array(Int)), String) =
+    fn(m, cur, visited, acc) {
+        if cur < 0 || cur >= table::ds_count(m) {
+            Err(`subset chain references invalid dataset id \{cur}`)
+        } else if fd::contains_int(visited, cur) {
+            Err(`subset cycle detected involving '\{table::ds_name(m, cur)}'`)
+        } else if table::ds_kind(m, cur) == table::DS_BASE {
+            Ok((cur, reverse_ints(acc)))
+        } else if table::ds_kind(m, cur) == table::DS_UNIONSET {
+            Err(`subset chain rooted at unionset '\{table::ds_name(m, cur)}' has no physical base table`)
+        } else {
+            let parent = table::ds_parent(m, cur);
+            if parent < 0 || parent >= table::ds_count(m) {
+                Err(`subset '\{table::ds_name(m, cur)}' has invalid parent dataset id \{parent}`)
+            } else {
+                subset_chain_to_base_loop(m, parent, array::push(visited, cur), array::push(acc, cur))
+            }
+        }
+    };
+
+def subset_chain_to_base: Fn(table::StaticModel, Int) -> Result((Int, Array(Int)), String) =
+    fn(m, ds_id) {
+        subset_chain_to_base_loop(m, ds_id, [].ty!(Array(Int)), [].ty!(Array(Int)))
+    };
+
+// Transitive trait implementation lookup walking up DS_SUBSET ancestors (cycle-safe).
+def resolve_trait_impl_chain_visited: Fn(table::StaticModel, Int, Int, Array(Int)) -> Option((Int, Int, Int)) =
+    fn(m, ds_id, trait_id, visited) {
+        if ds_id < 0 || fd::contains_int(visited, ds_id) {
             None.ty!(Option((Int, Int, Int)))
         } else {
             match table::find_trait_impl(m, ds_id, trait_id) {
                 Some(hit) => Some(hit),
                 None => if table::ds_kind(m, ds_id) == table::DS_SUBSET && table::ds_parent(m, ds_id) >= 0 {
-                    resolve_trait_impl_chain_depth(m, table::ds_parent(m, ds_id), trait_id, depth - 1)
+                    resolve_trait_impl_chain_visited(m, table::ds_parent(m, ds_id), trait_id, array::push(visited, ds_id))
                 } else {
                     None.ty!(Option((Int, Int, Int)))
                 },
@@ -71,7 +110,7 @@ def resolve_trait_impl_chain_depth: Fn(table::StaticModel, Int, Int, Int) -> Opt
 
 def resolve_trait_impl_chain: Fn(table::StaticModel, Int, Int) -> Option((Int, Int, Int)) =
     fn(m, ds_id, trait_id) {
-        resolve_trait_impl_chain_depth(m, ds_id, trait_id, 8)
+        resolve_trait_impl_chain_visited(m, ds_id, trait_id, [].ty!(Array(Int)))
     };
 
 // Dedupe subset IDs and drop any element strictly subsumed by another element in the list.
@@ -80,7 +119,7 @@ def normalize_subset_list: Fn(table::StaticModel, Array(Int)) -> Array(Int) =
         let uniq = fd::dedup_ints(ids);
         array::filter(uniq, fn(x) {
             !array::any(uniq, fn(y) {
-                y != x && table::ds_is_or_sub(m, x, y, 8)
+                y != x && ds_is_or_sub_full(m, x, y)
             })
         })
     };
@@ -93,7 +132,7 @@ def descendant_subsets_with_trait: Fn(table::StaticModel, Int, Int) -> Array(Int
         let hits = array::fold(array::init(n, fn(i) { i }), [].ty!(Array(Int)), fn(acc, ds_id) {
             if ds_id != root_ds
                 && table::ds_kind(m, ds_id) == table::DS_SUBSET
-                && table::ds_is_or_sub(m, ds_id, root_ds, 8)
+                && ds_is_or_sub_full(m, ds_id, root_ds)
                 && resolve_trait_impl_chain(m, ds_id, trait_id) != None {
                 array::push(acc, ds_id)
             } else {
@@ -112,10 +151,10 @@ def intersect_subset_lists: Fn(table::StaticModel, Array(Int), Array(Int)) -> Re
         let a_norm = normalize_subset_list(m, list_a);
         let b_norm = normalize_subset_list(m, list_b);
         let a_sub = array::filter(a_norm, fn(a) {
-            array::any(b_norm, fn(b) { table::ds_is_or_sub(m, a, b, 8) })
+            array::any(b_norm, fn(b) { ds_is_or_sub_full(m, a, b) })
         });
         let b_sub = array::filter(b_norm, fn(b) {
-            array::any(a_norm, fn(a) { table::ds_is_or_sub(m, b, a, 8) })
+            array::any(a_norm, fn(a) { ds_is_or_sub_full(m, b, a) })
         });
         let a_rem = array::filter(a_norm, fn(a) { !fd::contains_int(a_sub, a) });
         let b_rem = array::filter(b_norm, fn(b) { !fd::contains_int(b_sub, b) });
@@ -141,10 +180,14 @@ def intersect_subset_lists: Fn(table::StaticModel, Array(Int), Array(Int)) -> Re
         }
     };
 
+// Remove positive subsets completely subsumed by `target` (s <= target).
+// CONTRACT: Partial differences (e.g. A \ B where B is a strict subset of A) are NOT
+// eliminated here; callers MUST also record `target` in `active_arm_excl_subsets` so the
+// effective restriction remains `(union pos) AND NOT_3VL(union excl)`.
 def subtract_subset_from_list: Fn(table::StaticModel, Array(Int), Int) -> Array(Int) =
     fn(m, cur_pos, target) {
         array::filter(cur_pos, fn(s) {
-            !table::ds_is_or_sub(m, s, target, 8)
+            !ds_is_or_sub_full(m, s, target)
         })
     };
 
@@ -188,6 +231,7 @@ pub use self::{
     DsRel,
     classify_ds_rel,
     subset_chain_to_ancestor,
+    subset_chain_to_base,
     resolve_trait_impl_chain,
     normalize_subset_list,
     descendant_subsets_with_trait,

@@ -107,6 +107,7 @@ function makeDb(name, data) {
     CREATE TABLE p_power (dev_id TEXT NOT NULL, ts INTEGER NOT NULL, watts INTEGER, cpu_pct INTEGER, avg_watts INTEGER, PRIMARY KEY (dev_id, ts));
     CREATE TABLE t_mnet (id TEXT PRIMARY KEY, grp TEXT, score INTEGER);
     CREATE TABLE t_mpon (id TEXT PRIMARY KEY, grp TEXT, score INTEGER, cls TEXT, tier TEXT);
+    CREATE TABLE t_msrc (src_id TEXT PRIMARY KEY, tgt_id TEXT);
   `);
   const insSite = db.prepare("INSERT INTO p_site VALUES (?, ?, ?)");
   const insDev = db.prepare("INSERT INTO p_dev VALUES (?, ?, ?, ?, ?, ?)");
@@ -116,6 +117,7 @@ function makeDb(name, data) {
   const insPower = db.prepare("INSERT INTO p_power VALUES (?, ?, ?, ?, ?)");
   const insMnet = db.prepare("INSERT INTO t_mnet VALUES (?, ?, ?)");
   const insMpon = db.prepare("INSERT INTO t_mpon VALUES (?, ?, ?, ?, ?)");
+  const insMsrc = db.prepare("INSERT INTO t_msrc VALUES (?, ?)");
   for (const r of data.sites) insSite.run(...r);
   for (const r of data.devs) insDev.run(...r);
   for (const r of data.kpis) insKpi.run(...r);
@@ -124,6 +126,7 @@ function makeDb(name, data) {
   for (const r of data.powers) insPower.run(...r);
   for (const r of data.mnets ?? []) insMnet.run(...r);
   for (const r of data.mpons ?? []) insMpon.run(...r);
+  for (const r of data.msrcs ?? []) insMsrc.run(...r);
   return { name, db };
 }
 
@@ -180,12 +183,22 @@ const DBS = [
       ["net2", "G2", 50],
     ],
     mpons: [
-      ["core_olt1", "G1", 80, "OLT", "CORE"],
-      ["edge_olt1", "G2", 40, "OLT", "EDGE"],
-      ["core_onu1", "G1", 70, "ONU", "CORE"],
-      ["null_cls_core", "G2", 30, null, "CORE"],
-      ["olt_null_tier", "G2", 20, "OLT", null],
-      ["null_both", "G2", 10, null, null],
+      // Full 3x3 Cartesian grid: cls in {OLT, ONU, NULL} x tier in {CORE, EDGE, NULL}
+      ["olt_core",  "G1", 80, "OLT",  "CORE"],
+      ["olt_edge",  "G2", 40, "OLT",  "EDGE"],
+      ["olt_null",  "G2", 20, "OLT",  null],
+      ["onu_core",  "G1", 70, "ONU",  "CORE"],
+      ["onu_edge",  "G2", 35, "ONU",  "EDGE"],
+      ["onu_null",  "G2", 15, "ONU",  null],
+      ["null_core", "G2", 30, null,   "CORE"],
+      ["null_edge", "G2", 25, null,   "EDGE"],
+      ["null_null", "G2", 10, null,   null],
+    ],
+    msrcs: [
+      ["s1", "olt_core"],
+      ["s2", "onu_core"],
+      ["s3", "olt_edge"],
+      ["s4", "null_core"],
     ],
   }),
   makeDb("ambiguous_disj_and_dups", {
@@ -760,12 +773,29 @@ function runIndependentGoldenChecks(casesByFamily) {
     if (rows.length !== 0) errs.push(`golden: empty grouped SUM expected 0 rows, got ${JSON.stringify(rows)}`);
   } else errs.push("golden: missing measure/base/sum_watts_by_ts");
 
-  // Multi-level member_barrier exact partition, ancestor predicate conjunction, and 3VL NULL assertions
+  // Multi-level member_barrier exact partition, ancestor predicate conjunction,
+  // 3x3 Cartesian grid, direct scan == is_member == narrow, A\B, LEFT JOIN, and 3VL NULL assertions.
+  // Expected sets are computed independently from raw rows (never calling set_algebra).
   const mbCases = casesByFamily.member_barrier ?? [];
   const mbById = new Map(mbCases.map((c) => [c.id, c]));
   const advDb = DBS.find((d) => d.name === "nulls_and_ties")?.db;
   if (advDb && mbCases.length > 0) {
-    const allIds = ["core_olt1", "core_onu1", "edge_olt1", "net1", "net2", "null_both", "null_cls_core", "olt_null_tier"];
+    const netRows = advDb.prepare("SELECT id, grp, score FROM t_mnet").all();
+    const ponRows = advDb.prepare("SELECT id, grp, score, cls, tier FROM t_mpon").all();
+    const srcRows = advDb.prepare("SELECT src_id, tgt_id FROM t_msrc").all();
+    const allRows = [
+      ...netRows.map((r) => ({ id: r.id, grp: r.grp, arm: "net", cls: null, tier: null })),
+      ...ponRows.map((r) => ({ id: r.id, grp: r.grp, arm: "pon", cls: r.cls, tier: r.tier })),
+    ];
+    const idsOf = (predFn) => allRows.filter(predFn).map((r) => String(r.id)).sort();
+    const isNet = (r) => r.arm === "net";
+    const isPon = (r) => r.arm === "pon";
+    const isOlt = (r) => r.arm === "pon" && r.cls === "OLT";
+    const isCore = (r) => r.arm === "pon" && r.cls === "OLT" && r.tier === "CORE";
+    const isOnu = (r) => r.arm === "pon" && r.cls === "ONU";
+    const isManaged = (r) => isNet(r) || isOlt(r) || isOnu(r);
+    const allIds = idsOf(() => true);
+
     const getIds = (id) => {
       const c = mbById.get(id);
       if (!c || !c.sql_obs) { errs.push(`golden: missing ${id}`); return null; }
@@ -778,39 +808,59 @@ function runIndependentGoldenChecks(casesByFamily) {
         errs.push(`golden: ${id} expected=${JSON.stringify(expected)} got=${JSON.stringify(got)}`);
       }
     };
-    expectIds("mb/pos/is_net", ["net1", "net2"]);
-    expectIds("mb/pos/not_net", ["core_olt1", "core_onu1", "edge_olt1", "null_both", "null_cls_core", "olt_null_tier"]);
-    expectIds("mb/pos/is_pon", ["core_olt1", "core_onu1", "edge_olt1", "null_both", "null_cls_core", "olt_null_tier"]);
-    expectIds("mb/pos/not_pon", ["net1", "net2"]);
-    expectIds("mb/pos/is_olt", ["core_olt1", "edge_olt1", "olt_null_tier"]);
-    expectIds("mb/pos/not_olt", ["core_onu1", "net1", "net2", "null_both", "null_cls_core"]);
-    expectIds("mb/pos/is_core", ["core_olt1"]);
-    expectIds("mb/pos/not_core", ["core_onu1", "edge_olt1", "net1", "net2", "null_both", "null_cls_core", "olt_null_tier"]);
-    expectIds("mb/pos/is_onu", ["core_onu1"]);
-    expectIds("mb/pos/not_onu", ["core_olt1", "edge_olt1", "net1", "net2", "null_both", "null_cls_core", "olt_null_tier"]);
-    expectIds("mb/pos/olt_then_core", ["core_olt1"]);
-    expectIds("mb/pos/core_then_olt", ["core_olt1"]);
-    expectIds("mb/pos/olt_then_not_core", ["edge_olt1", "olt_null_tier"]);
-    expectIds("mb/pos/not_core_then_olt", ["edge_olt1", "olt_null_tier"]);
-    expectIds("mb/pos/narrow_olt_then_core", ["core_olt1"]);
-    expectIds("mb/pos/narrow_core_then_olt", ["core_olt1"]);
-    expectIds("mb/pos/narrow_managed_then_is_core", ["core_olt1"]);
-    expectIds("mb/pos/not_core_then_narrow_managed", ["core_onu1", "edge_olt1", "net1", "net2", "olt_null_tier"]);
+    expectIds("mb/pos/is_net", idsOf(isNet));
+    expectIds("mb/pos/not_net", idsOf((r) => !isNet(r)));
+    expectIds("mb/pos/is_pon", idsOf(isPon));
+    expectIds("mb/pos/not_pon", idsOf((r) => !isPon(r)));
+    expectIds("mb/pos/is_olt", idsOf(isOlt));
+    expectIds("mb/pos/not_olt", idsOf((r) => !isOlt(r)));
+    expectIds("mb/pos/is_core", idsOf(isCore));
+    expectIds("mb/pos/not_core", idsOf((r) => !isCore(r)));
+    expectIds("mb/pos/is_onu", idsOf(isOnu));
+    expectIds("mb/pos/not_onu", idsOf((r) => !isOnu(r)));
+    expectIds("mb/pos/olt_then_core", idsOf((r) => isOlt(r) && isCore(r)));
+    expectIds("mb/pos/core_then_olt", idsOf((r) => isCore(r) && isOlt(r)));
+    expectIds("mb/pos/olt_then_not_core", idsOf((r) => isOlt(r) && !isCore(r)));
+    expectIds("mb/pos/not_core_then_olt", idsOf((r) => !isCore(r) && isOlt(r)));
+    expectIds("mb/pos/olt_not_core_then_olt", idsOf((r) => isOlt(r) && !isCore(r)));
+    expectIds("mb/pos/olt_not_core_then_core_empty", []);
+    expectIds("mb/pos/narrow_olt_then_core", idsOf(isCore));
+    expectIds("mb/pos/narrow_core_then_olt", idsOf(isCore));
+    expectIds("mb/pos/narrow_managed_then_is_core", idsOf((r) => isManaged(r) && isCore(r)));
+    expectIds("mb/pos/not_core_then_narrow_managed", idsOf((r) => !isCore(r) && isManaged(r)));
     expectIds("mb/pos/contradiction_empty", []);
-    expectIds("mb/pos/noop_distinct_then_is_core", ["core_olt1"]);
-    expectIds("mb/pos/pre_top_per_is_core", ["core_olt1"]);
-    expectIds("mb/pos/pre_slice_is_core", ["core_olt1"]);
+    expectIds("mb/pos/noop_distinct_then_is_core", idsOf(isCore));
+    expectIds("mb/pos/pre_top_per_is_core", idsOf(isCore));
+    expectIds("mb/pos/pre_slice_is_core", idsOf(isCore));
+    // Direct scan == is_member == narrow cross-entry equivalence
+    expectIds("mb/pos/direct_scan_core", idsOf(isCore));
+    expectIds("mb/pos/direct_scan_olt", idsOf(isOlt));
+    // LEFT JOIN to CORE_OLT preserves unmatched source rows (s2=onu_core, s3=olt_edge, s4=null_core) with NULL right col
+    const ljC = mbById.get("mb/pos/left_join_core");
+    if (ljC && ljC.sql_obs) {
+      const coreSet = new Set(idsOf(isCore));
+      const expectedLj = srcRows.map((s) => [s.src_id, coreSet.has(s.tgt_id) ? s.tgt_id : null]).sort();
+      const gotLj = advDb.prepare(ljC.sql_obs).all().map((r) => [r.c0, r.c1]).sort();
+      if (JSON.stringify(gotLj) !== JSON.stringify(expectedLj)) {
+        errs.push(`golden: mb/pos/left_join_core expected=${JSON.stringify(expectedLj)} got=${JSON.stringify(gotLj)}`);
+      }
+    } else errs.push("golden: missing mb/pos/left_join_core");
     // Disjointness + union recovery for CORE_OLT
     const posCore = getIds("mb/pos/is_core") ?? [];
     const negCore = getIds("mb/pos/not_core") ?? [];
     if (posCore.some((x) => negCore.includes(x))) errs.push("golden: CORE_OLT pos/neg overlap");
     if (JSON.stringify([...posCore, ...negCore].sort()) !== JSON.stringify(allIds)) errs.push("golden: CORE_OLT union did not recover all rows");
-    // pre_gc_not_core: G1 has net1, core_onu1 (2); G2 has net2, edge_olt1, null_cls_core, olt_null_tier, null_both (5)
+    // pre_gc_not_core: independent group counts over !isCore
     const gcC = mbById.get("mb/pos/pre_gc_not_core");
     if (gcC && gcC.sql_obs) {
+      const grpCounts = new Map();
+      for (const r of allRows.filter((x) => !isCore(x))) {
+        grpCounts.set(r.grp, (grpCounts.get(r.grp) ?? 0) + 1);
+      }
+      const expectedGc = [...grpCounts.entries()].sort();
       const gcRows = advDb.prepare(gcC.sql_obs).all().map((r) => [r.c0, Number(r.c1)]).sort();
-      if (JSON.stringify(gcRows) !== JSON.stringify([["G1", 2], ["G2", 5]])) {
-        errs.push(`golden: mb/pos/pre_gc_not_core expected [["G1",2],["G2",5]] got ${JSON.stringify(gcRows)}`);
+      if (JSON.stringify(gcRows) !== JSON.stringify(expectedGc)) {
+        errs.push(`golden: mb/pos/pre_gc_not_core expected ${JSON.stringify(expectedGc)} got ${JSON.stringify(gcRows)}`);
       }
     } else errs.push("golden: missing mb/pos/pre_gc_not_core");
   }
@@ -901,12 +951,17 @@ const EXPECTED_COVERAGE = {
     },
   },
   member_barrier: {
-    minTotal: 33,
+    minTotal: 38,
     requiredIds: [
       "mb/pos/is_core",
       "mb/pos/not_core",
+      "mb/pos/direct_scan_core",
+      "mb/pos/direct_scan_olt",
+      "mb/pos/left_join_core",
       "mb/pos/olt_then_core",
       "mb/pos/core_then_olt",
+      "mb/pos/olt_not_core_then_olt",
+      "mb/pos/olt_not_core_then_core_empty",
       "mb/pos/narrow_olt_then_core",
       "mb/pos/narrow_core_then_olt",
       "mb/neg/top_per_then_is_member",
@@ -916,7 +971,7 @@ const EXPECTED_COVERAGE = {
       "mb/neg/group_count_then_narrow",
     ],
     prefixes: {
-      "mb/pos/": 23,
+      "mb/pos/": 28,
       "mb/neg/": 10,
     },
   },
@@ -1091,6 +1146,51 @@ function runVerifierSelfTest() {
       ),
     };
     return checkCoverageDegradation(swapped);
+  });
+  const expectFailMatch = (name, substr, fn) => {
+    const e = fn();
+    const hit = e.find((msg) => msg.includes(substr));
+    if (!hit) results.push({ name, ok: false, msg: `FAULT NOT CAUGHT WITH '${substr}' (got: ${JSON.stringify(e.slice(0, 2))})` });
+    else results.push({ name, ok: true, msg: hit });
+  };
+  // 8 (10th injection): missing ancestor predicate (only tier='CORE') leaks onu_core & null_core
+  expectFailMatch("mb_missing_ancestor_pred", "mb/pos/direct_scan_core expected=", () => {
+    const fakeCases = {
+      member_barrier: [
+        { id: "mb/pos/direct_scan_core", sql_obs: "SELECT id AS c0 FROM t_mpon WHERE tier = 'CORE'" },
+      ],
+    };
+    return runIndependentGoldenChecks(fakeCases);
+  });
+  // 9 (11th injection): bare NOT(cls='OLT' AND tier='CORE') drops NULL classification rows
+  expectFailMatch("mb_bare_not_drops_null", "mb/pos/not_core expected=", () => {
+    const fakeCases = {
+      member_barrier: [
+        {
+          id: "mb/pos/not_core",
+          sql_obs: "SELECT id AS c0 FROM t_mnet UNION ALL SELECT id AS c0 FROM t_mpon WHERE NOT (cls = 'OLT' AND tier = 'CORE')",
+        },
+      ],
+    };
+    return runIndependentGoldenChecks(fakeCases);
+  });
+  // 10 (12th injection): pushing member filter before top_per instead of rejecting
+  expectFail("mb_pushdown_before_top_per", () => checkNegSentinel({
+    id: "mb/neg/top_per_then_is_member",
+    seed_expected: "reject",
+    is_neg_sentinel: true,
+    must_reject_failed: true,
+    expected_err_substr: "barrier",
+    actual_err_msg: "",
+  }, mkCounters()));
+  // 11 (13th injection): ID-only intersection returns empty for PON_OLT & CORE_OLT
+  expectFailMatch("mb_id_only_intersection", "mb/pos/olt_then_core expected=", () => {
+    const fakeCases = {
+      member_barrier: [
+        { id: "mb/pos/olt_then_core", sql_obs: "SELECT NULL AS c0 WHERE 0" },
+      ],
+    };
+    return runIndependentGoldenChecks(fakeCases);
   });
 
   console.log("\nProof Oracle Verifier Fault-Injection Self-Test");
