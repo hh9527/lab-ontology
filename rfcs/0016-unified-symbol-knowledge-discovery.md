@@ -1,8 +1,9 @@
 # RFC 0016 统一的符号级知识发布与发现体系
 
-- 状态：草案（已吸收 review-100、双柱架构与一等 `term` 共识）
+- 状态：草案（已吸收 review-100、双柱架构、一等字面量 `term` 与列绑定 `domain` 共识）
 - 范围：`ontoc` / `onto` 发布契约、`.onto` 唯一真理源、`daric` 期望类型 `term` 绑定，以及消费侧「语义助手（VA）+ 面向 Agent 的 LSP」边界
 - 替代关系：逐步替代 RFC 0005 中的 `ontology-knowledge-data-v1` / `v4` / `v5` 链路，并收拢 `dari #8`（RFC 0001）所描述的公开符号发现视图
+- 关联：源语言与对外精简视图语法统一遵循 [RFC 0017](0017-onto-surface-language-and-semantics.md)
 
 ## 1. 问题与动机
 
@@ -31,61 +32,82 @@
 
 其余原则如下：
 
-- **单一公开符号坐标**：工具输入、输出与诊断只认 DARI 公开符号（如 `ic::ALL_DEVICES`、`ic::SERVER_KPI.cpu_usage`、`ic::WithFan`、`ic::Critical`）；校验层将局部名解析为完整符号后统一回显可复制的 DARI 名称，错误模块前缀不得靠截取末段纠错
-- **全局一等 `term`，局部 `domain`**：`term` 直接作为顶层一等语义公民（如 `ic::Critical`、`ic::Offline`、`ic::PonOlt`），不再躲在 `domain` 后面；`domain` 退回为附着在字段上的局部值域、排序与编码约束（可命名复用，但不拥有 `term`，也不充当全局发现命名空间）
+- **单一公开符号坐标**：工具输入、输出与诊断只认 DARI 公开符号（如 `ic::ALL_DEVICES`、`ic::SERVER_KPI.cpu_usage`、`ic::WithFan`、`ic::Critical`、`ic::Online`）；校验层将局部名解析为完整符号后统一回显可复制的 DARI 名称，错误模块前缀不得靠截取末段纠错
+- **`term` 与 `domain` 职责正交**：`term` 是全局一等、纯语义的字面量类型与并集（`term Fault;`、`term Normal;`、`term Online = Fault | Normal;`），不碰 `codec`；`domain` 是绑定在列声明上的局部值域契约，通过引用已有的一等 `term` 确定该列的合法集合范围、局部排序 `ordered`、默认 `codec`（列上可用 `using` 覆盖）以及跨列互比的 nominal 身份，不再“拥有”或复制 `term`，也不进入 VA 发现词表
 - **双版本标识分离**：执行兼容标识 `contract_id` 与目录内容版本 `catalog_revision` 各自独立计算，互不误导缓存
 
 ## 3. `.onto` 权威标注、双版本与 Term 绑定规则
 
 ### 3.1 `.onto` 内联标注与独立 `catalog_revision`
 
-为保证所有领域知识唯一来源于 `.onto`，允许在 `dataset`、`subset`、`unionset`、`trait`、`relation` 及成员声明附近内联可选的非语义标注（`domain` 的 `term` 已支持 `zh`）：
+为保证所有领域知识唯一来源于 `.onto`，允许在 `dataset`、`trait`、`relation`、`term` 及成员声明前通过 `@zh`、`@doc`、`@aliases` 注解内联可选的非语义标注（语法与 [RFC 0017](0017-onto-surface-language-and-semantics.md) 一致）：
 
 ```onto
-dataset SERVER_KPI from "ServerDeviceKPI"
-  zh="服务器性能采样"
-  doc="服务器周期性 CPU、内存与功耗采样指标"
-  aliases=["服务器指标", "主机 KPI"]
-{
-  cpu_usage: Percent? from "cpuUsage"
-    zh="服务器 CPU 利用率"
-    doc="整机周期平均 CPU 使用率";
-}
+@zh("服务器性能采样")
+@doc("服务器周期性 CPU、内存与功耗采样指标")
+@aliases("服务器指标", "主机 KPI")
+dataset SERVER_KPI = table "ServerDeviceKPI" {
+    @zh("服务器 CPU 利用率")
+    @doc("整机周期平均 CPU 使用率")
+    @filter @orderable @allow(mean, max)
+    measure cpu_usage: Percent? from "cpuUsage";
+};
 ```
 
 - **单源维护**：`zh`、`aliases` 和简短 `doc` 随 `.onto` 声明内联；更长的自然语言说明与文档注释协调，避免同一段文字在注释、`doc` 与外部目录重复维护；确有独立翻译流程时再额外提供按公开符号键控的覆盖文件并检查悬空引用
 - **双版本分离**：`contract_id` 仅反映执行、类型与证明语义；`catalog_revision` 由公开目录内容哈希生成。只修改一项中文别名时，`catalog_revision` 与 VA 骨架缓存必须刷新，而 `contract_id`、类型、证明结论及 SQL + bindings 保持完全不变
 
-### 3.2 一等 `term` 与局部 `domain`
+### 3.2 一等字面量 `term` 与列绑定 `domain`
 
-在 `.onto` 中，`term` 提升为顶层一等声明，自带 `zh`、`aliases`、`doc` 与可选分类层次 `of`；局部 `domain` 只引用已有的一等 `term` 来描述某类字段的允许取值、局部排序与物理 wire 编码：
+在 `.onto` 中，纯语义的 `term` 与列上的值域/编码契约 `domain` 拆为两个正交层次：
 
 ```onto
-term Critical zh="紧急";
-term Major zh="重要";
-term Offline zh="离线";
-term OfflineSite zh="线下站点";
-term PonOlt of PonElement zh="光线路终端";
+// 1. term：全局一等、纯语义、零解释（无 codec 与 ordered）
+@zh("紧急") @aliases("严重", "P1") term Critical;
+@zh("警告") term Warning;
+@zh("正常") term Normal;
+@zh("故障") term Fault;
+@zh("未知") term Unknown;
+@zh("离线") term Offline;
+@zh("线下站点") term OfflineSite;
+@zh("光线路终端节点") term OltNode;
+@zh("光网络单元节点") term OnuNode;
 
-// domain 是局部值域与编码信息，只引用一等 term，不再拥有或复制它们
-domain AlarmSeverity = { Critical, Major, Minor, Warning };
-domain FanHealthStatus = { Critical, Fault, Normal, Unknown };
+@zh("在线可用") term Online = Fault | Normal;
+@zh("接入节点") term AccessNode = OltNode | OnuNode;
+
+// 2. domain：局部值域契约，只引用已有的一等 term，绑定在列声明上
+domain AlertLevel = Critical | Warning | Normal ordered {
+    codec Text { Critical = "P1"; Warning = "P2"; Normal = "OK"; }
+}
+
+domain FanHealth = Critical | Fault | Normal | Unknown {
+    codec Integer { Critical = 3; Fault = 2; Normal = 1; otherwise Unknown; }
+}
+
+dataset ALERT = table "tbl_alert" {
+    @filter @orderable @dimension
+    level: AlertLevel from "severity";
+    @filter @dimension
+    status: Online | Offline from "status" using StatusWire;
+};
 ```
 
-该划分同时守住语义严谨性：
+该划分同时守住语义严谨性与工程可落地性：
 
-- **显式语义身份**：同一个语义概念只声明一个一等 `term`（如 `ic::Critical`、`ic::Offline`）；业务含义确实不同的概念必须在顶层显式声明为不同 `term`（如 `Offline` 与 `OfflineSite`），禁止通过切前缀或中文相同隐式合并
-- **局部 `domain` 约束字段兼容性**：多个局部 `domain` 可以共同引用同一个一等 `term`（不同物理列也可把不同 wire 码映射到同一 `term`），但字段与字段比较仍受局部 `domain` 兼容策略约束，不能仅因共用 `Critical` 就允许把告警级别与风扇健康度直接比较
-- **收敛现有 `ic.onto`**：当前 `690` 条 `domain` 内枚举去前缀后对应 `513` 个候选名称；迁移时将真正同义的重复 `*Normal`、`*Unknown` 收敛为一等 `term`，将语义有别的项显式命名，逐步退场 `shortVariantName` 切前缀启发式
+- **显式语义身份**：同一个语义概念只声明一个原子 `term`（如 `ic::Critical`、`ic::Offline`）；业务含义确实不同的概念必须在顶层显式声明为不同 `term`（如 `Offline` 与 `OfflineSite`），禁止通过切前缀或中文相同隐式合并
+- **`domain` 不再拥有 `term`**：全局 `term`（原子与并集）均不携带 `codec` 与 `ordered`；`domain` 只引用已有的一等 `term`，负责列的合法集合范围、局部 `ordered`（顺序即声明序，不污染全局原子 `term`）、默认 `codec`（列上可用 `using` 覆盖）与跨列互比的 nominal 身份；单列一次性值域也可直接在字段上声明匿名局部值域（不参与跨列 `==` 直比）
+- **收敛现有 `ic.onto`**：当前 `690` 条 `domain` 内枚举迁移为原子 `term` 与具名并集 `term`，同时 `domain` 退化为引用关系；语义确实同义的重复 `*Normal`、`*Unknown` 收敛，语义有别的显式命名，逐步退场 `shortVariantName` 切前缀启发式
 
-### 3.3 `daric` 按局部值域绑定一等 `term`
+### 3.3 `daric` 表达式物化与字段类型匹配
 
-现有 [query_bind.telora](../daric/src/query_bind.telora) 中的 `resolve_enum_bare_term` 从 `slot_field_id` 查询底层枚举映射，在 Trait `using` 转换、常量映射或派生表达式后可能与结果类型不一致。后续改为统一的“按局部期望值域解析 `term`”函数：
+现有 [query_bind.telora](../daric/src/query_bind.telora) 中的 `resolve_enum_bare_term` 从 `slot_field_id` 查询底层枚举映射，在 Trait `using` 转换、常量映射或派生表达式后可能与结果类型不一致。后续统一采用“**字段持绑定 `domain`、立即数按期望 `domain` 物化**”规则：
 
-- **字段与 `term` 比较**：`==`、`!=`、`in` 列表与 `case_when` 分支均传入局部推导出的期望值域，校验 `term ∈ allowed_terms(expected_type)`（覆盖物理字段、`using` 转换、常量映射与派生表达式），不再依赖 `slot_field_id`
-- **字段与字段比较**：仍按局部 `domain` / 类型兼容策略校验，共用一等 `term` 不自动赋予跨域列比较资格
-- **匹配与诊断**：优先匹配一等 `term`（`Critical` 或 `ic::Critical`）；没有期望值域时不得按目录顺序猜测；未命中时报告目标允许的 `term` 列表
-- **向后兼容**：过渡期 `ic::AlarmSeverity::Critical` 仍按“该局部值域内的成员 `term`”解析并校验归属（误用 `ic::FanHealthStatus::Critical` 到告警级别字段必须拒绝），现有 237 题参考卷零破坏
+- **字段与字段比较（`e1 == e2`）**：必须绑定同一具名 `domain`（nominal）；例如 `ALERT.level: AlertLevel` 与 `SITE.state: SiteState` 即使都包含 `Normal`，仍拒绝直接比较
+- **并集 `term` 运算符边界（`is` 与 `==`）**：原子 `term` 使用 `==` / `in`（`e == Fault`、`e in [Fault, Normal]`）；语义并集 `term` 必须使用 `is`（`e is Online`，编译期展开为 `e in [Fault, Normal]`），并拒绝 `e == Online`，避免把语义并集误解为存储的单个原子值
+- **立即数物化与严格子集检查（`L <: E`）**：表达式中的原子或并集 `term` 立即数作为字面量类型 `L`，向与之比较的期望 `domain` `E` 物化（覆盖 `e == Critical`、`e in [Critical, Warning]`、`e is Online`、`case_when` 分支、Trait 常量 `= Normal`）；当且仅当 `L <: E` 时合法，并继承 `E` 的类型身份与该列绑定的 `codec`（统一覆盖物理字段、`using` 转换、常量映射与派生表达式，不再依赖 `slot_field_id`）；缺少成员时编译期直接拒绝（不做隐式求交放行）
+- **无解与歧义诊断**：没有期望 `domain` 时不得按目录顺序猜测；`L </: E` 时报告目标 `domain`、允许的 `term` 并集及缺失成员
+- **向后兼容**：过渡期兼容旧 `domain X { term ... }` 与 `ic::AlertLevel::Critical` 写法，并校验归属（误用 `ic::FanHealth::Critical` 到 `AlertLevel` 字段必须拒绝），现有 237 题参考卷零破坏
 
 ## 4. 统一发布契约 `ontology-catalog-v1`
 
@@ -108,10 +130,10 @@ domain FanHealthStatus = { Critical, Fault, Normal, Unknown };
 
 | 顶层表 | 主键 | 核心内容 |
 | --- | --- | --- |
-| `datasets` | 公开符号（如 `ic::CURRENT_ALARM`） | `kind`（`table` / `subset` / `unionset`）、`parent` / `members`、`keys`、`time_fields`、`traits`、`roles`、成员（含类型、局部允许的 `terms` 与可选 `domain` 引用、单位、可获得性、操作能力及授权来源）、`zh` / `doc` / `aliases` |
-| `traits` | 公开符号（如 `ic::WithFan`） | 字段签名（含局部 `terms`）、`optional`、按实现者细分的守卫/映射状态、`zh` / `doc` / `aliases` |
+| `datasets` | 公开符号（如 `ic::CURRENT_ALARM`） | `kind`（`table` / `subset` / `unionset`）、`parent` / `members`、`keys`、`time_fields`、`traits`、`roles`、成员（含绑定的局部 `domain`、展开后的允许原子 `terms` 与局部 `ordered`、单位、可获得性、操作能力及授权来源）、`zh` / `doc` / `aliases` |
+| `traits` | 公开符号（如 `ic::WithFan`） | 字段签名（含绑定的局部 `domain` 与允许 `terms`）、`optional`、按实现者细分的守卫/映射状态、`zh` / `doc` / `aliases` |
 | `roles` | `(from, role, to)` | 预计算角色与继承边，含方向、`reverse`、`card`、守卫、所需窄化与 `unionset` 分支覆盖缺口（区分 `mapped` / `absent` / `unmodeled`） |
-| `terms` | 一等 `term` 公开符号（如 `ic::Critical`） | 自身 `zh` / `aliases` / `doc`、可选 `parent` 与反向引用 `used_by`（支持 `dataset.field` 与 `trait.field` 及局部 `domain` 名，避免被迫展开所有物理实现） |
+| `terms` | 原子或纯语义并集 `term` 公开符号（如 `ic::Critical`、`ic::Online`） | `kind`（`atom` / `union`）、自身 `zh` / `aliases` / `doc`、`member_of`（原子所属并集）或 `members`（并集定义），以及反向引用 `used_by`（支持 `dataset.field` 与 `trait.field`） |
 | `units` | 单位短名（如 `MB`） | 所属量纲 `quantity`、底层标量 `base` 与 `convertible_to` |
 
 紧凑结构示意如下（默认隐藏仅用于 SQL lowering 的物理表列与 wire 编码）：
@@ -135,6 +157,7 @@ domain FanHealthStatus = { Critical, Fault, Normal, Unknown };
           "kind": "dim",
           "domain": "ic::AlarmSeverity",
           "terms": ["ic::Critical", "ic::Major", "ic::Minor", "ic::Warning"],
+          "ordered": true,
           "availability": "direct",
           "caps": { "filter": "always", "group": "always", "sort": "always" },
           "zh": "告警级别"
@@ -145,7 +168,7 @@ domain FanHealthStatus = { Critical, Fault, Normal, Unknown };
   "traits": {
     "ic::WithFan": {
       "optional": true,
-      "fields": { "fan_health": { "domain": "ic::FanHealthStatus", "terms": ["ic::Critical", "ic::Fault", "ic::Normal", "ic::Unknown"], "nullable": true } },
+      "fields": { "fan_health": { "domain": "ic::FanHealthStatus", "terms": ["ic::Critical", "ic::Fault", "ic::Normal", "ic::Unknown"], "ordered": false, "nullable": true } },
       "impls": [{ "dataset": "ic::SERVER_DEVICE", "kind": "guarded", "guard": "has_fan == true" }],
       "zh": "风扇组件能力"
     }
@@ -163,11 +186,19 @@ domain FanHealthStatus = { Critical, Fault, Normal, Unknown };
   ],
   "terms": {
     "ic::Critical": {
+      "kind": "atom",
       "zh": "紧急",
+      "member_of": ["ic::AlarmSeverity", "ic::FanHealthStatus"],
       "used_by": [
-        { "dataset": "ic::CURRENT_ALARM", "field": "severity", "domain": "ic::AlarmSeverity" },
-        { "trait": "ic::WithFan", "field": "fan_health", "domain": "ic::FanHealthStatus" }
+        { "dataset": "ic::CURRENT_ALARM", "field": "severity" },
+        { "trait": "ic::WithFan", "field": "fan_health" }
       ]
+    },
+    "ic::Online": {
+      "kind": "union",
+      "zh": "在线可用",
+      "members": ["ic::Fault", "ic::Normal"],
+      "used_by": []
     }
   },
   "units": [
@@ -221,10 +252,41 @@ LSP 层同时承载主 Agent 的确定性工具面与编辑器 LSP 的符号服�
 | `dari_routes` | 有方向的候选路径，每跳含起点、角色、目标、方向、基数、守卫、覆盖缺口与所需窄化；整条路径标出潜在扇出、目标身份要求与待证明贡献条件 | 不提前承诺指标可聚合；计数意图优先低重复风险再比跳数；负向存在性显式区分 `unmodeled` 与 `absent` |
 | `dari_help` | 独立保留，承载语言语法、操作范例、FAQ 与 `domain-defaults.md` 业务默认口径 | 注明口径来源，模型事实仍由 `catalog` 提供 |
 
+`dari_inspect` 与编辑器 LSP Hover 共享同一个轻量的 **`ontology-catalog-v1` → 精简 `.onto` 片段**渲染器（语法与 [RFC 0017](0017-onto-surface-language-and-semantics.md) 同构）：省略物理表列（`from "..."`）、`_` 私有字段、`codec` / wire 编码与原始 SQL，把可查询集合统一表达为 `dataset`，把导航角色内联写成 `role`（使用后缀基数 `T` / `T?` / `T*` / `T+`），把局部值域直接展开为一等 `term` 的并集：
+
+```onto
+dataset ALL_NODES = unionset(ROUTER, SENSOR) {
+    // support traits BaseNode, ?WithFan;
+    role site: SITE;          // mapped: ROUTER, SENSOR
+    role uplink_site: SITE?;  // mapped: ROUTER | absent: SENSOR
+    role alerts: ALERT*;      // mapped: ROUTER | unmodeled: SENSOR
+
+    @filter @orderable @dimension id: Text;
+    @filter @dimension site_id: Text;
+    @filter @dimension region: Text; // conditional[ROUTER]
+    @filter @dimension status: Normal | Offline;
+
+    grain(id);
+};
+
+trait WithFan {
+    // optional; impl: ROUTER (where flag == Active) | SENSOR (unimplemented)
+    @filter fan_health: (Critical | Fault | Normal | Unknown)?;
+    @filter fan_tier: Critical | Warning | Normal;
+};
+
+@zh("紧急") @aliases("严重", "P1") term Critical;
+// used_by: ALERT.level, WithFan.fan_health, WithFan.fan_tier
+
+@zh("在线可用") term Online = Fault | Normal;
+```
+
+折叠规则：成员数 `<= 10` 的值域直接内联展开（如 `status: Normal | Offline;`）；超过 10 个原子 `term` 时保留具名折叠（如 `manufacturer: Manufacturer; // 118 terms`）或折叠前 6 项加总数，并隐藏 `codec` 与物理列，避免撑爆单张 `dataset` 卡片。传输层仍保持结构化 `ontology-catalog-v1` JSON，供 VA 骨架、门禁校验、`dari_routes` 与 LSP 补全消费。
+
 ## 6. 实施顺序与分期路径
 
-1. **阶段零（独立小模型契约基线）**：先建独立小模型，覆盖两个局部 `domain` 共用同一一等 `term`、语义有别的独立顶层 `term`、不同权限联合臂、带守卫可选实现、`using` 转换与方向相反的角色；手写期望目录与拒绝原因，避免发布器和校验器共用同一错误假设
-2. **阶段一（`lab-ontology` 一等 `term` 与编译发布 + `daric` 绑定）**：在 `ontoc` 实现顶层 `term`、局部 `domain` 引用、`.onto` 内联标注与 `ontology-catalog-v1` 发布（含独立 `catalog_revision`）；在 `daric` 落地按局部期望值域解析 `term` 的共享函数及 5 类最小反例与声明顺序不变性测试；验证声明到目录无遗漏、目录到声明无虚构，暂保留旧 `knowledge` 入口与 `Domain::Term` 兼容
+1. **阶段零（独立小模型契约基线）**：先建独立小模型，覆盖原子与纯语义并集 `term`（`Online = Fault | Normal`）、绑定不同局部 `domain` 但共用同一原子 `term` 的字段、语义有别的独立原子 `term`、不同权限联合臂、带守卫可选实现、`using` 转换与方向相反的角色；手写期望目录与拒绝原因，避免发布器和校验器共用同一错误假设
+2. **阶段一（`lab-ontology` 一等 `term` + 列绑定 `domain` 发布与 `daric` 物化绑定）**：在 `ontoc` 实现原子/并集 `term`、引用一等 `term` 的 `domain`、`.onto` 内联标注与 `ontology-catalog-v1` 发布（含独立 `catalog_revision`）；在 `daric` 落地立即数物化（`L <: E`）与同具名 `domain` 字段直比规则、最小反例及声明顺序不变性测试；验证声明到目录无遗漏、目录到声明无虚构，暂保留旧 `knowledge` 入口与旧 `domain X { term ... }` / `Domain::Term` 兼容
 3. **阶段二（`dari-model` 旁路实现 VA + Agent-LSP 与评测）**：实现轻量 `Catalog` 加载器、完整骨架 VA 提示词与确定性校验/注水器；在 237 题参考卷、中文口语改写、歧义题及无解题上评测（允许多条等价路径），记录首/续轮 token、延迟、缓存命中率、正确推荐、保留歧义、错误推荐与漏推荐
 4. **阶段三（切换、对齐编辑器 LSP 与清理）**：切换插件与编辑器 LSP 至统一内核；逐项迁完 `telora-model.ts` 对 `MODEL_CONTRACT` 的消费者与等价断言后，再裁剪 `MODEL_CONTRACT` 并清理 `MODEL_KNOWLEDGE_JSON`、`MODEL_UNION_FIELDS_JSON`、`node-member-uri-v1`、`owned-knowledge`、`programmed-knowledge`、`published-knowledge`、`dari_kg_discover`、`dari_kg_search` 与 `ENABLE_KNOWLEDGE_SEARCH`
 
@@ -233,7 +295,7 @@ LSP 层同时承载主 Agent 的确定性工具面与编辑器 LSP 的符号服�
 硬性正确性门槛：
 
 - **SSOT 双向一致**：`catalog` 相对 `.onto` / `StaticModel` / `daric` 无遗漏、无虚构，覆盖继承、覆盖、空值映射与角色方向
-- **`term` 绑定与局部 `domain` 回归**：覆盖跨局部 `domain` 共用一等 `term`（各字段分别合法、但跨域字段直比拒绝）、独立顶层 `term` 互不混淆、`using` 前后名称不同、常量字段无源 `fid`、兼容写法 `Domain::Term` 与跨域误用 `OtherDomain::Term` 拒绝，且交换声明顺序后结果或歧义诊断一致
+- **`term` 物化与 `domain` 边界回归**：覆盖原子 `term` 与纯语义并集 `term` 向期望 `domain` 物化（`L <: E` 放行、`L </: E` 拒绝）、共用原子 `term` 的不同 `domain` 字段直比拒绝、独立原子 `term` 互不混淆、`using` 前后名称不同、常量字段无源 `fid`、兼容写法 `Domain::Term` 与跨域误用 `OtherDomain::Term` 拒绝，且交换声明顺序后结果或歧义诊断一致
 - **双版本隔离**：只修改一项中文别名时，`catalog_revision` 与发现结果刷新，而 `contract_id`、类型、证明结论及 SQL + bindings 完全不变
 - **VA 校验与路由边界**：符号真实性与结构合法性错误样本 100% 拦截，字段/term 冲突不静默改写；`dari_routes` 正确区分 `mapped` / `absent` / `unmodeled` 并标注扇出与贡献风险
 
