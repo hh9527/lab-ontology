@@ -45,6 +45,26 @@ relation R2: A.b2 -> B.id roles(b2_ref, a2_refs);
 relation OVERLAP_B: via A -> B (R1) | (R2) roles(bs, as_back);
 `;
 
+const ORACLE_D_ONTO = `
+ontology cond_req_scope;
+trait Base { id: Text; grain(id); }
+trait IsManaged { ref_a: Text; ref_b: Text?; assert unique(ref_a, ref_b); }
+dataset D1 = table "d1" { id: Text from "id"; sn: Text? from "sn"; grain(id); };
+dataset D2 = table "d2" { id: Text from "id"; sn: Text? from "sn"; grain(id); };
+dataset D3 = table "d3" { id: Text from "id"; grain(id); };
+dataset ALL_D = unionset of Base { member D1; member D2; member D3; };
+impl Base for D1 { id = id; }
+impl Base for D2 { id = id; }
+impl Base for D3 { id = id; }
+impl IsManaged for D1 { ref_a = id; ref_b = sn; }
+dataset ALARM = table "al" { id: Text from "id"; dev_ref: Text? from "dref"; grain(id); };
+relation MAIN_DEV: ALARM.dev_ref -> ALL_D[IsManaged].(ref_a, ref_b) optional roles(owner, alarms);
+dataset ITEM = table "it" { id: Text from "id"; d_id: Text from "did"; grain(id); };
+relation D1_IT: D1.id -> ITEM.d_id roles(it1, d1_it);
+relation D2_IT: D2.id -> ITEM.d_id roles(it2, d2_it);
+relation PARTIAL_VIA: via ALL_D -> ITEM (D1_IT) | (D2_IT) roles(items, owner);
+`;
+
 function emitPublic(rt, src) {
   const resp = rt.request("compile", {
     source_name: "oracle.onto",
@@ -78,6 +98,14 @@ function runOracleChecks(wasmPath) {
   const pubC = emitPublic(rt, ORACLE_C_ONTO);
   if (!pubC.includes("role bs: B*;") || pubC.includes("role bs: B?;")) {
     failures.push(`ORACLE_C(overlap_via): expected 'role bs: B*;'`);
+  }
+
+  const pubD = emitPublic(rt, ORACLE_D_ONTO);
+  if (!pubD.includes("@conditional(requires: IsManaged) role alarms: ALARM*;")) {
+    failures.push(`ORACLE_D(requires_trait): expected '@conditional(requires: IsManaged) role alarms: ALARM*;'`);
+  }
+  if (!pubD.includes("@conditional(scope: D1 | D2) role items: ITEM*;")) {
+    failures.push(`ORACLE_D(scope_arms): expected '@conditional(scope: D1 | D2) role items: ITEM*;'`);
   }
 
   return failures;
@@ -135,6 +163,20 @@ const MUTANTS = [
       "        } else {",
     expectSubstr: "ORACLE_C(overlap_via)",
   },
+  {
+    name: "drop_required_trait",
+    file: "ontoc/src/public_view.telora",
+    target:
+      "                let req_trait = if is_rev && to_trait_id >= 0 && set_alg::resolve_trait_impl_chain(m, ds_id, to_trait_id) == None {\n" +
+      "                    let tnm = table::trait_name(m, to_trait_id);\n" +
+      "                    if tnm != \"\" && !is_private_name(tnm) { tnm } else { \"\" }\n" +
+      "                } else {\n" +
+      "                    \"\"\n" +
+      "                };",
+    replacement:
+      "                let req_trait = \"\";",
+    expectSubstr: "ORACLE_D(requires_trait)",
+  },
 ];
 
 function buildMutantWasm(mutant, stage) {
@@ -188,7 +230,7 @@ if (baseFails.length > 0) {
   console.error(`[FAIL] baseline failed oracle checks: ${baseFails.join("; ")}`);
   process.exit(1);
 }
-console.log("  [PASS] baseline passed all 3 monotonic soundness checks");
+console.log("  [PASS] baseline passed all 4 monotonic soundness checks");
 
 fs.mkdirSync(DIST_DIR, { recursive: true });
 let notKilled = 0;
