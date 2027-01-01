@@ -5124,12 +5124,16 @@ type TraitLayout = struct {
     traits: Array(Int),
     trait_field_ids: Array((String, String, Int)),
     trait_field_names: Array(Int),
+    trait_field_types: Array(Int),
+    trait_field_domains: Array(Int),
 };
 
 type ImplLayout = struct {
     strings: Array(String),
     trait_impls: Array(Int),
     trait_field_map: Array(Int),
+    trait_map_kinds: Array(Int),
+    trait_map_exprs: Array((Int, sql_ast::Expr)),
     predicates: Array((String, Int, String)),
     impl_const_maps: Array((String, String, String, String)),
 };
@@ -5446,24 +5450,87 @@ def pack_datasets: Fn(ParsedOntology, AssignedIds, FieldLayout) -> Result(Datase
         })
     };
 
-// Pass 2b: traits & per-trait field index + interned name pool
+def resolve_trait_field_storage_and_domain: Fn(ParsedOntology, String) -> (Int, String) =
+    fn(parsed, raw_ty) {
+        let ty_name = if string::ends_with(raw_ty, "?") {
+            match string::slice_bytes(raw_ty, 0, string::byte_len(raw_ty) - 1) {
+                Some(s) => s,
+                None => raw_ty,
+            }
+        } else {
+            raw_ty
+        };
+        let ttag = resolve_type_tag(ty_name, parsed.domains, parsed.enum_maps);
+        if ttag == table::TY_DOMAIN {
+            let codec_opt = match array::find(parsed.enum_maps, fn(em) { em.domain_name == ty_name && em.is_default }) {
+                Some(em) => Some(em),
+                None => array::find(parsed.enum_maps, fn(em) { em.domain_name == ty_name }),
+            };
+            let storage = match codec_opt {
+                Some(em) => if em.wire_ty == "Integer" || em.wire_ty == "Int" { table::TY_INT } else { table::TY_TEXT },
+                None => table::TY_TEXT,
+            };
+            (storage, ty_name)
+        } else {
+            (ttag, "")
+        }
+    };
+
+def mk_trait_parsed_field: Fn(String, String) -> ParsedField = fn(fname, ty_name) {
+    {
+        name: fname,
+        ty_name,
+        sql_col: fname,
+        nullable: True,
+        additive: False,
+        additive_axes: [].ty!(Array(String)),
+        has_additive_axes: False,
+        using_target: "",
+        unit_name: "",
+        metric_name: "",
+        allow_tokens: [].ty!(Array(String)),
+        allow_declared: False,
+        explicit_caps: False,
+        caps_mask: 0,
+        expr_ast: None.ty!(Option(sql_ast::Expr)),
+    }
+};
+
+def find_trait_field_ty_name: Fn(ParsedOntology, String, String) -> String =
+    fn(parsed, trait_name, field_name) {
+        match array::find(parsed.traits, fn(t) { t.name == trait_name }) {
+            None => "Text",
+            Some(tr) => match array::find(tr.fields, fn(tf) { tf.0 == field_name }) {
+                None => "Text",
+                Some(tf) => tf.1,
+            },
+        }
+    };
+
+// Pass 2b: traits & per-trait field index + interned name/type/domain pools
 def pack_traits: Fn(ParsedOntology, Array(String)) -> TraitLayout = fn(parsed, strings) {
     let init: TraitLayout = {
         strings,
         traits: [].ty!(Array(Int)),
         trait_field_ids: [].ty!(Array((String, String, Int))),
         trait_field_names: [].ty!(Array(Int)),
+        trait_field_types: [].ty!(Array(Int)),
+        trait_field_domains: [].ty!(Array(Int)),
     };
     array::fold(parsed.traits, init, fn(acc, tr) {
         let ts = intern_str(acc.strings, tr.name);
         let fstart = array::length(acc.trait_field_ids);
         let flen = array::length(tr.fields);
-        let tf_res = array::fold(array::enumerate(tr.fields), (ts.0, acc.trait_field_ids, acc.trait_field_names), fn(tfacc, tf) {
+        let tf_res = array::fold(array::enumerate(tr.fields), (ts.0, acc.trait_field_ids, acc.trait_field_names, acc.trait_field_types, acc.trait_field_domains), fn(tfacc, tf) {
             let ns = intern_str(tfacc.0, tf.1.0);
+            let (st_ty, dom_nm) = resolve_trait_field_storage_and_domain(parsed, tf.1.1);
+            let ds = if dom_nm != "" { intern_str(ns.0, dom_nm) } else { (ns.0, -1) };
             (
-                ns.0,
+                ds.0,
                 array::push(tfacc.1, (tr.name, tf.1.0, tf.0)),
                 array::push(tfacc.2, ns.1),
+                array::push(tfacc.3, st_ty),
+                array::push(tfacc.4, ds.1),
             )
         });
         {
@@ -5471,11 +5538,13 @@ def pack_traits: Fn(ParsedOntology, Array(String)) -> TraitLayout = fn(parsed, s
             traits: array::concat([acc.traits, [ts.1, fstart, flen, -1]]),
             trait_field_ids: tf_res.1,
             trait_field_names: tf_res.2,
+            trait_field_types: tf_res.3,
+            trait_field_domains: tf_res.4,
         }
     })
 };
 
-// Pass 2c: trait impls (record const/none/using/derived maps in impl_const_maps)
+// Pass 2c: trait impls (typed FIELD / NONE / CONST / USING entries in trait_field_map + kinds + exprs)
 def pack_implementations: Fn(
     ParsedOntology,
     AssignedIds,
@@ -5487,6 +5556,8 @@ def pack_implementations: Fn(
         strings: tl.strings,
         trait_impls: [].ty!(Array(Int)),
         trait_field_map: [].ty!(Array(Int)),
+        trait_map_kinds: [].ty!(Array(Int)),
+        trait_map_exprs: [].ty!(Array((Int, sql_ast::Expr))),
         predicates,
         impl_const_maps: [].ty!(Array((String, String, String, String))),
     };
@@ -5502,23 +5573,58 @@ def pack_implementations: Fn(
                         (-1, st.predicates)
                     };
                     let map_start = array::length(st.trait_field_map) / 2;
-                    let map_res = array::fold(im.mappings, Ok((st.trait_field_map, st.impl_const_maps, 0)), fn(macc, mp) {
+                    let init_m = (st.trait_field_map, st.trait_map_kinds, st.trait_map_exprs, st.impl_const_maps, 0);
+                    let map_res = array::fold(im.mappings, Ok(init_m), fn(macc, mp) {
                         match macc {
                             Err(e) => Err(e),
                             Ok(mst) => match lookup_field_id(tl.trait_field_ids, im.trait_name, mp.tfield) {
                                 None => Err(`impl '\{im.trait_name}' for '\{im.ds_name}' references unknown trait field '\{mp.tfield}'`),
                                 Some(tf_idx) => {
-                                    if mp.dfield == "none" || mp.codec_name != "" {
-                                        let desc = if mp.codec_name != "" {
-                                            `\{mp.dfield} using \{mp.codec_name}`
-                                        } else {
-                                            mp.dfield
+                                    let entry_idx = array::length(mst.0) / 2;
+                                    if mp.dfield == "none" {
+                                        Ok((
+                                            array::concat([mst.0, [tf_idx, -1]]),
+                                            array::push(mst.1, table::TRAIT_MAP_NONE),
+                                            mst.2,
+                                            array::push(mst.3, (im.trait_name, im.ds_name, mp.tfield, mp.dfield)),
+                                            mst.4 + 1,
+                                        ))
+                                    } else if mp.codec_name != "" {
+                                        let desc = `\{mp.dfield} using \{mp.codec_name}`;
+                                        let tf_ty = find_trait_field_ty_name(parsed, im.trait_name, mp.tfield);
+                                        let tf_pf = mk_trait_parsed_field(mp.tfield, tf_ty);
+                                        let expr = build_trait_field_ast(parsed, parsed.datasets, ids.enum_map_ids, ids.default_codec_ids, im.ds_name, [im.trait_name], tf_pf, "$alias");
+                                        let src_fid = match resolve_field_id_inherit(parsed.datasets, fl.field_ids, im.ds_name, mp.dfield, ds_max_depth_parsed(parsed.datasets)) {
+                                            Some(dfid) => dfid,
+                                            None => -1,
                                         };
-                                        Ok((mst.0, array::push(mst.1, (im.trait_name, im.ds_name, mp.tfield, desc)), mst.2))
+                                        Ok((
+                                            array::concat([mst.0, [tf_idx, src_fid]]),
+                                            array::push(mst.1, table::TRAIT_MAP_USING),
+                                            array::push(mst.2, (entry_idx, expr)),
+                                            array::push(mst.3, (im.trait_name, im.ds_name, mp.tfield, desc)),
+                                            mst.4 + 1,
+                                        ))
                                     } else {
                                         match resolve_field_id_inherit(parsed.datasets, fl.field_ids, im.ds_name, mp.dfield, ds_max_depth_parsed(parsed.datasets)) {
-                                            Some(dfid) => Ok((array::concat([mst.0, [tf_idx, dfid]]), mst.1, mst.2 + 1)),
-                                            None => Ok((mst.0, array::push(mst.1, (im.trait_name, im.ds_name, mp.tfield, mp.dfield)), mst.2)),
+                                            Some(dfid) => Ok((
+                                                array::concat([mst.0, [tf_idx, dfid]]),
+                                                array::push(mst.1, table::TRAIT_MAP_FIELD),
+                                                mst.2,
+                                                mst.3,
+                                                mst.4 + 1,
+                                            )),
+                                            None => {
+                                                let tf_ty = find_trait_field_ty_name(parsed, im.trait_name, mp.tfield);
+                                                let expr = encode_term_ast_lit(parsed.enum_maps, ids.default_codec_ids, tf_ty, mp.dfield);
+                                                Ok((
+                                                    array::concat([mst.0, [tf_idx, -1]]),
+                                                    array::push(mst.1, table::TRAIT_MAP_CONST),
+                                                    array::push(mst.2, (entry_idx, expr)),
+                                                    array::push(mst.3, (im.trait_name, im.ds_name, mp.tfield, mp.dfield)),
+                                                    mst.4 + 1,
+                                                ))
+                                            },
                                         }
                                     }
                                 },
@@ -5530,14 +5636,16 @@ def pack_implementations: Fn(
                         Ok(mr) => {
                             let next_impls = array::concat([
                                 st.trait_impls,
-                                [ds_id, tr_id, pred_out.0, map_start, mr.2],
+                                [ds_id, tr_id, pred_out.0, map_start, mr.4],
                             ]);
                             Ok({
                                 strings: st.strings,
                                 trait_impls: next_impls,
                                 trait_field_map: mr.0,
+                                trait_map_kinds: mr.1,
+                                trait_map_exprs: mr.2,
                                 predicates: pred_out.1,
-                                impl_const_maps: mr.1,
+                                impl_const_maps: mr.3,
                             })
                         },
                     }
@@ -6606,8 +6714,12 @@ def lower_parsed: Fn(ParsedOntology) -> Result(LoweredOntology, String) = fn(raw
                                                             fields: fl.fields,
                                                             traits: tl.traits,
                                                             trait_field_names: tl.trait_field_names,
+                                                            trait_field_types: tl.trait_field_types,
+                                                            trait_field_domains: tl.trait_field_domains,
                                                             trait_impls: il.trait_impls,
                                                             trait_field_map: il.trait_field_map,
+                                                            trait_map_kinds: il.trait_map_kinds,
+                                                            trait_map_exprs: il.trait_map_exprs,
                                                             unionset_arms: unionset_arms,
                                                             relations: rl.relations,
                                                             rel_join_pairs: rl.rel_join_pairs,

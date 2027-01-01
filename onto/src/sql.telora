@@ -1083,20 +1083,42 @@ def resolve_trait_guard_pred_expr: Fn(
     }
 };
 
-def all_targets_same_trait_fid: Fn(table::StaticModel, Array(Int), Int, Int) -> Bool =
-    fn(model, targets, trait_id, tfi) {
-        if array::length(targets) == 0 {
-            False
-        } else {
-            let first = table::find_trait_field_id(model, targets[0], trait_id, tfi);
-            match first {
-                None => False,
-                Some(fid0) => array::all(targets, fn(t) {
-                    table::find_trait_field_id(model, t, trait_id, tfi) == Some(fid0)
-                }),
-            }
+def expr_for_trait_map: Fn(table::StaticModel, Int, Int, Int, String) -> sql_ast::Expr =
+    fn(model, target_ds, trait_id, tfi, src_alias) {
+        match table::resolve_trait_field_map(model, target_ds, trait_id, tfi) {
+            table::TraitFieldMap::Field(fid) => match table::field_expr_at(model, fid) {
+                Some(e) => sql_ast::rewrite_expr_alias(sql_ast::rewrite_expr_alias(e, "$a", src_alias), "$alias", src_alias),
+                None => sql_ast::col(src_alias, table::field_col(model, fid)),
+            },
+            table::TraitFieldMap::Const(e) => sql_ast::rewrite_expr_alias(sql_ast::rewrite_expr_alias(e, "$a", src_alias), "$alias", src_alias),
+            table::TraitFieldMap::Using(up) => sql_ast::rewrite_expr_alias(sql_ast::rewrite_expr_alias(up.1, "$a", src_alias), "$alias", src_alias),
+            table::TraitFieldMap::ExplicitNone => sql_ast::lit_null(),
+            table::TraitFieldMap::Unmapped => sql_ast::lit_null(),
         }
     };
+
+def resolve_req_trait_col_entries: Fn(
+    table::StaticModel,
+    Array(Int),
+    Array((Int, String)),
+) -> Array((Int, Int, String)) = fn(model, req_traits, narrow_trait_cols) {
+    array::flat_map(narrow_trait_cols, fn(p) {
+        let tname = p.1;
+        let hit = array::fold(req_traits, None.ty!(Option((Int, Int))), fn(acc, tid) {
+            match acc {
+                Some(_) => acc,
+                None => match table::find_trait_field_idx_by_name(model, tid, tname) {
+                    Some(tfi) => Some((tid, tfi)),
+                    None => None,
+                },
+            }
+        });
+        match hit {
+            Some((tid, tfi)) => [(tid, tfi, tname)],
+            None => [].ty!(Array((Int, Int, String))),
+        }
+    })
+};
 
 def build_optional_trait_whens: Fn(
     table::StaticModel,
@@ -1108,11 +1130,7 @@ def build_optional_trait_whens: Fn(
     Int,
     Option(sql_ast::Expr),
 ) -> Result(Array((sql_ast::Expr, sql_ast::Expr)), String) =
-    fn(model, ctx_lbl, ancestor_ds, child_subs, src_alias, trait_id, tfi, orig_expr_opt) {
-        let reuse_orig = match orig_expr_opt {
-            Some(_) => all_targets_same_trait_fid(model, child_subs, trait_id, tfi),
-            None => False,
-        };
+    fn(model, ctx_lbl, ancestor_ds, child_subs, src_alias, trait_id, tfi, _orig_expr_opt) {
         array::fold(child_subs, Ok([].ty!(Array((sql_ast::Expr, sql_ast::Expr)))), fn(acc, sds) {
             match acc {
                 Err(e) => Err(e),
@@ -1129,17 +1147,7 @@ def build_optional_trait_whens: Fn(
                         (Err(e), _) => Err(e),
                         (_, Err(e)) => Err(e),
                         (Ok(chain_opt), Ok(guard_opt)) => {
-                            let val_e = if reuse_orig {
-                                match orig_expr_opt {
-                                    Some(oe) => oe,
-                                    None => sql_ast::lit_null(),
-                                }
-                            } else {
-                                match table::find_trait_field_id(model, sds, trait_id, tfi) {
-                                    Some(sfid) => sql_ast::col(src_alias, table::field_col(model, sfid)),
-                                    None => sql_ast::lit_null(),
-                                }
-                            };
+                            let val_e = expr_for_trait_map(model, sds, trait_id, tfi, src_alias);
                             let cond_parts = match (chain_opt, guard_opt) {
                                 (Some(c), Some(g)) => [c, g],
                                 (Some(c), None) => [c],
@@ -1172,12 +1180,13 @@ def build_optional_trait_expr_for_ds: Fn(
         match set_alg::resolve_trait_impl_chain(model, target_ds, trait_id) {
             Some(info) => {
                 let guard_cb = info.0;
-                let val_e = match orig_expr_opt {
-                    Some(oe) => oe,
-                    None => match table::find_trait_field_id(model, target_ds, trait_id, tfi) {
-                        Some(fid) => sql_ast::col(src_alias, table::field_col(model, fid)),
-                        None => sql_ast::lit_null(),
+                let map_kind = table::resolve_trait_field_map(model, target_ds, trait_id, tfi);
+                let val_e = match map_kind {
+                    table::TraitFieldMap::Field(_) => match orig_expr_opt {
+                        Some(oe) => oe,
+                        None => expr_for_trait_map(model, target_ds, trait_id, tfi, src_alias),
                     },
+                    _ => expr_for_trait_map(model, target_ds, trait_id, tfi, src_alias),
                 };
                 if guard_cb < 0 {
                     Ok(val_e)
@@ -1305,11 +1314,14 @@ def apply_optional_trait_guards_to_arm: Fn(
                                     let tname = opt_c.2;
                                     let existing_expr_opt = find_select_item_expr_by_name(cur_items, tname);
                                     if array::length(pos_subs) == 0 {
-                                        let direct_unguarded = match set_alg::resolve_trait_impl_chain(model, arm_ds, trait_id) {
-                                            Some(info) => info.0 < 0,
-                                            None => False,
+                                        let direct_unguarded_field = match (
+                                            set_alg::resolve_trait_impl_chain(model, arm_ds, trait_id),
+                                            table::resolve_trait_field_map(model, arm_ds, trait_id, tfi),
+                                        ) {
+                                            (Some(info), table::TraitFieldMap::Field(_)) => info.0 < 0,
+                                            _ => False,
                                         };
-                                        if direct_unguarded && existing_expr_opt != None {
+                                        if direct_unguarded_field && existing_expr_opt != None {
                                             Ok(cur_items)
                                         } else {
                                             match build_optional_trait_expr_for_ds(model, arm_ds, ctx_lbl, src_alias, trait_id, tfi, existing_expr_opt) {
@@ -1317,14 +1329,15 @@ def apply_optional_trait_guards_to_arm: Fn(
                                                 Ok(expr) => Ok(upsert_select_item_by_name(cur_items, tname, expr)),
                                             }
                                         }
-                                    } else if pos_subs_all_unguarded_trait(model, pos_subs, trait_id) && existing_expr_opt != None {
-                                        Ok(cur_items)
                                     } else {
                                         let targets = set_alg::normalize_subset_list(model, expand_pos_subs_for_trait(model, pos_subs, trait_id));
                                         if array::length(targets) == 0 {
                                             Ok(upsert_select_item_by_name(cur_items, tname, sql_ast::lit_null()))
+                                        } else if array::length(targets) == 1 && pos_subs_all_unguarded_trait(model, targets, trait_id) {
+                                            let expr = expr_for_trait_map(model, targets[0], trait_id, tfi, src_alias);
+                                            Ok(upsert_select_item_by_name(cur_items, tname, expr))
                                         } else {
-                                            match build_optional_trait_whens(model, ctx_lbl, arm_ds, targets, src_alias, trait_id, tfi, existing_expr_opt) {
+                                            match build_optional_trait_whens(model, ctx_lbl, arm_ds, targets, src_alias, trait_id, tfi, None.ty!(Option(sql_ast::Expr))) {
                                                 Err(e) => Err(e),
                                                 Ok(branches) => {
                                                     let case_e = sql_ast::Expr::Case((
@@ -3612,13 +3625,21 @@ def emit_scan_query: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), Array((In
         let need_via = need_via_at(env.plan, env.active_rel_id);
         let prune_cols_lc = needed_col_names_lc(ctx, ds_id, need_opt, need_via, eff_narrow_cols);
         let extra_synths = array::map(eff_narrow_cols, fn(p) { (p.0, sql_ast::col("t0", p.1)) });
+        let eff_arm_trait_cols = if array::length(eff_req_traits) > 0 && array::length(eff_narrow_cols) > 0 {
+            merge_optional_trait_cols(
+                env.optional_trait_cols,
+                resolve_req_trait_col_entries(ctx.model, eff_req_traits, eff_narrow_cols),
+            )
+        } else {
+            env.optional_trait_cols
+        };
         if narrowed_arm_ds >= 0 {
             emit_concrete_ds_scan(ctx, narrowed_arm_ds, prune_cols_lc, narrowed_arm_ds, cfg, ps)
         } else if kind == table::DS_SUBSET {
             emit_concrete_ds_scan(ctx, ds_id, prune_cols_lc, -1, cfg, ps)
         } else if kind == table::DS_UNIONSET {
             let raw_codecs = deferred_codecs_for_alias(ctx, env, 0);
-            match unionset_arms_filtered(ctx, ds_id, eff_arms, eff_arm_subsets, eff_arm_excl_subsets, eff_arm_guards, eff_req_traits, prune_cols_lc, raw_codecs, env.optional_trait_cols) {
+            match unionset_arms_filtered(ctx, ds_id, eff_arms, eff_arm_subsets, eff_arm_excl_subsets, eff_arm_guards, eff_req_traits, prune_cols_lc, raw_codecs, eff_arm_trait_cols) {
                 Err(e) => Err(e),
                 Ok(arms) => Ok(empty_query_cfg(cfg, ps) <~ {
                     from: sql_ast::FromSource::Union((arms, "t0")),
@@ -5479,8 +5500,25 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                                                 Err(e) => Err(e),
                                                 Ok(q_in) => {
                                                     let q = unwrap_raw_node(q_in);
+                                                    let is_concrete_ds = table::ds_kind(ctx.model, rel.features.active_ds) != table::DS_UNIONSET;
                                                     let with_narrow_cols = array::fold(rel.features.narrow_trait_cols, q.synth_aliases, fn(acc, p) {
-                                                        upsert_synth_alias(acc, p.0, sql_ast::col("t0", p.1))
+                                                        if is_concrete_ds {
+                                                            let matched = array::fold(rel.features.active_traits, None.ty!(Option((Int, Int))), fn(ma, tid) {
+                                                                match ma {
+                                                                    Some(_) => ma,
+                                                                    None => match table::find_trait_field_idx_by_name(ctx.model, tid, p.1) {
+                                                                        Some(tfi) => Some((tid, tfi)),
+                                                                        None => None,
+                                                                    },
+                                                                }
+                                                            });
+                                                            match matched {
+                                                                Some((tid, tfi)) => upsert_synth_alias(acc, p.0, expr_for_trait_map(ctx.model, rel.features.active_ds, tid, tfi, "t0")),
+                                                                None => upsert_synth_alias(acc, p.0, sql_ast::col("t0", p.1)),
+                                                            }
+                                                        } else {
+                                                            upsert_synth_alias(acc, p.0, sql_ast::col("t0", p.1))
+                                                        }
                                                     });
                                                     let with_narrow_out = array::fold(rel.features.narrow_trait_cols, q.out_aliases, fn(acc, p) {
                                                         upsert_out_alias(acc, p.0, p.1)

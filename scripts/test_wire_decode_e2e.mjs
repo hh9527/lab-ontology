@@ -389,6 +389,34 @@ answer tree! { Answer [ Table(data = fans, spec = { columns: [$.fan_id, $.health
     }
   }
 
+  // 7. Direct codec-descriptors.ts NULL safety: optional-guard NULL must stay null even when fallback != null
+  {
+    const { wrapCodecWithWireDecode } = await import(path.join(ROOT, "vendors", "dari", "packages", "dari-model", "src", "codec-descriptors.ts"));
+    const baseCodec = {
+      decode: (v) => ({ tag: String(v) }),
+      encode: (x) => x.tag,
+    };
+    const strWrapped = wrapCodecWithWireDecode(baseCodec, {
+      wire_kind: "String",
+      entries: [["A", "KnownA"]],
+      fallback: "UnknownFallback",
+    }, true);
+    assert.equal(strWrapped.decode(null), null, "nullable wire_decode must preserve SQL NULL despite non-null fallback");
+    assert.deepEqual(strWrapped.decode("A"), { tag: "KnownA" });
+    assert.deepEqual(strWrapped.decode("ZZZ"), { tag: "UnknownFallback" });
+
+    const intWrapped = wrapCodecWithWireDecode(baseCodec, {
+      wire_kind: "Int",
+      entries: [["0", "10"], ["9007199254740991", "20"]],
+      fallback: "99",
+    }, true);
+    assert.equal(intWrapped.decode(null), null, "nullable Int wire_decode must preserve SQL NULL despite non-null fallback");
+    assert.deepEqual(intWrapped.decode(0), { tag: "10" });
+    assert.deepEqual(intWrapped.decode(Number.MAX_SAFE_INTEGER), { tag: "20" });
+    assert.deepEqual(intWrapped.decode(999), { tag: "99" });
+    console.log("[wire-decode-e2e] 7. wrapCodecWithWireDecode NULL safety + non-null fallback + MAX_SAFE_INTEGER: PASS");
+  }
+
   console.log("[wire-decode-e2e] ALL E2E CHECKS PASSED!");
 } finally {
   db.close();

@@ -943,4 +943,189 @@ unionset ALL_SUB of BaseDev {
   console.log("[review30-b1] 9. 2-level subset arm collapse + opt-first/req-first + absent collapse SQLite E2E: PASS");
 }
 
-console.log("[review20] ALL 9 REVIEW-20/22/?TRAIT/REVIEW-30-B1 SOUNDNESS CHECKS PASSED");
+// =========================================================================
+// 10. Review-30 Batch 2: typed Trait mappings (const/using/explicit none),
+//     subset `none` blocking parent fallback, sibling subset S1(a)/S2(b)
+//     non-contamination, narrow module prefix validation, and error span.
+// =========================================================================
+{
+  const b2Onto = `
+ontology r30b2;
+
+domain RawState { term OK_RAW; term BAD_RAW; term UNK_RAW; }
+default codec for RawState : Text { OK_RAW = "1"; BAD_RAW = "0"; otherwise UNK_RAW; }
+
+domain NormState { term GOOD; term BAD; term UNK_NORM; }
+default codec for NormState : Text { GOOD = "G"; BAD = "B"; otherwise UNK_NORM; }
+
+enum_map RawToNorm from RawState -> NormState {
+  OK_RAW = GOOD;
+  BAD_RAW = BAD;
+}
+
+domain KindTag { term KIND_A; term KIND_B; term KIND_C; }
+default codec for KindTag : Text { KIND_A = "KA"; KIND_B = "KB"; KIND_C = "KC"; }
+
+dataset DS_A from "t_b2a" {
+  id: Text from "id";
+  sortable id;
+  st: NormState from "st";
+  policy st(filter, group);
+  cls: KindTag from "cls";
+  policy cls(filter, group);
+  col_a: Text from "col_a";
+  col_b: Text from "col_b";
+  grain(id);
+}
+
+dataset DS_B from "t_b2b" {
+  id: Text from "id";
+  sortable id;
+  raw_st: RawState from "raw_st";
+  policy raw_st(filter, group);
+  grain(id);
+}
+
+dataset DS_C from "t_b2c" {
+  id: Text from "id";
+  sortable id;
+  grain(id);
+}
+
+dataset DS_D from "t_b2d" {
+  id: Text from "id";
+  sortable id;
+  grain(id);
+}
+
+subset SUB_A_NONE of DS_A where cls == KIND_C;
+subset S1_A of DS_A where cls == KIND_A;
+subset S2_A of DS_A where cls == KIND_B;
+
+trait Base { id: Text; grain(id); }
+trait TypedT {
+  dim: KindTag;
+  state: NormState?;
+}
+trait SibLbl { label: Text; }
+trait S2OrB { tag: Text; }
+
+impl Base for DS_A { id = id; }
+impl Base for DS_B { id = id; }
+impl Base for DS_C { id = id; }
+impl Base for DS_D { id = id; }
+impl TypedT for DS_A { dim = KIND_A; state = st; }
+impl TypedT for DS_B { dim = KIND_B; state = raw_st using RawToNorm; }
+impl TypedT for DS_C { dim = KIND_C; state = none; }
+impl TypedT for SUB_A_NONE { dim = KIND_C; state = none; }
+impl SibLbl for S1_A { label = col_a; }
+impl SibLbl for S2_A { label = col_b; }
+impl S2OrB for S2_A { tag = col_b; }
+impl S2OrB for DS_B { tag = id; }
+
+unionset ALL_B2 of Base {
+  member DS_A;
+  member DS_B;
+  member DS_C;
+  member DS_D;
+}
+`;
+  const b2Res = compileGroup("r30b2", b2Onto, [
+    {
+      file: "union_opt_typed.dari",
+      source: `data result = query! { from(r30b2::ALL_B2 as x) |> narrow(?r30b2::TypedT) |> project({ id: x.id, dim: x.dim, state: x.state }) |> order_by(asc($.id)) |> top(20) };`,
+    },
+    {
+      file: "concrete_b_typed.dari",
+      source: `data result = query! { from(r30b2::DS_B as b) |> narrow(r30b2::TypedT) |> project({ id: b.id, dim: b.dim, state: b.state }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "sub_none_override.dari",
+      source: `data result = query! { from(r30b2::SUB_A_NONE as s) |> narrow(r30b2::TypedT) |> project({ id: s.id, dim: s.dim, state: s.state }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "sib_s2.dari",
+      source: `data result = query! { from(r30b2::ALL_B2 as x) |> narrow(?r30b2::SibLbl + r30b2::S2OrB) |> project({ id: x.id, label: x.label }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "wrong_mod.dari",
+      source: `data result = query! { from(r30b2::ALL_B2 as x) |> narrow(wrong_mod::TypedT) |> count() };`,
+    },
+    {
+      file: "bad_span.dari",
+      source: `data result = query! { from(r30b2::ALL_B2 as x) |> narrow(r30b2::Base + ?r30b2::Missing + r30b2::TypedT) |> count() };`,
+    },
+  ]);
+
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE t_b2a (id TEXT PRIMARY KEY, st TEXT, cls TEXT, col_a TEXT, col_b TEXT);
+    CREATE TABLE t_b2b (id TEXT PRIMARY KEY, raw_st TEXT);
+    CREATE TABLE t_b2c (id TEXT PRIMARY KEY);
+    CREATE TABLE t_b2d (id TEXT PRIMARY KEY);
+    INSERT INTO t_b2a VALUES ('a1', 'G', 'KA', 'alpha1', 'beta1'), ('a2', 'B', 'KB', 'alpha2', 'beta2'), ('ac', 'G', 'KC', 'alpha_c', 'beta_c');
+    INSERT INTO t_b2b VALUES ('b1', '1'), ('b2', '0');
+    INSERT INTO t_b2c VALUES ('c1');
+    INSERT INTO t_b2d VALUES ('d1');
+  `);
+
+  const uRows = db.prepare(getPlan(b2Res.get("union_opt_typed.dari")).plan.sql).all().map((r) => [r.id, r.dim, r.state]);
+  assert.deepEqual(uRows, [
+    ["a1", "KA", "G"],
+    ["a2", "KA", "B"],
+    ["ac", "KA", "G"],
+    ["b1", "KB", "G"],
+    ["b2", "KB", "B"],
+    ["c1", "KC", null],
+    ["d1", null, null],
+  ], `union_opt_typed mismatch: ${JSON.stringify(uRows)}`);
+
+  const bPlan = getPlan(b2Res.get("concrete_b_typed.dari")).plan;
+  const bStateCol = bPlan.columns.find((c) => c.name === "state");
+  const decodeWire = (col, v) => {
+    const wd = col?.wire_decode;
+    if (!wd) return v;
+    if (v === null) return null;
+    const hit = wd.entries.find(([w]) => w === String(v));
+    return hit ? hit[1] : wd.fallback;
+  };
+  const bRows = db.prepare(bPlan.sql).all().map((r) => [r.id, r.dim, decodeWire(bStateCol, r.state)]);
+  assert.deepEqual(bRows, [
+    ["b1", "KB", "G"],
+    ["b2", "KB", "B"],
+  ], `concrete DS_B const+using mismatch (raw sql=${bPlan.sql}, wd=${JSON.stringify(bStateCol?.wire_decode)}): ${JSON.stringify(bRows)}`);
+  assert.equal(bStateCol?.nullable, true, "partial enum_map using ELSE NULL must be nullable");
+  if (bStateCol?.wire_decode) {
+    const { wrapCodecWithWireDecode } = await import(path.join(UMBRELLA, "vendors", "dari", "packages", "dari-model", "src", "codec-descriptors.ts"));
+    const idCodec = { decode: (v) => v, encode: (v) => v };
+    const wrappedState = wrapCodecWithWireDecode(idCodec, bStateCol.wire_decode, bStateCol.nullable);
+    assert.equal(wrappedState.decode("UNMAPPED_RAW"), null, "unmapped wire value through partial enum_map must decode to null, not throw");
+  }
+
+  const snRows = db.prepare(getPlan(b2Res.get("sub_none_override.dari")).plan.sql).all().map((r) => [r.id, r.dim, r.state]);
+  assert.deepEqual(snRows, [["ac", "KC", null]], `SUB_A_NONE explicit none must block parent DS_A.st: ${JSON.stringify(snRows)}`);
+
+  const sibRows = db.prepare(getPlan(b2Res.get("sib_s2.dari")).plan.sql).all().map((r) => [r.id, r.label]);
+  assert.deepEqual(sibRows, [
+    ["a2", "beta2"],
+    ["b1", null],
+    ["b2", null],
+  ], `sibling subset S2_A leaked S1_A col_a: ${JSON.stringify(sibRows)}`);
+
+  const wm = b2Res.get("wrong_mod.dari");
+  assert.notEqual(wm?.batch?.accepted, true, "wrong module prefix must be rejected");
+  assert.ok(JSON.stringify(wm).includes("wrong_mod"), `wrong_mod diagnostic missing module name: ${JSON.stringify(wm)}`);
+
+  const bsSrc = `data result = query! { from(r30b2::ALL_B2 as x) |> narrow(r30b2::Base + ?r30b2::Missing + r30b2::TypedT) |> count() };`;
+  const bs = b2Res.get("bad_span.dari");
+  assert.notEqual(bs?.batch?.accepted, true, "bad_span must be rejected");
+  const bsDiag = bs?.issues?.[0] ?? bs?.batch?.queries?.[0]?.diagnostics?.[0];
+  assert.ok(bsDiag && typeof bsDiag.start_byte === "number" && typeof bsDiag.end_byte === "number", `missing span on bad_span: ${JSON.stringify(bs)}`);
+  const bsSlice = bsSrc.slice(bsDiag.start_byte, bsDiag.end_byte);
+  assert.equal(bsSlice, "?r30b2::Missing", `bad_span must highlight only '?r30b2::Missing', got ${JSON.stringify(bsSlice)}`);
+
+  db.close();
+  console.log("[review30-b2] 10. const/using/none/SUB_A_NONE/sibling S1-S2/wrong_mod/span SQLite E2E: PASS");
+}
+
+console.log("[review20] ALL 10 REVIEW-20/22/?TRAIT/REVIEW-30-B1-B2 SOUNDNESS CHECKS PASSED");
