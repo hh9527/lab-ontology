@@ -17,7 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 const LAB_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const UMBRELLA = path.resolve(LAB_ROOT, "../..");
 const HOST_WASM_PATH = process.env.TELORA_HOST_WASM || path.join(UMBRELLA, "dist", "telora", "telora-host.wasm");
-const RUNNER_WASM = path.join(LAB_ROOT, "dist", "capability_runner.wasm");
+const RUNNER_WASM = process.env.CAP_RUNNER_WASM || path.join(LAB_ROOT, "dist", "capability_runner.wasm");
 
 const { wrapCodecWithWireDecode } = await import(
   path.join(UMBRELLA, "vendors", "dari", "packages", "dari-model", "src", "codec-descriptors.ts")
@@ -101,7 +101,7 @@ export function verifyOptReqParity(ctx, optFirst, reqFirst, expectedRows, expect
   return errs;
 }
 
-export function verifyDeclOrderParity(ctx, fwd, rev, expectedAccept, expectedRows = null) {
+export function verifyDeclOrderParity(ctx, fwd, rev, expectedAccept, expectedRows = null, expectedRejectCode = null) {
   const errs = [];
   if (fwd.accepted !== rev.accepted) {
     errs.push(
@@ -116,6 +116,9 @@ export function verifyDeclOrderParity(ctx, fwd, rev, expectedAccept, expectedRow
   }
   if (!fwd.accepted && fwd.code !== rev.code) {
     errs.push(formatErr(ctx, `declaration-order changed reject code: fwd=${fwd.code} rev=${rev.code}`));
+  }
+  if (!fwd.accepted && expectedRejectCode && fwd.code !== expectedRejectCode) {
+    errs.push(formatErr(ctx, `unexpected reject code: expected=${expectedRejectCode} got=${fwd.code} (msg=${fwd.error})`));
   }
   if (fwd.accepted && expectedRows !== null) {
     const exp = sortCanonical(expectedRows);
@@ -439,8 +442,8 @@ unionset REF_ONLY_U of BaseRef { member REF_ONLY_DS; member OTHER_DS; }
     { file: "net_collapse_ts.dari", source: `data result = query! { from(eo1::ALL_DEV as x) |> narrow(eo1::NetOnly) |> filter(x.ts_rfc >= "2026-01-03T00:00:00.000Z") |> project({ id: x.id }) |> order_by(asc($.id)) |> top(10) };` },
     { file: "core_direct.dari", source: `data result = query! { from(eo1::CORE_OLT as x) |> project({ id: x.id, val: x.val }) |> order_by(asc($.id)) |> top(10) };` },
     { file: "core_collapse.dari", source: `data result = query! { from(eo1::ALL_SUB as x) |> narrow(eo1::CoreOnly) |> project({ id: x.id, val: x.val }) |> order_by(asc($.id)) |> top(10) };` },
-    { file: "refonly_direct.dari", source: `data result = query! { from(eo1::REF_ONLY_DS as x) |> project({ tag: x.tag }) |> order_by(asc($.tag)) |> top(10) };` },
-    { file: "refonly_collapse.dari", source: `data result = query! { from(eo1::REF_ONLY_U as x) |> narrow(eo1::RefOnlyT) |> project({ tag: x.tag }) |> order_by(asc($.tag)) |> top(10) };` },
+    { file: "refonly_direct.dari", source: `data result = query! { from(eo1::REF_ONLY_DS as x) |> project({ ref_code: x.ref_code, tag: x.tag }) |> order_by(asc($.tag)) |> top(10) };` },
+    { file: "refonly_collapse.dari", source: `data result = query! { from(eo1::REF_ONLY_U as x) |> narrow(eo1::RefOnlyT) |> project({ ref_code: x.ref_code, tag: x.tag }) |> order_by(asc($.tag)) |> top(10) };` },
   ]);
 
   // Hand-computed ground truths
@@ -481,8 +484,8 @@ unionset REF_ONLY_U of BaseRef { member REF_ONLY_DS; member OTHER_DS; }
   const dRef = getAccepted(res.get("refonly_direct.dari"));
   const cRef = getAccepted(res.get("refonly_collapse.dari"));
   assert.ok(dRef.accepted && cRef.accepted, `refonly rejected: d=${dRef.error} c=${cRef.error}`);
-  const dRefOut = execPlan(db, dRef.plan, ["tag"]);
-  const cRefOut = execPlan(db, cRef.plan, ["tag"]);
+  const dRefOut = execPlan(db, dRef.plan, ["ref_code", "tag"]);
+  const cRefOut = execPlan(db, cRef.plan, ["ref_code", "tag"]);
   record("collapse", verifyKeyParity({ model: "eo1", entrypoint: "REF_ONLY_DS vs REF_ONLY_U|>RefOnlyT" }, dRefOut.keyColumns, cRefOut.keyColumns, ["ref_code"]));
 
   // In-range and out-of-range page + total_sql parity
@@ -663,6 +666,7 @@ dataset DS_B from "t_o4b" {
   id: Text from "id";
   sortable id;
   val: Integer from "val";
+  policy val(group);
   grain(id);
 }
 
@@ -692,7 +696,7 @@ unionset U_AB of Base {
   `);
 
   const cases = [
-    { file: "filter_val.dari", source: `data result = query! { from(eo4::U_AB as x) |> narrow(eo4::CapT) |> filter(x.val == 1) |> project({ id: x.id }) |> top(10) };` },
+    { file: "filter_val.dari", source: `data result = query! { from(eo4::U_AB as x) |> narrow(eo4::CapT) |> filter(x.val == 1) |> project({ id: x.id }) |> order_by(asc($.id)) |> top(10) };` },
     { file: "proj_val.dari", source: `data result = query! { from(eo4::U_AB as x) |> narrow(eo4::CapT) |> project({ id: x.id, val: x.val }) |> order_by(asc($.id)) |> top(10) };` },
     { file: "sib_s2.dari", source: `data result = query! { from(eo4::U_AB as x) |> narrow(?eo4::SibLbl + eo4::S2OrB) |> project({ id: x.id, label: x.label }) |> order_by(asc($.id)) |> top(10) };` },
     { file: "sib_opt.dari", source: `data result = query! { from(eo4::U_AB as x) |> narrow(?eo4::SibLbl) |> project({ id: x.id, label: x.label }) |> order_by(asc($.id)) |> top(10) };` },
@@ -708,7 +712,7 @@ unionset U_AB of Base {
     return { accepted: true, code: null, error: null, rows: out.rows };
   };
 
-  record("decl_order", verifyDeclOrderParity({ model: "eo4", entrypoint: "filter_val" }, runSide(fwd, "filter_val.dari", ["id"]), runSide(rev, "filter_val.dari", ["id"]), false));
+  record("decl_order", verifyDeclOrderParity({ model: "eo4", entrypoint: "filter_val" }, runSide(fwd, "filter_val.dari", ["id"]), runSide(rev, "filter_val.dari", ["id"]), false, null, "query-filter"));
   record("decl_order", verifyDeclOrderParity({ model: "eo4", entrypoint: "proj_val" }, runSide(fwd, "proj_val.dari", ["id", "val"]), runSide(rev, "proj_val.dari", ["id", "val"]), true, [["a1", 1], ["a2", 2], ["b1", 1]]));
   record("decl_order", verifyDeclOrderParity({ model: "eo4", entrypoint: "sib_s2" }, runSide(fwd, "sib_s2.dari", ["id", "label"]), runSide(rev, "sib_s2.dari", ["id", "label"]), true, [["a2", "beta2"], ["b1", null]]));
   record("decl_order", verifyDeclOrderParity({ model: "eo4", entrypoint: "sib_opt" }, runSide(fwd, "sib_opt.dari", ["id", "label"]), runSide(rev, "sib_opt.dari", ["id", "label"]), true, [["a1", "alpha1"], ["a2", "beta2"], ["b1", null]]));
