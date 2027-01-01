@@ -1128,4 +1128,38 @@ unionset ALL_B2 of Base {
   console.log("[review30-b2] 10. const/using/none/SUB_A_NONE/sibling S1-S2/wrong_mod/span SQLite E2E: PASS");
 }
 
-console.log("[review20] ALL 10 REVIEW-20/22/?TRAIT/REVIEW-30-B1-B2 SOUNDNESS CHECKS PASSED");
+// =========================================================================
+// 11. Strict navigation-base validation: reject x.col->role and $.col->role
+//     in both connect(...) and exists(...), highlighting exact base span.
+// =========================================================================
+{
+  const navOnto = `
+ontology navbase;
+dataset A from "t_na" { id: Text from "id"; sortable id; peer_id: Text? from "peer_id"; grain(id); }
+dataset P from "t_np" { id: Text from "id"; sortable id; grain(id); }
+relation A_PEER: A.peer_id -> P.id optional roles(peer, back);
+`;
+  const cases = [
+    { file: "conn_field.dari", source: `data result = query! { from(navbase::A as x) |> connect(x.id->peer as p) |> count() };`, wantSpan: "x.id" },
+    { file: "conn_proj.dari", source: `data result = query! { from(navbase::A as x) |> project({ id: x.id }) |> connect($.id->peer as p) |> count() };`, wantSpan: "$.id" },
+    { file: "exists_field.dari", source: `data result = query! { from(navbase::A as x) |> filter(exists(x.id->peer)) |> count() };`, wantSpan: "x.id" },
+    { file: "exists_proj.dari", source: `data result = query! { from(navbase::A as x) |> project({ id: x.id }) |> filter(exists($.id->peer)) |> count() };`, wantSpan: "$.id" },
+    { file: "conn_alias_ok.dari", source: `data result = query! { from(navbase::A as x) |> connect(x->peer as p) |> count() };`, wantOk: true },
+    { file: "conn_cur_ok.dari", source: `data result = query! { from(navbase::A as x) |> group_by({ peer_id: x.peer_id }) |> project({ peer_id: x.peer_id }) |> connect(allow_none($->peer) as p) |> count() };`, wantOk: true },
+  ];
+  const nRes = compileGroup("navbase", navOnto, cases.map(({ file, source }) => ({ file, source })));
+  for (const c of cases) {
+    const r = nRes.get(c.file);
+    if (c.wantOk) {
+      assert.equal(r?.batch?.accepted, true, `${c.file} should be accepted: ${JSON.stringify(r)}`);
+    } else {
+      assert.notEqual(r?.batch?.accepted, true, `${c.file} must be rejected`);
+      const d = r?.issues?.[0] ?? r?.batch?.queries?.[0]?.diagnostics?.[0];
+      assert.equal(d?.code, "navigation-base", `${c.file} wrong code: ${JSON.stringify(d)}`);
+      assert.equal(c.source.slice(d.start_byte, d.end_byte), c.wantSpan, `${c.file} wrong span: ${JSON.stringify(d)}`);
+    }
+  }
+  console.log("[navigation-base] 11. reject x.col->role / $.col->role with exact span (connect & exists): PASS");
+}
+
+console.log("[review20] ALL 11 REVIEW-20/22/?TRAIT/REVIEW-30/NAV-BASE SOUNDNESS CHECKS PASSED");
