@@ -975,6 +975,26 @@ const EXPECTED_COVERAGE = {
       "mb/neg/": 10,
     },
   },
+  repr_wire: {
+    minTotal: 16,
+    requiredIds: [
+      "repr/scan_all",
+      "repr/groupby_cls_must_canon",
+      "repr/distinct_without_pk",
+      "repr/order_by_ord_h",
+      "repr/order_by_h_only",
+      "repr/join_pk_fd_groupby",
+      "repr/project_scalars_only_has_cls",
+      "repr_vp/explicit_tie_h",
+      "repr_vp/explicit_tie_h_only",
+      "repr_vp/auto_tie_h",
+      "repr_vp/auto_tie_h_only",
+    ],
+    prefixes: {
+      "repr/": 12,
+      "repr_vp/": 4,
+    },
+  },
 };
 
 function checkCoverageDegradation(casesByFamily) {
@@ -1220,6 +1240,26 @@ function runVerifierSelfTest() {
     rdb.close();
     return errs;
   });
+  // 14 (16th injection): repr_wire anchor missing caught by coverage gate
+  expectFailMatch("repr_wire_anchor_missing", "missing required anchor id: family=repr_wire id=repr_vp/explicit_tie_h", () => {
+    const cases = buildBaselineCoverageCases();
+    cases.repr_wire = cases.repr_wire.filter((c) => c.id !== "repr_vp/explicit_tie_h");
+    return checkCoverageDegradation(cases);
+  });
+  // 15 (17th injection): viewport tie-breaker kept raw changes dirty-99 sort order vs canonical NULLS FIRST
+  expectFailMatch("repr_vp_tie_order_mismatch", "repr row mismatch", () => {
+    const rdb = makeReprDb();
+    const errs = checkReprWireCase(rdb, {
+      id: "inj/vp_tie_order_h",
+      sql_canon: `SELECT id, CASE h WHEN 1 THEN 1 WHEN 2 THEN 2 ELSE NULL END AS h FROM t_ra ORDER BY CASE h WHEN 1 THEN 1 WHEN 2 THEN 2 ELSE NULL END ASC, id ASC LIMIT :__dari_viewport_limit OFFSET :__dari_viewport_offset`,
+      sql_raw: `SELECT id, h FROM t_ra ORDER BY h ASC, id ASC LIMIT :__dari_viewport_limit OFFSET :__dari_viewport_offset`,
+      wire_decodes: [{ col_name: "h", wire_kind: "Int", entries: [["1", "1"], ["2", "2"]], fallback: null }],
+      ordered: true,
+      expected_deferred: false,
+    });
+    rdb.close();
+    return errs;
+  });
 
   console.log("\nProof Oracle Verifier Fault-Injection Self-Test");
   let failed = 0;
@@ -1238,6 +1278,8 @@ function makeReprDb() {
     CREATE TABLE t_ra (id TEXT PRIMARY KEY, cls_raw TEXT, h INTEGER);
     CREATE TABLE t_rb (id TEXT PRIMARY KEY, cls_raw TEXT);
     CREATE TABLE t_rlink (lid TEXT PRIMARY KEY, dev_id TEXT NOT NULL);
+    CREATE TABLE t_rc (k_h INTEGER NOT NULL, id TEXT NOT NULL, grp TEXT NOT NULL, cls_raw TEXT, PRIMARY KEY (k_h, id));
+    CREATE TABLE t_rd (k_h INTEGER NOT NULL, id TEXT NOT NULL, grp TEXT NOT NULL, PRIMARY KEY (k_h, id));
     INSERT INTO t_ra VALUES
       ('a1', 'sw1', 1),
       ('a2', 'sw2', 2),
@@ -1249,6 +1291,13 @@ function makeReprDb() {
       ('b1', 'raw_ignored');
     INSERT INTO t_rlink VALUES
       ('l1', 'a1'), ('l2', 'a1'), ('l3', 'a5'), ('l4', 'a6'), ('l5', 'b1'), ('l6', 'b1');
+    INSERT INTO t_rc VALUES
+      (1, 'c1', 'g1', 'sw1'),
+      (2, 'c2', 'g1', 'sw2'),
+      (99, 'c3', 'g1', 'rt1'),
+      (1, 'c4', 'g1', 'weird_dirty');
+    INSERT INTO t_rd VALUES
+      (99, 'd1', 'g1');
   `);
   return db;
 }
@@ -1284,8 +1333,14 @@ function checkReprWireCase(db, c) {
   if (!c.sql_canon || !c.sql_raw || c.sql_canon.startsWith("ERR:") || c.sql_raw.startsWith("ERR:")) {
     return [`repr SQL error: canon=${c.sql_canon} raw=${c.sql_raw}`];
   }
-  const rCanon = db.prepare(c.sql_canon).all();
-  const rRaw = applyWireDecodesToRows(db.prepare(c.sql_raw).all(), c.wire_decodes);
+  const sqlCanon = c.sql_canon
+    .replaceAll(":__dari_viewport_limit", "100")
+    .replaceAll(":__dari_viewport_offset", "0");
+  const sqlRaw = c.sql_raw
+    .replaceAll(":__dari_viewport_limit", "100")
+    .replaceAll(":__dari_viewport_offset", "0");
+  const rCanon = db.prepare(sqlCanon).all();
+  const rRaw = applyWireDecodesToRows(db.prepare(sqlRaw).all(), c.wire_decodes);
   const ec = encReprRows(rCanon, c.ordered);
   const er = encReprRows(rRaw, c.ordered);
   if (JSON.stringify(ec) !== JSON.stringify(er)) {
@@ -1384,6 +1439,7 @@ for (const fam of FAMILIES) {
     summary.push({ fam: "repr_wire", cases: 0, runs: 0, passed: 0, failed: 1, ms: performance.now() - t0 });
   } else {
     const rcases = resp.ok.cases ?? [];
+    casesByFamily["repr_wire"] = rcases;
     for (const c of rcases) {
       runs++;
       counters.reprWireChecks++;
