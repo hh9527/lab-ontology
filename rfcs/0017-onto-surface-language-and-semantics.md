@@ -256,7 +256,7 @@ relation ALL_NODES.id -> ALERT.node_id optional roles(alerts, owner_node);
 
 1. **剥离实现与私有细节**：移除 `table` / `from` / `codec` / `where` / `member` / `via` / `= expr` / `impl { ... }` 映射体、所有 `_` 前缀的私有数据集、字段与角色，以及历史冗余 `@calculations(...)`
 2. **保留 `dataset` 本体，不拆人工 `*Row` 壳 Trait**：直接输出 `dataset X : T1 + ?U1 { ... };`；具公开父级的 `subset` 写为 `dataset SUB : PARENT + ... { ... };`，仅输出相对父级增强的 Trait、字段、断言与角色
-3. **只输出证明核定后的唯一能力真值**：文首约定“非 `@ref_only` 标量默认允许等值过滤”，默认省略 `@filter`，仅在禁过滤时输出 `@no_filter`；严格依据 `StaticModel` 权威位输出 `@dimension` / `@dimension(p1, ...)` / `@time_dimension(min: ...)` / `@orderable` / `@ref_only` / `@allow(avg, ...)` / `@additive(...)`，内置数值单位直接作为类型名输出而省略冗余 `@unit(...)`；`@conditional` 角色按权威证据补充 `requires: <Trait>`（需先 `narrow(Trait)`）与 `scope: <Arm1 | Arm2>`（`via` 仅覆盖 `unionset` 部分公开臂）
+3. **只输出证明核定后的唯一能力真值**：文首约定“非 `@ref_only` 标量默认允许等值过滤”，默认省略 `@filter`，仅在禁过滤时输出 `@no_filter`；严格依据 `StaticModel` 权威位输出 `@dimension` / `@dimension(p1, ...)` / `@time_dimension(min: ...)` / `@orderable` / `@ref_only` / `@allow(avg, ...)` / `@additive(...)`，内置数值单位直接作为类型名输出而省略冗余 `@unit(...)`；`@conditional` 角色按权威证据补充 `requires: <Trait>`（需先 `narrow(Trait)`，带守卫实现同样要求）、`from: <Arm1 | Arm2>`（源端适用臂，子集命中标为子集名或 `?Arm`，含未公开受限臂附 `restricted`）与 `to: <Arm1 | Arm2>`（目标端覆盖臂，两端独立保留）
 4. **正式 `term` / `domain` 与超大枚举折叠**：语义并集输出 `term U = A | B;`；被公开字段引用的具名 `domain` 输出 `domain D = T1 | T2 [ordered];`（无 `codec`）；匿名内联值域直接展开在字段上（`A | B` / `(A | B)?`）；成员数超过阈值（提示词默认 `12`）的超大枚举折叠为合法注释占位（`/* +N more, use info D */`），完整展开走 `--full-enums`
 
 ```onto

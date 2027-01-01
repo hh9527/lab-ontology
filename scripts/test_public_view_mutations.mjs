@@ -65,6 +65,22 @@ relation D2_IT: D2.id -> ITEM.d_id roles(it2, d2_it);
 relation PARTIAL_VIA: via ALL_D -> ITEM (D1_IT) | (D2_IT) roles(items, owner);
 `;
 
+const ORACLE_E_ONTO = `
+ontology subset_scope;
+domain Kind { term Olt; term Onu; }
+trait Dev { id: Text; grain(id); }
+dataset NET_DEV = table "nd" { id: Text from "id"; grain(id); };
+dataset PON_DEVICE = table "pd" { id: Text from "id"; kind: Kind from "kind"; grain(id); };
+dataset PON_OLT = subset PON_DEVICE where kind == Olt;
+dataset ALL_DEV = unionset of Dev { member NET_DEV; member PON_DEVICE; };
+impl Dev for NET_DEV { id = id; }
+impl Dev for PON_DEVICE { id = id; }
+dataset ITEM = table "it" { id: Text from "id"; dev_id: Text from "dev_id"; grain(id); };
+relation NET_IT: NET_DEV.id -> ITEM.dev_id roles(n_it, net_owner);
+relation OLT_IT: PON_OLT.id -> ITEM.dev_id roles(o_it, olt_owner);
+relation PARTIAL_DEV_IT: via ALL_DEV -> ITEM (NET_IT) | (OLT_IT) roles(items, owner);
+`;
+
 function emitPublic(rt, src) {
   const resp = rt.request("compile", {
     source_name: "oracle.onto",
@@ -104,8 +120,16 @@ function runOracleChecks(wasmPath) {
   if (!pubD.includes("@conditional(requires: IsManaged) role alarms: ALARM*;")) {
     failures.push(`ORACLE_D(requires_trait): expected '@conditional(requires: IsManaged) role alarms: ALARM*;'`);
   }
-  if (!pubD.includes("@conditional(scope: D1 | D2) role items: ITEM*;")) {
-    failures.push(`ORACLE_D(scope_arms): expected '@conditional(scope: D1 | D2) role items: ITEM*;'`);
+  if (!pubD.includes("@conditional(from: D1 | D2) role items: ITEM*;")) {
+    failures.push(`ORACLE_D(from_scope): expected '@conditional(from: D1 | D2) role items: ITEM*;'`);
+  }
+  if (!pubD.includes("@conditional(to: D1 | D2) role owner: ALL_D*;")) {
+    failures.push(`ORACLE_D(to_scope): expected '@conditional(to: D1 | D2) role owner: ALL_D*;'`);
+  }
+
+  const pubE = emitPublic(rt, ORACLE_E_ONTO);
+  if (!pubE.includes("@conditional(from: NET_DEV | PON_OLT) role items: ITEM*;") || pubE.includes("from: NET_DEV | PON_DEVICE")) {
+    failures.push(`ORACLE_E(subset_partial_scope): expected '@conditional(from: NET_DEV | PON_OLT) role items: ITEM*;'`);
   }
 
   return failures;
@@ -167,7 +191,7 @@ const MUTANTS = [
     name: "drop_required_trait",
     file: "ontoc/src/public_view.telora",
     target:
-      "                let req_trait = if is_rev && to_trait_id >= 0 && set_alg::resolve_trait_impl_chain(m, ds_id, to_trait_id) == None {\n" +
+      "                let req_trait = if is_rev && to_trait_id >= 0 && !uncond_has_trait {\n" +
       "                    let tnm = table::trait_name(m, to_trait_id);\n" +
       "                    if tnm != \"\" && !is_private_name(tnm) { tnm } else { \"\" }\n" +
       "                } else {\n" +
@@ -176,6 +200,19 @@ const MUTANTS = [
     replacement:
       "                let req_trait = \"\";",
     expectSubstr: "ORACLE_D(requires_trait)",
+  },
+  {
+    name: "conflate_subset_with_full_arm",
+    file: "ontoc/src/public_view.telora",
+    target:
+      "                    let full_hit = array::any(candidate_dss, fn(cand) {\n" +
+      "                        cand >= 0 && table::ds_is_or_sub(m, arm_ds, cand, md)\n" +
+      "                    });",
+    replacement:
+      "                    let full_hit = array::any(candidate_dss, fn(cand) {\n" +
+      "                        cand >= 0 && (table::ds_is_or_sub(m, arm_ds, cand, md) || table::ds_is_or_sub(m, cand, arm_ds, md))\n" +
+      "                    });",
+    expectSubstr: "ORACLE_E(subset_partial_scope)",
   },
 ];
 
