@@ -47,7 +47,7 @@ relation OVERLAP_B: via A -> B (R1) | (R2) roles(bs, as_back);
 
 const ORACLE_D_ONTO = `
 ontology cond_req_scope;
-trait Base { id: Text; grain(id); }
+trait Base { id: Text; grain(id); assert unique(id); }
 trait IsManaged { ref_a: Text; ref_b: Text?; assert unique(ref_a, ref_b); }
 dataset D1 = table "d1" { id: Text from "id"; sn: Text? from "sn"; grain(id); };
 dataset D2 = table "d2" { id: Text from "id"; sn: Text? from "sn"; grain(id); };
@@ -68,7 +68,7 @@ relation PARTIAL_VIA: via ALL_D -> ITEM (D1_IT) | (D2_IT) roles(items, owner);
 const ORACLE_E_ONTO = `
 ontology subset_scope;
 domain Kind { term Olt; term Onu; }
-trait Dev { id: Text; grain(id); }
+trait Dev { id: Text; grain(id); assert unique(id); }
 dataset NET_DEV = table "nd" { id: Text from "id"; grain(id); };
 dataset PON_DEVICE = table "pd" { id: Text from "id"; kind: Kind from "kind"; grain(id); };
 dataset PON_OLT = subset PON_DEVICE where kind == Olt;
@@ -83,8 +83,8 @@ relation PARTIAL_DEV_IT: via ALL_DEV -> ITEM (NET_IT) | (OLT_IT) roles(items, ow
 
 const ORACLE_F_ONTO = `
 ontology branch_pairs_map;
-trait D { id: Text; grain(id); }
-trait C { id: Text; grain(id); }
+trait D { id: Text; grain(id); assert unique(id); }
+trait C { id: Text; grain(id); assert unique(id); }
 dataset D0 = table "d0" { id: Text from "id"; grain(id); };
 dataset D1 = table "d1" { id: Text from "id"; grain(id); };
 dataset D2 = table "d2" { id: Text from "id"; grain(id); };

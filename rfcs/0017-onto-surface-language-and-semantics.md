@@ -134,7 +134,11 @@ dataset ALERT = table "tbl_alert" {
 - **表尾跨列结构只保留两类**：
   - `grain(k1, k2, ...);`：最细行身份，隐含 `grain -> 全列`；整组 `grain` 可作为分组键，但其单个分量不会自动获得独立分组权；当除 `@time_dimension` 外只剩一个 `grain` 键时自动推导为观测主体，多键时可显式标 `@subject`
   - **`assert <断言>: <目标>;`**：声明物理表本身不强制、由建模者向证明器保证且可在真实库上独立核验的数据公理
-    - `assert unique: (a, b), c;`：单列与联合唯一性统一写法（淘汰 `candidate_key` 与冗余 `@unique`）
+    - `assert unique: (a, b), c;`：单列与联合唯一性统一写法（淘汰 `candidate_key` 与冗余 `@unique`）；物理 `dataset`、`unionset` 与 `trait` 共享同一契约语义：
+      - 臂内唯一一律由编译器调用 `onto::proof` 机械证明（非空、非 `@ref_only`、单射；经 `using` 变换映射时，须证明源与映射均为无 `otherwise` 的全覆盖双射）；
+      - 在 `unionset` 或 `trait` 上声明的 `assert unique` 额外承担跨臂值域互斥公理（`unionset` 亦可通过互异的常量鉴别列零公理自动证明跨臂互斥）；
+      - 各成员 `B`、`C` 分别满足某 `trait T`（含其 `assert unique`）**不自动蕴含** `unionset(B, C)` 满足跨臂唯一性；`unionset` 本身必须显式声明 `of T` 或在自身上声明 `assert unique`；
+      - `identity ... complete;` 不授予跨臂互斥，不得作为 `unionset` 粒度证明依据。
     - `assert determined_by(res_id): device_name, parent_id;`：函数依赖断言——冒号右侧各列由 `res_id` 唯一决定（也支持复合左部 `assert determined_by(kind, id_in_kind): owner_site;`），因果方向清晰，淘汰 `subject(...) determines(...)`
     - **可信边界**：`assert unique` 须区分非空唯一与全行唯一，可空唯一约束不能直接升级为覆盖全体行的实际键；`assert determined_by` 涉及 `NULL` 时，模型核验与证明器必须使用同一等价关系；`@ref_only` 与 `unique` 并存时，唯一性不自动解除引用专用限制；经 `otherwise Unknown` 等有损解码将多个物理 wire 值合并后，物理唯一性不得无条件传导至解码后的槽；实库核验作为独立可选流程运行，常规检查与 SQL 生成保持纯值计算、不连接数据库
 

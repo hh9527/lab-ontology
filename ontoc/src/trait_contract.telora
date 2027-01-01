@@ -1,0 +1,354 @@
+// Trait & unionset contract verifier:
+//   1. Unionset grain soundness: every arm must prove local uniqueness of its mapped grain
+//      fields via `onto::proof` (non-null, non-ref_only, injective, including proven-injective
+//      `using` transforms without `otherwise` fallback), AND cross-arm disjointness must hold
+//      via either a pairwise-distinct constant discriminator OR an explicit `assert unique`
+//      on the unionset or its trait covering a subset of the grain.
+//   2. Non-circular `assert unique(...)` on traits and unionsets: every implementing dataset /
+//      member arm must back the mapped columns via `onto::proof::endpoint_unique` (reusing
+//      authoritative row keys, candidate/assert unique keys, FD closure, nullability, ref_only,
+//      and injectivity rules). `identity ... complete;` does NOT grant cross-arm disjointness.
+
+use std::array as array;
+use std::json as json;
+use std::string as string;
+use onto::proof as proof;
+use onto::table as table;
+use ontoc::lower as lower;
+
+type ContractViolation = struct {
+    code: String,
+    subject: String,
+    detail: String,
+};
+
+def contains_str: Fn(Array(String), String) -> Bool = fn(xs, target) {
+    array::any(xs, fn(x) { x == target })
+};
+
+def contains_int: Fn(Array(Int), Int) -> Bool = fn(xs, target) {
+    array::any(xs, fn(x) { x == target })
+};
+
+def push_unique_int: Fn(Array(Int), Int) -> Array(Int) = fn(xs, target) {
+    if contains_int(xs, target) { xs } else { array::push(xs, target) }
+};
+
+def is_superset: Fn(Array(String), Array(String)) -> Bool = fn(sup, sub) {
+    array::length(sub) > 0 && array::all(sub, fn(k) { contains_str(sup, k) })
+};
+
+def find_manifest_trait: Fn(lower::PublicationManifest, String) -> Option(lower::ManifestTrait) =
+    fn(manifest, trait_name) {
+        array::find(manifest.traits, fn(t) { t.name == trait_name })
+    };
+
+def all_strings_distinct: Fn(Array(String)) -> Bool = fn(xs) {
+    let n = array::length(xs);
+    let idxs = array::init(n, fn(i) { i });
+    array::all(idxs, fn(i) {
+        array::all(idxs, fn(j) { j <= i || xs[i] != xs[j] })
+    })
+};
+
+def field_is_valid_unique_member: Fn(table::StaticModel, Int) -> Bool = fn(m, fid) {
+    fid >= 0
+        && !table::field_nullable(m, fid)
+        && !table::field_is_ref_only(m, fid)
+        && table::field_is_injective(m, fid)
+};
+
+def prove_ds_fids_unique: Fn(table::StaticModel, Int, Array(Int)) -> Bool = fn(m, ds_id, fids) {
+    if ds_id < 0 || array::length(fids) == 0 {
+        False
+    } else if !array::all(fids, fn(fid) { field_is_valid_unique_member(m, fid) }) {
+        False
+    } else {
+        match proof::scan(proof::new_ctx(m), ds_id) {
+            Err(_) => False,
+            Ok(scanned) => {
+                let ctx1 = scanned.0;
+                let rel_id = scanned.1;
+                match proof::rel_at(ctx1, rel_id) {
+                    Err(_) => False,
+                    Ok(rel) => {
+                        let mapped = array::fold(fids, (True, [].ty!(Array(Int))), fn(acc, fid) {
+                            if !acc.0 {
+                                acc
+                            } else {
+                                let slot_opt = match proof::find_slot(ctx1, rel_id, fid) {
+                                    Some(s) => Some(s),
+                                    None => proof::find_private_slot(ctx1, rel_id, fid),
+                                };
+                                match slot_opt {
+                                    None => (False, acc.1),
+                                    Some(sid) => {
+                                        if contains_int(rel.features.nullable_slots, sid) {
+                                            (False, acc.1)
+                                        } else {
+                                            (True, push_unique_int(acc.1, sid))
+                                        }
+                                    },
+                                }
+                            }
+                        });
+                        mapped.0
+                            && array::length(mapped.1) > 0
+                            && proof::endpoint_unique(ctx1, rel_id, mapped.1)
+                    },
+                }
+            },
+        }
+    }
+};
+
+def resolve_arm_unique_fids: Fn(table::StaticModel, Int, Int, Array(String), Bool) -> (Bool, Array(Int)) =
+    fn(m, arm_ds_id, tr_id, trait_cols, strict_all_mapped) {
+        if arm_ds_id < 0 || tr_id < 0 || array::length(trait_cols) == 0 {
+            (False, [].ty!(Array(Int)))
+        } else {
+            array::fold(trait_cols, (True, [].ty!(Array(Int))), fn(acc, col_name) {
+                if !acc.0 {
+                    acc
+                } else {
+                    match table::find_trait_field_idx_by_name(m, tr_id, col_name) {
+                        None => (False, acc.1),
+                        Some(tfi) => {
+                            let entry = table::resolve_trait_field_map_entry(m, arm_ds_id, tr_id, tfi);
+                            let entry_idx = entry.0;
+                            match entry.1 {
+                                table::TraitFieldMap::Field(fid) => {
+                                    if field_is_valid_unique_member(m, fid) {
+                                        (True, push_unique_int(acc.1, fid))
+                                    } else if strict_all_mapped {
+                                        (False, acc.1)
+                                    } else {
+                                        acc
+                                    }
+                                },
+                                table::TraitFieldMap::Using(up) => {
+                                    let src_fid = up.0;
+                                    if table::trait_map_entry_is_injective(m, entry_idx)
+                                        && field_is_valid_unique_member(m, src_fid) {
+                                        (True, push_unique_int(acc.1, src_fid))
+                                    } else if strict_all_mapped {
+                                        (False, acc.1)
+                                    } else {
+                                        acc
+                                    }
+                                },
+                                table::TraitFieldMap::Const(_) => acc,
+                                table::TraitFieldMap::ExplicitNone => {
+                                    if strict_all_mapped { (False, acc.1) } else { acc }
+                                },
+                                table::TraitFieldMap::Unmapped => {
+                                    if strict_all_mapped { (False, acc.1) } else { acc }
+                                },
+                            }
+                        },
+                    }
+                }
+            })
+        }
+    };
+
+def all_arms_prove_unique_cols: Fn(table::StaticModel, Array((String, String, Int)), Int, Array(String)) -> Bool =
+    fn(m, arms, tr_id, ucols) {
+        array::length(arms) > 0
+            && array::all(arms, fn(arm) {
+                match table::find_ds_by_name(m, arm.0) {
+                    None => False,
+                    Some(arm_id) => {
+                        let mapped = resolve_arm_unique_fids(m, arm_id, tr_id, ucols, False);
+                        mapped.0 && prove_ds_fids_unique(m, arm_id, mapped.1)
+                    },
+                }
+            })
+    };
+
+def check_unionset_grain_contracts: Fn(table::StaticModel, lower::PublicationManifest) -> Array(ContractViolation) =
+    fn(m, manifest) {
+        array::fold(manifest.datasets, [].ty!(Array(ContractViolation)), fn(acc, mds) {
+            if mds.kind != table::DS_UNIONSET
+                || mds.unionset_trait == ""
+                || array::length(mds.grain) == 0
+                || array::length(mds.arms) <= 1 {
+                acc
+            } else {
+                let tr_id = match table::find_trait_by_name(m, mds.unionset_trait) {
+                    Some(id) => id,
+                    None => -1,
+                };
+                if tr_id < 0 {
+                    acc
+                } else {
+                    let any_const_disc = array::any(mds.grain, fn(k) {
+                        match table::find_trait_field_idx_by_name(m, tr_id, k) {
+                            None => False,
+                            Some(tfi) => {
+                                let const_res = array::fold(mds.arms, (True, [].ty!(Array(String))), fn(cacc, arm) {
+                                    if !cacc.0 {
+                                        cacc
+                                    } else {
+                                        match table::find_ds_by_name(m, arm.0) {
+                                            None => (False, cacc.1),
+                                            Some(arm_id) => match table::resolve_trait_field_map(m, arm_id, tr_id, tfi) {
+                                                table::TraitFieldMap::Const(expr) =>
+                                                    (True, array::push(cacc.1, json::encode(expr))),
+                                                _ => (False, cacc.1),
+                                            },
+                                        }
+                                    }
+                                });
+                                const_res.0
+                                    && array::length(const_res.1) == array::length(mds.arms)
+                                    && all_strings_distinct(const_res.1)
+                            },
+                        }
+                    });
+                    let unionset_assert_disjoint = array::any(mds.assert_uniques, fn(ucols) {
+                        is_superset(mds.grain, ucols)
+                            && all_arms_prove_unique_cols(m, mds.arms, tr_id, ucols)
+                    });
+                    let trait_assert_disjoint = match find_manifest_trait(manifest, mds.unionset_trait) {
+                        None => False,
+                        Some(mtr) => array::any(mtr.assert_uniques, fn(tcols) {
+                            is_superset(mds.grain, tcols)
+                                && all_arms_prove_unique_cols(m, mds.arms, tr_id, tcols)
+                        }),
+                    };
+                    let cross_arm_disjoint = any_const_disc || unionset_assert_disjoint || trait_assert_disjoint;
+
+                    let bad_arm_opt = array::find(mds.arms, fn(arm) {
+                        match table::find_ds_by_name(m, arm.0) {
+                            None => True,
+                            Some(arm_id) => {
+                                let mapped = resolve_arm_unique_fids(m, arm_id, tr_id, mds.grain, True);
+                                !mapped.0 || !prove_ds_fids_unique(m, arm_id, mapped.1)
+                            },
+                        }
+                    });
+
+                    if !cross_arm_disjoint {
+                        array::push(acc, {
+                            code: "UnionsetGrainUnproved",
+                            subject: mds.name,
+                            detail: `unionset '\{mds.name}' of trait '\{mds.unionset_trait}' lacks cross-arm disjointness (no distinct constant discriminator and no covering assert unique on the unionset or trait)`,
+                        })
+                    } else {
+                        match bad_arm_opt {
+                            Some(arm) => array::push(acc, {
+                                code: "UnionsetGrainUnproved",
+                                subject: mds.name,
+                                detail: `arm '\{arm.0}' of unionset '\{mds.name}' lacks proven local uniqueness/injectivity backing for mapped grain fields`,
+                            }),
+                            None => acc,
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+def check_trait_assert_unique_contracts: Fn(table::StaticModel, lower::PublicationManifest) -> Array(ContractViolation) =
+    fn(m, manifest) {
+        array::fold(manifest.traits, [].ty!(Array(ContractViolation)), fn(acc, mtr) {
+            if array::length(mtr.assert_uniques) == 0 {
+                acc
+            } else {
+                match table::find_trait_by_name(m, mtr.name) {
+                    None => acc,
+                    Some(tr_id) => {
+                        let matching_impls = array::filter(manifest.impls, fn(im) { im.trait_name == mtr.name });
+                        array::fold(mtr.assert_uniques, acc, fn(a1, ucols) {
+                            array::fold(matching_impls, a1, fn(a2, im) {
+                                match table::find_ds_by_name(m, im.ds_name) {
+                                    None => array::push(a2, {
+                                        code: "TraitUniqueUnproved",
+                                        subject: `\{mtr.name}::\{im.ds_name}`,
+                                        detail: `impl '\{mtr.name}' for unknown dataset '\{im.ds_name}' cannot prove trait assert unique`,
+                                    }),
+                                    Some(ds_id) => {
+                                        let mapped = resolve_arm_unique_fids(m, ds_id, tr_id, ucols, False);
+                                        if mapped.0 && prove_ds_fids_unique(m, ds_id, mapped.1) {
+                                            a2
+                                        } else {
+                                            array::push(a2, {
+                                                code: "TraitUniqueUnproved",
+                                                subject: `\{mtr.name}::\{im.ds_name}`,
+                                                detail: `impl '\{mtr.name}' for '\{im.ds_name}' does not prove non-null injective uniqueness of mapped columns from trait assert unique`,
+                                            })
+                                        }
+                                    },
+                                }
+                            })
+                        })
+                    },
+                }
+            }
+        })
+    };
+
+def check_unionset_assert_unique_contracts: Fn(table::StaticModel, lower::PublicationManifest) -> Array(ContractViolation) =
+    fn(m, manifest) {
+        array::fold(manifest.datasets, [].ty!(Array(ContractViolation)), fn(acc, mds) {
+            if mds.kind != table::DS_UNIONSET
+                || mds.unionset_trait == ""
+                || array::length(mds.assert_uniques) == 0 {
+                acc
+            } else {
+                match table::find_trait_by_name(m, mds.unionset_trait) {
+                    None => acc,
+                    Some(tr_id) => {
+                        array::fold(mds.assert_uniques, acc, fn(a1, ucols) {
+                            array::fold(mds.arms, a1, fn(a2, arm) {
+                                match table::find_ds_by_name(m, arm.0) {
+                                    None => array::push(a2, {
+                                        code: "UnionsetUniqueUnproved",
+                                        subject: `\{mds.name}::\{arm.0}`,
+                                        detail: `arm '\{arm.0}' of unionset '\{mds.name}' does not exist`,
+                                    }),
+                                    Some(arm_id) => {
+                                        let mapped = resolve_arm_unique_fids(m, arm_id, tr_id, ucols, False);
+                                        if mapped.0 && prove_ds_fids_unique(m, arm_id, mapped.1) {
+                                            a2
+                                        } else {
+                                            array::push(a2, {
+                                                code: "UnionsetUniqueUnproved",
+                                                subject: `\{mds.name}::\{arm.0}`,
+                                                detail: `arm '\{arm.0}' of unionset '\{mds.name}' does not prove non-null injective uniqueness of mapped columns from unionset assert unique`,
+                                            })
+                                        }
+                                    },
+                                }
+                            })
+                        })
+                    },
+                }
+            }
+        })
+    };
+
+def verify_trait_contracts: Fn(lower::LoweredOntology) -> Array(ContractViolation) = fn(lo) {
+    array::concat([
+        check_unionset_grain_contracts(lo.model, lo.manifest),
+        check_trait_assert_unique_contracts(lo.model, lo.manifest),
+        check_unionset_assert_unique_contracts(lo.model, lo.manifest),
+    ])
+};
+
+def format_violations: Fn(Array(ContractViolation)) -> String = fn(vs) {
+    let parts = array::map(vs, fn(v) {
+        `[\{v.code}] \{v.subject}: \{v.detail}`
+    });
+    string::join(parts, "; ")
+};
+
+pub use self::{
+    ContractViolation,
+    check_unionset_grain_contracts,
+    check_trait_assert_unique_contracts,
+    check_unionset_assert_unique_contracts,
+    verify_trait_contracts,
+    format_violations,
+};
