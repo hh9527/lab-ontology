@@ -473,6 +473,14 @@ unionset ALL_DEVICES of Device {
         data base = query! { from(r20ml::ALL_DEVICES as d) };
         data olt_q = query! { from(base as b) |> filter(is_member(r20ml::PON_OLT)) |> project({ id: b.id }) |> order_by(asc($.id)) |> top(10) };
         data onu_q = query! { from(base as b) |> filter(is_member(r20ml::PON_ONU)) |> project({ id: b.id }) |> order_by(asc($.id)) |> top(10) };
+        data all_q = query! { from(base as b) |> project({ id: b.id }) |> order_by(asc($.id)) |> top(10) };
+        answer tree! {
+          Answer [
+            Table(data = olt_q),
+            Table(data = onu_q),
+            Table(data = all_q)
+          ]
+        };
       `,
     },
     {
@@ -514,12 +522,13 @@ unionset ALL_DEVICES of Device {
   );
 
   const cteRes = results.get("cte_iso.dari");
-  if (cteRes?.batch?.accepted) {
-    const oltIds = db.prepare(getPlan(cteRes, "olt_q").plan.sql).all().map((r) => r.id);
-    const onuIds = db.prepare(getPlan(cteRes, "onu_q").plan.sql).all().map((r) => r.id);
-    assert.deepEqual(oltIds, ["core-olt", "core-olt-bk", "edge-olt"], `cte olt_q wrong: ${JSON.stringify(oltIds)}`);
-    assert.deepEqual(onuIds, ["core-onu"], `cte onu_q wrong: ${JSON.stringify(onuIds)}`);
-  }
+  assert.equal(cteRes?.batch?.accepted, true, `cte_iso.dari MUST be accepted: ${JSON.stringify(cteRes?.issues ?? cteRes?.diagnostics ?? cteRes)}`);
+  const oltIds = db.prepare(getPlan(cteRes, "olt_q").plan.sql).all().map((r) => r.id);
+  const onuIds = db.prepare(getPlan(cteRes, "onu_q").plan.sql).all().map((r) => r.id);
+  const allIds = db.prepare(getPlan(cteRes, "all_q").plan.sql).all().map((r) => r.id);
+  assert.deepEqual(allIds, ["core-olt", "core-olt-bk", "core-onu", "edge-olt", "net-b", "null-cls-core"], `cte all_q wrong: ${JSON.stringify(allIds)}`);
+  assert.deepEqual(oltIds, ["core-olt", "core-olt-bk", "edge-olt"], `cte olt_q wrong: ${JSON.stringify(oltIds)}`);
+  assert.deepEqual(onuIds, ["core-onu"], `cte onu_q wrong: ${JSON.stringify(onuIds)}`);
 
   const tpRes = results.get("top_per_then_member.dari");
   assert.equal(tpRes?.batch?.accepted, false, "top_per |> is_member MUST be rejected");
@@ -529,4 +538,124 @@ unionset ALL_DEVICES of Device {
   console.log("[review20] 6. multi-level CORE_OLT direct scan/L3/LEFT JOIN/CTE iso + top_per barrier: PASS");
 }
 
-console.log("[review20] ALL 6 REVIEW-20 SOUNDNESS CHECKS PASSED");
+// =========================================================================
+// 7. Review-22: 9-level subset inheritance end-to-end (past old depth 8).
+//    Verifies field inheritance, key inheritance (auto tie-breaker),
+//    trait/role inheritance, all 9 ancestor predicates, and unionset is_member.
+// =========================================================================
+{
+  const ontoSrc = `
+domain Flag {
+  term Y;
+  term N;
+}
+
+default codec for Flag : Text {
+  Y = "Y";
+  N = "N";
+}
+
+dataset OWNER from "t_owner" {
+  id: Text from "id";
+  sortable id;
+  name: Text from "name";
+  policy name(filter, group, sort);
+  grain(id);
+}
+
+dataset L0_BASE from "t_deep" {
+  id: Text from "id";
+  sortable id;
+  owner_id: Text from "owner_id" nullable;
+  policy owner_id(filter, group, sort);
+  score: Integer from "score";
+  policy score(filter, group, sort);
+  f1: Flag from "f1";
+  f2: Flag from "f2";
+  f3: Flag from "f3";
+  f4: Flag from "f4";
+  f5: Flag from "f5";
+  f6: Flag from "f6";
+  f7: Flag from "f7";
+  f8: Flag from "f8";
+  f9: Flag from "f9";
+  grain(id);
+}
+
+trait Identifiable {
+  id: Text;
+  grain(id);
+}
+
+impl Identifiable for L0_BASE {
+  id = id;
+}
+
+relation L0_OWNER: L0_BASE.owner_id -> OWNER.id optional roles(owner, items);
+
+subset L1 of L0_BASE where f1 == Y;
+subset L2 of L1 where f2 == Y;
+subset L3 of L2 where f3 == Y;
+subset L4 of L3 where f4 == Y;
+subset L5 of L4 where f5 == Y;
+subset L6 of L5 where f6 == Y;
+subset L7 of L6 where f7 == Y;
+subset L8 of L7 where f8 == Y;
+subset L9 of L8 where f9 == Y;
+
+unionset ALL_ITEMS of Identifiable {
+  member L0_BASE;
+}
+`;
+
+  const results = compileGroup("r22deep", ontoSrc, [
+    {
+      file: "direct_l9.dari",
+      source: `data result = query! { from(r22deep::L9 as x) |> project({ id: x.id, score: x.score }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "key_inherit_l9.dari",
+      source: `data result = query! { from(r22deep::L9 as x) |> order_by(desc(x.score)) |> top(1) };`,
+    },
+    {
+      file: "role_inherit_l9.dari",
+      source: `data result = query! { from(r22deep::L9 as x) |> connect(allow_none(x->owner) as o) |> project({ id: x.id, oname: o.name }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "union_member_l9.dari",
+      source: `data result = query! { from(r22deep::ALL_ITEMS as x) |> filter(is_member(r22deep::L9)) |> project({ id: x.id }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+  ]);
+
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE t_owner (id TEXT PRIMARY KEY, name TEXT);
+    CREATE TABLE t_deep (
+      id TEXT PRIMARY KEY, owner_id TEXT, score INTEGER,
+      f1 TEXT, f2 TEXT, f3 TEXT, f4 TEXT, f5 TEXT, f6 TEXT, f7 TEXT, f8 TEXT, f9 TEXT
+    );
+    INSERT INTO t_owner VALUES ('o1', 'OwnerA');
+    INSERT INTO t_deep VALUES ('ok-1', 'o1', 100, 'Y','Y','Y','Y','Y','Y','Y','Y','Y');
+  `);
+  for (let k = 1; k <= 9; k++) {
+    const vals = Array.from({ length: 9 }, (_, i) => (i + 1 === k ? "'N'" : "'Y'")).join(",");
+    db.exec(`INSERT INTO t_deep VALUES ('bad-${k}', 'o1', 90, ${vals});`);
+  }
+
+  const directIds = db.prepare(getPlan(results.get("direct_l9.dari")).plan.sql).all().map((r) => r.id);
+  assert.deepEqual(directIds, ["ok-1"], `9-level L9 direct scan must enforce all 9 ancestor predicates: ${JSON.stringify(directIds)}`);
+
+  const keyIds = db.prepare(getPlan(results.get("key_inherit_l9.dari")).plan.sql).all().map((r) => r.id);
+  assert.deepEqual(keyIds, ["ok-1"], `9-level L9 key-inheritance top(1) wrong: ${JSON.stringify(keyIds)}`);
+
+  const roleRows = db.prepare(getPlan(results.get("role_inherit_l9.dari")).plan.sql).all().map((r) => [r.id, r.oname]);
+  assert.deepEqual(roleRows, [["ok-1", "OwnerA"]], `9-level L9 inherited role join wrong: ${JSON.stringify(roleRows)}`);
+
+  const unionIds = db.prepare(getPlan(results.get("union_member_l9.dari")).plan.sql).all().map((r) => r.id);
+  assert.deepEqual(unionIds, ["ok-1"], `9-level ALL_ITEMS is_member(L9) wrong: ${JSON.stringify(unionIds)}`);
+
+  db.close();
+  console.log("[review22] 7. 9-level L9 direct scan/key inherit/role inherit/unionset is_member: PASS");
+}
+
+console.log("[review20] ALL 7 REVIEW-20/22 SOUNDNESS CHECKS PASSED");

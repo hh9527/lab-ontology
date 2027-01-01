@@ -1197,6 +1197,13 @@ const modelJson = JSON.stringify({
   unionset_arm_asts: m.unionset_arm_asts ?? [],
   ds_view_asts: m.ds_view_asts ?? [],
   pred_asts: m.pred_asts ?? [],
+  ds_eff_schema: m.ds_eff_schema ?? [],
+  ds_eff_key: m.ds_eff_key ?? [],
+  ds_root_base: m.ds_root_base ?? [],
+  ds_pred_chain_spans: m.ds_pred_chain_spans ?? [],
+  ds_pred_chain_ds: m.ds_pred_chain_ds ?? [],
+  ds_resolved_trait_impls: m.ds_resolved_trait_impls ?? [],
+  ds_resolved_rel_roles: m.ds_resolved_rel_roles ?? [],
 });
 const predIdsJson = JSON.stringify(preds.map((p) => p[1]));
 const predSqlsJson = JSON.stringify(preds.map((p) => p[2]));
