@@ -16,8 +16,57 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const UMBRELLA = path.resolve(ROOT, "../..");
 const DEFAULT_TELORA = path.resolve(ROOT, "../telora/target/release/telora");
 const TELORA_BIN = process.env.TELORA_BIN || DEFAULT_TELORA;
+const HOST_WASM_PATH = process.env.TELORA_HOST_WASM || path.join(UMBRELLA, "dist", "telora", "telora-host.wasm");
+const DIST_DIR = path.join(ROOT, "dist");
+const ONTOC_WASM = path.join(DIST_DIR, "ontoc_cli.wasm");
+
+function newestOntocMtimeMs(dir) {
+  let max = 0;
+  if (!fs.existsSync(dir)) return max;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const m = newestOntocMtimeMs(full);
+      if (m > max) max = m;
+    } else if (entry.name.endsWith(".telora") || entry.name === "telora-crate.json") {
+      const m = fs.statSync(full).mtimeMs;
+      if (m > max) max = m;
+    }
+  }
+  return max;
+}
+
+function ensureOntocWasm() {
+  let stale = !fs.existsSync(ONTOC_WASM);
+  if (!stale) {
+    const wasmMtime = fs.statSync(ONTOC_WASM).mtimeMs;
+    for (const crate of ["sql_ir", "onto", "ontoc"]) {
+      if (newestOntocMtimeMs(path.join(ROOT, crate, "src")) > wasmMtime) { stale = true; break; }
+      const manifestPath = path.join(ROOT, crate, "telora-crate.json");
+      if (fs.existsSync(manifestPath) && fs.statSync(manifestPath).mtimeMs > wasmMtime) { stale = true; break; }
+    }
+  }
+  if (!stale) return;
+  fs.mkdirSync(DIST_DIR, { recursive: true });
+  const tmpWasm = path.join(DIST_DIR, `.ontoc_cli.${process.pid}.wasm`);
+  const t0 = performance.now();
+  try {
+    execFileSync(
+      TELORA_BIN,
+      ["-C", path.join(ROOT, "ontoc"), "build", "ontoc/cli", "--request-fuel", "2000000", "--with-memory-limit", "256", "-o", tmpWasm],
+      { stdio: "pipe" }
+    );
+    fs.renameSync(tmpWasm, ONTOC_WASM);
+    const size = fs.statSync(ONTOC_WASM).size;
+    console.log(`[compile_model] Built ${ONTOC_WASM} (${(size / 1024 / 1024).toFixed(2)} MiB) in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
+  } catch (err) {
+    if (fs.existsSync(tmpWasm)) fs.rmSync(tmpWasm, { force: true });
+    throw err;
+  }
+}
 
 function parseArgs(argv) {
   const opts = {
@@ -81,27 +130,39 @@ if (reuseLower && fs.existsSync(OUT_FILE)) {
   console.log(`[compile_model] Reused lowered model: datasets=${m.datasets.length / 8}, fields=${m.fields.length / 6}, relations=${m.relations.length / 7}, enum_maps=${m.enum_maps.length / 4}, predicates=${preds.length}`);
 } else {
   const tLower = performance.now();
-  console.log(`[compile_model] Lowering ${SOURCE_NAME} (${ontoSrc.length} chars) via ${TELORA_BIN}...`);
-
-  const reqPayload = JSON.stringify({
-    method: "compile",
-    input: {
+  let reply;
+  if (fs.existsSync(HOST_WASM_PATH)) {
+    ensureOntocWasm();
+    console.log(`[compile_model] Lowering ${SOURCE_NAME} (${ontoSrc.length} chars) via WasmGC ${ONTOC_WASM}...`);
+    const { TeloraWasmGc } = await import(path.join(UMBRELLA, "vendors", "dari", "packages", "dari-model", "src", "telora-wasm-gc.mjs"));
+    const rt = new TeloraWasmGc(fs.readFileSync(ONTOC_WASM), fs.readFileSync(HOST_WASM_PATH));
+    const resp = rt.request("compile", {
       source_name: SOURCE_NAME,
       target: "lower_json",
       source: ontoSrc,
-    },
-  });
-
-  const cliOut = execFileSync(
-    TELORA_BIN,
-    ["-C", path.join(ROOT, "ontoc"), "run", "@src/cli"],
-    { input: reqPayload, maxBuffer: 64 * 1024 * 1024, encoding: "utf8" }
-  );
-  const cliLines = cliOut.trim().split("\n").filter(Boolean);
-  const parsedCli = JSON.parse(cliLines[cliLines.length - 1]);
-  const reply = parsedCli.result ?? parsedCli.output ?? parsedCli;
+    });
+    reply = resp.ok ?? resp;
+  } else {
+    console.log(`[compile_model] Lowering ${SOURCE_NAME} (${ontoSrc.length} chars) via ${TELORA_BIN}...`);
+    const reqPayload = JSON.stringify({
+      method: "compile",
+      input: {
+        source_name: SOURCE_NAME,
+        target: "lower_json",
+        source: ontoSrc,
+      },
+    });
+    const cliOut = execFileSync(
+      TELORA_BIN,
+      ["-C", path.join(ROOT, "ontoc"), "run", "@src/cli"],
+      { input: reqPayload, maxBuffer: 64 * 1024 * 1024, encoding: "utf8" }
+    );
+    const cliLines = cliOut.trim().split("\n").filter(Boolean);
+    const parsedCli = JSON.parse(cliLines[cliLines.length - 1]);
+    reply = parsedCli.result ?? parsedCli.output ?? parsedCli;
+  }
   if (!reply || reply.ok !== true || !reply.lowered || !reply.lowered.manifest) {
-    console.error("[compile_model] ontoc CLI failed:", JSON.stringify(parsedCli).slice(0, 1000));
+    console.error("[compile_model] ontoc CLI failed:", JSON.stringify(reply).slice(0, 1000));
     process.exit(1);
   }
 
@@ -685,6 +746,7 @@ function chooseKeys(ds, kFields, members) {
 }
 
 for (const ds of ic.datasets.values()) {
+  if (ds.sym.startsWith("_")) continue;
   concreteDatasetIds.add(ds.id);
   const { members, kFields, kDims, kMeasures, fieldNotes, catTable, extensionFields } = buildDatasetMembers(ds);
   const { grainKeys, identityKeys } = chooseKeys(ds, kFields, members);
@@ -729,6 +791,7 @@ for (const ds of ic.datasets.values()) {
 const virtualSubdatasets = [];
 const subsetIdSet = new Set();
 for (const sub of ic.subsets) {
+  if (sub.sym.startsWith("_")) continue;
   if (sub.predKind !== 2) continue;
   if (!concreteDatasetIds.has(sub.parentId)) continue;
   const parentDs = ic.datasets.get(sub.parentSym);
@@ -895,6 +958,7 @@ for (const impl of ic.impls) {
 }
 
 for (const u of ic.unionsets) {
+  if (u.sym.startsWith("_")) continue;
   const memberIds = u.members.map((sym) => sym.toLowerCase()).filter((id) => concreteDatasetIds.has(id));
   if (memberIds.length === 0) continue;
   const trait = u.rowType ? ic.traits.get(u.rowType) : null;
