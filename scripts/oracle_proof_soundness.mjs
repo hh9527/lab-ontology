@@ -863,6 +863,15 @@ function runIndependentGoldenChecks(casesByFamily) {
         errs.push(`golden: mb/pos/pre_gc_not_core expected ${JSON.stringify(expectedGc)} got ${JSON.stringify(gcRows)}`);
       }
     } else errs.push("golden: missing mb/pos/pre_gc_not_core");
+    // narrow_opt_partial_subset: must preserve ALL rows (incl. non-trait PON rows) and return NULL alarm_ref for non-managed rows
+    const noC = mbById.get("mb/pos/narrow_opt_partial_subset");
+    if (noC && noC.sql_obs) {
+      const expectedOpt = allRows.map((r) => [r.id, isManaged(r) ? r.id : null]).sort();
+      const gotOpt = advDb.prepare(noC.sql_obs).all().map((r) => [r.c0, r.c1]).sort();
+      if (JSON.stringify(gotOpt) !== JSON.stringify(expectedOpt)) {
+        errs.push(`golden: mb/pos/narrow_opt_partial_subset expected=${JSON.stringify(expectedOpt)} got=${JSON.stringify(gotOpt)}`);
+      }
+    } else errs.push("golden: missing mb/pos/narrow_opt_partial_subset");
   }
   return errs;
 }
@@ -951,7 +960,7 @@ const EXPECTED_COVERAGE = {
     },
   },
   member_barrier: {
-    minTotal: 38,
+    minTotal: 42,
     requiredIds: [
       "mb/pos/is_core",
       "mb/pos/not_core",
@@ -964,15 +973,19 @@ const EXPECTED_COVERAGE = {
       "mb/pos/olt_not_core_then_core_empty",
       "mb/pos/narrow_olt_then_core",
       "mb/pos/narrow_core_then_olt",
+      "mb/pos/narrow_opt_partial_subset",
       "mb/neg/top_per_then_is_member",
       "mb/neg/wide_per_then_is_member",
       "mb/neg/slice_then_is_member",
       "mb/neg/distinct_then_is_member",
       "mb/neg/group_count_then_narrow",
+      "mb/neg/slice_then_narrow_opt",
+      "mb/neg/distinct_then_narrow_opt",
+      "mb/neg/group_count_then_narrow_opt",
     ],
     prefixes: {
-      "mb/pos/": 28,
-      "mb/neg/": 10,
+      "mb/pos/": 29,
+      "mb/neg/": 13,
     },
   },
   repr_wire: {
@@ -1337,6 +1350,16 @@ function runVerifierSelfTest() {
     });
     rdb.close();
     return errs;
+  });
+
+  // 19 (21st injection): optional trait narrow leaks non-trait subset value instead of NULL
+  expectFailMatch("mb_narrow_opt_leaks_non_trait", "mb/pos/narrow_opt_partial_subset expected=", () => {
+    const fakeCases = {
+      member_barrier: [
+        { id: "mb/pos/narrow_opt_partial_subset", sql_obs: "SELECT id AS c0, id AS c1 FROM t_mnet UNION ALL SELECT id AS c0, id AS c1 FROM t_mpon" },
+      ],
+    };
+    return runIndependentGoldenChecks(fakeCases);
   });
 
   console.log("\nProof Oracle Verifier Fault-Injection Self-Test");

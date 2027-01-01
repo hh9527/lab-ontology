@@ -658,4 +658,178 @@ unionset ALL_ITEMS of Identifiable {
   console.log("[review22] 7. 9-level L9 direct scan/key inherit/role inherit/unionset is_member: PASS");
 }
 
-console.log("[review20] ALL 7 REVIEW-20/22 SOUNDNESS CHECKS PASSED");
+// =========================================================================
+// 8. Optional trait narrowing (?Trait): row preservation, nullability,
+//    partial-subset non-leakage (PON_SPLITTER -> NULL), guarded impl,
+//    and rejection of '?' outside narrow(...).
+// =========================================================================
+{
+  const depotSrc = fs.readFileSync(path.join(LAB_ROOT, "test-cases", "05-trait", "depot.onto"), "utf8");
+  const depotRes = compileGroup("depot", depotSrc, [
+    {
+      file: "opt_count.dari",
+      source: `data result = query! { from(depot::PLACES as p) |> narrow(depot::Place + ?depot::Regional) |> count() };`,
+    },
+    {
+      file: "opt_proj.dari",
+      source: `data result = query! { from(depot::PLACES as p) |> narrow(depot::Place + ?depot::Regional) |> project({ id: p.place_id, region: p.region }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "opt_standalone.dari",
+      source: `data result = query! { from(depot::PLACES as p) |> narrow(?depot::Regional) |> project({ id: p.place_id, region: p.region }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "opt_reject_outside.dari",
+      source: `data result = query! { from(depot::PLACES as p) |> project({ id: p.place_id, bad: ?p.region }) };`,
+    },
+  ]);
+
+  const depotDb = new DatabaseSync(":memory:");
+  depotDb.exec(`
+    CREATE TABLE wh_base (wh_key TEXT PRIMARY KEY, region_txt TEXT, storage_cd TEXT, parent_key TEXT, internal_tag TEXT);
+    CREATE TABLE rack_base (rack_key TEXT PRIMARY KEY, owner_key TEXT, rack_cd INTEGER);
+    INSERT INTO wh_base VALUES ('w1', 'north', 'C', NULL, 's1'), ('w2', 'south', 'A', NULL, 's2');
+    INSERT INTO rack_base VALUES ('r1', 'w1', 9), ('r2', 'w2', 3);
+  `);
+
+  const cntRow = depotDb.prepare(getPlan(depotRes.get("opt_count.dari")).plan.sql).get();
+  assert.equal(Number(Object.values(cntRow)[0]), 4, "depot narrow(Place + ?Regional) must keep all 4 rows");
+
+  const expectedPlaces = [
+    ["r1", null],
+    ["r2", null],
+    ["w1", "north"],
+    ["w2", "south"],
+  ];
+  const projRows = depotDb.prepare(getPlan(depotRes.get("opt_proj.dari")).plan.sql).all().map((r) => [r.id, r.region]);
+  assert.deepEqual(projRows, expectedPlaces, "depot narrow(Place + ?Regional) project mismatch");
+
+  const standaloneRows = depotDb.prepare(getPlan(depotRes.get("opt_standalone.dari")).plan.sql).all().map((r) => [r.id, r.region]);
+  assert.deepEqual(standaloneRows, expectedPlaces, "depot standalone narrow(?Regional) mismatch");
+
+  const optReject = depotRes.get("opt_reject_outside.dari");
+  assert.notEqual(optReject?.batch?.accepted, true, "'?' outside narrow(...) must be rejected");
+  const optRejectStr = JSON.stringify(optReject ?? {});
+  assert.ok(optRejectStr.includes("?") || optRejectStr.includes("syntax"), `unexpected opt_reject_outside error: ${optRejectStr}`);
+  depotDb.close();
+
+  const optOnto = `
+ontology r20opt;
+
+domain PonCls {
+  term OLT;
+  term ONU;
+  term SPL;
+}
+
+default codec for PonCls : Text {
+  OLT = "OLT";
+  ONU = "ONU";
+  SPL = "SPL";
+}
+
+domain FlagTag {
+  term Y;
+  term N;
+}
+
+default codec for FlagTag : Text {
+  Y = "Y";
+  N = "N";
+}
+
+dataset NET_DEV from "t_onet" {
+  id: Text from "id";
+  sortable id;
+  flag: FlagTag from "flag";
+  policy flag(filter, group);
+  grain(id);
+}
+
+dataset PON_DEV from "t_opon" {
+  id: Text from "id";
+  sortable id;
+  cls: PonCls from "cls";
+  policy cls(filter, group);
+  grain(id);
+}
+
+subset PON_OLT of PON_DEV where cls == OLT;
+subset PON_ONU of PON_DEV where cls == ONU;
+subset FLAGGED_NET of NET_DEV where flag == Y;
+
+trait BaseDev {
+  id: Text;
+  grain(id);
+}
+
+trait IsManaged {
+  alarm_ref: Text;
+}
+
+trait Flagged {
+  tag: Text;
+}
+
+impl BaseDev for NET_DEV { id = id; }
+impl BaseDev for PON_DEV { id = id; }
+impl IsManaged for NET_DEV { alarm_ref = id; }
+impl IsManaged for PON_OLT { alarm_ref = id; }
+impl IsManaged for PON_ONU { alarm_ref = id; }
+impl Flagged for FLAGGED_NET { tag = id; }
+
+unionset ALL_DEV of BaseDev {
+  member NET_DEV;
+  member PON_DEV;
+}
+`;
+  const optRes = compileGroup("r20opt", optOnto, [
+    {
+      file: "partial_subset.dari",
+      source: `data result = query! { from(r20opt::ALL_DEV as d) |> narrow(?r20opt::IsManaged) |> project({ id: d.id, ref: d.alarm_ref }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "guarded_concrete.dari",
+      source: `data result = query! { from(r20opt::NET_DEV as n) |> narrow(?r20opt::Flagged) |> project({ id: n.id, tag: n.tag }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "absent_concrete.dari",
+      source: `data result = query! { from(r20opt::PON_DEV as p) |> narrow(?r20opt::Flagged) |> project({ id: p.id, tag: p.tag }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+  ]);
+
+  const optDb = new DatabaseSync(":memory:");
+  optDb.exec(`
+    CREATE TABLE t_onet (id TEXT PRIMARY KEY, flag TEXT);
+    CREATE TABLE t_opon (id TEXT PRIMARY KEY, cls TEXT);
+    INSERT INTO t_onet VALUES ('n1', 'Y'), ('n2', 'N');
+    INSERT INTO t_opon VALUES ('o1', 'OLT'), ('u1', 'ONU'), ('s1', 'SPL');
+  `);
+
+  const psRows = optDb.prepare(getPlan(optRes.get("partial_subset.dari")).plan.sql).all().map((r) => [r.id, r.ref]);
+  assert.deepEqual(psRows, [
+    ["n1", "n1"],
+    ["n2", "n2"],
+    ["o1", "o1"],
+    ["s1", null],
+    ["u1", "u1"],
+  ], `partial-subset narrow(?IsManaged) leaked or dropped PON_SPLITTER: ${JSON.stringify(psRows)}`);
+
+  const gcRows = optDb.prepare(getPlan(optRes.get("guarded_concrete.dari")).plan.sql).all().map((r) => [r.id, r.tag]);
+  assert.deepEqual(gcRows, [
+    ["n1", "n1"],
+    ["n2", null],
+  ], `guarded narrow(?Flagged) on concrete ds mismatch: ${JSON.stringify(gcRows)}`);
+
+  const acRows = optDb.prepare(getPlan(optRes.get("absent_concrete.dari")).plan.sql).all().map((r) => [r.id, r.tag]);
+  assert.deepEqual(acRows, [
+    ["o1", null],
+    ["s1", null],
+    ["u1", null],
+  ], `absent narrow(?Flagged) on concrete ds mismatch: ${JSON.stringify(acRows)}`);
+
+  optDb.close();
+  console.log("[?Trait] 8. depot + partial-subset PON_SPLITTER + guarded + absent concrete SQLite E2E: PASS");
+}
+
+console.log("[review20] ALL 8 REVIEW-20/22/?TRAIT SOUNDNESS CHECKS PASSED");
