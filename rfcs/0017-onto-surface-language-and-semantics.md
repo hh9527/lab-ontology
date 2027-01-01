@@ -222,7 +222,9 @@ dataset ITEM = table "tbl_item" {
 - **`relation` 留在内部、对外只暴露 `role`**：顶层 `relation` 保留在 `.onto` 内部以承载复合键、优先级与守卫；对外在两侧 `dataset` 卡片对称暴露 `role <name>: Target[?|*|+]`、守卫与联合臂覆盖（`mapped` / `absent` / `unmodeled`）
 - **顺手清理 3 项历史噪声**：关系名改为可选（仅被 `via` 引用时必须命名）；合并 `roles(none, none)` 的重复声明；关系 `where` 守卫里的魔法字符串（如 `"ne.category.fatap"`）逐步替换为具名 `term`
 
-## 8. 源语言与对外精简视图对照
+## 8. 源语言与经证明签发的公开视图（`pub-<name>.onto`）
+
+开发者只维护一份权威源 `.onto`；`ontoc` 完成降级与证明后，通过 `emit_public_onto` 自动裁切导出**公开契约视图**（可直接进入 Agent 提示词，也供 `dari_inspect` 与编辑器 Hover 切片复用）。
 
 源语言（`.onto`）：
 
@@ -237,8 +239,8 @@ domain NodeState = Normal | Offline {
 }
 
 dataset ROUTER = table "tbl_router" {
-    @filter @orderable @dimension id: Text from "router_id";
-    @filter @dimension status: NodeState from "status";
+    @orderable @dimension id: Text from "router_id";
+    @dimension status: NodeState from "status";
     _flag: Text from "flag";
     grain(id);
 };
@@ -250,25 +252,34 @@ dataset ALL_NODES = unionset of BaseNode {
 relation ALL_NODES.id -> ALERT.node_id optional roles(alerts, owner_node);
 ```
 
-对外精简视图（`dari_inspect` 与编辑器 LSP Hover 共用，剥离物理表列、`codec`、`_` 私有与 `impl` 映射体，同时保留影响可写性的具名 `domain` 身份与条件授权来源）：
+公开视图（`pub-<name>.onto`）裁切规则：
+
+1. **剥离实现与私有细节**：移除 `table` / `from` / `codec` / `where` / `member` / `via` / `= expr` / `impl { ... }` 映射体、所有 `_` 前缀的私有数据集、字段与角色，以及历史冗余 `@calculations(...)`
+2. **保留 `dataset` 本体，不拆人工 `*Row` 壳 Trait**：直接输出 `dataset X : T1 + ?U1 { ... };`；具公开父级的 `subset` 写为 `dataset SUB : PARENT + ... { ... };`，仅输出相对父级增强的 Trait、字段、断言与角色
+3. **只输出证明核定后的唯一能力真值**：文首约定“非 `@ref_only` 标量默认允许等值过滤”，默认省略 `@filter`，仅在禁过滤时输出 `@no_filter`；严格依据 `StaticModel` 权威位输出 `@dimension` / `@dimension(p1, ...)` / `@time_dimension(min: ...)` / `@orderable` / `@ref_only` / `@allow(...)` / `@additive(...)`，内置数值单位直接作为类型名输出而省略冗余 `@unit(...)`
+4. **正式 `term` / `domain` 与超大枚举折叠**：语义并集输出 `term U = A | B;`；被公开字段引用的具名 `domain` 输出 `domain D = T1 | T2 [ordered];`（无 `codec`）；匿名内联值域直接展开在字段上（`A | B` / `(A | B)?`）；成员数超过阈值（提示词默认 `12`）的超大枚举折叠为合法注释占位（`/* +N more, use info D */`），完整展开走 `--full-enums`
 
 ```onto
-dataset ALL_NODES = unionset(ROUTER, SENSOR) {
-    // support traits BaseNode, ?WithFan;
-    role site: SITE;          // mapped: ROUTER, SENSOR
-    role uplink_site: SITE?;  // mapped: ROUTER | absent: SENSOR
-    role alerts: ALERT*;      // mapped: ROUTER | unmodeled: SENSOR
+/* Certified public ontology view. Non-@ref_only scalars allow equality filter unless @no_filter.
+ * Dataset header lists guaranteed (T) and conditional/partial (?U) traits. */
+ontology demo;
 
-    @filter @orderable @dimension id: Text;
-    @filter(conditional[ROUTER]) @orderable(conditional[ROUTER]) @dimension region: Text;
-    @filter @dimension status: NodeState; // Normal | Offline
-    @filter @dimension kind: KindA | KindB; // anonymous local value set
+// ── Datasets ──
 
+dataset ALL_NODES : BaseNode + ?WithFan {
+    @orderable @dimension id: Text;
+    @dimension status: NodeState;
+    @dimension kind: KindA | KindB;
     grain(id);
-};
-```
 
-值域与能力展示规则：具名 `domain` 保留类型名以明确跨列 `==` 比较边界（无需暴露物理 `codec`），成员数 `<= 10` 时在行尾附带展开值列表（`// Normal | Offline`），超过 `10` 项时保留具名折叠（如 `manufacturer: Manufacturer?; // 118 terms`）；匿名内联值域直接展开为 `KindA | KindB`；含条件的过滤、排序与归约授权均显式保留条件来源（如 `conditional[ROUTER]`）。
+    role alerts: ALERT*;
+};
+
+// ── Terms & Domains ──
+
+domain NodeState = Normal | Offline;
+domain Manufacturer = Huawei | Cisco | H3C | Zte | Dell | Lenovo /* +112 more, use info Manufacturer */;
+```
 
 ## 9. 兼容性、迁移路径与验收判据
 
