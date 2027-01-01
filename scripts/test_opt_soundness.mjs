@@ -384,4 +384,51 @@ function runRows(db, qObj, label) {
   console.log("[opt-soundness] #7 UNION ALL swapped column positions PASSED");
 }
 
+// ---------------------------------------------------------------------------
+// #8 Certified LeftUnique dead LEFT JOIN elimination (D1-002 / D1-035 + 1:N guard)
+// ---------------------------------------------------------------------------
+{
+  const { createIntegration } = await import(
+    path.join(UMBRELLA, "vendors", "dari", "packages", "dari-model", "src", "dari-integration.ts")
+  );
+  const icWasm = path.join(UMBRELLA, "dist", "dari_ic.wasm");
+  const compiler = await createIntegration({ model: icWasm, dialect: "Sqlite" });
+  try {
+    const d1002Src = fs.readFileSync(path.join(UMBRELLA, "exam/questions/D1/D1-002.dari"), "utf8");
+    const d1002Sql = compiler.compileWithSummary(d1002Src).artifact.manifest.plans.total.plan.sql;
+    assert.ok(!d1002Sql.includes("LEFT JOIN"), `Expected 0 LEFT JOIN in D1-002:\n${d1002Sql}`);
+
+    const d1035Src = fs.readFileSync(path.join(UMBRELLA, "exam/questions/D1/D1-035.dari"), "utf8");
+    const d1035Sql = compiler.compileWithSummary(d1035Src).artifact.manifest.plans.fans.plan.sql;
+    assert.ok(!/_j\d+_\d+/.test(d1035Sql), `Expected 0 _j* LEFT JOINs in D1-035:\n${d1035Sql}`);
+
+    const db = new DatabaseSync(":memory:");
+    db.exec(`
+      CREATE TABLE "EnterpriseSlot" ("id" TEXT, "functionType" TEXT, "unifiedHealthStatus" INTEGER, "refParentNE" TEXT);
+      CREATE TABLE "PhysicalServerPSU" ("id" TEXT, "unifiedHealthStatus" INTEGER, "parentResId" TEXT);
+      CREATE TABLE "SYS_PowerSupply" ("id" TEXT, "unifiedHealthStatus" INTEGER, "parentResId" TEXT);
+      INSERT INTO "EnterpriseSlot" VALUES ('n1', 'PWR', 1, 'missing-ne'), ('n2', 'FAN', 1, 'missing-ne'), ('n3', 'PWR', 2, 'missing-ne');
+      INSERT INTO "PhysicalServerPSU" VALUES ('s1', 1, 'missing-srv');
+      INSERT INTO "SYS_PowerSupply" VALUES ('t1', 1, 'missing-sto');
+    `);
+    const cnt = Number(Object.values(db.prepare(d1002Sql).get())[0]);
+    assert.equal(cnt, 3, `Expected D1-002 count=3 without _j* joins, got ${cnt}\nSQL: ${d1002Sql}`);
+    db.close();
+  } finally {
+    await compiler.close();
+  }
+
+  // Confirm 1:N fan-out Left join is strictly preserved by sql_opt_oracle
+  const optWasm = path.join(LAB_ROOT, "dist", "sql_opt_oracle_runner.wasm");
+  const { TeloraWasmGc } = await import(
+    path.join(UMBRELLA, "vendors", "dari", "packages", "dari-model", "src", "telora-wasm-gc.mjs")
+  );
+  const rt = new TeloraWasmGc(fs.readFileSync(optWasm), fs.readFileSync(HOST_WASM));
+  const resp = rt.request("oracle/sql", { method: "left_join_prune", input: {} });
+  assert.equal(Boolean(resp.error), false, `left_join_prune failed: ${JSON.stringify(resp.diagnostics)}`);
+  const neg0 = (resp.ok.cases ?? []).find((x) => x.id === "left_join_prune/neg_fanout=0");
+  assert.ok(neg0 && neg0.sql_opt.includes("LEFT JOIN"), "Uncertified 1:N LEFT JOIN must be preserved");
+  console.log("[opt-soundness] #8 Certified LeftUnique elimination (D1-002/D1-035 + 1:N guard) PASSED");
+}
+
 console.log("[opt-soundness] ALL CHECKS PASSED");

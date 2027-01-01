@@ -95,19 +95,43 @@ function buildOracleWasm() {
   }
 }
 
-function makeDb(name, rowsA, rowsB) {
+function makeDb(name, rowsA, rowsB, dimRows = [], parentRows = [], fanRows = []) {
   const db = new DatabaseSync(":memory:");
   db.exec(`
     CREATE TABLE t_a (city TEXT, seq INTEGER, grp TEXT, val INTEGER);
     CREATE TABLE t_b (city TEXT, seq INTEGER, grp TEXT, val INTEGER);
     CREATE TABLE t_ref (k TEXT, x INTEGER);
+    CREATE TABLE t_dim (k TEXT PRIMARY KEY, label TEXT, p_k TEXT);
+    CREATE TABLE t_parent (pk TEXT PRIMARY KEY, pname TEXT);
+    CREATE TABLE t_fan (k TEXT, tag TEXT);
   `);
   const insA = db.prepare("INSERT INTO t_a VALUES (?, ?, ?, ?)");
   const insB = db.prepare("INSERT INTO t_b VALUES (?, ?, ?, ?)");
+  const insD = db.prepare("INSERT INTO t_dim VALUES (?, ?, ?)");
+  const insP = db.prepare("INSERT INTO t_parent VALUES (?, ?)");
+  const insF = db.prepare("INSERT INTO t_fan VALUES (?, ?)");
   for (const r of rowsA) insA.run(...r);
   for (const r of rowsB) insB.run(...r);
+  for (const r of dimRows) insD.run(...r);
+  for (const r of parentRows) insP.run(...r);
+  for (const r of fanRows) insF.run(...r);
   return { name, db };
 }
+
+const DEFAULT_DIMS = [
+  ["bj", "Beijing", "north"],
+  ["sh", "Shanghai", "east"],
+  ["gz", "Guangzhou", null],
+];
+const DEFAULT_PARENTS = [
+  ["north", "NorthRegion"],
+  ["east", "EastRegion"],
+];
+const DEFAULT_FANS = [
+  ["bj", "f1"],
+  ["bj", "f2"],
+  ["sh", "f3"],
+];
 
 const DBS = [
   makeDb("empty", [], []),
@@ -129,12 +153,18 @@ const DBS = [
       ["gz", 1, null, null],
       [null, 1, null, 10],
       ["sh", 2, "sh", 5],
-    ]
+    ],
+    DEFAULT_DIMS,
+    DEFAULT_PARENTS,
+    DEFAULT_FANS
   ),
   makeDb(
     "single_null",
     [[null, null, null, null]],
-    [[null, null, null, null]]
+    [[null, null, null, null]],
+    DEFAULT_DIMS,
+    DEFAULT_PARENTS,
+    DEFAULT_FANS
   ),
   makeDb(
     "all_equal_city",
@@ -146,7 +176,10 @@ const DBS = [
     [
       ["bj", 1, "a", 10],
       ["bj", 4, "d", 40],
-    ]
+    ],
+    DEFAULT_DIMS,
+    DEFAULT_PARENTS,
+    DEFAULT_FANS
   ),
 ];
 
@@ -178,7 +211,7 @@ const { TeloraWasmGc } = await import(
 );
 const rt = new TeloraWasmGc(fs.readFileSync(ORACLE_WASM), fs.readFileSync(HOST_WASM));
 
-const FAMILIES = ["prune", "fold", "rewrite", "dedup", "plan_linear", "plan_dag", "viewport", "scalar_chain", "case_union"];
+const FAMILIES = ["prune", "fold", "rewrite", "dedup", "plan_linear", "plan_dag", "viewport", "scalar_chain", "case_union", "left_join_prune"];
 const VIEWPORT_WINDOWS = [
   { label: "w2_0", lim: "2", off: "0" },
   { label: "w10_1", lim: "10", off: "1" },
