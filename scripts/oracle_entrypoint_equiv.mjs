@@ -144,7 +144,7 @@ export function verifyTypedMapRows(ctx, expectedRows, actualRows, ordered = true
 }
 
 // =========================================================================
-// Fault-injection self-test (5/5 targeted injections)
+// Fault-injection self-test (6/6 targeted injections)
 // =========================================================================
 
 function runSelfTest() {
@@ -156,12 +156,22 @@ function runSelfTest() {
     results.push({ name, ok, msg: errs.length === 0 ? "NOT CAUGHT (returned 0 errors)" : joined });
   }
 
-  // 1. missed_guard: collapsed query leaks flag='N' and flag=NULL rows
-  expectCaught("missed_guard", "extra=[\"n2\",\"N\"]", () =>
+  // 1. missed_subset_guard: collapsed query drops subset restriction and leaks flag='N' / NULL rows
+  expectCaught("missed_subset_guard", "extra=[\"n2\",\"N\"]", () =>
     verifyGuardRows(
       { model: "model_req_opt", entrypoint: "ALL_DEV|>narrow(GuardedCap)" },
       [["n1", "Y"]],
       [["n1", "Y"], ["n2", "N"], ["n3", null]],
+      true
+    )
+  );
+
+  // 1b. missed_impl_guard: collapsed query drops direct Trait impl guard and leaks flag='N' / NULL rows
+  expectCaught("missed_impl_guard", "extra=[\"n2\",20],[\"n3\",30]", () =>
+    verifyGuardRows(
+      { model: "model_req_opt", entrypoint: "ALL_DEV|>narrow(DirectGuardedCap)" },
+      [["n1", 10], ["n4", null]],
+      [["n1", 10], ["n2", 20], ["n3", 30], ["n4", null]],
       true
     )
   );
@@ -533,10 +543,12 @@ subset GUARDED_NET of NET_DEV where flag == Y;
 
 trait BaseDev { id: Text; grain(id); }
 trait GuardedCap { gval: Integer?; }
+trait DirectGuardedCap { dgval: Integer?; }
 
 impl BaseDev for NET_DEV { id = id; }
 impl BaseDev for PON_DEV { id = id; }
 impl GuardedCap for GUARDED_NET { gval = val; }
+impl DirectGuardedCap for NET_DEV where "$alias.flag = 'Y'" { dgval = val; }
 
 unionset ALL_DEV of BaseDev { member NET_DEV; member PON_DEV; }
 `;
@@ -550,6 +562,10 @@ unionset ALL_DEV of BaseDev { member NET_DEV; member PON_DEV; }
     { file: "all_req_rows.dari", source: `data result = query! { from(eo2::ALL_DEV as x) |> narrow(eo2::GuardedCap) |> project({ id: x.id, gval: x.gval }) |> order_by(asc($.id)) |> top(10) };` },
     { file: "all_req_const.dari", source: `data result = query! { from(eo2::ALL_DEV as x) |> narrow(eo2::GuardedCap) |> project({ c: 1 }) |> count() };` },
     { file: "all_opt_rows.dari", source: `data result = query! { from(eo2::ALL_DEV as x) |> narrow(?eo2::GuardedCap) |> project({ id: x.id, gval: x.gval }) |> order_by(asc($.id)) |> top(10) };` },
+    { file: "net_direct_guard_rows.dari", source: `data result = query! { from(eo2::NET_DEV as x) |> narrow(eo2::DirectGuardedCap) |> project({ id: x.id, dgval: x.dgval }) |> order_by(asc($.id)) |> top(10) };` },
+    { file: "all_direct_guard_rows.dari", source: `data result = query! { from(eo2::ALL_DEV as x) |> narrow(eo2::DirectGuardedCap) |> project({ id: x.id, dgval: x.dgval }) |> order_by(asc($.id)) |> top(10) };` },
+    { file: "all_direct_guard_const.dari", source: `data result = query! { from(eo2::ALL_DEV as x) |> narrow(eo2::DirectGuardedCap) |> project({ c: 1 }) |> count() };` },
+    { file: "all_direct_guard_opt.dari", source: `data result = query! { from(eo2::ALL_DEV as x) |> narrow(?eo2::DirectGuardedCap) |> project({ id: x.id, dgval: x.dgval }) |> order_by(asc($.id)) |> top(10) };` },
   ]);
 
   // Pure JS 3VL ground truth: guard is strictly row.flag === 'Y' (n4 has flag='Y' AND val=null -> KEPT!)
@@ -564,6 +580,10 @@ unionset ALL_DEV of BaseDev { member NET_DEV; member PON_DEV; }
     ["all_req_rows", "all_req_rows.dari", ["id", "gval"], expReq],
     ["all_req_const", "all_req_const.dari", ["count"], [[expReq.length]]],
     ["all_opt_rows", "all_opt_rows.dari", ["id", "gval"], expOpt],
+    ["net_direct_guard_rows", "net_direct_guard_rows.dari", ["id", "dgval"], expReq],
+    ["all_direct_guard_rows", "all_direct_guard_rows.dari", ["id", "dgval"], expReq],
+    ["all_direct_guard_const", "all_direct_guard_const.dari", ["count"], [[expReq.length]]],
+    ["all_direct_guard_opt", "all_direct_guard_opt.dari", ["id", "dgval"], expOpt],
   ]) {
     const a = getAccepted(res.get(file));
     if (!a.accepted) {

@@ -37,11 +37,18 @@ const CAP_RUNNER_LIB = loadCapRunnerLib();
 
 const MUTANTS = [
   {
-    name: "missed_guard",
+    name: "missed_subset_guard",
     file: "onto/src/proof.telora",
     target: "let next_arm_subsets = array::filter(kept_entries, fn(e) { array::length(e.1) > 0 });",
     replacement: "let next_arm_subsets = [].ty!(Array((Int, Array(Int))));",
     expectSubstrs: ["eo2/all_req_const", "missing=[2] extra=[4]"],
+  },
+  {
+    name: "missed_impl_guard",
+    file: "onto/src/proof.telora",
+    target: "let arm_guards = arm_guards_for(next_arm_guards, arm_idx);",
+    replacement: "let arm_guards = [].ty!(Array(Int));",
+    expectSubstrs: ["eo2/all_direct_guard_rows", 'extra=["n2",20],["n3",30]'],
   },
   {
     name: "ref_only_key_upgrade",
