@@ -554,6 +554,51 @@ def expr_contains_agg: Fn(Expr) -> Bool = fn(expr) {
     }
 };
 
+// Same-scope window check: does NOT descend into Exists / ScalarSubquery.
+def expr_contains_window: Fn(Expr) -> Bool = fn(expr) {
+    match expr {
+        Expr::WindowRowNumber(_) => True,
+        Expr::Col(_) => False,
+        Expr::Star(_) => False,
+        Expr::Lit(_) => False,
+        Expr::Param(_) => False,
+        Expr::Raw(_) => False,
+        Expr::Exists(_) => False,
+        Expr::ScalarSubquery(_) => False,
+        Expr::Logical(p) => array::any(p.1, fn(a) { expr_contains_window(a) }),
+        Expr::Physical(p) => array::any(p.1, fn(a) { expr_contains_window(a) }),
+        Expr::Agg(t) => match t.1 { Some(a) => expr_contains_window(a), None => False },
+        Expr::Case(t) =>
+            (match t.0 { Some(s) => expr_contains_window(s), None => False })
+            || array::any(t.1, fn(wt) { expr_contains_window(wt.0) || expr_contains_window(wt.1) })
+            || (match t.2 { Some(el) => expr_contains_window(el), None => False }),
+    }
+};
+
+// Same-scope column reference count (exact alias + unquoted ident match, case-insensitive).
+def expr_count_col_ref: Fn(Expr, String, String) -> Int = fn(expr, alias, name_lc) {
+    match expr {
+        Expr::Col(p) =>
+            if p.0 == alias && ascii_lower(unquote_ident(p.1)) == name_lc { 1 } else { 0 },
+        Expr::Star(_) => 0,
+        Expr::Lit(_) => 0,
+        Expr::Param(_) => 0,
+        Expr::Raw(_) => 0,
+        Expr::Exists(_) => 0,
+        Expr::ScalarSubquery(_) => 0,
+        Expr::Logical(p) => array::fold(p.1, 0, fn(acc, a) { acc + expr_count_col_ref(a, alias, name_lc) }),
+        Expr::Physical(p) => array::fold(p.1, 0, fn(acc, a) { acc + expr_count_col_ref(a, alias, name_lc) }),
+        Expr::Agg(t) => match t.1 { Some(a) => expr_count_col_ref(a, alias, name_lc), None => 0 },
+        Expr::WindowRowNumber(p) =>
+            array::fold(p.0, 0, fn(acc, e) { acc + expr_count_col_ref(e, alias, name_lc) })
+            + array::fold(p.1, 0, fn(acc, oi) { acc + expr_count_col_ref(oi.expr, alias, name_lc) }),
+        Expr::Case(t) =>
+            (match t.0 { Some(s) => expr_count_col_ref(s, alias, name_lc), None => 0 })
+            + array::fold(t.1, 0, fn(acc, wt) { acc + expr_count_col_ref(wt.0, alias, name_lc) + expr_count_col_ref(wt.1, alias, name_lc) })
+            + (match t.2 { Some(el) => expr_count_col_ref(el, alias, name_lc), None => 0 }),
+    }
+};
+
 // Same-scope unqualified column or raw check: does NOT descend into Exists / ScalarSubquery.
 def expr_has_unqualified_col_or_raw: Fn(Expr) -> Bool = fn(expr) {
     match expr {
@@ -1169,6 +1214,1174 @@ def match_wrapper_items: Fn(Array(SelectItem), Array(SelectItem), String) -> Opt
         }
     };
 
+// ---------- CASE Compaction, Predicate Inversion, UNION ALL Pushdown & JS Wire Decode ----------
+
+type NormalizedLitCase = struct {
+    scrut: Expr,
+    pairs: Array((Lit, Lit)),
+    else_lit: Lit,
+    had_else: Bool,
+};
+
+type LitPredKind = enum {
+    Eq(Lit),
+    Ne(Lit),
+    In(Array(Lit)),
+    NotIn(Array(Lit)),
+    IsNull,
+    IsNotNull,
+};
+
+type PredInvertRes = enum {
+    AlwaysTrue,
+    AlwaysFalse,
+    Cond(Expr),
+};
+
+pub type ColWireDecode = struct {
+    col_name: String,
+    wire_kind: String,
+    entries: Array((String, String)),
+    fallback: Option(String),
+};
+
+def lit_eq: Fn(Lit, Lit) -> Bool = fn(a, b) {
+    match (a, b) {
+        (Lit::Null, Lit::Null) => True,
+        (Lit::Bool(x), Lit::Bool(y)) => x == y,
+        (Lit::Int(x), Lit::Int(y)) => x == y,
+        (Lit::Real(x), Lit::Real(y)) => x == y,
+        (Lit::Str(x), Lit::Str(y)) => x == y,
+        _ => False,
+    }
+};
+
+def lit_is_non_null_key: Fn(Lit) -> Bool = fn(l) {
+    match l {
+        Lit::Str(_) => True,
+        Lit::Int(_) => True,
+        Lit::Bool(_) => True,
+        _ => False,
+    }
+};
+
+def lit_is_const_target: Fn(Lit) -> Bool = fn(l) {
+    match l {
+        Lit::Null => True,
+        Lit::Str(_) => True,
+        Lit::Int(_) => True,
+        Lit::Bool(_) => True,
+        _ => False,
+    }
+};
+
+def lit_key_kind: Fn(Lit) -> Int = fn(l) {
+    match l {
+        Lit::Str(_) => 1,
+        Lit::Int(_) => 2,
+        Lit::Bool(_) => 3,
+        Lit::Null => 0,
+        Lit::Real(_) => 4,
+    }
+};
+
+def lit_kind_and_str: Fn(Lit) -> Option((String, String)) = fn(l) {
+    match l {
+        Lit::Str(s) => Some(("String", s)),
+        Lit::Int(n) => Some(("Int", `\{n}`)),
+        _ => None.ty!(Option((String, String))),
+    }
+};
+
+def col_expr_eq: Fn(Expr, Expr) -> Bool = fn(a, b) {
+    match (a, b) {
+        (Expr::Col(pa), Expr::Col(pb)) => pa.0 == pb.0 && unquote_ident(pa.1) == unquote_ident(pb.1),
+        _ => False,
+    }
+};
+
+def dedup_case_pairs_first_wins: Fn(Array((Lit, Lit))) -> Array((Lit, Lit)) = fn(pairs) {
+    array::fold(pairs, [].ty!(Array((Lit, Lit))), fn(acc, p) {
+        if array::any(acc, fn(existing) { lit_eq(existing.0, p.0) }) {
+            acc
+        } else {
+            array::push(acc, p)
+        }
+    })
+};
+
+def parse_searched_when_cond: Fn(Expr) -> Option((Expr, Array(Lit))) = fn(cond) {
+    match cond {
+        Expr::Logical(p) => match p.0 {
+            LogicalOp::Eq => if array::length(p.1) == 2 {
+                match (p.1[0], p.1[1]) {
+                    (Expr::Col(c), Expr::Lit(wl)) => if lit_is_non_null_key(wl) {
+                        Some((Expr::Col(c), [wl]))
+                    } else { None.ty!(Option((Expr, Array(Lit)))) },
+                    (Expr::Lit(wl), Expr::Col(c)) => if lit_is_non_null_key(wl) {
+                        Some((Expr::Col(c), [wl]))
+                    } else { None.ty!(Option((Expr, Array(Lit)))) },
+                    _ => None.ty!(Option((Expr, Array(Lit)))),
+                }
+            } else { None.ty!(Option((Expr, Array(Lit)))) },
+            LogicalOp::InList(neg) => if !neg && array::length(p.1) >= 2 {
+                match p.1[0] {
+                    Expr::Col(c) => {
+                        let rhs = array::slice(p.1, 1, array::length(p.1));
+                        let lits = array::fold(rhs, Some([].ty!(Array(Lit))), fn(acc, e) {
+                            match (acc, e) {
+                                (Some(xs), Expr::Lit(wl)) => if lit_is_non_null_key(wl) {
+                                    Some(array::push(xs, wl))
+                                } else { None.ty!(Option(Array(Lit))) },
+                                _ => None.ty!(Option(Array(Lit))),
+                            }
+                        });
+                        match lits {
+                            Some(ws) => if array::length(ws) > 0 { Some((Expr::Col(c), ws)) } else { None.ty!(Option((Expr, Array(Lit)))) },
+                            None => None.ty!(Option((Expr, Array(Lit)))),
+                        }
+                    },
+                    _ => None.ty!(Option((Expr, Array(Lit)))),
+                }
+            } else { None.ty!(Option((Expr, Array(Lit)))) },
+            _ => None.ty!(Option((Expr, Array(Lit)))),
+        },
+        _ => None.ty!(Option((Expr, Array(Lit)))),
+    }
+};
+
+def parse_case_else: Fn(Option(Expr)) -> Option((Lit, Bool)) = fn(else_opt) {
+    match else_opt {
+        None => Some((Lit::Null, False)),
+        Some(Expr::Lit(el)) => if lit_is_const_target(el) {
+            Some((el, True))
+        } else { None.ty!(Option((Lit, Bool))) },
+        _ => None.ty!(Option((Lit, Bool))),
+    }
+};
+
+def extract_lit_case: Fn(Expr) -> Option(NormalizedLitCase) = fn(e) {
+    match e {
+        Expr::Case(t) => if array::length(t.1) == 0 {
+            None.ty!(Option(NormalizedLitCase))
+        } else {
+            match parse_case_else(t.2) {
+                None => None.ty!(Option(NormalizedLitCase)),
+                Some((else_lit, had_else)) => match t.0 {
+                    Some(sc) => match sc {
+                        Expr::Col(_) => {
+                            let parsed = array::fold(t.1, Some([].ty!(Array((Lit, Lit)))), fn(acc, wt) {
+                                match (acc, wt.0, wt.1) {
+                                    (Some(xs), Expr::Lit(wl), Expr::Lit(tl)) =>
+                                        if lit_is_non_null_key(wl) && lit_is_const_target(tl) {
+                                            Some(array::push(xs, (wl, tl)))
+                                        } else {
+                                            None.ty!(Option(Array((Lit, Lit))))
+                                        },
+                                    _ => None.ty!(Option(Array((Lit, Lit)))),
+                                }
+                            });
+                            match parsed {
+                                Some(ps) => {
+                                    let ded = dedup_case_pairs_first_wins(ps);
+                                    if array::length(ded) > 0 {
+                                        Some({ scrut: sc, pairs: ded, else_lit, had_else })
+                                    } else { None.ty!(Option(NormalizedLitCase)) }
+                                },
+                                None => None.ty!(Option(NormalizedLitCase)),
+                            }
+                        },
+                        _ => None.ty!(Option(NormalizedLitCase)),
+                    },
+                    None => {
+                        let parsed = array::fold(t.1, Some((None.ty!(Option(Expr)), [].ty!(Array((Lit, Lit))))), fn(acc, wt) {
+                            match (acc, wt.1) {
+                                (Some((sc_opt, xs)), Expr::Lit(tl)) => if !lit_is_const_target(tl) {
+                                    None.ty!(Option((Option(Expr), Array((Lit, Lit)))))
+                                } else {
+                                    match parse_searched_when_cond(wt.0) {
+                                        None => None.ty!(Option((Option(Expr), Array((Lit, Lit))))),
+                                        Some((c_expr, ws)) => {
+                                            let same_sc = match sc_opt {
+                                                None => True,
+                                                Some(prev) => col_expr_eq(prev, c_expr),
+                                            };
+                                            if !same_sc {
+                                                None.ty!(Option((Option(Expr), Array((Lit, Lit)))))
+                                            } else {
+                                                let next_xs = array::fold(ws, xs, fn(a, w) { array::push(a, (w, tl)) });
+                                                let next_sc = match sc_opt {
+                                                    None => Some(c_expr),
+                                                    Some(prev) => Some(prev),
+                                                };
+                                                Some((next_sc, next_xs))
+                                            }
+                                        },
+                                    }
+                                },
+                                _ => None.ty!(Option((Option(Expr), Array((Lit, Lit))))),
+                            }
+                        });
+                        match parsed {
+                            Some((Some(sc), ps)) => {
+                                let ded = dedup_case_pairs_first_wins(ps);
+                                if array::length(ded) > 0 {
+                                    Some({ scrut: sc, pairs: ded, else_lit, had_else })
+                                } else { None.ty!(Option(NormalizedLitCase)) }
+                            },
+                            _ => None.ty!(Option(NormalizedLitCase)),
+                        }
+                    },
+                },
+            }
+        },
+        _ => None.ty!(Option(NormalizedLitCase)),
+    }
+};
+
+def all_pairs_same_wire_kind: Fn(Array((Lit, Lit))) -> Bool = fn(pairs) {
+    if array::length(pairs) == 0 {
+        True
+    } else {
+        let k0 = lit_key_kind(pairs[0].0);
+        array::all(pairs, fn(p) { lit_key_kind(p.0) == k0 })
+    }
+};
+
+def group_case_pairs_by_target: Fn(Array((Lit, Lit))) -> Array((Lit, Array(Lit))) = fn(pairs) {
+    array::fold(pairs, [].ty!(Array((Lit, Array(Lit)))), fn(acc, p) {
+        let found = array::any(acc, fn(g) { lit_eq(g.0, p.1) });
+        if !found {
+            array::push(acc, (p.1, [p.0]))
+        } else {
+            array::map(acc, fn(g) {
+                if lit_eq(g.0, p.1) { (g.0, array::push(g.1, p.0)) } else { g }
+            })
+        }
+    })
+};
+
+def build_compacted_case_whens: Fn(Expr, Array((Lit, Array(Lit)))) -> Array((Expr, Expr)) =
+    fn(scrut, groups) {
+        array::map(groups, fn(g) {
+            let cond = if array::length(g.1) == 1 {
+                bin(LogicalOp::Eq, scrut, Expr::Lit(g.1[0]))
+            } else {
+                Expr::Logical((LogicalOp::InList(False), array::concat([[scrut], array::map(g.1, fn(w) { Expr::Lit(w) })])))
+            };
+            (cond, Expr::Lit(g.0))
+        })
+    };
+
+def compact_case_expr: Fn(Expr) -> Expr = fn(e) {
+    match extract_lit_case(e) {
+        None => e,
+        Some(nc) => if !all_pairs_same_wire_kind(nc.pairs) {
+            e
+        } else {
+            // Safe to drop pairs whose target equals else_lit because extract_lit_case
+            // already deduplicated wire keys keeping first-match priority.
+            let eff_pairs = array::filter(nc.pairs, fn(p) { !lit_eq(p.1, nc.else_lit) });
+            if array::length(eff_pairs) == 0 {
+                Expr::Lit(nc.else_lit)
+            } else {
+                let groups = group_case_pairs_by_target(eff_pairs);
+                if array::length(groups) >= array::length(nc.pairs) {
+                    e
+                } else {
+                    let whens = build_compacted_case_whens(nc.scrut, groups);
+                    let else_opt = if nc.had_else {
+                        Some(Expr::Lit(nc.else_lit))
+                    } else {
+                        None.ty!(Option(Expr))
+                    };
+                    let cand = Expr::Case((None.ty!(Option(Expr)), whens, else_opt));
+                    if string::byte_len(render_expr(Dialect::Sqlite, cand)) < string::byte_len(render_expr(Dialect::Sqlite, e)) {
+                        cand
+                    } else {
+                        e
+                    }
+                }
+            }
+        },
+    }
+};
+
+def eval_lit_pred: Fn(LitPredKind, Lit) -> Bool = fn(kind, v) {
+    match kind {
+        LitPredKind::Eq(k) => !lit_eq(v, Lit::Null) && lit_eq(v, k),
+        LitPredKind::Ne(k) => !lit_eq(v, Lit::Null) && !lit_eq(v, k),
+        LitPredKind::In(ks) => !lit_eq(v, Lit::Null) && array::any(ks, fn(k) { lit_eq(v, k) }),
+        LitPredKind::NotIn(ks) => !lit_eq(v, Lit::Null) && !array::any(ks, fn(k) { lit_eq(v, k) }),
+        LitPredKind::IsNull => lit_eq(v, Lit::Null),
+        LitPredKind::IsNotNull => !lit_eq(v, Lit::Null),
+    }
+};
+
+def extract_lit_list: Fn(Array(Expr)) -> Option(Array(Lit)) = fn(xs) {
+    let res = array::fold(xs, Some([].ty!(Array(Lit))), fn(acc, e) {
+        match (acc, e) {
+            (Some(out), Expr::Lit(l)) => if lit_is_non_null_key(l) {
+                Some(array::push(out, l))
+            } else { None.ty!(Option(Array(Lit))) },
+            _ => None.ty!(Option(Array(Lit))),
+        }
+    });
+    match res {
+        Some(ls) => if array::length(ls) > 0 { Some(ls) } else { None.ty!(Option(Array(Lit))) },
+        None => None.ty!(Option(Array(Lit))),
+    }
+};
+
+def extract_or_eq_lits: Fn(Array(Expr)) -> Option((Expr, Array(Lit))) = fn(args) {
+    if array::length(args) < 2 {
+        None.ty!(Option((Expr, Array(Lit))))
+    } else {
+        let init: Option((Option(Expr), Array(Lit))) = Some((None.ty!(Option(Expr)), [].ty!(Array(Lit))));
+        let parsed = array::fold(args, init, fn(acc, arg) {
+            match acc {
+                None => None.ty!(Option((Option(Expr), Array(Lit)))),
+                Some((col_opt, lits)) => match arg {
+                    Expr::Logical(lp) => match lp.0 {
+                        LogicalOp::Eq => if array::length(lp.1) == 2 {
+                            let pair_opt = match (lp.1[0], lp.1[1]) {
+                                (Expr::Col(c), Expr::Lit(k)) => if lit_is_non_null_key(k) { Some((Expr::Col(c), [k])) } else { None.ty!(Option((Expr, Array(Lit)))) },
+                                (Expr::Lit(k), Expr::Col(c)) => if lit_is_non_null_key(k) { Some((Expr::Col(c), [k])) } else { None.ty!(Option((Expr, Array(Lit)))) },
+                                _ => None.ty!(Option((Expr, Array(Lit)))),
+                            };
+                            match pair_opt {
+                                None => None.ty!(Option((Option(Expr), Array(Lit)))),
+                                Some((ce, ks)) => match col_opt {
+                                    None => Some((Some(ce), array::concat([lits, ks]))),
+                                    Some(prev) => if col_expr_eq(prev, ce) {
+                                        Some((Some(prev), array::concat([lits, ks])))
+                                    } else { None.ty!(Option((Option(Expr), Array(Lit)))) },
+                                },
+                            }
+                        } else { None.ty!(Option((Option(Expr), Array(Lit)))) },
+                        LogicalOp::InList(neg) => if !neg && array::length(lp.1) >= 2 {
+                            match (lp.1[0], extract_lit_list(array::slice(lp.1, 1, array::length(lp.1)))) {
+                                (Expr::Col(c), Some(ks)) => match col_opt {
+                                    None => Some((Some(Expr::Col(c)), array::concat([lits, ks]))),
+                                    Some(prev) => if col_expr_eq(prev, Expr::Col(c)) {
+                                        Some((Some(prev), array::concat([lits, ks])))
+                                    } else { None.ty!(Option((Option(Expr), Array(Lit)))) },
+                                },
+                                _ => None.ty!(Option((Option(Expr), Array(Lit)))),
+                            }
+                        } else { None.ty!(Option((Option(Expr), Array(Lit)))) },
+                        _ => None.ty!(Option((Option(Expr), Array(Lit)))),
+                    },
+                    _ => None.ty!(Option((Option(Expr), Array(Lit)))),
+                },
+            }
+        });
+        match parsed {
+            Some((Some(ce), lits)) => if array::length(lits) > 0 { Some((ce, lits)) } else { None.ty!(Option((Expr, Array(Lit)))) },
+            _ => None.ty!(Option((Expr, Array(Lit)))),
+        }
+    }
+};
+
+def parse_lit_pred_expr: Fn(Expr) -> Option((Expr, LitPredKind)) = fn(pred) {
+    match pred {
+        Expr::Logical(p) => match p.0 {
+            LogicalOp::Eq => if array::length(p.1) == 2 {
+                match (p.1[0], p.1[1]) {
+                    (lhs, Expr::Lit(k)) => if lit_is_non_null_key(k) { Some((lhs, LitPredKind::Eq(k))) } else { None.ty!(Option((Expr, LitPredKind))) },
+                    (Expr::Lit(k), rhs) => if lit_is_non_null_key(k) { Some((rhs, LitPredKind::Eq(k))) } else { None.ty!(Option((Expr, LitPredKind))) },
+                    _ => None.ty!(Option((Expr, LitPredKind))),
+                }
+            } else { None.ty!(Option((Expr, LitPredKind))) },
+            LogicalOp::Ne => if array::length(p.1) == 2 {
+                match (p.1[0], p.1[1]) {
+                    (lhs, Expr::Lit(k)) => if lit_is_non_null_key(k) { Some((lhs, LitPredKind::Ne(k))) } else { None.ty!(Option((Expr, LitPredKind))) },
+                    (Expr::Lit(k), rhs) => if lit_is_non_null_key(k) { Some((rhs, LitPredKind::Ne(k))) } else { None.ty!(Option((Expr, LitPredKind))) },
+                    _ => None.ty!(Option((Expr, LitPredKind))),
+                }
+            } else { None.ty!(Option((Expr, LitPredKind))) },
+            LogicalOp::InList(neg) => if array::length(p.1) >= 2 {
+                let rhs = array::slice(p.1, 1, array::length(p.1));
+                match extract_lit_list(rhs) {
+                    Some(ls) => Some((p.1[0], if neg { LitPredKind::NotIn(ls) } else { LitPredKind::In(ls) })),
+                    None => None.ty!(Option((Expr, LitPredKind))),
+                }
+            } else { None.ty!(Option((Expr, LitPredKind))) },
+            LogicalOp::Or => match extract_or_eq_lits(flatten_or_expr(pred)) {
+                Some((ce, ls)) => Some((ce, LitPredKind::In(ls))),
+                None => None.ty!(Option((Expr, LitPredKind))),
+            },
+            LogicalOp::IsNull => if array::length(p.1) == 1 {
+                Some((p.1[0], LitPredKind::IsNull))
+            } else { None.ty!(Option((Expr, LitPredKind))) },
+            LogicalOp::IsNotNull => if array::length(p.1) == 1 {
+                Some((p.1[0], LitPredKind::IsNotNull))
+            } else { None.ty!(Option((Expr, LitPredKind))) },
+            _ => None.ty!(Option((Expr, LitPredKind))),
+        },
+        _ => None.ty!(Option((Expr, LitPredKind))),
+    }
+};
+
+def build_positive_wire_cond: Fn(Expr, Array(Lit)) -> PredInvertRes = fn(scrut, wires) {
+    if array::length(wires) == 0 {
+        PredInvertRes::AlwaysFalse
+    } else if array::length(wires) == 1 {
+        PredInvertRes::Cond(bin(LogicalOp::Eq, scrut, Expr::Lit(wires[0])))
+    } else {
+        PredInvertRes::Cond(Expr::Logical((LogicalOp::InList(False), array::concat([[scrut], array::map(wires, fn(w) { Expr::Lit(w) })]))))
+    }
+};
+
+def build_negative_wire_cond: Fn(Expr, Array(Lit)) -> PredInvertRes = fn(scrut, false_wires) {
+    if array::length(false_wires) == 0 {
+        PredInvertRes::AlwaysTrue
+    } else if array::length(false_wires) == 1 {
+        PredInvertRes::Cond(Expr::Logical((LogicalOp::Or, [
+            un(LogicalOp::IsNull, scrut),
+            bin(LogicalOp::Ne, scrut, Expr::Lit(false_wires[0])),
+        ])))
+    } else {
+        PredInvertRes::Cond(Expr::Logical((LogicalOp::Or, [
+            un(LogicalOp::IsNull, scrut),
+            Expr::Logical((LogicalOp::InList(True), array::concat([[scrut], array::map(false_wires, fn(w) { Expr::Lit(w) })]))),
+        ])))
+    }
+};
+
+def invert_case_against_pred: Fn(NormalizedLitCase, LitPredKind) -> (PredInvertRes, Option(Expr)) =
+    fn(nc, kind) {
+        let true_pairs = array::filter(nc.pairs, fn(p) { eval_lit_pred(kind, p.1) });
+        let false_wires = array::flat_map(nc.pairs, fn(p) {
+            if !eval_lit_pred(kind, p.1) { [p.0] } else { [].ty!(Array(Lit)) }
+        });
+        let else_is_true = eval_lit_pred(kind, nc.else_lit);
+        if !else_is_true {
+            let true_wires = array::map(true_pairs, fn(p) { p.0 });
+            let cond_res = build_positive_wire_cond(nc.scrut, true_wires);
+            let simp = if array::length(true_pairs) > 0 {
+                let t0 = true_pairs[0].1;
+                if array::all(true_pairs, fn(p) { lit_eq(p.1, t0) }) {
+                    Some(Expr::Lit(t0))
+                } else if array::length(true_pairs) < array::length(nc.pairs) {
+                    let else_opt = if nc.had_else { Some(Expr::Lit(nc.else_lit)) } else { None.ty!(Option(Expr)) };
+                    Some(Expr::Case((
+                        Some(nc.scrut),
+                        array::map(true_pairs, fn(p) { (Expr::Lit(p.0), Expr::Lit(p.1)) }),
+                        else_opt,
+                    )))
+                } else {
+                    None.ty!(Option(Expr))
+                }
+            } else {
+                None.ty!(Option(Expr))
+            };
+            (cond_res, simp)
+        } else {
+            (build_negative_wire_cond(nc.scrut, false_wires), None.ty!(Option(Expr)))
+        }
+    };
+
+def try_invert_direct_case_pred: Fn(Expr) -> Option(Expr) = fn(pred) {
+    match parse_lit_pred_expr(pred) {
+        None => None.ty!(Option(Expr)),
+        Some((target_e, kind)) => match extract_lit_case(target_e) {
+            None => None.ty!(Option(Expr)),
+            Some(nc) => if !all_pairs_same_wire_kind(nc.pairs) {
+                None.ty!(Option(Expr))
+            } else {
+                match (invert_case_against_pred(nc, kind)).0 {
+                    PredInvertRes::AlwaysTrue => Some(bin(LogicalOp::Eq, lit_int(1), lit_int(1))),
+                    PredInvertRes::AlwaysFalse => Some(bin(LogicalOp::Eq, lit_int(1), lit_int(0))),
+                    PredInvertRes::Cond(c) => Some(c),
+                }
+            },
+        },
+    }
+};
+
+def flatten_and_exprs: Fn(Array(Expr)) -> Array(Expr) = fn(ws) {
+    array::flat_map(ws, fn(w) {
+        match w {
+            Expr::Logical(p) => match p.0 {
+                LogicalOp::And => flatten_and_exprs(p.1),
+                _ => [w],
+            },
+            _ => [w],
+        }
+    })
+};
+
+def extract_union_from_source: Fn(FromSource) -> Option((Array(UnionArm), String, Bool)) = fn(src) {
+    match src {
+        FromSource::Union(p) => Some((p.0, p.1, False)),
+        FromSource::Subquery(p) => match p.0 {
+            QueryNode::Union(arms) => Some((arms, p.1, True)),
+            _ => None.ty!(Option((Array(UnionArm), String, Bool))),
+        },
+        _ => None.ty!(Option((Array(UnionArm), String, Bool))),
+    }
+};
+
+def wrap_union_from_source: Fn(Array(UnionArm), String, Bool) -> FromSource = fn(arms, u_alias, was_subq) {
+    if was_subq {
+        FromSource::Subquery((QueryNode::Union(arms), u_alias))
+    } else {
+        FromSource::Union((arms, u_alias))
+    }
+};
+
+def union_arms_safe_for_push: Fn(Array(UnionArm)) -> Option((Array(SelectStmt), Array(Option(String)))) = fn(arms) {
+    let n = array::length(arms);
+    if n == 0 {
+        None.ty!(Option((Array(SelectStmt), Array(Option(String)))))
+    } else if array::any(array::enumerate(arms), fn(p) { p.0 >= 1 && p.1.distinct }) {
+        None.ty!(Option((Array(SelectStmt), Array(Option(String)))))
+    } else {
+        let stmts_opt = array::fold(arms, Some([].ty!(Array(SelectStmt))), fn(acc, arm) {
+            match (acc, arm.body) {
+                (Some(out), QueryNode::Select(st)) => {
+                    let unsafe = array::length(st.ctes) > 0
+                        || array::length(st.group_bys) > 0
+                        || (match st.limit { LimitSpec::None => False, _ => True })
+                        || array::any(st.select_items, fn(si) {
+                            expr_contains_agg(si.expr)
+                                || expr_contains_window(si.expr)
+                                || (match si.expr { Expr::Star(_) => True, _ => False })
+                        });
+                    if unsafe { None.ty!(Option(Array(SelectStmt))) } else { Some(array::push(out, st)) }
+                },
+                _ => None.ty!(Option(Array(SelectStmt))),
+            }
+        });
+        match stmts_opt {
+            None => None.ty!(Option((Array(SelectStmt), Array(Option(String))))),
+            Some(stmts) => {
+                let arity = array::length(stmts[0].select_items);
+                if arity == 0 || array::any(stmts, fn(st) { array::length(st.select_items) != arity }) {
+                    None.ty!(Option((Array(SelectStmt), Array(Option(String)))))
+                } else {
+                    let names = array::map(stmts[0].select_items, fn(si) { select_item_output_name(si) });
+                    Some((stmts, names))
+                }
+            },
+        }
+    }
+};
+
+def find_unique_col_pos: Fn(Array(Option(String)), String) -> Int = fn(names, target_lc) {
+    let matches = array::filter(array::enumerate(names), fn(p) {
+        match p.1 {
+            Some(nm) => ascii_lower(nm) == target_lc,
+            None => False,
+        }
+    });
+    if array::length(matches) == 1 { matches[0].0 } else { -1 }
+};
+
+def apply_pred_to_arm_stmt: Fn(SelectStmt, Int, LitPredKind) -> Option(Option(SelectStmt)) =
+    fn(arm_stmt, col_pos, kind) {
+        let arm_e = arm_stmt.select_items[col_pos].expr;
+        match arm_e {
+            Expr::Lit(lv) => if lit_is_const_target(lv) {
+                if eval_lit_pred(kind, lv) {
+                    Some(Some(arm_stmt))
+                } else {
+                    Some(None.ty!(Option(SelectStmt)))
+                }
+            } else {
+                None.ty!(Option(Option(SelectStmt)))
+            },
+            _ => match extract_lit_case(arm_e) {
+                None => None.ty!(Option(Option(SelectStmt))),
+                Some(nc) => if !all_pairs_same_wire_kind(nc.pairs) {
+                    None.ty!(Option(Option(SelectStmt)))
+                } else {
+                    let (inv_res, simp_opt) = invert_case_against_pred(nc, kind);
+                    match inv_res {
+                        PredInvertRes::AlwaysFalse => Some(None.ty!(Option(SelectStmt))),
+                        PredInvertRes::AlwaysTrue => Some(Some(arm_stmt)),
+                        PredInvertRes::Cond(c) => {
+                            let new_items = match simp_opt {
+                                None => arm_stmt.select_items,
+                                Some(ne) => array::map(array::enumerate(arm_stmt.select_items), fn(ep) {
+                                    if ep.0 == col_pos { { expr: ne, alias: ep.1.alias } } else { ep.1 }
+                                }),
+                            };
+                            Some(Some(arm_stmt <~ {
+                                select_items: new_items,
+                                wheres: array::push(arm_stmt.wheres, c),
+                            }))
+                        },
+                    }
+                },
+            },
+        }
+    };
+
+def try_push_conjunct_into_arms: Fn(Array(SelectStmt), Array(Option(String)), String, Expr) -> Option((Array(SelectStmt), Bool)) =
+    fn(stmts, names0, u_alias, conj) {
+        match parse_lit_pred_expr(conj) {
+            None => None.ty!(Option((Array(SelectStmt), Bool))),
+            Some((target_e, kind)) => match target_e {
+                Expr::Col(cp) => if cp.0 != u_alias {
+                    None.ty!(Option((Array(SelectStmt), Bool)))
+                } else {
+                    let col_pos = find_unique_col_pos(names0, ascii_lower(unquote_ident(cp.1)));
+                    if col_pos < 0 {
+                        None.ty!(Option((Array(SelectStmt), Bool)))
+                    } else {
+                        let applied = array::fold(stmts, Some([].ty!(Array(SelectStmt))), fn(acc, st) {
+                            match acc {
+                                None => None.ty!(Option(Array(SelectStmt))),
+                                Some(out) => match apply_pred_to_arm_stmt(st, col_pos, kind) {
+                                    None => None.ty!(Option(Array(SelectStmt))),
+                                    Some(inner) => match inner {
+                                        None => Some(out),
+                                        Some(kept_st) => Some(array::push(out, kept_st)),
+                                    },
+                                },
+                            }
+                        });
+                        match applied {
+                            None => None.ty!(Option((Array(SelectStmt), Bool))),
+                            Some(surv) => if array::length(surv) == 0 {
+                                let empty_arm = stmts[0] <~ {
+                                    wheres: [bin(LogicalOp::Eq, lit_int(1), lit_int(0))],
+                                };
+                                Some(([empty_arm], True))
+                            } else {
+                                Some((surv, False))
+                            },
+                        }
+                    }
+                },
+                _ => None.ty!(Option((Array(SelectStmt), Bool))),
+            },
+        }
+    };
+
+def push_expr_subqueries: Fn(Expr) -> Expr = fn(expr) {
+    match expr {
+        Expr::Col(_) => expr,
+        Expr::Star(_) => expr,
+        Expr::Lit(_) => expr,
+        Expr::Param(_) => expr,
+        Expr::Raw(_) => expr,
+        Expr::Logical(p) => Expr::Logical((p.0, array::map(p.1, fn(a) { push_expr_subqueries(a) }))),
+        Expr::Physical(p) => Expr::Physical((p.0, array::map(p.1, fn(a) { push_expr_subqueries(a) }))),
+        Expr::Agg(t) => Expr::Agg((
+            t.0,
+            match t.1 { Some(a) => Some(push_expr_subqueries(a)), None => None.ty!(Option(Expr)) },
+            t.2,
+        )),
+        Expr::WindowRowNumber(p) => Expr::WindowRowNumber((
+            array::map(p.0, fn(e) { push_expr_subqueries(e) }),
+            array::map(p.1, fn(oi) { { expr: push_expr_subqueries(oi.expr), asc: oi.asc, nulls: oi.nulls } }),
+        )),
+        Expr::Case(t) => Expr::Case((
+            match t.0 { Some(s) => Some(push_expr_subqueries(s)), None => None.ty!(Option(Expr)) },
+            array::map(t.1, fn(wt) { (push_expr_subqueries(wt.0), push_expr_subqueries(wt.1)) }),
+            match t.2 { Some(el) => Some(push_expr_subqueries(el)), None => None.ty!(Option(Expr)) },
+        )),
+        Expr::Exists(p) => Expr::Exists((p.0, push_union_case_filters(p.1))),
+        Expr::ScalarSubquery(q) => Expr::ScalarSubquery(push_union_case_filters(q)),
+    }
+};
+
+def push_from_source: Fn(FromSource) -> FromSource = fn(src) {
+    match src {
+        FromSource::Subquery(p) => FromSource::Subquery((push_union_case_filters(p.0), p.1)),
+        FromSource::Union(p) => FromSource::Union((
+            array::map(p.0, fn(arm) { { distinct: arm.distinct, body: push_union_case_filters(arm.body) } }),
+            p.1,
+        )),
+        other => other,
+    }
+};
+
+def push_union_case_filters: Fn(QueryNode) -> QueryNode = fn(node) {
+    match node {
+        QueryNode::Raw(_) => node,
+        QueryNode::Union(arms) => QueryNode::Union(array::map(arms, fn(arm) {
+            { distinct: arm.distinct, body: push_union_case_filters(arm.body) }
+        })),
+        QueryNode::Select(stmt0) => {
+            let stmt: SelectStmt = {
+                ctes: array::map(stmt0.ctes, fn(c) {
+                    { name: c.name, materialized: c.materialized, body: push_union_case_filters(c.body) }
+                }),
+                distinct: stmt0.distinct,
+                select_items: array::map(stmt0.select_items, fn(si) {
+                    { expr: push_expr_subqueries(si.expr), alias: si.alias }
+                }),
+                from: push_from_source(stmt0.from),
+                joins: array::map(stmt0.joins, fn(j) {
+                    {
+                        kind: j.kind,
+                        source: push_from_source(j.source),
+                        on: match j.on { Some(e) => Some(push_expr_subqueries(e)), None => None.ty!(Option(Expr)) },
+                    }
+                }),
+                wheres: array::map(stmt0.wheres, fn(w) { push_expr_subqueries(w) }),
+                group_bys: array::map(stmt0.group_bys, fn(g) { push_expr_subqueries(g) }),
+                order_bys: array::map(stmt0.order_bys, fn(oi) { { expr: push_expr_subqueries(oi.expr), asc: oi.asc, nulls: oi.nulls } }),
+                limit: stmt0.limit,
+            };
+            if array::length(stmt.wheres) == 0 {
+                QueryNode::Select(stmt)
+            } else {
+                match extract_union_from_source(stmt.from) {
+                    None => QueryNode::Select(stmt),
+                    Some((arms, u_alias, was_subq)) => match union_arms_safe_for_push(arms) {
+                        None => QueryNode::Select(stmt),
+                        Some((stmts0, names0)) => {
+                            let conjuncts = flatten_and_exprs(stmt.wheres);
+                            let res = array::fold(conjuncts, (stmts0, [].ty!(Array(Expr)), False, False), fn(acc, w) {
+                                if acc.2 {
+                                    (acc.0, array::push(acc.1, w), True, acc.3)
+                                } else {
+                                    match try_push_conjunct_into_arms(acc.0, names0, u_alias, w) {
+                                        None => (acc.0, array::push(acc.1, w), False, acc.3),
+                                        Some((next_stmts, is_dead)) => (next_stmts, acc.1, is_dead, True),
+                                    }
+                                }
+                            });
+                            if !res.3 {
+                                QueryNode::Select(stmt)
+                            } else {
+                                let new_arms = array::map(array::enumerate(res.0), fn(ep) {
+                                    { distinct: False, body: QueryNode::Select(ep.1) }
+                                });
+                                let new_from = if array::length(new_arms) == 1 {
+                                    FromSource::Subquery((new_arms[0].body, u_alias))
+                                } else {
+                                    wrap_union_from_source(new_arms, u_alias, was_subq)
+                                };
+                                QueryNode::Select(stmt <~ { from: new_from, wheres: res.1 })
+                            }
+                        },
+                    },
+                }
+            }
+        },
+    }
+};
+
+// ---------- Step 2: JS-side column-level wire_decode deferral ----------
+
+def case_to_wire_decode: Fn(NormalizedLitCase) -> Option((Expr, String, Array((String, String)), Option(String))) =
+    fn(nc) {
+        if !all_pairs_same_wire_kind(nc.pairs) {
+            None.ty!(Option((Expr, String, Array((String, String)), Option(String))))
+        } else {
+            let else_is_null = lit_eq(nc.else_lit, Lit::Null);
+            let first = match lit_kind_and_str(nc.pairs[0].0) {
+                Some((wk, _)) => Some(wk),
+                None => None.ty!(Option(String)),
+            };
+            match first {
+                None => None.ty!(Option((Expr, String, Array((String, String)), Option(String)))),
+                Some(wkind) => {
+                    let entries_opt = array::fold(nc.pairs, Some([].ty!(Array((String, String)))), fn(acc, p) {
+                        match (acc, lit_kind_and_str(p.0)) {
+                            (Some(out), Some((wk, ws))) => if wk != wkind {
+                                None.ty!(Option(Array((String, String))))
+                            } else {
+                                match p.1 {
+                                    // Safe to omit WHEN w THEN NULL when ELSE is also NULL.
+                                    Lit::Null => if else_is_null { Some(out) } else { None.ty!(Option(Array((String, String)))) },
+                                    other => match lit_kind_and_str(other) {
+                                        Some((tk, ts)) => if tk == wkind {
+                                            Some(array::push(out, (ws, ts)))
+                                        } else { None.ty!(Option(Array((String, String)))) },
+                                        None => None.ty!(Option(Array((String, String)))),
+                                    },
+                                }
+                            },
+                            _ => None.ty!(Option(Array((String, String)))),
+                        }
+                    });
+                    let fb_opt = match nc.else_lit {
+                        Lit::Null => Some(None.ty!(Option(String))),
+                        other => match lit_kind_and_str(other) {
+                            Some((fk, fs)) => if fk == wkind { Some(Some(fs)) } else { None.ty!(Option(Option(String))) },
+                            None => None.ty!(Option(Option(String))),
+                        },
+                    };
+                    match (entries_opt, fb_opt) {
+                        (Some(entries), Some(fb)) => Some((nc.scrut, wkind, entries, fb)),
+                        _ => None.ty!(Option((Expr, String, Array((String, String)), Option(String)))),
+                    }
+                },
+            }
+        }
+    };
+
+def merge_wire_entries_no_collision: Fn(Array((String, String)), Array((String, String))) -> Option(Array((String, String))) =
+    fn(acc, more) {
+        array::fold(more, Some(acc), fn(st, pair) {
+            match st {
+                None => None.ty!(Option(Array((String, String)))),
+                Some(xs) => match array::find(xs, fn(e) { e.0 == pair.0 }) {
+                    None => Some(array::push(xs, pair)),
+                    Some(existing) => if existing.1 == pair.1 { Some(xs) } else { None.ty!(Option(Array((String, String)))) },
+                },
+            }
+        })
+    };
+
+def stmt_refs_col: Fn(SelectStmt, String, String, Bool) -> Bool = fn(stmt, alias, name_lc, include_select_items) {
+    let in_sel = if include_select_items {
+        array::fold(stmt.select_items, 0, fn(acc, si) { acc + expr_count_col_ref(si.expr, alias, name_lc) })
+    } else {
+        0
+    };
+    let in_joins = array::fold(stmt.joins, 0, fn(acc, j) {
+        acc + (match j.on { Some(e) => expr_count_col_ref(e, alias, name_lc), None => 0 })
+    });
+    let in_wheres = array::fold(stmt.wheres, 0, fn(acc, w) { acc + expr_count_col_ref(w, alias, name_lc) });
+    let in_grp = array::fold(stmt.group_bys, 0, fn(acc, g) { acc + expr_count_col_ref(g, alias, name_lc) });
+    let in_ord = array::fold(stmt.order_bys, 0, fn(acc, oi) { acc + expr_count_col_ref(oi.expr, alias, name_lc) });
+    in_sel + in_joins + in_wheres + in_grp + in_ord > 0
+};
+
+def stmt_has_positional_order: Fn(SelectStmt) -> Bool = fn(stmt) {
+    array::any(stmt.order_bys, fn(oi) {
+        match oi.expr {
+            Expr::Lit(Lit::Int(_)) => True,
+            _ => False,
+        }
+    })
+};
+
+def stmt_has_agg_or_window: Fn(SelectStmt) -> Bool = fn(stmt) {
+    array::any(stmt.select_items, fn(si) { expr_contains_agg(si.expr) || expr_contains_window(si.expr) })
+};
+
+def defer_direct_select_cases: Fn(SelectStmt) -> (SelectStmt, Array(ColWireDecode)) = fn(stmt) {
+    let res = array::fold(stmt.select_items, ([].ty!(Array(SelectItem)), [].ty!(Array(ColWireDecode))), fn(acc, si) {
+        match si.alias {
+            None => (array::push(acc.0, si), acc.1),
+            Some(out_name) => {
+                let name_lc = ascii_lower(unquote_ident(out_name));
+                if stmt_refs_col(stmt, "", name_lc, False) {
+                    (array::push(acc.0, si), acc.1)
+                } else {
+                    match extract_lit_case(si.expr) {
+                        None => (array::push(acc.0, si), acc.1),
+                        Some(nc) => match case_to_wire_decode(nc) {
+                            None => (array::push(acc.0, si), acc.1),
+                            Some((scrut, wkind, entries, fb)) => {
+                                let wd: ColWireDecode = { col_name: out_name, wire_kind: wkind, entries, fallback: fb };
+                                (array::push(acc.0, { expr: scrut, alias: si.alias }), array::push(acc.1, wd))
+                            },
+                        },
+                    }
+                }
+            },
+        }
+    });
+    (stmt <~ { select_items: res.0 }, res.1)
+};
+
+type UnionArmDeferScan = struct {
+    ok: Bool,
+    saw_case: Bool,
+    wire_kind: Option(String),
+    fallback_set: Bool,
+    fallback: Option(String),
+    entries: Array((String, String)),
+    rewrites: Array(Option(Expr)),
+};
+
+def scan_union_col_for_defer: Fn(Array(SelectStmt), Int) -> Option((ColWireDecode, Array(Option(Expr)))) =
+    fn(stmts, col_pos) {
+        let init: UnionArmDeferScan = {
+            ok: True,
+            saw_case: False,
+            wire_kind: None.ty!(Option(String)),
+            fallback_set: False,
+            fallback: None.ty!(Option(String)),
+            entries: [].ty!(Array((String, String))),
+            rewrites: [].ty!(Array(Option(Expr))),
+        };
+        let scanned = array::fold(stmts, init, fn(st, arm_st) {
+            if !st.ok {
+                st
+            } else {
+                let e = arm_st.select_items[col_pos].expr;
+                match e {
+                    Expr::Lit(Lit::Null) => st <~ { rewrites: array::push(st.rewrites, None.ty!(Option(Expr))) },
+                    Expr::Lit(lv) => match lit_kind_and_str(lv) {
+                        None => st <~ { ok: False },
+                        Some((wk, ls)) => {
+                            let wk_ok = match st.wire_kind { None => True, Some(prev) => prev == wk };
+                            if !wk_ok {
+                                st <~ { ok: False }
+                            } else {
+                                match merge_wire_entries_no_collision(st.entries, [(ls, ls)]) {
+                                    None => st <~ { ok: False },
+                                    Some(merged) => st <~ {
+                                        wire_kind: Some(wk),
+                                        entries: merged,
+                                        rewrites: array::push(st.rewrites, None.ty!(Option(Expr))),
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    _ => match extract_lit_case(e) {
+                        None => st <~ { ok: False },
+                        Some(nc) => match case_to_wire_decode(nc) {
+                            None => st <~ { ok: False },
+                            Some((scrut, wk, ents, fb)) => {
+                                let wk_ok = match st.wire_kind { None => True, Some(prev) => prev == wk };
+                                let fb_ok = !st.fallback_set || st.fallback == fb;
+                                if !wk_ok || !fb_ok {
+                                    st <~ { ok: False }
+                                } else {
+                                    match merge_wire_entries_no_collision(st.entries, ents) {
+                                        None => st <~ { ok: False },
+                                        Some(merged) => st <~ {
+                                            saw_case: True,
+                                            wire_kind: Some(wk),
+                                            fallback_set: True,
+                                            fallback: fb,
+                                            entries: merged,
+                                            rewrites: array::push(st.rewrites, Some(scrut)),
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                    },
+                }
+            }
+        });
+        if !scanned.ok || !scanned.saw_case {
+            None.ty!(Option((ColWireDecode, Array(Option(Expr)))))
+        } else {
+            match scanned.wire_kind {
+                None => None.ty!(Option((ColWireDecode, Array(Option(Expr))))),
+                Some(wk) => Some((
+                    { col_name: "", wire_kind: wk, entries: scanned.entries, fallback: scanned.fallback },
+                    scanned.rewrites,
+                )),
+            }
+        }
+    };
+
+def apply_arm_col_rewrites: Fn(Array(SelectStmt), Int, Array(Option(Expr))) -> Array(SelectStmt) =
+    fn(stmts, col_pos, rewrites) {
+        array::map(array::enumerate(stmts), fn(ep) {
+            match rewrites[ep.0] {
+                None => ep.1,
+                Some(scrut) => ep.1 <~ {
+                    select_items: array::map(array::enumerate(ep.1.select_items), fn(ip) {
+                        if ip.0 == col_pos { { expr: scrut, alias: ip.1.alias } } else { ip.1 }
+                    }),
+                },
+            }
+        })
+    };
+
+def union_arms_safe_for_defer: Fn(Array(UnionArm)) -> Option((Array(SelectStmt), Array(Option(String)))) = fn(arms) {
+    if array::length(arms) < 2 {
+        None.ty!(Option((Array(SelectStmt), Array(Option(String)))))
+    } else if array::any(array::enumerate(arms), fn(p) { p.0 >= 1 && p.1.distinct }) {
+        None.ty!(Option((Array(SelectStmt), Array(Option(String)))))
+    } else {
+        let stmts_opt = array::fold(arms, Some([].ty!(Array(SelectStmt))), fn(acc, arm) {
+            match (acc, arm.body) {
+                (Some(out), QueryNode::Select(st)) => {
+                    let unsafe = st.distinct
+                        || array::length(st.group_bys) > 0
+                        || array::any(st.select_items, fn(si) { match si.expr { Expr::Star(_) => True, _ => False } });
+                    if unsafe { None.ty!(Option(Array(SelectStmt))) } else { Some(array::push(out, st)) }
+                },
+                _ => None.ty!(Option(Array(SelectStmt))),
+            }
+        });
+        match stmts_opt {
+            None => None.ty!(Option((Array(SelectStmt), Array(Option(String))))),
+            Some(stmts) => {
+                let arity = array::length(stmts[0].select_items);
+                if arity == 0 || array::any(stmts, fn(st) { array::length(st.select_items) != arity }) {
+                    None.ty!(Option((Array(SelectStmt), Array(Option(String)))))
+                } else {
+                    Some((stmts, array::map(stmts[0].select_items, fn(si) { select_item_output_name(si) })))
+                }
+            },
+        }
+    }
+};
+
+def defer_union_outer_cases: Fn(SelectStmt, Array(UnionArm), String, Bool) -> (SelectStmt, Array(ColWireDecode)) =
+    fn(stmt, arms, u_alias, was_subq) {
+        match union_arms_safe_for_defer(arms) {
+            None => (stmt, [].ty!(Array(ColWireDecode))),
+            Some((stmts0, names0)) => {
+                let res = array::fold(stmt.select_items, (stmts0, [].ty!(Array(ColWireDecode)), False), fn(acc, si) {
+                    match si.expr {
+                        Expr::Col(cp) => if cp.0 != u_alias {
+                            acc
+                        } else {
+                            let ucol = unquote_ident(cp.1);
+                            let ucol_lc = ascii_lower(ucol);
+                            let out_name = match si.alias { Some(a) => a, None => ucol };
+                            let out_lc = ascii_lower(unquote_ident(out_name));
+                            let sel_cnt = array::fold(stmt.select_items, 0, fn(c, x) { c + expr_count_col_ref(x.expr, u_alias, ucol_lc) });
+                            let used_outside = stmt_refs_col(stmt, u_alias, ucol_lc, False)
+                                || stmt_refs_col(stmt, "", out_lc, False)
+                                || array::any(stmt.order_bys, fn(oi) { expr_count_col_ref(oi.expr, u_alias, ucol_lc) > 0 || expr_count_col_ref(oi.expr, "", out_lc) > 0 });
+                            let col_pos = find_unique_col_pos(names0, ucol_lc);
+                            if sel_cnt != 1 || used_outside || col_pos < 0 {
+                                acc
+                            } else {
+                                match scan_union_col_for_defer(acc.0, col_pos) {
+                                    None => acc,
+                                    Some((wd0, rewrites)) => {
+                                        let next_stmts = apply_arm_col_rewrites(acc.0, col_pos, rewrites);
+                                        let wd: ColWireDecode = wd0 <~ { col_name: out_name };
+                                        (next_stmts, array::push(acc.1, wd), True)
+                                    },
+                                }
+                            }
+                        },
+                        _ => acc,
+                    }
+                });
+                if !res.2 {
+                    (stmt, [].ty!(Array(ColWireDecode)))
+                } else {
+                    let new_arms = array::map(res.0, fn(st) { { distinct: False, body: QueryNode::Select(st) } });
+                    (stmt <~ { from: wrap_union_from_source(new_arms, u_alias, was_subq) }, res.1)
+                }
+            },
+        }
+    };
+
+def expr_has_unsafe_for_from_prune: Fn(Expr) -> Bool = fn(expr) {
+    match expr {
+        Expr::Star(_) => True,
+        Expr::Raw(_) => True,
+        Expr::Exists(_) => True,
+        Expr::ScalarSubquery(_) => True,
+        Expr::Col(p) => p.0 == "",
+        Expr::Lit(_) => False,
+        Expr::Param(_) => False,
+        Expr::Logical(p) => array::any(p.1, fn(a) { expr_has_unsafe_for_from_prune(a) }),
+        Expr::Physical(p) => array::any(p.1, fn(a) { expr_has_unsafe_for_from_prune(a) }),
+        Expr::Agg(t) => match t.1 { Some(a) => expr_has_unsafe_for_from_prune(a), None => False },
+        Expr::WindowRowNumber(p) =>
+            array::any(p.0, fn(e) { expr_has_unsafe_for_from_prune(e) })
+            || array::any(p.1, fn(oi) { expr_has_unsafe_for_from_prune(oi.expr) }),
+        Expr::Case(t) =>
+            (match t.0 { Some(s) => expr_has_unsafe_for_from_prune(s), None => False })
+            || array::any(t.1, fn(wt) { expr_has_unsafe_for_from_prune(wt.0) || expr_has_unsafe_for_from_prune(wt.1) })
+            || (match t.2 { Some(el) => expr_has_unsafe_for_from_prune(el), None => False }),
+    }
+};
+
+def expr_collect_alias_cols_lc: Fn(Expr, String, Array(String)) -> Array(String) = fn(expr, alias, acc) {
+    match expr {
+        Expr::Col(p) => if p.0 == alias {
+            let nm = ascii_lower(unquote_ident(p.1));
+            if array::any(acc, fn(x) { x == nm }) { acc } else { array::push(acc, nm) }
+        } else {
+            acc
+        },
+        Expr::Star(_) => acc,
+        Expr::Lit(_) => acc,
+        Expr::Param(_) => acc,
+        Expr::Raw(_) => acc,
+        Expr::Exists(_) => acc,
+        Expr::ScalarSubquery(_) => acc,
+        Expr::Logical(p) => array::fold(p.1, acc, fn(a, x) { expr_collect_alias_cols_lc(x, alias, a) }),
+        Expr::Physical(p) => array::fold(p.1, acc, fn(a, x) { expr_collect_alias_cols_lc(x, alias, a) }),
+        Expr::Agg(t) => match t.1 { Some(x) => expr_collect_alias_cols_lc(x, alias, acc), None => acc },
+        Expr::WindowRowNumber(p) => {
+            let a1 = array::fold(p.0, acc, fn(a, x) { expr_collect_alias_cols_lc(x, alias, a) });
+            array::fold(p.1, a1, fn(a, oi) { expr_collect_alias_cols_lc(oi.expr, alias, a) })
+        },
+        Expr::Case(t) => {
+            let a0 = match t.0 { Some(s) => expr_collect_alias_cols_lc(s, alias, acc), None => acc };
+            let a1 = array::fold(t.1, a0, fn(a, wt) {
+                expr_collect_alias_cols_lc(wt.1, alias, expr_collect_alias_cols_lc(wt.0, alias, a))
+            });
+            match t.2 { Some(el) => expr_collect_alias_cols_lc(el, alias, a1), None => a1 }
+        },
+    }
+};
+
+def prune_stmt_from_cols: Fn(SelectStmt) -> SelectStmt = fn(stmt) {
+    if stmt.distinct {
+        stmt
+    } else {
+        let target_opt: Option((QueryNode, String, Bool)) = match stmt.from {
+            FromSource::Subquery(p) => Some((p.0, p.1, True)),
+            FromSource::Union(p) => Some((QueryNode::Union(p.0), p.1, False)),
+            _ => None.ty!(Option((QueryNode, String, Bool))),
+        };
+        match target_opt {
+            None => stmt,
+            Some((sub_node, alias, was_subq)) => {
+                let unsafe = array::any(stmt.select_items, fn(si) { expr_has_unsafe_for_from_prune(si.expr) })
+                    || array::any(stmt.joins, fn(j) { match j.on { Some(e) => expr_has_unsafe_for_from_prune(e), None => False } })
+                    || array::any(stmt.wheres, fn(w) { expr_has_unsafe_for_from_prune(w) })
+                    || array::any(stmt.group_bys, fn(g) { expr_has_unsafe_for_from_prune(g) })
+                    || array::any(stmt.order_bys, fn(oi) { expr_has_unsafe_for_from_prune(oi.expr) });
+                if unsafe {
+                    stmt
+                } else {
+                    let c0 = [].ty!(Array(String));
+                    let c1 = array::fold(stmt.select_items, c0, fn(a, si) { expr_collect_alias_cols_lc(si.expr, alias, a) });
+                    let c2 = array::fold(stmt.joins, c1, fn(a, j) {
+                        match j.on { Some(e) => expr_collect_alias_cols_lc(e, alias, a), None => a }
+                    });
+                    let c3 = array::fold(stmt.wheres, c2, fn(a, w) { expr_collect_alias_cols_lc(w, alias, a) });
+                    let c4 = array::fold(stmt.group_bys, c3, fn(a, g) { expr_collect_alias_cols_lc(g, alias, a) });
+                    let needed = array::fold(stmt.order_bys, c4, fn(a, oi) { expr_collect_alias_cols_lc(oi.expr, alias, a) });
+                    let pruned = prune_node_cols(sub_node, needed);
+                    let new_from = if was_subq {
+                        FromSource::Subquery((pruned, alias))
+                    } else {
+                        match pruned {
+                            QueryNode::Union(arms) => FromSource::Union((arms, alias)),
+                            other => FromSource::Subquery((other, alias)),
+                        }
+                    };
+                    stmt <~ { from: new_from }
+                }
+            },
+        }
+    }
+};
+
+def defer_term_cases_for_js: Fn(QueryNode) -> (QueryNode, Array(ColWireDecode)) = fn(node) {
+    let empty_wd = [].ty!(Array(ColWireDecode));
+    match node {
+        QueryNode::Select(stmt) => {
+            if stmt.distinct
+                || array::length(stmt.group_bys) > 0
+                || stmt_has_agg_or_window(stmt)
+                || stmt_has_positional_order(stmt)
+            {
+                (node, empty_wd)
+            } else {
+                let (st1, wd1) = defer_direct_select_cases(stmt);
+                let (st2, wd2) = match extract_union_from_source(st1.from) {
+                    None => (st1, empty_wd),
+                    Some((arms, u_alias, was_subq)) => defer_union_outer_cases(st1, arms, u_alias, was_subq),
+                };
+                (QueryNode::Select(st2), array::concat([wd1, wd2]))
+            }
+        },
+        _ => (node, empty_wd),
+    }
+};
+
 def fold_expr: Fn(Expr) -> Expr = fn(expr) {
     match expr {
         Expr::Col(_) => expr,
@@ -1176,7 +2389,13 @@ def fold_expr: Fn(Expr) -> Expr = fn(expr) {
         Expr::Lit(_) => expr,
         Expr::Param(_) => expr,
         Expr::Raw(_) => expr,
-        Expr::Logical(p) => Expr::Logical((p.0, array::map(p.1, fn(a) { fold_expr(a) }))),
+        Expr::Logical(p) => {
+            let folded = Expr::Logical((p.0, array::map(p.1, fn(a) { fold_expr(a) })));
+            match try_invert_direct_case_pred(folded) {
+                Some(inv) => inv,
+                None => folded,
+            }
+        },
         Expr::Physical(p) => Expr::Physical((p.0, array::map(p.1, fn(a) { fold_expr(a) }))),
         Expr::Agg(t) => Expr::Agg((
             t.0,
@@ -1187,11 +2406,14 @@ def fold_expr: Fn(Expr) -> Expr = fn(expr) {
             array::map(p.0, fn(e) { fold_expr(e) }),
             array::map(p.1, fn(oi) { { expr: fold_expr(oi.expr), asc: oi.asc, nulls: oi.nulls } }),
         )),
-        Expr::Case(t) => Expr::Case((
-            match t.0 { Some(s) => Some(fold_expr(s)), None => None.ty!(Option(Expr)) },
-            array::map(t.1, fn(wt) { (fold_expr(wt.0), fold_expr(wt.1)) }),
-            match t.2 { Some(e) => Some(fold_expr(e)), None => None.ty!(Option(Expr)) },
-        )),
+        Expr::Case(t) => {
+            let rebuilt = Expr::Case((
+                match t.0 { Some(s) => Some(fold_expr(s)), None => None.ty!(Option(Expr)) },
+                array::map(t.1, fn(wt) { (fold_expr(wt.0), fold_expr(wt.1)) }),
+                match t.2 { Some(e) => Some(fold_expr(e)), None => None.ty!(Option(Expr)) },
+            ));
+            compact_case_expr(rebuilt)
+        },
         Expr::Exists(p) => Expr::Exists((p.0, fold_subqueries_at(p.1, False, True))),
         Expr::ScalarSubquery(q) => Expr::ScalarSubquery(fold_subqueries_at(q, False, True)),
     }
@@ -1300,7 +2522,9 @@ def fold_subqueries: Fn(QueryNode, Bool) -> QueryNode = fn(node, fold_root_wrapp
 };
 
 def optimize_with_cfg: Fn(QueryNode, Bool) -> QueryNode = fn(node, fold_root_wrapper) {
-    fold_subqueries(node, fold_root_wrapper)
+    let n1 = push_union_case_filters(node);
+    let n2 = fold_subqueries(n1, fold_root_wrapper);
+    fold_subqueries(push_union_case_filters(n2), fold_root_wrapper)
 };
 
 def optimize: Fn(QueryNode) -> QueryNode = fn(node) {
@@ -2137,9 +3361,10 @@ pub use self::{
     ascii_lower, quote_ident, unquote_ident, escape_str_lit, select_item_output_name,
     rewrite_expr_alias, rewrite_from_alias, rewrite_node_alias,
     shift_param_ref, shift_expr, shift_from_source, shift_query_node,
-    try_prune_node_cols, prune_node_cols, fold_subqueries, optimize_with_cfg, optimize,
+    try_prune_node_cols, prune_node_cols, prune_stmt_from_cols, fold_subqueries, optimize_with_cfg, optimize,
+    compact_case_expr, push_union_case_filters, defer_term_cases_for_js,
     expr_contains_param, node_contains_param, expr_contains_raw, node_contains_raw,
-    expr_contains_agg, expr_has_unqualified_col_or_raw, expr_is_simple_copyable,
+    expr_contains_agg, expr_contains_window, expr_has_unqualified_col_or_raw, expr_is_simple_copyable,
     zoned_bucket_sqlite_name, zoned_bucket_uql_name,
     lower_expr, lower_from_source, lower_query,
     render_query, render_expr, render_from_source, render,

@@ -611,3 +611,282 @@ pub def test_union_all_column_pruning_by_position: Test = should_ok(fn() {
     assert_true(string::contains(nested_sql, "a.\"seq\""), `nested UNION DISTINCT must keep all cols: \{nested_sql}`);
     assert_true(string::contains(nested_sql, "c.\"seq\""), `outer UNION ALL must stay unpruned when nested arm refuses: \{nested_sql}`);
 });
+
+pub def test_compact_case_and_first_match_priority: Test = should_ok(fn() {
+    // Multi-wire CASE where two wires map to same target + duplicate wire key (first wins!).
+    let c = ast::Expr::Case((
+        Some(ast::col("_b", "cls")),
+        [
+            (ast::lit_str("w1"), ast::lit_str("Switch")),
+            (ast::lit_str("w2"), ast::lit_str("Switch")),
+            (ast::lit_str("w3"), ast::lit_str("Router")),
+            (ast::lit_str("w1"), ast::lit_str("IgnoredDup")),
+            (ast::lit_str("w4"), ast::lit_str("Switch")),
+        ],
+        Some(ast::lit_null()),
+    ));
+    let sql = ast::render_expr(ast::Dialect::Sqlite, ast::compact_case_expr(c));
+    assert_true(string::contains(sql, "IN ('w1', 'w2', 'w4') THEN 'Switch'"), `expected compacted IN list: \{sql}`);
+    assert_true(string::contains(sql, "= 'w3' THEN 'Router'"), `expected singleton equality: \{sql}`);
+    assert_false(string::contains(sql, "IgnoredDup"), `first-match priority must drop duplicate key: \{sql}`);
+    assert_true(string::contains(sql, "ELSE NULL END"), `must preserve ELSE NULL: \{sql}`);
+
+    // 1-wire CASE must NOT be expanded into searched CASE.
+    let single = ast::Expr::Case((
+        Some(ast::col("_b", "cls")),
+        [(ast::lit_str("w1"), ast::lit_str("Switch"))],
+        Some(ast::lit_null()),
+    ));
+    let single_sql = ast::render_expr(ast::Dialect::Sqlite, ast::compact_case_expr(single));
+    assert_true(string::contains(single_sql, "CASE _b.\"cls\" WHEN 'w1' THEN 'Switch' ELSE NULL END"), `1-wire case unchanged: \{single_sql}`);
+});
+
+pub def test_push_union_case_filters_and_3vl: Test = should_ok(fn() {
+    let cls_arm0 = ast::Expr::Case((
+        Some(ast::col("_b", "cls")),
+        [
+            (ast::lit_str("sw1"), ast::lit_str("Switch")),
+            (ast::lit_str("sw2"), ast::lit_str("Switch")),
+            (ast::lit_str("rt1"), ast::lit_str("Router")),
+        ],
+        Some(ast::lit_null()),
+    ));
+    let cls_arm1 = ast::Expr::Case((
+        Some(ast::col("_b", "cls")),
+        [
+            (ast::lit_str("olt1"), ast::lit_str("PonOlt")),
+        ],
+        Some(ast::lit_null()),
+    ));
+    let arm0 = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_b", "id"), "id"), ast::aliased_item(cls_arm0, "cls")],
+        from: ast::FromSource::Table(("t0", "_b")),
+    });
+    let arm1 = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_b", "id"), "id"), ast::aliased_item(cls_arm1, "cls")],
+        from: ast::FromSource::Table(("t1", "_b")),
+    });
+    let arm2 = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_b", "id"), "id"), ast::aliased_item(ast::lit_str("PonOnu"), "cls")],
+        from: ast::FromSource::Table(("t2", "_b")),
+    });
+    let u = ast::QueryNode::Union([
+        { distinct: False, body: arm0 },
+        { distinct: False, body: arm1 },
+        { distinct: False, body: arm2 },
+    ]);
+
+    // 1. Eq to 'Switch': prunes arm1 & arm2, pushes IN ('sw1', 'sw2'), folds projection to 'Switch', unwraps 1-arm union.
+    let q_eq = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_u", "id"), "id"), ast::aliased_item(ast::col("_u", "cls"), "cls")],
+        from: ast::FromSource::Union(([{ distinct: False, body: arm0 }, { distinct: False, body: arm1 }, { distinct: False, body: arm2 }], "_u")),
+        wheres: [ast::bin(ast::LogicalOp::Eq, ast::col("_u", "cls"), ast::lit_str("Switch"))],
+    });
+    let eq_sql = ast::render(ast::optimize_with_cfg(q_eq, True));
+    assert_false(string::contains(eq_sql, "CASE"), `eq push should fold CASE: \{eq_sql}`);
+    assert_false(string::contains(eq_sql, "UNION"), `eq push should unwrap 1-arm union: \{eq_sql}`);
+    assert_false(string::contains(eq_sql, "t1"), `arm1 should be pruned: \{eq_sql}`);
+    assert_false(string::contains(eq_sql, "t2"), `arm2 should be pruned: \{eq_sql}`);
+    assert_true(string::contains(eq_sql, "IN ('sw1', 'sw2')"), `should push IN filter: \{eq_sql}`);
+    assert_true(string::contains(eq_sql, "'Switch' AS \"cls\""), `should constant-fold cls: \{eq_sql}`);
+
+    // 2. All arms pruned -> keeps empty-shape WHERE 1 = 0 so COUNT(*) returns 0.
+    let q_none = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::Expr::Agg((ast::AggOp::CountStar, None.ty!(Option(ast::Expr)), True)), "n")],
+        from: ast::FromSource::Subquery((u, "_u")),
+        wheres: [ast::bin(ast::LogicalOp::Eq, ast::col("_u", "cls"), ast::lit_str("NoSuch"))],
+    });
+    let none_sql = ast::render(ast::optimize_with_cfg(q_none, True));
+    assert_true(string::contains(none_sql, "1 = 0"), `all-arms-pruned must keep WHERE 1 = 0: \{none_sql}`);
+    assert_true(string::contains(none_sql, "COUNT(*)"), `must preserve COUNT(*): \{none_sql}`);
+
+    // 3. Ne with ELSE NULL -> 3VL exact positive predicate (excludes NULL / unmapped dirty wires).
+    let q_ne = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_u", "id"), "id")],
+        from: ast::FromSource::Union(([{ distinct: False, body: arm0 }, { distinct: False, body: arm1 }], "_u")),
+        wheres: [ast::bin(ast::LogicalOp::Ne, ast::col("_u", "cls"), ast::lit_str("Switch"))],
+    });
+    let ne_sql = ast::render(ast::optimize_with_cfg(q_ne, True));
+    assert_true(string::contains(ne_sql, "_b.\"cls\" = 'rt1'"), `arm0 Ne must narrow to = 'rt1': \{ne_sql}`);
+    assert_true(string::contains(ne_sql, "_b.\"cls\" = 'olt1'"), `arm1 Ne must narrow to = 'olt1': \{ne_sql}`);
+
+    // 4. IsNull with ELSE NULL -> IS NULL OR NOT IN (mapped wires).
+    let q_null = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_u", "id"), "id")],
+        from: ast::FromSource::Union(([{ distinct: False, body: arm0 }, { distinct: False, body: arm1 }], "_u")),
+        wheres: [ast::un(ast::LogicalOp::IsNull, ast::col("_u", "cls"))],
+    });
+    let null_sql = ast::render(ast::optimize_with_cfg(q_null, True));
+    assert_true(string::contains(null_sql, "IS NULL"), `IsNull must keep IS NULL: \{null_sql}`);
+    assert_true(string::contains(null_sql, "NOT IN ('sw1', 'sw2', 'rt1')"), `IsNull must include unmapped wires: \{null_sql}`);
+
+    // 5. UNION DISTINCT must stay untouched.
+    let q_dist = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_u", "id"), "id")],
+        from: ast::FromSource::Union(([{ distinct: False, body: arm0 }, { distinct: True, body: arm1 }], "_u")),
+        wheres: [ast::bin(ast::LogicalOp::Eq, ast::col("_u", "cls"), ast::lit_str("Switch"))],
+    });
+    let dist_sql = ast::render(ast::optimize_with_cfg(q_dist, True));
+    assert_true(string::contains(dist_sql, "UNION SELECT") && string::contains(dist_sql, "_u.\"cls\" = 'Switch'"), `UNION distinct fail-closed: \{dist_sql}`);
+
+    // 6. Single-table WHERE CASE ... END = 3 -> direct inversion to _b."h" = 3.
+    let id_case = ast::Expr::Case((
+        Some(ast::col("_b", "h")),
+        [(ast::lit_int(1), ast::lit_int(1)), (ast::lit_int(3), ast::lit_int(3))],
+        Some(ast::lit_null()),
+    ));
+    let q_single = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_b", "id"), "id")],
+        from: ast::FromSource::Table(("t0", "_b")),
+        wheres: [ast::bin(ast::LogicalOp::Eq, id_case, ast::lit_int(3))],
+    });
+    let single_sql = ast::render(ast::optimize_with_cfg(q_single, True));
+    assert_false(string::contains(single_sql, "CASE"), `single-table WHERE CASE inverted: \{single_sql}`);
+    assert_true(string::contains(single_sql, "_b.\"h\" = 3"), `single-table WHERE h = 3: \{single_sql}`);
+});
+
+pub def test_defer_term_cases_for_js_guards: Test = should_ok(fn() {
+    let mk_arm = fn(tbl: String, pairs: Array((ast::Expr, ast::Expr))) {
+        ast::QueryNode::Select(ast::empty_select() <~ {
+            select_items: [
+                ast::aliased_item(ast::col("_b", "id"), "id"),
+                ast::aliased_item(ast::Expr::Case((Some(ast::col("_b", "cls")), pairs, Some(ast::lit_null()))), "cls"),
+            ],
+            from: ast::FromSource::Table((tbl, "_b")),
+        })
+    };
+    let arm0 = mk_arm("t0", [(ast::lit_str("w1"), ast::lit_str("Switch"))]);
+    let arm1 = mk_arm("t1", [(ast::lit_str("w2"), ast::lit_str("PonOlt"))]);
+    let arm_const = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::col("_b", "id"), "id"),
+            ast::aliased_item(ast::lit_str("PonOnu"), "cls"),
+        ],
+        from: ast::FromSource::Table(("t2", "_b")),
+    });
+    let arm_null = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::col("_b", "id"), "id"),
+            ast::aliased_item(ast::lit_null(), "cls"),
+        ],
+        from: ast::FromSource::Table(("t3", "_b")),
+    });
+
+    // 1. Pure projection UNION ALL + const + NULL -> 0 CASE, merged entries.
+    let q_ok = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_u", "id"), "id"), ast::aliased_item(ast::col("_u", "cls"), "cls")],
+        from: ast::FromSource::Union(([
+            { distinct: False, body: arm0 },
+            { distinct: False, body: arm1 },
+            { distinct: False, body: arm_const },
+            { distinct: False, body: arm_null },
+        ], "_u")),
+    });
+    let (n_ok, wds_ok) = ast::defer_term_cases_for_js(q_ok);
+    let sql_ok = ast::render(n_ok);
+    assert_false(string::contains(sql_ok, "CASE"), `pure proj must drop CASE: \{sql_ok}`);
+    assert_true(array::length(wds_ok) == 1 && array::length(wds_ok[0].entries) == 3, `expected 3 merged entries: \{sql_ok}`);
+
+    // 2. Cross-arm wire collision -> fail-closed.
+    let arm_collide = mk_arm("t1", [(ast::lit_str("w1"), ast::lit_str("DifferentTarget"))]);
+    let q_col = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_u", "id"), "id"), ast::aliased_item(ast::col("_u", "cls"), "cls")],
+        from: ast::FromSource::Union(([{ distinct: False, body: arm0 }, { distinct: False, body: arm_collide }], "_u")),
+    });
+    let (n_col, wds_col) = ast::defer_term_cases_for_js(q_col);
+    assert_true(array::length(wds_col) == 0 && string::contains(ast::render(n_col), "CASE"), "collision must fail-closed");
+
+    // 3. GROUP BY -> fail-closed.
+    let q_grp = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_u", "cls"), "cls")],
+        from: ast::FromSource::Union(([{ distinct: False, body: arm0 }, { distinct: False, body: arm1 }], "_u")),
+        group_bys: [ast::col("_u", "cls")],
+    });
+    let (n_grp, wds_grp) = ast::defer_term_cases_for_js(q_grp);
+    assert_true(array::length(wds_grp) == 0 && string::contains(ast::render(n_grp), "CASE"), "GROUP BY must fail-closed");
+
+    // 4. SELECT DISTINCT -> fail-closed.
+    let q_dist = ast::QueryNode::Select(ast::empty_select() <~ {
+        distinct: True,
+        select_items: [ast::aliased_item(ast::col("_u", "cls"), "cls")],
+        from: ast::FromSource::Union(([{ distinct: False, body: arm0 }, { distinct: False, body: arm1 }], "_u")),
+    });
+    let (n_dist, wds_dist) = ast::defer_term_cases_for_js(q_dist);
+    assert_true(array::length(wds_dist) == 0 && string::contains(ast::render(n_dist), "CASE"), "DISTINCT must fail-closed");
+
+    // 5. ORDER BY alias ref -> fail-closed.
+    let q_ord = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_u", "cls"), "cls")],
+        from: ast::FromSource::Union(([{ distinct: False, body: arm0 }, { distinct: False, body: arm1 }], "_u")),
+        order_bys: [ast::order_item(ast::bare_col("cls"), True)],
+    });
+    let (n_ord, wds_ord) = ast::defer_term_cases_for_js(q_ord);
+    assert_true(array::length(wds_ord) == 0 && string::contains(ast::render(n_ord), "CASE"), "ORDER BY alias must fail-closed");
+
+    // 6. Direct single-table Int identity CASE -> deferred with wire_kind == "Int".
+    let q_int = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(ast::Expr::Case((
+                Some(ast::col("_b", "h")),
+                [(ast::lit_int(1), ast::lit_int(1)), (ast::lit_int(2), ast::lit_int(2))],
+                Some(ast::lit_null()),
+            )), "health"),
+        ],
+        from: ast::FromSource::Table(("t0", "_b")),
+    });
+    let (n_int, wds_int) = ast::defer_term_cases_for_js(q_int);
+    assert_false(string::contains(ast::render(n_int), "CASE"), "Int identity CASE should defer");
+    assert_true(array::length(wds_int) == 1 && wds_int[0].wire_kind == "Int", "wire_kind should be Int");
+
+    // 7. WHEN w THEN NULL with ELSE NULL -> safely deferred (w omitted from entries).
+    let arm_with_null = mk_arm("t0", [
+        (ast::lit_str("w1"), ast::lit_str("Switch")),
+        (ast::lit_str("unk"), ast::lit_null()),
+    ]);
+    let q_tnull = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_u", "id"), "id"), ast::aliased_item(ast::col("_u", "cls"), "cls")],
+        from: ast::FromSource::Union(([{ distinct: False, body: arm_with_null }, { distinct: False, body: arm1 }], "_u")),
+    });
+    let (n_tnull, wds_tnull) = ast::defer_term_cases_for_js(q_tnull);
+    assert_false(string::contains(ast::render(n_tnull), "CASE"), `THEN NULL + ELSE NULL should defer: \{ast::render(n_tnull)}`);
+    assert_true(array::length(wds_tnull) == 1 && array::length(wds_tnull[0].entries) == 2, "unk omitted from entries");
+
+    // 8. OR-of-Eq union pushdown (like D5-017 resource_class = 'A' OR resource_class = 'B').
+    let q_or = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_u", "id"), "id"), ast::aliased_item(ast::col("_u", "cls"), "cls")],
+        from: ast::FromSource::Subquery((ast::QueryNode::Union([
+            { distinct: False, body: arm0 },
+            { distinct: False, body: arm1 },
+            { distinct: False, body: arm_const },
+        ]), "_u")),
+        wheres: [ast::Expr::Logical((ast::LogicalOp::Or, [
+            ast::bin(ast::LogicalOp::Eq, ast::col("_u", "cls"), ast::lit_str("Switch")),
+            ast::bin(ast::LogicalOp::Eq, ast::col("_u", "cls"), ast::lit_str("PonOnu")),
+        ]))],
+    });
+    let or_sql = ast::render(ast::optimize_with_cfg(q_or, True));
+    assert_false(string::contains(or_sql, "t1"), `OR push should prune arm1: \{or_sql}`);
+    assert_false(string::contains(or_sql, "CASE"), `OR push should constant-fold arm0: \{or_sql}`);
+    assert_true(string::contains(or_sql, "_b.\"cls\" = 'w1'"), `OR push should push w1 into arm0: \{or_sql}`);
+
+    // 9. 3-way binary-nested Or([Or([Eq, Eq]), Eq]) union pushdown (like D5-017).
+    let q_or3 = ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [ast::aliased_item(ast::col("_u", "id"), "id")],
+        from: ast::FromSource::Subquery((ast::QueryNode::Union([
+            { distinct: False, body: arm0 },
+            { distinct: False, body: arm1 },
+            { distinct: False, body: arm_const },
+        ]), "_u")),
+        wheres: [ast::Expr::Logical((ast::LogicalOp::Or, [
+            ast::Expr::Logical((ast::LogicalOp::Or, [
+                ast::bin(ast::LogicalOp::Eq, ast::col("_u", "cls"), ast::lit_str("Switch")),
+                ast::bin(ast::LogicalOp::Eq, ast::col("_u", "cls"), ast::lit_str("PonOnu")),
+            ])),
+            ast::bin(ast::LogicalOp::Eq, ast::col("_u", "cls"), ast::lit_str("NoSuchClass")),
+        ]))],
+    });
+    let or3_sql = ast::render(ast::optimize_with_cfg(q_or3, True));
+    assert_false(string::contains(or3_sql, "t1"), `3-way nested OR push should prune arm1: \{or3_sql}`);
+    assert_false(string::contains(or3_sql, "CASE"), `3-way nested OR push should invert CASE: \{or3_sql}`);
+    assert_true(string::contains(or3_sql, "_b.\"cls\" = 'w1'"), `3-way nested OR push should push w1: \{or3_sql}`);
+});

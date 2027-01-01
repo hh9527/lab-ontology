@@ -178,7 +178,7 @@ const { TeloraWasmGc } = await import(
 );
 const rt = new TeloraWasmGc(fs.readFileSync(ORACLE_WASM), fs.readFileSync(HOST_WASM));
 
-const FAMILIES = ["prune", "fold", "rewrite", "dedup", "plan_linear", "plan_dag", "viewport", "scalar_chain"];
+const FAMILIES = ["prune", "fold", "rewrite", "dedup", "plan_linear", "plan_dag", "viewport", "scalar_chain", "case_union"];
 const VIEWPORT_WINDOWS = [
   { label: "w2_0", lim: "2", off: "0" },
   { label: "w10_1", lim: "10", off: "1" },

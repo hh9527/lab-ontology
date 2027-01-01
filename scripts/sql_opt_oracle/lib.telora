@@ -1029,6 +1029,166 @@ def build_scalar_chain_cases: Fn() -> Array(OracleCase) = fn() {
     })
 };
 
+// ===========================================================================
+// 9. case_union: compact_case_expr + direct WHERE CASE inversion +
+//    UNION ALL CASE filter pushdown / dead-arm pruning / singleton folding
+//    across multi-wire, duplicate-key, ELSE NULL vs non-null ELSE, UNION DISTINCT
+// ===========================================================================
+
+def build_case_arm: Fn(String, String, Int, Bool) -> ast::QueryNode = fn(tbl, alias, variant, non_null_else) {
+    let cls_e = match variant {
+        0 => ast::Expr::Case((
+            Some(ast::col(alias, "city")),
+            [
+                (ast::lit_str("bj"), ast::lit_str("Capital")),
+                (ast::lit_str("sh"), ast::lit_str("Capital")),
+                (ast::lit_str("gz"), ast::lit_str("South")),
+                (ast::lit_str("bj"), ast::lit_str("DupIgnored")),
+            ],
+            if non_null_else { Some(ast::lit_str("Other")) } else { Some(ast::lit_null()) },
+        )),
+        1 => ast::Expr::Case((
+            Some(ast::col(alias, "city")),
+            [
+                (ast::lit_str("gz"), ast::lit_str("Metro")),
+                (ast::lit_str("sz"), ast::lit_str("Metro")),
+                (ast::lit_str("cd"), ast::lit_str("West")),
+            ],
+            if non_null_else { Some(ast::lit_str("Other")) } else { Some(ast::lit_null()) },
+        )),
+        _ => ast::lit_str("Fixed"),
+    };
+    ast::QueryNode::Select(ast::empty_select() <~ {
+        select_items: [
+            ast::aliased_item(cls_e, "cls"),
+            ast::aliased_item(ast::col(alias, "seq"), "seq"),
+            ast::aliased_item(ast::col(alias, "val"), "val"),
+        ],
+        from: ast::FromSource::Table((tbl, alias)),
+    })
+};
+
+def build_case_pred: Fn(String, Int) -> ast::Expr = fn(u_alias, pk) {
+    let c = ast::col(u_alias, "cls");
+    match pk {
+        0 => ast::bin(ast::LogicalOp::Eq, c, ast::lit_str("Capital")),
+        1 => ast::bin(ast::LogicalOp::Eq, c, ast::lit_str("Fixed")),
+        2 => ast::bin(ast::LogicalOp::Eq, c, ast::lit_str("NoSuch")),
+        3 => ast::bin(ast::LogicalOp::Ne, c, ast::lit_str("Capital")),
+        4 => ast::bin(ast::LogicalOp::Ne, c, ast::lit_str("Other")),
+        5 => ast::Expr::Logical((ast::LogicalOp::InList(False), [c, ast::lit_str("Capital"), ast::lit_str("Metro")])),
+        6 => ast::Expr::Logical((ast::LogicalOp::InList(True), [c, ast::lit_str("Capital"), ast::lit_str("Fixed")])),
+        7 => ast::un(ast::LogicalOp::IsNull, c),
+        8 => ast::un(ast::LogicalOp::IsNotNull, c),
+        9 => ast::Expr::Logical((ast::LogicalOp::Or, [
+            ast::Expr::Logical((ast::LogicalOp::Or, [
+                ast::bin(ast::LogicalOp::Eq, c, ast::lit_str("Capital")),
+                ast::bin(ast::LogicalOp::Eq, c, ast::lit_str("Fixed")),
+            ])),
+            ast::bin(ast::LogicalOp::Eq, c, ast::lit_str("NoSuch")),
+        ])),
+        _ => ast::bin(ast::LogicalOp::Eq, c, ast::lit_str("Other")),
+    }
+};
+
+def build_case_union_cases: Fn() -> Array(OracleCase) = fn() {
+    let else_modes = [False, True];
+    let u_modes = [0, 1, 2]; // 0=UNION ALL direct, 1=Subquery(UNION ALL), 2=UNION DISTINCT (negative control)
+    let pred_kinds = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let out_shapes = [0, 1, 2, 3]; // 0=plain, 1=COUNT(*), 2=GROUP BY cls + COUNT(*), 3=DISTINCT cls,seq
+
+    let union_cases = array::fold(else_modes, empty_cases(), fn(acc0, non_null_else) {
+        let arm0 = build_case_arm("t_a", "a", 0, non_null_else);
+        let arm1 = build_case_arm("t_b", "b", 1, non_null_else);
+        let arm2 = build_case_arm("t_a", "c", 2, non_null_else);
+        array::fold(u_modes, acc0, fn(acc1, um) {
+            let arms = [
+                { distinct: False, body: arm0 },
+                { distinct: um == 2, body: arm1 },
+                { distinct: False, body: arm2 },
+            ];
+            let from_src = if um == 1 {
+                ast::FromSource::Subquery((ast::QueryNode::Union(arms), "u"))
+            } else {
+                ast::FromSource::Union((arms, "u"))
+            };
+            array::fold(pred_kinds, acc1, fn(acc2, pk) {
+                let w = build_case_pred("u", pk);
+                array::fold(out_shapes, acc2, fn(acc3, sh) {
+                    let q = match sh {
+                        0 => ast::QueryNode::Select(ast::empty_select() <~ {
+                            select_items: [
+                                ast::aliased_item(ast::col("u", "cls"), "cls"),
+                                ast::aliased_item(ast::col("u", "seq"), "seq"),
+                                ast::aliased_item(ast::col("u", "val"), "val"),
+                            ],
+                            from: from_src,
+                            wheres: [w],
+                        }),
+                        1 => ast::QueryNode::Select(ast::empty_select() <~ {
+                            select_items: [ast::aliased_item(ast::Expr::Agg((ast::AggOp::CountStar, None.ty!(Option(ast::Expr)), True)), "cnt")],
+                            from: from_src,
+                            wheres: [w],
+                        }),
+                        2 => ast::QueryNode::Select(ast::empty_select() <~ {
+                            select_items: [
+                                ast::aliased_item(ast::col("u", "cls"), "cls"),
+                                ast::aliased_item(ast::Expr::Agg((ast::AggOp::CountStar, None.ty!(Option(ast::Expr)), True)), "cnt"),
+                            ],
+                            from: from_src,
+                            wheres: [w],
+                            group_bys: [ast::col("u", "cls")],
+                        }),
+                        _ => ast::QueryNode::Select(ast::empty_select() <~ {
+                            distinct: True,
+                            select_items: [
+                                ast::aliased_item(ast::col("u", "cls"), "cls"),
+                                ast::aliased_item(ast::col("u", "seq"), "seq"),
+                            ],
+                            from: from_src,
+                            wheres: [w],
+                        }),
+                    };
+                    let sql_ref = ast::render(q);
+                    let sql_opt = ast::render(ast::optimize_with_cfg(q, True));
+                    let id = `case_union/else=\{non_null_else}/um=\{um}/pk=\{pk}/sh=\{sh}`;
+                    array::push(acc3, mk_case(id, False, empty_arr_int(), sql_ref, sql_opt))
+                })
+            })
+        })
+    });
+
+    // Also include single-table direct WHERE CASE inversion + multi-wire projection compaction
+    let single_cases = array::fold(else_modes, union_cases, fn(acc0, non_null_else) {
+        let int_case = ast::Expr::Case((
+            Some(ast::col("a", "seq")),
+            [
+                (ast::lit_int(1), ast::lit_int(1)),
+                (ast::lit_int(2), ast::lit_int(2)),
+                (ast::lit_int(1), ast::lit_int(99)),
+            ],
+            if non_null_else { Some(ast::lit_int(0)) } else { Some(ast::lit_null()) },
+        ));
+        array::fold([0, 1, 2, 3, 4], acc0, fn(acc1, ipk) {
+            let w = match ipk {
+                0 => ast::bin(ast::LogicalOp::Eq, int_case, ast::lit_int(1)),
+                1 => ast::bin(ast::LogicalOp::Ne, int_case, ast::lit_int(1)),
+                2 => ast::Expr::Logical((ast::LogicalOp::InList(False), [int_case, ast::lit_int(1), ast::lit_int(2)])),
+                3 => ast::Expr::Logical((ast::LogicalOp::InList(True), [int_case, ast::lit_int(1)])),
+                _ => ast::un(ast::LogicalOp::IsNull, int_case),
+            };
+            let q = ast::QueryNode::Select(ast::empty_select() <~ {
+                select_items: [ast::aliased_item(ast::col("a", "city"), "city"), ast::aliased_item(int_case, "h")],
+                from: ast::FromSource::Table(("t_a", "a")),
+                wheres: [w],
+            });
+            let id = `case_single/else=\{non_null_else}/ipk=\{ipk}`;
+            array::push(acc1, mk_case(id, False, empty_arr_int(), ast::render(q), ast::render(ast::optimize_with_cfg(q, True))))
+        })
+    });
+    single_cases
+};
+
 type OracleService = struct { _tag: Int };
 
 impl service::TransformService for OracleService {
@@ -1044,6 +1204,7 @@ impl service::TransformService for OracleService {
             "plan_dag" => build_plan_dag_cases(),
             "viewport" => build_viewport_cases(),
             "scalar_chain" => build_scalar_chain_cases(),
+            "case_union" => build_case_union_cases(),
             _ => fail!("unknown sql_opt_oracle method", req.method),
         };
         Value::Object({
