@@ -832,4 +832,115 @@ unionset ALL_DEV of BaseDev {
   console.log("[?Trait] 8. depot + partial-subset PON_SPLITTER + guarded + absent concrete SQLite E2E: PASS");
 }
 
-console.log("[review20] ALL 8 REVIEW-20/22/?TRAIT SOUNDNESS CHECKS PASSED");
+// =========================================================================
+// 9. Review-30 Batch 1: 2-level subset arm collapse preserves ancestor
+//    predicates, and optional traits survive single-arm collapse in BOTH
+//    orders (narrow(?T1 + T2) == narrow(T2 + ?T1), and absent surviving arm).
+// =========================================================================
+{
+  const r30Onto = `
+ontology r30b1;
+
+domain PonCls { term OLT; term ONU; }
+default codec for PonCls : Text { OLT = "OLT"; ONU = "ONU"; }
+domain Tier { term CORE; term EDGE; }
+default codec for Tier : Text { CORE = "CORE"; EDGE = "EDGE"; }
+domain FlagTag { term Y; term N; }
+default codec for FlagTag : Text { Y = "Y"; N = "N"; }
+
+dataset NET_DEV from "t_rnet" {
+  id: Text from "id";
+  sortable id;
+  flag: FlagTag from "flag";
+  policy flag(filter, group);
+  grain(id);
+}
+
+dataset PON_DEV from "t_rpon" {
+  id: Text from "id";
+  sortable id;
+  cls: PonCls from "cls";
+  policy cls(filter, group);
+  tier: Tier from "tier";
+  policy tier(filter, group);
+  grain(id);
+}
+
+subset PON_OLT of PON_DEV where cls == OLT;
+subset CORE_OLT of PON_OLT where tier == CORE;
+subset FLAGGED_NET of NET_DEV where flag == Y;
+
+trait BaseDev { id: Text; grain(id); }
+trait IsManaged { alarm_ref: Text; }
+trait NetOnly { net_tag: Text; }
+trait CoreOnly { core_tag: Text; }
+trait Flagged { ftag: Text; }
+
+impl BaseDev for NET_DEV { id = id; }
+impl BaseDev for PON_DEV { id = id; }
+impl BaseDev for CORE_OLT { id = id; }
+impl IsManaged for NET_DEV { alarm_ref = id; }
+impl IsManaged for PON_OLT { alarm_ref = id; }
+impl NetOnly for NET_DEV { net_tag = id; }
+impl CoreOnly for CORE_OLT { core_tag = id; }
+impl Flagged for FLAGGED_NET { ftag = id; }
+
+unionset ALL_DEV of BaseDev {
+  member NET_DEV;
+  member PON_DEV;
+}
+
+unionset ALL_SUB of BaseDev {
+  member NET_DEV;
+  member CORE_OLT;
+}
+`;
+  const r30Res = compileGroup("r30b1", r30Onto, [
+    {
+      file: "sub_collapse_rows.dari",
+      source: `data result = query! { from(r30b1::ALL_SUB as d) |> narrow(r30b1::CoreOnly) |> project({ id: d.id }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "sub_collapse_cnt.dari",
+      source: `data result = query! { from(r30b1::ALL_SUB as d) |> narrow(r30b1::CoreOnly) |> count() };`,
+    },
+    {
+      file: "opt_then_req.dari",
+      source: `data result = query! { from(r30b1::ALL_DEV as d) |> narrow(?r30b1::IsManaged + r30b1::NetOnly) |> project({ id: d.id, ref: d.alarm_ref }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "req_then_opt.dari",
+      source: `data result = query! { from(r30b1::ALL_DEV as d) |> narrow(r30b1::NetOnly + ?r30b1::IsManaged) |> project({ id: d.id, ref: d.alarm_ref }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+    {
+      file: "opt_absent_collapse.dari",
+      source: `data result = query! { from(r30b1::ALL_SUB as d) |> narrow(?r30b1::Flagged + r30b1::CoreOnly) |> project({ id: d.id, ftag: d.ftag }) |> order_by(asc($.id)) |> top(10) };`,
+    },
+  ]);
+
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE t_rnet (id TEXT PRIMARY KEY, flag TEXT);
+    CREATE TABLE t_rpon (id TEXT PRIMARY KEY, cls TEXT, tier TEXT);
+    INSERT INTO t_rnet VALUES ('n1', 'Y'), ('n2', 'N');
+    INSERT INTO t_rpon VALUES ('p_core', 'OLT', 'CORE'), ('p_edge', 'OLT', 'EDGE'), ('p_onu_core', 'ONU', 'CORE');
+  `);
+
+  const subIds = db.prepare(getPlan(r30Res.get("sub_collapse_rows.dari")).plan.sql).all().map((r) => r.id);
+  assert.deepEqual(subIds, ["p_core"], `2-level subset arm collapse leaked rows: ${JSON.stringify(subIds)}`);
+  const subCnt = Number(Object.values(db.prepare(getPlan(r30Res.get("sub_collapse_cnt.dari")).plan.sql).get())[0]);
+  assert.equal(subCnt, 1, `2-level subset arm collapse count mismatch: ${subCnt}`);
+
+  const optReqRows = db.prepare(getPlan(r30Res.get("opt_then_req.dari")).plan.sql).all().map((r) => [r.id, r.ref]);
+  const reqOptRows = db.prepare(getPlan(r30Res.get("req_then_opt.dari")).plan.sql).all().map((r) => [r.id, r.ref]);
+  assert.deepEqual(optReqRows, [["n1", "n1"], ["n2", "n2"]], `opt_then_req mismatch: ${JSON.stringify(optReqRows)}`);
+  assert.deepEqual(reqOptRows, optReqRows, "narrow(?T1 + T2) must match narrow(T2 + ?T1)");
+
+  const absRows = db.prepare(getPlan(r30Res.get("opt_absent_collapse.dari")).plan.sql).all().map((r) => [r.id, r.ftag]);
+  assert.deepEqual(absRows, [["p_core", null]], `absent optional after collapse mismatch: ${JSON.stringify(absRows)}`);
+
+  db.close();
+  console.log("[review30-b1] 9. 2-level subset arm collapse + opt-first/req-first + absent collapse SQLite E2E: PASS");
+}
+
+console.log("[review20] ALL 9 REVIEW-20/22/?TRAIT/REVIEW-30-B1 SOUNDNESS CHECKS PASSED");

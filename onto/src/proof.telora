@@ -476,6 +476,147 @@ def project_value_pairs: Fn(Array(pred::ValuePair), Array(Int)) -> Array(pred::V
     };
 
 // ============================================================================
+// Authoritative single-dataset instance facts (shared by scan & single-arm collapse)
+// ============================================================================
+
+type DsInstanceFacts = struct {
+    schema_ds: Int,
+    key_ds: Int,
+    all_slots: Array(Int),
+    vis_slots: Array(Int),
+    priv_slots: Array(Int),
+    key_slots: Array(Int),
+    unique_keys: Array(Array(Int)),
+    ref_only_keys: Array(Array(Int)),
+    fds: Array(fd::FdRule),
+    nullable_slots: Array(Int),
+    slot_caps: Array((Int, Int)),
+    slot_stats: Array((Int, Int)),
+    observations: Array(measure::Source),
+    slot_time_enc: Array((Int, Int)),
+    raw_wire_slots: Array(repr::SlotWireOrigin),
+    alias_unique_keys: Array((Int, Array(Int))),
+};
+
+def init_ds_instance_facts: Fn(ProofCtx, Int) -> (ProofCtx, DsInstanceFacts) = fn(ctx, ds_id) {
+    let schema_ds = table::effective_schema_ds(ctx.model, ds_id);
+    let key_ds = table::effective_key_ds(ctx.model, ds_id);
+    let key_fids = table::ds_key_fields(ctx.model, key_ds);
+    let alloc = alloc_ds_slots(ctx, schema_ds, 0, 0);
+    let meta = init_slot_null_caps_stats(alloc.0, alloc.2, 0);
+    let vis_slots = array::filter(alloc.1, fn(sid) {
+        let fid = slot_field_id(alloc.0, sid);
+        fid < 0 || !table::field_is_private(alloc.0.model, fid)
+    });
+    let priv_slots = array::filter(alloc.1, fn(sid) {
+        let fid = slot_field_id(alloc.0, sid);
+        fid >= 0 && table::field_is_private(alloc.0.model, fid)
+    });
+    let key_slots = match map_fids_to_slots(key_fids, alloc.2) {
+        Some(ks) => ks,
+        None => [].ty!(Array(Int)),
+    };
+    let is_ref_only_key = table::ds_key_is_ref_only(alloc.0.model, key_ds);
+    let key_has_null = array::any(key_slots, fn(ks) { fd::contains_int(meta.0, ks) });
+    let has_real_key = !is_ref_only_key && !key_has_null && array::length(key_slots) > 0;
+    let unique_keys = if has_real_key {
+        [key_slots]
+    } else {
+        [].ty!(Array(Array(Int)))
+    };
+    let field_ref_only_keys = array::fold(alloc.2, [].ty!(Array(Array(Int))), fn(acc, p) {
+        if table::field_is_ref_only(alloc.0.model, p.0) {
+            array::push(acc, [p.1])
+        } else {
+            acc
+        }
+    });
+    let ref_only_keys = if is_ref_only_key && array::length(key_slots) > 0 {
+        array::concat([[key_slots], field_ref_only_keys])
+    } else {
+        field_ref_only_keys
+    };
+    let fds = build_ds_fds(ctx.model, schema_ds, key_slots, alloc.2);
+    let init_time_enc = array::fold(alloc.2, [].ty!(Array((Int, Int))), fn(acc, p) {
+        let te = table::field_time_enc_at(alloc.0.model, p.0);
+        if te != scalar::TIME_NONE {
+            array::push(acc, (p.1, te))
+        } else {
+            acc
+        }
+    });
+    let obs = build_ds_obs(alloc.0, schema_ds, key_slots, alloc.2);
+    let raw_wires = raw_wire_for_alloc(alloc.0.model, ds_id, alloc.2);
+    let alias_uk = if has_real_key {
+        [(0, key_slots)]
+    } else {
+        [].ty!(Array((Int, Array(Int))))
+    };
+    (alloc.0, {
+        schema_ds,
+        key_ds,
+        all_slots: alloc.1,
+        vis_slots,
+        priv_slots,
+        key_slots,
+        unique_keys,
+        ref_only_keys,
+        fds,
+        nullable_slots: meta.0,
+        slot_caps: meta.1,
+        slot_stats: meta.2,
+        observations: obs,
+        slot_time_enc: init_time_enc,
+        raw_wire_slots: raw_wires,
+        alias_unique_keys: alias_uk,
+    })
+};
+
+def arm_guards_for: Fn(Array((Int, Array(Int))), Int) -> Array(Int) = fn(guards, ai) {
+    match array::find(guards, fn(p) { p.0 == ai }) {
+        Some(p) => p.1,
+        None => [].ty!(Array(Int)),
+    }
+};
+
+def merge_arm_guard_maps: Fn(
+    Array((Int, Array(Int))),
+    Array((Int, Array(Int))),
+    Array(Int),
+) -> Array((Int, Array(Int))) = fn(existing, added, kept_arms) {
+    let base = array::filter(existing, fn(p) { fd::contains_int(kept_arms, p.0) && array::length(p.1) > 0 });
+    let merged_base = array::map(base, fn(po) {
+        match array::find(added, fn(pi) { pi.0 == po.0 }) {
+            None => po,
+            Some(pi) => (po.0, fd::concat_unique(po.1, pi.1)),
+        }
+    });
+    array::fold(added, merged_base, fn(acc, pi) {
+        if !fd::contains_int(kept_arms, pi.0) || array::length(pi.1) == 0 || array::any(acc, fn(p) { p.0 == pi.0 }) {
+            acc
+        } else {
+            array::push(acc, pi)
+        }
+    })
+};
+
+def is_clean_narrow_chain: Fn(ProofCtx, Int) -> Bool = fn(ctx, rel_id) {
+    match rel_at(ctx, rel_id) {
+        Err(_) => False,
+        Ok(rel) => if array::length(rel.features.alias_ds) != 1 {
+            False
+        } else {
+            match rel.plan {
+                PlanNode::Scan(_) => True,
+                PlanNode::Narrow(info) => is_clean_narrow_chain(ctx, info.0),
+                PlanNode::NarrowOptional(info) => is_clean_narrow_chain(ctx, info.0),
+                _ => False,
+            }
+        },
+    }
+};
+
+// ============================================================================
 // Fail-closed localized proof operators
 // ============================================================================
 
@@ -485,51 +626,9 @@ pub def scan: Fn(ProofCtx, Int) -> Result((ProofCtx, Int), String) = fn(ctx, ds_
         Err(`unknown dataset id: \{ds_id}`)
     } else {
         let kind = table::ds_kind(ctx.model, ds_id);
-        let schema_ds = table::effective_schema_ds(ctx.model, ds_id);
-        let key_ds = table::effective_key_ds(ctx.model, ds_id);
-        let key_fids = table::ds_key_fields(ctx.model, key_ds);
-        let alloc = alloc_ds_slots(ctx, schema_ds, 0, 0);
-        let meta = init_slot_null_caps_stats(alloc.0, alloc.2, 0);
-        let vis_slots = array::filter(alloc.1, fn(sid) {
-            let fid = slot_field_id(alloc.0, sid);
-            fid < 0 || !table::field_is_private(alloc.0.model, fid)
-        });
-        let priv_slots = array::filter(alloc.1, fn(sid) {
-            let fid = slot_field_id(alloc.0, sid);
-            fid >= 0 && table::field_is_private(alloc.0.model, fid)
-        });
-        let key_slots = match map_fids_to_slots(key_fids, alloc.2) {
-            Some(ks) => ks,
-            None => [].ty!(Array(Int)),
-        };
-        let is_ref_only_key = table::ds_key_is_ref_only(alloc.0.model, key_ds);
-        let key_has_null = array::any(key_slots, fn(ks) { fd::contains_int(meta.0, ks) });
-        let unique_keys = if !is_ref_only_key && !key_has_null && array::length(key_slots) > 0 {
-            [key_slots]
-        } else {
-            [].ty!(Array(Array(Int)))
-        };
-        let field_ref_only_keys = array::fold(alloc.2, [].ty!(Array(Array(Int))), fn(acc, p) {
-            if table::field_is_ref_only(alloc.0.model, p.0) {
-                array::push(acc, [p.1])
-            } else {
-                acc
-            }
-        });
-        let ref_only_keys = if is_ref_only_key && array::length(key_slots) > 0 {
-            array::concat([[key_slots], field_ref_only_keys])
-        } else {
-            field_ref_only_keys
-        };
-        let fds = build_ds_fds(ctx.model, schema_ds, key_slots, alloc.2);
-        let init_time_enc = array::fold(alloc.2, [].ty!(Array((Int, Int))), fn(acc, p) {
-            let te = table::field_time_enc_at(alloc.0.model, p.0);
-            if te != scalar::TIME_NONE {
-                array::push(acc, (p.1, te))
-            } else {
-                acc
-            }
-        });
+        let init = init_ds_instance_facts(ctx, ds_id);
+        let ctx1 = init.0;
+        let dsf = init.1;
         let pop = if kind == table::DS_SUBSET { POP_RESTRICTED } else { POP_EXACT };
         let features: RelFeatures = {
             root_ds: ds_id,
@@ -540,50 +639,48 @@ pub def scan: Fn(ProofCtx, Int) -> Result((ProofCtx, Int), String) = fn(ctx, ds_
             slice_window: None.ty!(Option((Int, Int))),
             population_truncated: False,
             same_grain: True,
-            unique_keys: unique_keys,
-            fds: fds,
-            visible_slots: vis_slots,
-            root_key_slots: key_slots,
+            unique_keys: dsf.unique_keys,
+            fds: dsf.fds,
+            visible_slots: dsf.vis_slots,
+            root_key_slots: dsf.key_slots,
             order_slots: [].ty!(Array(Int)),
             active_traits: [].ty!(Array(Int)),
             alias_ds: [ds_id],
             alias_mult: [1],
-            nullable_slots: meta.0,
+            nullable_slots: dsf.nullable_slots,
             known_null_slots: [].ty!(Array(Int)),
             fixed_slots: [].ty!(Array(Int)),
-            slot_caps: meta.1,
-            slot_stats: meta.2,
+            slot_caps: dsf.slot_caps,
+            slot_stats: dsf.slot_stats,
             join_masks: [].ty!(Array(join_null::Mask)),
             pred_domains: [].ty!(Array(pred::DomainFact)),
             pred_equal: [].ty!(Array(pred::ValuePair)),
             pred_different: [].ty!(Array(pred::ValuePair)),
             bounds: bounds::UNBOUNDED,
-            observations: build_ds_obs(alloc.0, schema_ds, key_slots, alloc.2),
+            observations: dsf.observations,
             ordered_total: False,
             order_tie_slots: [].ty!(Array(Int)),
             active_arms: None.ty!(Option(Array(Int))),
             sort_certs: [].ty!(Array((Int, order::OrderCert))),
-            private_slots: priv_slots,
-            reference_only_keys: ref_only_keys,
+            private_slots: dsf.priv_slots,
+            reference_only_keys: dsf.ref_only_keys,
             pair_tie_slots: [].ty!(Array(Int)),
             scalar_outputs: [].ty!(Array(scalar::ScalarOutput)),
-            slot_time_enc: init_time_enc,
+            slot_time_enc: dsf.slot_time_enc,
             replay: None.ty!(Option(replay::ReplayState)),
             has_nested_exists: False,
             hidden_row_key: [].ty!(Array(Int)),
             active_arm_subsets: [].ty!(Array((Int, Array(Int)))),
             active_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
+            active_arm_guards: [].ty!(Array((Int, Array(Int)))),
+            optional_traits: [].ty!(Array(Int)),
             narrow_trait_cols: [].ty!(Array((Int, String))),
             include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
             member_pushdown_allowed: True,
-            raw_wire_slots: raw_wire_for_alloc(alloc.0.model, ds_id, alloc.2),
-            alias_unique_keys: if !is_ref_only_key && !key_has_null && array::length(key_slots) > 0 {
-                [(0, key_slots)]
-            } else {
-                [].ty!(Array((Int, Array(Int))))
-            },
+            raw_wire_slots: dsf.raw_wire_slots,
+            alias_unique_keys: dsf.alias_unique_keys,
         };
-        Ok(push_rel(alloc.0, { features: features, plan: PlanNode::Scan(ds_id) }))
+        Ok(push_rel(ctx1, { features: features, plan: PlanNode::Scan(ds_id) }))
     }
 };
 
@@ -814,6 +911,7 @@ pub def narrow_optional: Fn(ProofCtx, Int, Int) -> Result((ProofCtx, Int), Strin
                             known_null_slots: fd::concat_unique(f.known_null_slots, added.known_null),
                             slot_caps: array::concat([f.slot_caps, extra_meta.1]),
                             slot_stats: array::concat([f.slot_stats, extra_meta.2]),
+                            optional_traits: fd::push_unique(f.optional_traits, trait_id),
                             narrow_trait_cols: array::concat([f.narrow_trait_cols, added.tcols]),
                             include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                         };
@@ -826,6 +924,51 @@ pub def narrow_optional: Fn(ProofCtx, Int, Int) -> Result((ProofCtx, Int), Strin
             }
         },
     }
+};
+
+def rebind_optional_traits_after_collapse: Fn(
+    ProofCtx,
+    Int,
+    Array(Int),
+    Array(Int),
+) -> Result((ProofCtx, Int), String) = fn(ctx, rel_id, opt_traits, active_traits) {
+    array::fold(opt_traits, Ok((ctx, rel_id)), fn(acc, opt_tid) {
+        match acc {
+            Err(e) => Err(e),
+            Ok((cur_ctx, cur_rel)) => {
+                if fd::contains_int(active_traits, opt_tid) {
+                    Ok((cur_ctx, cur_rel))
+                } else {
+                    narrow_optional(cur_ctx, cur_rel, opt_tid)
+                }
+            },
+        }
+    })
+};
+
+def collect_arm_direct_guards: Fn(
+    table::StaticModel,
+    Array((Int, Int, Int)),
+    Array((Int, Array(Int))),
+    Int,
+) -> Array((Int, Array(Int))) = fn(model, arms, kept_entries, trait_id) {
+    array::fold(kept_entries, [].ty!(Array((Int, Array(Int)))), fn(acc, ke) {
+        if array::length(ke.1) > 0 {
+            acc
+        } else {
+            match array::get(arms, ke.0) {
+                None => acc,
+                Some(a) => match set_alg::resolve_trait_impl_chain(model, a.0, trait_id) {
+                    Some(info) => if info.0 >= 0 {
+                        array::push(acc, (ke.0, [info.0]))
+                    } else {
+                        acc
+                    },
+                    None => acc,
+                },
+            }
+        }
+    })
 };
 
 @meta::abi_export
@@ -894,9 +1037,11 @@ pub def narrow: Fn(ProofCtx, Int, Int) -> Result((ProofCtx, Int), String) = fn(c
                 let next_arm_excl_subsets = array::filter(f.active_arm_excl_subsets, fn(p) {
                     fd::contains_int(kept_arms, p.0) && array::length(p.1) > 0
                 });
+                let added_arm_guards = collect_arm_direct_guards(ctx.model, arms, kept_entries, trait_id);
+                let next_arm_guards = merge_arm_guard_maps(f.active_arm_guards, added_arm_guards, kept_arms);
                 if array::length(kept_arms) == 0 {
                     Err(`unionset '\{table::ds_name(ctx.model, f.active_ds)}' has no arm for trait '\{table::trait_name(ctx.model, trait_id)}'`)
-                } else if array::length(kept_arms) == 1 && array::length(next_arm_subsets) == 0 && array::length(next_arm_excl_subsets) == 0 {
+                } else if array::length(kept_arms) == 1 && array::length(next_arm_subsets) == 0 && array::length(next_arm_excl_subsets) == 0 && is_clean_narrow_chain(ctx, rel_id) {
                     let arm_idx = match array::get(kept_arms, 0) {
                         Some(i) => i,
                         None => 0,
@@ -905,22 +1050,15 @@ pub def narrow: Fn(ProofCtx, Int, Int) -> Result((ProofCtx, Int), String) = fn(c
                         Some(a) => a.0,
                         None => -1,
                     };
-                    let alloc = alloc_ds_slots(ctx, arm_ds, 0, 0);
-                    let meta = init_slot_null_caps_stats(alloc.0, alloc.2, 0);
-                    let arm_key_fids = table::ds_key_fields(ctx.model, arm_ds);
-                    let key_slots = match map_fids_to_slots(arm_key_fids, alloc.2) {
-                        Some(ks) => ks,
-                        None => [].ty!(Array(Int)),
+                    let init = init_ds_instance_facts(ctx, arm_ds);
+                    let ctx1 = init.0;
+                    let dsf = init.1;
+                    let arm_guards = arm_guards_for(next_arm_guards, arm_idx);
+                    let first_guard = match array::get(arm_guards, 0) {
+                        Some(g) => g,
+                        None => -1,
                     };
-                    let unique_keys = if array::length(key_slots) > 0 {
-                        [key_slots]
-                    } else {
-                        f.unique_keys
-                    };
-                    let fds = build_ds_fds(ctx.model, arm_ds, key_slots, alloc.2);
-                    let next_alias_ds = array::init(array::length(f.alias_ds), fn(i) {
-                        if i == 0 { arm_ds } else { table::int_at(f.alias_ds, i, -1) }
-                    });
+                    let next_active_traits = fd::push_unique(f.active_traits, trait_id);
                     let next_f: RelFeatures = {
                         root_ds: f.root_ds,
                         active_ds: arm_ds,
@@ -930,53 +1068,52 @@ pub def narrow: Fn(ProofCtx, Int, Int) -> Result((ProofCtx, Int), String) = fn(c
                         slice_window: f.slice_window,
                         population_truncated: f.population_truncated,
                         same_grain: f.same_grain,
-                        unique_keys: unique_keys,
-                        fds: fds,
-                        visible_slots: alloc.1,
-                        root_key_slots: key_slots,
+                        unique_keys: dsf.unique_keys,
+                        fds: dsf.fds,
+                        visible_slots: dsf.vis_slots,
+                        root_key_slots: dsf.key_slots,
                         order_slots: [].ty!(Array(Int)),
-                        active_traits: fd::push_unique(f.active_traits, trait_id),
-                        alias_ds: next_alias_ds,
+                        active_traits: next_active_traits,
+                        alias_ds: [arm_ds],
                         alias_mult: f.alias_mult,
-                        nullable_slots: meta.0,
+                        nullable_slots: dsf.nullable_slots,
                         known_null_slots: [].ty!(Array(Int)),
                         fixed_slots: [].ty!(Array(Int)),
-                        slot_caps: meta.1,
-                        slot_stats: meta.2,
+                        slot_caps: dsf.slot_caps,
+                        slot_stats: dsf.slot_stats,
                         join_masks: [].ty!(Array(join_null::Mask)),
                         pred_domains: [].ty!(Array(pred::DomainFact)),
                         pred_equal: [].ty!(Array(pred::ValuePair)),
                         pred_different: [].ty!(Array(pred::ValuePair)),
                         bounds: bounds::UNBOUNDED,
-                        observations: build_ds_obs(alloc.0, arm_ds, key_slots, alloc.2),
+                        observations: dsf.observations,
                         ordered_total: False,
                         order_tie_slots: [].ty!(Array(Int)),
                         active_arms: Some([0]),
                         sort_certs: [].ty!(Array((Int, order::OrderCert))),
-                        private_slots: [].ty!(Array(Int)),
-                        reference_only_keys: [].ty!(Array(Array(Int))),
+                        private_slots: dsf.priv_slots,
+                        reference_only_keys: dsf.ref_only_keys,
                         pair_tie_slots: [].ty!(Array(Int)),
                         scalar_outputs: [].ty!(Array(scalar::ScalarOutput)),
-                        slot_time_enc: [].ty!(Array((Int, Int))),
+                        slot_time_enc: dsf.slot_time_enc,
                         replay: None.ty!(Option(replay::ReplayState)),
                         has_nested_exists: f.has_nested_exists,
                         hidden_row_key: [].ty!(Array(Int)),
                         active_arm_subsets: [].ty!(Array((Int, Array(Int)))),
                         active_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
+                        active_arm_guards: if array::length(arm_guards) > 0 { [(0, arm_guards)] } else { [].ty!(Array((Int, Array(Int)))) },
+                        optional_traits: [].ty!(Array(Int)),
                         narrow_trait_cols: [].ty!(Array((Int, String))),
                         include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                         member_pushdown_allowed: f.member_pushdown_allowed,
-                        raw_wire_slots: [].ty!(Array(repr::SlotWireOrigin)),
-                        alias_unique_keys: if !table::ds_key_is_ref_only(alloc.0.model, arm_ds) && !array::any(key_slots, fn(ks) { fd::contains_int(meta.0, ks) }) && array::length(key_slots) > 0 {
-                            [(0, key_slots)]
-                        } else {
-                            [].ty!(Array((Int, Array(Int))))
-                        },
+                        raw_wire_slots: dsf.raw_wire_slots,
+                        alias_unique_keys: dsf.alias_unique_keys,
                     };
-                    Ok(push_rel(alloc.0, {
+                    let col_pair = push_rel(ctx1, {
                         features: next_f,
-                        plan: PlanNode::Narrow((rel_id, trait_id, arm_ds, -1)),
-                    }))
+                        plan: PlanNode::Narrow((rel_id, trait_id, arm_ds, first_guard)),
+                    });
+                    rebind_optional_traits_after_collapse(col_pair.0, col_pair.1, f.optional_traits, next_active_traits)
                 } else {
                     // Multi-arm unionset narrowing: preserve active_ds = unionset, restrict active_arms,
                     // track leaf-subset arm refinements, and materialize any trait fields not already visible.
@@ -1034,6 +1171,7 @@ pub def narrow: Fn(ProofCtx, Int, Int) -> Result((ProofCtx, Int), String) = fn(c
                         active_arms: Some(kept_arms),
                         active_arm_subsets: next_arm_subsets,
                         active_arm_excl_subsets: next_arm_excl_subsets,
+                        active_arm_guards: next_arm_guards,
                         narrow_trait_cols: array::concat([f.narrow_trait_cols, added.3]),
                         include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                     };
@@ -1587,6 +1725,8 @@ def associate_with_join_mode: Fn(ProofCtx, Int, Int, Bool, Bool) -> Result((Proo
                                     hidden_row_key: if card == table::CARD_ONE_TO_MANY || card == table::CARD_MANY_TO_MANY { [].ty!(Array(Int)) } else { f.hidden_row_key },
                                     active_arm_subsets: f.active_arm_subsets,
                                     active_arm_excl_subsets: f.active_arm_excl_subsets,
+                                    active_arm_guards: f.active_arm_guards,
+                                    optional_traits: f.optional_traits,
                                     narrow_trait_cols: f.narrow_trait_cols,
                                     include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                                     member_pushdown_allowed: f.member_pushdown_allowed,
@@ -2322,6 +2462,8 @@ pub def compose_from: Fn(ProofCtx, Int, Array((Int, String))) -> Result((ProofCt
                     },
                     active_arm_subsets: uf.active_arm_subsets,
                     active_arm_excl_subsets: uf.active_arm_excl_subsets,
+                    active_arm_guards: uf.active_arm_guards,
+                    optional_traits: uf.optional_traits,
                     narrow_trait_cols: array::fold(uf.narrow_trait_cols, [].ty!(Array((Int, String))), fn(acc, p) {
                         match remap_slot_id(smap, p.0) {
                             Some(ns) => array::push(acc, (ns, p.1)),
@@ -3189,6 +3331,8 @@ pub def reduce: Fn(ProofCtx, Int, Int, Array(Int), Option(Int), String) -> Resul
                                 hidden_row_key: [].ty!(Array(Int)),
                                 active_arm_subsets: f.active_arm_subsets,
                                 active_arm_excl_subsets: f.active_arm_excl_subsets,
+                                active_arm_guards: f.active_arm_guards,
+                                optional_traits: f.optional_traits,
                                 narrow_trait_cols: array::filter(f.narrow_trait_cols, fn(p) { fd::contains_int(groups, p.0) }),
                                 include_empty_spec: compute_include_empty_spec(allocated.0, groups, groups, [(reduction_bit, out_slot)]),
                                 member_pushdown_allowed: False,
@@ -3267,6 +3411,8 @@ pub def reduce_column: Fn(ProofCtx, Int, Int, Int, String) -> Result((ProofCtx, 
                         hidden_row_key: [].ty!(Array(Int)),
                         active_arm_subsets: [].ty!(Array((Int, Array(Int)))),
                         active_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
+                        active_arm_guards: [].ty!(Array((Int, Array(Int)))),
+                        optional_traits: [].ty!(Array(Int)),
                         narrow_trait_cols: [].ty!(Array((Int, String))),
                         include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                         member_pushdown_allowed: False,
@@ -3395,6 +3541,8 @@ pub def group_count: Fn(ProofCtx, Int, Array(Int), String) -> Result((ProofCtx, 
                                 hidden_row_key: [].ty!(Array(Int)),
                                 active_arm_subsets: f.active_arm_subsets,
                                 active_arm_excl_subsets: f.active_arm_excl_subsets,
+                                active_arm_guards: f.active_arm_guards,
+                                optional_traits: f.optional_traits,
                                 narrow_trait_cols: array::filter(f.narrow_trait_cols, fn(p) { fd::contains_int(groups, p.0) }),
                                 include_empty_spec: compute_include_empty_spec(allocated.0, groups, groups, [(capability::CAP_COUNT, cnt_slot)]),
                                 member_pushdown_allowed: False,
@@ -4004,6 +4152,8 @@ pub def pair_reductions: Fn(ProofCtx, Int, Int, Array(Int), Array(Int), Array(pa
                             hidden_row_key: [].ty!(Array(Int)),
                             active_arm_subsets: [].ty!(Array((Int, Array(Int)))),
                             active_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
+                            active_arm_guards: [].ty!(Array((Int, Array(Int)))),
+                            optional_traits: [].ty!(Array(Int)),
                             narrow_trait_cols: [].ty!(Array((Int, String))),
                             include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                             member_pushdown_allowed: False,
@@ -5613,6 +5763,8 @@ pub def associate_via_dir: Fn(ProofCtx, Int, Int, Int, Bool, Bool) -> Result((Pr
                                 hidden_row_key: if es.preserves_grain { f.hidden_row_key } else { [].ty!(Array(Int)) },
                                 active_arm_subsets: f.active_arm_subsets,
                                 active_arm_excl_subsets: f.active_arm_excl_subsets,
+                                active_arm_guards: f.active_arm_guards,
+                                optional_traits: f.optional_traits,
                                 narrow_trait_cols: f.narrow_trait_cols,
                                 include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                                 member_pushdown_allowed: f.member_pushdown_allowed,
@@ -6073,6 +6225,8 @@ pub def wide_per: Fn(ProofCtx, Int, Array(Int), Array((Int, Bool)), Array((Int, 
                                 hidden_row_key: [].ty!(Array(Int)),
                                 active_arm_subsets: [].ty!(Array((Int, Array(Int)))),
                                 active_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
+                                active_arm_guards: [].ty!(Array((Int, Array(Int)))),
+                                optional_traits: [].ty!(Array(Int)),
                                 narrow_trait_cols: [].ty!(Array((Int, String))),
                                 include_empty_spec: None.ty!(Option(IncludeEmptySpec)),
                                 member_pushdown_allowed: False,
@@ -6270,7 +6424,7 @@ pub use self::{
     POP_TRANSITION_TABLE, pop_transition,
     SLOT_STRIDE, SqlPred, PlanNode, RelFeatures, RelState, ProofCtx, ProofErr, proof_err, ViewportSpec,
     TransformResult, SlotTypeHint,
-    new_ctx, rel_at, find_slot,
+    new_ctx, rel_at, find_slot, arm_guards_for,
     visible_key_slots, visible_row_key_slots,
     slot_count, slot_origin_ds, slot_field_id, slot_alias,
     slot_nullable, slot_additive, slot_visible,

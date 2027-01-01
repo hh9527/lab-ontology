@@ -100,6 +100,8 @@ type BuildEnv = struct {
     active_rel_id: Int,
     narrow_arm_subsets: Array((Int, Array(Int))),
     narrow_arm_excl_subsets: Array((Int, Array(Int))),
+    narrow_arm_guards: Array((Int, Array(Int))),
+    narrow_req_traits: Array(Int),
     narrow_trait_cols: Array((Int, String)),
     optional_trait_cols: Array((Int, Int, String)),
     deferred_raw_slots: Array(repr::SlotWireOrigin),
@@ -121,6 +123,8 @@ def empty_build_env: Fn() -> BuildEnv = fn() {
         active_rel_id: -1,
         narrow_arm_subsets: [].ty!(Array((Int, Array(Int)))),
         narrow_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
+        narrow_arm_guards: [].ty!(Array((Int, Array(Int)))),
+        narrow_req_traits: [].ty!(Array(Int)),
         narrow_trait_cols: [].ty!(Array((Int, String))),
         optional_trait_cols: [].ty!(Array((Int, Int, String))),
         deferred_raw_slots: [].ty!(Array(repr::SlotWireOrigin)),
@@ -131,6 +135,8 @@ def clear_narrow_env: Fn(BuildEnv) -> BuildEnv = fn(env) {
     env <~ {
         narrow_arm_subsets: [].ty!(Array((Int, Array(Int)))),
         narrow_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
+        narrow_arm_guards: [].ty!(Array((Int, Array(Int)))),
+        narrow_req_traits: [].ty!(Array(Int)),
         narrow_trait_cols: [].ty!(Array((Int, String))),
         optional_trait_cols: [].ty!(Array((Int, Int, String))),
     }
@@ -150,7 +156,28 @@ def has_pushed_member_state: Fn(Int, Option(Array(Int)), BuildEnv) -> Bool =
             || active_arms_in != None
             || array::length(env.narrow_arm_subsets) > 0
             || array::length(env.narrow_arm_excl_subsets) > 0
+            || array::length(env.narrow_arm_guards) > 0
+            || array::length(env.narrow_req_traits) > 0
     };
+
+def merge_narrow_arm_guards: Fn(
+    Array((Int, Array(Int))),
+    Array((Int, Array(Int))),
+) -> Array((Int, Array(Int))) = fn(outer, inner) {
+    let from_outer = array::map(outer, fn(po) {
+        match array::find(inner, fn(pi) { pi.0 == po.0 }) {
+            None => po,
+            Some(pi) => (po.0, fd::concat_unique(po.1, pi.1)),
+        }
+    });
+    array::fold(inner, from_outer, fn(acc, pi) {
+        if array::any(acc, fn(p) { p.0 == pi.0 }) {
+            acc
+        } else {
+            array::push(acc, pi)
+        }
+    })
+};
 
 def merge_narrow_arm_excl_subsets: Fn(
     Array((Int, Array(Int))),
@@ -1327,18 +1354,62 @@ def apply_optional_trait_guards_to_arm: Fn(
         }
     };
 
-def apply_arm_subset_wheres: Fn(
+def resolve_req_trait_guards_for_ds: Fn(
+    table::StaticModel,
+    String,
+    Int,
+    Array(Int),
+    String,
+) -> Result(Array(sql_ast::Expr), String) = fn(model, ctx_lbl, target_ds, req_traits, src_alias) {
+    array::fold(req_traits, Ok([].ty!(Array(sql_ast::Expr))), fn(acc, tid) {
+        match acc {
+            Err(e) => Err(e),
+            Ok(out) => match resolve_trait_guard_pred_expr(model, ctx_lbl, target_ds, tid, src_alias) {
+                Err(e) => Err(e),
+                Ok(ge_opt) => match ge_opt {
+                    None => Ok(out),
+                    Some(ge) => Ok(array::push(out, ge)),
+                },
+            },
+        }
+    })
+};
+
+def resolve_guard_cb_list_exprs: Fn(
+    table::StaticModel,
+    String,
+    Array(Int),
+    String,
+) -> Result(Array(sql_ast::Expr), String) = fn(model, ctx_lbl, guard_cbs, src_alias) {
+    array::fold(guard_cbs, Ok([].ty!(Array(sql_ast::Expr))), fn(acc, gcb) {
+        match acc {
+            Err(e) => Err(e),
+            Ok(out) => if gcb < 0 {
+                Ok(out)
+            } else {
+                match table::pred_ast_at(model, gcb) {
+                    Some(pe) => Ok(array::push(out, sql_ast::rewrite_expr_alias(pe, "$alias", src_alias))),
+                    None => Err(`\{ctx_lbl} trait guard predicate AST missing (cb=\{gcb})`),
+                }
+            },
+        }
+    })
+};
+
+def apply_arm_effective_wheres: Fn(
     table::StaticModel,
     Int,
     Int,
     sql_ast::QueryNode,
     Array(Int),
     Array(Int),
+    Array(Int),
+    Array(Int),
 ) -> Result(sql_ast::QueryNode, String) =
-    fn(model, union_ds, arm_ds, body, sub_ds_ids, excl_sub_ds_ids) {
+    fn(model, union_ds, arm_ds, body, sub_ds_ids, excl_sub_ds_ids, arm_guard_cbs, req_traits) {
         let u_name = table::ds_name(model, union_ds);
         let a_name = table::ds_name(model, arm_ds);
-        if array::length(sub_ds_ids) == 0 && array::length(excl_sub_ds_ids) == 0 {
+        if array::length(sub_ds_ids) == 0 && array::length(excl_sub_ds_ids) == 0 && array::length(arm_guard_cbs) == 0 {
             Err(`unionset '\{u_name}' arm '\{a_name}' has empty subset restriction`)
         } else {
             match body {
@@ -1348,6 +1419,21 @@ def apply_arm_subset_wheres: Fn(
                         Err(e) => Err(e),
                         Ok((next_from, src_alias)) => {
                             let ctx_lbl = `unionset '\{u_name}' arm '\{a_name}'`;
+                            let resolve_pos_preds = fn(ids: Array(Int)) -> Result(Array(sql_ast::Expr), String) {
+                                array::fold(ids, Ok([].ty!(Array(sql_ast::Expr))), fn(acc, sds) {
+                                    match acc {
+                                        Err(e) => Err(e),
+                                        Ok(out) => match (
+                                            resolve_subset_chain_pred_expr(model, ctx_lbl, sds, arm_ds, src_alias),
+                                            resolve_req_trait_guards_for_ds(model, ctx_lbl, sds, req_traits, src_alias),
+                                        ) {
+                                            (Err(e), _) => Err(e),
+                                            (_, Err(e)) => Err(e),
+                                            (Ok(pe), Ok(ges)) => Ok(array::push(out, sql_ast::and_exprs(array::concat([[pe], ges])))),
+                                        },
+                                    }
+                                })
+                            };
                             let resolve_chain_preds = fn(ids: Array(Int)) -> Result(Array(sql_ast::Expr), String) {
                                 array::fold(ids, Ok([].ty!(Array(sql_ast::Expr))), fn(acc, sds) {
                                     match acc {
@@ -1359,10 +1445,15 @@ def apply_arm_subset_wheres: Fn(
                                     }
                                 })
                             };
-                            match (resolve_chain_preds(sub_ds_ids), resolve_chain_preds(excl_sub_ds_ids)) {
-                                (Err(e), _) => Err(e),
-                                (_, Err(e)) => Err(e),
-                                (Ok(pos_preds), Ok(excl_preds)) => {
+                            match (
+                                resolve_pos_preds(sub_ds_ids),
+                                resolve_chain_preds(excl_sub_ds_ids),
+                                resolve_guard_cb_list_exprs(model, ctx_lbl, arm_guard_cbs, src_alias),
+                            ) {
+                                (Err(e), _, _) => Err(e),
+                                (_, Err(e), _) => Err(e),
+                                (_, _, Err(e)) => Err(e),
+                                (Ok(pos_preds), Ok(excl_preds), Ok(dir_guards)) => {
                                     let w1 = if array::length(pos_preds) > 0 {
                                         array::push(stmt.wheres, sql_ast::or_exprs(pos_preds))
                                     } else {
@@ -1381,9 +1472,10 @@ def apply_arm_subset_wheres: Fn(
                                         );
                                         array::push(ws, safe_not)
                                     });
+                                    let w3 = array::concat([w2, dir_guards]);
                                     Ok(sql_ast::QueryNode::Select(stmt <~ {
                                         from: next_from,
-                                        wheres: w2,
+                                        wheres: w3,
                                     }))
                                 },
                             }
@@ -1393,6 +1485,21 @@ def apply_arm_subset_wheres: Fn(
                 _ => Err(`unionset '\{u_name}' arm '\{a_name}' cannot apply subset predicate to non-Select arm`),
             }
         }
+    };
+
+def apply_arm_subset_wheres: Fn(
+    table::StaticModel,
+    Int,
+    Int,
+    sql_ast::QueryNode,
+    Array(Int),
+    Array(Int),
+) -> Result(sql_ast::QueryNode, String) =
+    fn(model, union_ds, arm_ds, body, sub_ds_ids, excl_sub_ds_ids) {
+        apply_arm_effective_wheres(
+            model, union_ds, arm_ds, body, sub_ds_ids, excl_sub_ds_ids,
+            [].ty!(Array(Int)), [].ty!(Array(Int)),
+        )
     };
 
 def deferred_codecs_for_alias: Fn(proof::ProofCtx, BuildEnv, Int) -> Array(table::FieldWireCodec) =
@@ -1526,8 +1633,8 @@ def merge_wire_decodes: Fn(Array(sql_ast::ColWireDecode), Array(sql_ast::ColWire
         })
     };
 
-def unionset_arms_filtered: Fn(proof::ProofCtx, Int, Option(Array(Int)), Array((Int, Array(Int))), Array((Int, Array(Int))), Option(Array(String)), Array(table::FieldWireCodec), Array((Int, Int, String))) -> Result(Array(sql_ast::UnionArm), String) =
-    fn(ctx, ds_id, active_arms, active_arm_subsets, active_arm_excl_subsets, prune_cols_lc, raw_codecs, optional_trait_cols) {
+def unionset_arms_filtered: Fn(proof::ProofCtx, Int, Option(Array(Int)), Array((Int, Array(Int))), Array((Int, Array(Int))), Array((Int, Array(Int))), Array(Int), Option(Array(String)), Array(table::FieldWireCodec), Array((Int, Int, String))) -> Result(Array(sql_ast::UnionArm), String) =
+    fn(ctx, ds_id, active_arms, active_arm_subsets, active_arm_excl_subsets, active_arm_guards, req_traits, prune_cols_lc, raw_codecs, optional_trait_cols) {
         let model = ctx.model;
         let all_count = array::length(model.unionset_arms) / table::UNION_ARM_STRIDE;
         let all_arms = array::fold(array::init(all_count, fn(i) { i }), [].ty!(Array((Int, Int, Int, Int, String))), fn(acc, idx) {
@@ -1589,10 +1696,11 @@ def unionset_arms_filtered: Fn(proof::ProofCtx, Int, Option(Array(Int)), Array((
                             Some(p) => p.1,
                             None => [].ty!(Array(Int)),
                         };
-                        let body_res = if array::length(pos_subs) == 0 && array::length(excl_subs) == 0 {
+                        let arm_guards = proof::arm_guards_for(active_arm_guards, local_idx);
+                        let body_res = if array::length(pos_subs) == 0 && array::length(excl_subs) == 0 && array::length(arm_guards) == 0 {
                             Ok(base_body)
                         } else {
-                            apply_arm_subset_wheres(model, ds_id, arm_ds, base_body, pos_subs, excl_subs)
+                            apply_arm_effective_wheres(model, ds_id, arm_ds, base_body, pos_subs, excl_subs, arm_guards, req_traits)
                         };
                         match body_res {
                             Err(e) => Err(e),
@@ -1689,7 +1797,7 @@ def emit_target_table_source: Fn(proof::ProofCtx, Int, String, Option(Array(Stri
                 if view_sql != "" {
                     Ok(sql_ast::FromSource::RawView((view_sql, alias)))
                 } else if table::ds_kind(model, tgt_ds) == table::DS_UNIONSET {
-                    match unionset_arms_filtered(ctx, tgt_ds, None.ty!(Option(Array(Int))), [].ty!(Array((Int, Array(Int)))), [].ty!(Array((Int, Array(Int)))), prune_cols_lc, raw_codecs, [].ty!(Array((Int, Int, String)))) {
+                    match unionset_arms_filtered(ctx, tgt_ds, None.ty!(Option(Array(Int))), [].ty!(Array((Int, Array(Int)))), [].ty!(Array((Int, Array(Int)))), [].ty!(Array((Int, Array(Int)))), [].ty!(Array(Int)), prune_cols_lc, raw_codecs, [].ty!(Array((Int, Int, String)))) {
                         Err(e) => Err(e),
                         Ok(arms) => Ok(sql_ast::FromSource::Union((arms, alias))),
                     }
@@ -2187,7 +2295,10 @@ def analyze_plan_with_extra: Fn(proof::ProofCtx, Int, SqlEmitCfg, Array(Int)) ->
                 let s0 = (reach, touched, need, via, indeg, disq, mark_bool_at(has_pos, r, my_pos));
                 match rel.plan {
                     proof::PlanNode::Scan(_) => s0,
-                    proof::PlanNode::Narrow(info) => add_edge(s0, info.0, if info.3 >= 0 { None.ty!(Option(Array(Int))) } else { my_need }, info.2 >= 0, my_via),
+                    proof::PlanNode::Narrow(info) => {
+                        let has_guard = info.3 >= 0 || array::length(rel.features.active_arm_guards) > 0;
+                        add_edge(s0, info.0, if has_guard { None.ty!(Option(Array(Int))) } else { my_need }, info.2 >= 0 || has_guard, my_via)
+                    },
                     proof::PlanNode::NarrowOptional(info) => add_edge(s0, info.0, my_need, True, my_via),
                     proof::PlanNode::FilterMember(info) => {
                         let pruned_empty = match rel.features.active_arms {
@@ -3448,39 +3559,36 @@ def apply_filter_scalar_query: Fn(proof::ProofCtx, proof::RelState, Int, SqlQuer
         }
     };
 
-def emit_scan_query: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), Array((Int, Array(Int))), Array((Int, Array(Int))), Array((Int, String)), SqlEmitCfg, ParamState, BuildEnv) -> Result(SqlQuery, String) =
-    fn(ctx, ds_id, narrowed_arm_ds, eff_arms, eff_arm_subsets, eff_arm_excl_subsets, eff_narrow_cols, cfg, ps, env) {
-        let kind = table::ds_kind(ctx.model, ds_id);
-        let need_opt = need_slot_at(env.plan, env.active_rel_id);
-        let need_via = need_via_at(env.plan, env.active_rel_id);
-        let prune_cols_lc = needed_col_names_lc(ctx, ds_id, need_opt, need_via, eff_narrow_cols);
-        let extra_synths = array::map(eff_narrow_cols, fn(p) { (p.0, sql_ast::col("t0", p.1)) });
-        if narrowed_arm_ds >= 0 {
-            Ok(empty_query_cfg(cfg, ps) <~ {
-                from: sql_ast::FromSource::Table((table::ds_sql_table(ctx.model, narrowed_arm_ds), "t0")),
-                narrowed_arm_ds: narrowed_arm_ds,
-            })
-        } else if kind == table::DS_SUBSET {
-            match table::ds_view_ast_at(ctx.model, ds_id) {
+def emit_concrete_ds_scan: Fn(proof::ProofCtx, Int, Option(Array(String)), Int, SqlEmitCfg, ParamState) -> Result(SqlQuery, String) =
+    fn(ctx, target_ds, prune_cols_lc, mark_narrowed_ds, cfg, ps) {
+        if table::ds_kind(ctx.model, target_ds) == table::DS_SUBSET {
+            match table::ds_view_ast_at(ctx.model, target_ds) {
                 Some(vast) => {
                     let pruned = match prune_cols_lc {
                         Some(cols) => sql_ast::prune_node_cols(vast, cols),
                         None => vast,
                     };
-                    Ok(empty_query_cfg(cfg, ps) <~ { from: sql_ast::FromSource::Subquery((pruned, "t0")) })
+                    Ok(empty_query_cfg(cfg, ps) <~ {
+                        from: sql_ast::FromSource::Subquery((pruned, "t0")),
+                        narrowed_arm_ds: mark_narrowed_ds,
+                    })
                 },
                 None => {
-                    let view_sql = table::ds_view_sql_at(ctx.model, ds_id);
+                    let view_sql = table::ds_view_sql_at(ctx.model, target_ds);
                     if view_sql != "" {
-                        Ok(empty_query_cfg(cfg, ps) <~ { from: sql_ast::FromSource::RawView((view_sql, "t0")) })
+                        Ok(empty_query_cfg(cfg, ps) <~ {
+                            from: sql_ast::FromSource::RawView((view_sql, "t0")),
+                            narrowed_arm_ds: mark_narrowed_ds,
+                        })
                     } else {
-                        match set_alg::subset_chain_to_base(ctx.model, ds_id) {
+                        match set_alg::subset_chain_to_base(ctx.model, target_ds) {
                             Err(e) => Err(e),
                             Ok((root_base, _)) => {
                                 let q0 = empty_query_cfg(cfg, ps) <~ {
                                     from: sql_ast::FromSource::Table((table::ds_sql_table(ctx.model, root_base), "t0")),
+                                    narrowed_arm_ds: mark_narrowed_ds,
                                 };
-                                match push_subset_chain_preds(ctx.model, q0, ds_id, -1, "t0") {
+                                match push_subset_chain_preds(ctx.model, q0, target_ds, -1, "t0") {
                                     Err(e) => Err(e),
                                     Ok((q1, pes)) => Ok(q1 <~ { wheres: pes }),
                                 }
@@ -3489,9 +3597,28 @@ def emit_scan_query: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), Array((In
                     }
                 },
             }
+        } else {
+            Ok(empty_query_cfg(cfg, ps) <~ {
+                from: sql_ast::FromSource::Table((table::ds_sql_table(ctx.model, target_ds), "t0")),
+                narrowed_arm_ds: mark_narrowed_ds,
+            })
+        }
+    };
+
+def emit_scan_query: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), Array((Int, Array(Int))), Array((Int, Array(Int))), Array((Int, Array(Int))), Array(Int), Array((Int, String)), SqlEmitCfg, ParamState, BuildEnv) -> Result(SqlQuery, String) =
+    fn(ctx, ds_id, narrowed_arm_ds, eff_arms, eff_arm_subsets, eff_arm_excl_subsets, eff_arm_guards, eff_req_traits, eff_narrow_cols, cfg, ps, env) {
+        let kind = table::ds_kind(ctx.model, ds_id);
+        let need_opt = need_slot_at(env.plan, env.active_rel_id);
+        let need_via = need_via_at(env.plan, env.active_rel_id);
+        let prune_cols_lc = needed_col_names_lc(ctx, ds_id, need_opt, need_via, eff_narrow_cols);
+        let extra_synths = array::map(eff_narrow_cols, fn(p) { (p.0, sql_ast::col("t0", p.1)) });
+        if narrowed_arm_ds >= 0 {
+            emit_concrete_ds_scan(ctx, narrowed_arm_ds, prune_cols_lc, narrowed_arm_ds, cfg, ps)
+        } else if kind == table::DS_SUBSET {
+            emit_concrete_ds_scan(ctx, ds_id, prune_cols_lc, -1, cfg, ps)
         } else if kind == table::DS_UNIONSET {
             let raw_codecs = deferred_codecs_for_alias(ctx, env, 0);
-            match unionset_arms_filtered(ctx, ds_id, eff_arms, eff_arm_subsets, eff_arm_excl_subsets, prune_cols_lc, raw_codecs, env.optional_trait_cols) {
+            match unionset_arms_filtered(ctx, ds_id, eff_arms, eff_arm_subsets, eff_arm_excl_subsets, eff_arm_guards, eff_req_traits, prune_cols_lc, raw_codecs, env.optional_trait_cols) {
                 Err(e) => Err(e),
                 Ok(arms) => Ok(empty_query_cfg(cfg, ps) <~ {
                     from: sql_ast::FromSource::Union((arms, "t0")),
@@ -3500,9 +3627,7 @@ def emit_scan_query: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), Array((In
                 }),
             }
         } else {
-            Ok(empty_query_cfg(cfg, ps) <~ {
-                from: sql_ast::FromSource::Table((table::ds_sql_table(ctx.model, ds_id), "t0")),
-            })
+            emit_concrete_ds_scan(ctx, ds_id, prune_cols_lc, -1, cfg, ps)
         }
     };
 
@@ -3774,11 +3899,7 @@ def apply_pair_reductions_query: Fn(proof::ProofCtx, proof::RelState, (Int, Int,
         let r_groups = info.3;
         let pp = info.4;
         let out_meta = info.5;
-        let pair_env = env <~ {
-            narrow_arm_subsets: [].ty!(Array((Int, Array(Int)))),
-            narrow_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
-            narrow_trait_cols: [].ty!(Array((Int, String))),
-        };
+        let pair_env = clear_narrow_env(env);
         match build_and_ast_env(ctx, left_rel, -1, None.ty!(Option(Array(Int))), cfg, ps, pair_env) {
             Err(e) => Err(e),
             Ok((lq, lnode)) => match build_and_ast_env(ctx, right_rel, -1, None.ty!(Option(Array(Int))), cfg, param_state_of(lq), pair_env) {
@@ -5267,6 +5388,8 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
             && active_arms_in == None
             && array::length(env_in.narrow_arm_subsets) == 0
             && array::length(env_in.narrow_arm_excl_subsets) == 0
+            && array::length(env_in.narrow_arm_guards) == 0
+            && array::length(env_in.narrow_req_traits) == 0
             && array::length(env_in.optional_trait_cols) == 0 {
             array::find(env_in.plan.hoisted_meta, fn(hm) { hm.rel_id == rel_id })
         } else {
@@ -5299,8 +5422,10 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                                 Err(e) => Err(e),
                                 Ok(eff_subsets) => {
                                     let eff_excl_subsets = merge_narrow_arm_excl_subsets(env.narrow_arm_excl_subsets, rel.features.active_arm_excl_subsets);
+                                    let eff_arm_guards = merge_narrow_arm_guards(env.narrow_arm_guards, rel.features.active_arm_guards);
+                                    let eff_req_traits = fd::concat_unique(env.narrow_req_traits, rel.features.active_traits);
                                     let eff_tcols = merge_narrow_trait_cols(env.narrow_trait_cols, rel.features.narrow_trait_cols);
-                                    emit_scan_query(ctx, ds_id, narrowed_arm_ds, eff_arms, eff_subsets, eff_excl_subsets, eff_tcols, cfg, ps, env)
+                                    emit_scan_query(ctx, ds_id, narrowed_arm_ds, eff_arms, eff_subsets, eff_excl_subsets, eff_arm_guards, eff_req_traits, eff_tcols, cfg, ps, env)
                                 },
                             },
                             proof::PlanNode::FromQuery(info) => apply_from_query(ctx, rel, info, narrowed_arm_ds, eff_arms, cfg, ps, env),
@@ -5316,39 +5441,61 @@ def build_query_env: Fn(proof::ProofCtx, Int, Int, Option(Array(Int)), SqlEmitCf
                                 let parent_rel = info.0;
                                 let arm_ds = info.2;
                                 let guard_cb = info.3;
-                                let next_arm = if arm_ds >= 0 && table::ds_kind(ctx.model, arm_ds) != table::DS_UNIONSET { arm_ds } else { narrowed_arm_ds };
-                                let next_arms = match active_arms_in {
-                                    Some(_) => active_arms_in,
-                                    None => rel.features.active_arms,
-                                };
-                                match merge_narrow_arm_subsets(ctx.model, env.narrow_arm_subsets, rel.features.active_arm_subsets) {
-                                    Err(e) => Err(e),
-                                    Ok(next_subsets) => {
-                                        let next_env = env <~ {
-                                            narrow_arm_subsets: next_subsets,
-                                            narrow_arm_excl_subsets: merge_narrow_arm_excl_subsets(env.narrow_arm_excl_subsets, rel.features.active_arm_excl_subsets),
-                                            narrow_trait_cols: merge_narrow_trait_cols(env.narrow_trait_cols, rel.features.narrow_trait_cols),
-                                        };
-                                        match build_query_env(ctx, parent_rel, next_arm, next_arms, cfg, ps, next_env) {
-                                            Err(e) => Err(e),
-                                            Ok(q_in) => {
-                                                let q = unwrap_raw_node(q_in);
-                                                let with_narrow_cols = array::fold(rel.features.narrow_trait_cols, q.synth_aliases, fn(acc, p) {
-                                                    upsert_synth_alias(acc, p.0, sql_ast::col("t0", p.1))
-                                                });
-                                                let with_narrow_out = array::fold(rel.features.narrow_trait_cols, q.out_aliases, fn(acc, p) {
-                                                    upsert_out_alias(acc, p.0, p.1)
-                                                });
-                                                let q_n = q <~ { synth_aliases: with_narrow_cols, out_aliases: with_narrow_out };
-                                                if guard_cb >= 0 {
-                                                    let (q1, pe) = push_pred_expr(ctx.model, q_n, guard_cb, "t0", "");
-                                                    Ok(q1 <~ { wheres: array::push(q1.wheres, pe) })
-                                                } else {
-                                                    Ok(q_n)
-                                                }
-                                            },
-                                        }
-                                    },
+                                let is_collapse = arm_ds >= 0 && table::ds_kind(ctx.model, arm_ds) != table::DS_UNIONSET;
+                                if is_collapse {
+                                    let collapse_env = clear_narrow_env(env);
+                                    match build_query_env(ctx, parent_rel, arm_ds, Some([0]), cfg, ps, collapse_env) {
+                                        Err(e) => Err(e),
+                                        Ok(q_in) => {
+                                            let q = unwrap_raw_node(q_in);
+                                            let raw_guards = if guard_cb >= 0 {
+                                                fd::concat_unique([guard_cb], proof::arm_guards_for(rel.features.active_arm_guards, 0))
+                                            } else {
+                                                proof::arm_guards_for(rel.features.active_arm_guards, 0)
+                                            };
+                                            let q_guarded = array::fold(raw_guards, q, fn(cur_q, gcb) {
+                                                let (q1, pe) = push_pred_expr(ctx.model, cur_q, gcb, "t0", "");
+                                                q1 <~ { wheres: array::push(q1.wheres, pe) }
+                                            });
+                                            Ok(q_guarded)
+                                        },
+                                    }
+                                } else {
+                                    let next_arms = match active_arms_in {
+                                        Some(_) => active_arms_in,
+                                        None => rel.features.active_arms,
+                                    };
+                                    match merge_narrow_arm_subsets(ctx.model, env.narrow_arm_subsets, rel.features.active_arm_subsets) {
+                                        Err(e) => Err(e),
+                                        Ok(next_subsets) => {
+                                            let next_env = env <~ {
+                                                narrow_arm_subsets: next_subsets,
+                                                narrow_arm_excl_subsets: merge_narrow_arm_excl_subsets(env.narrow_arm_excl_subsets, rel.features.active_arm_excl_subsets),
+                                                narrow_arm_guards: merge_narrow_arm_guards(env.narrow_arm_guards, rel.features.active_arm_guards),
+                                                narrow_req_traits: fd::concat_unique(env.narrow_req_traits, rel.features.active_traits),
+                                                narrow_trait_cols: merge_narrow_trait_cols(env.narrow_trait_cols, rel.features.narrow_trait_cols),
+                                            };
+                                            match build_query_env(ctx, parent_rel, narrowed_arm_ds, next_arms, cfg, ps, next_env) {
+                                                Err(e) => Err(e),
+                                                Ok(q_in) => {
+                                                    let q = unwrap_raw_node(q_in);
+                                                    let with_narrow_cols = array::fold(rel.features.narrow_trait_cols, q.synth_aliases, fn(acc, p) {
+                                                        upsert_synth_alias(acc, p.0, sql_ast::col("t0", p.1))
+                                                    });
+                                                    let with_narrow_out = array::fold(rel.features.narrow_trait_cols, q.out_aliases, fn(acc, p) {
+                                                        upsert_out_alias(acc, p.0, p.1)
+                                                    });
+                                                    let q_n = q <~ { synth_aliases: with_narrow_cols, out_aliases: with_narrow_out };
+                                                    if guard_cb >= 0 {
+                                                        let (q1, pe) = push_pred_expr(ctx.model, q_n, guard_cb, "t0", "");
+                                                        Ok(q1 <~ { wheres: array::push(q1.wheres, pe) })
+                                                    } else {
+                                                        Ok(q_n)
+                                                    }
+                                                },
+                                            }
+                                        },
+                                    }
                                 }
                             },
                             proof::PlanNode::NarrowOptional(info) => {
@@ -5792,6 +5939,8 @@ def build_hoisted_ctes: Fn(proof::ProofCtx, PlanAnalysis, SqlEmitCfg, ParamState
             active_rel_id: -1,
             narrow_arm_subsets: [].ty!(Array((Int, Array(Int)))),
             narrow_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
+            narrow_arm_guards: [].ty!(Array((Int, Array(Int)))),
+            narrow_req_traits: [].ty!(Array(Int)),
             narrow_trait_cols: [].ty!(Array((Int, String))),
             optional_trait_cols: [].ty!(Array((Int, Int, String))),
             deferred_raw_slots: [].ty!(Array(repr::SlotWireOrigin)),
@@ -5839,6 +5988,8 @@ def build_hoisted_ctes: Fn(proof::ProofCtx, PlanAnalysis, SqlEmitCfg, ParamState
                             active_rel_id: -1,
                             narrow_arm_subsets: [].ty!(Array((Int, Array(Int)))),
                             narrow_arm_excl_subsets: [].ty!(Array((Int, Array(Int)))),
+                            narrow_arm_guards: [].ty!(Array((Int, Array(Int)))),
+                            narrow_req_traits: [].ty!(Array(Int)),
                             narrow_trait_cols: [].ty!(Array((Int, String))),
                             optional_trait_cols: [].ty!(Array((Int, Int, String))),
                             deferred_raw_slots: [].ty!(Array(repr::SlotWireOrigin)),
