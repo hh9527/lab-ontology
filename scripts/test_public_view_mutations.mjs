@@ -81,6 +81,34 @@ relation OLT_IT: PON_OLT.id -> ITEM.dev_id roles(o_it, olt_owner);
 relation PARTIAL_DEV_IT: via ALL_DEV -> ITEM (NET_IT) | (OLT_IT) roles(items, owner);
 `;
 
+const ORACLE_F_ONTO = `
+ontology branch_pairs_map;
+trait D { id: Text; grain(id); }
+trait C { id: Text; grain(id); }
+dataset D0 = table "d0" { id: Text from "id"; grain(id); };
+dataset D1 = table "d1" { id: Text from "id"; grain(id); };
+dataset D2 = table "d2" { id: Text from "id"; grain(id); };
+dataset D3 = table "d3" { id: Text from "id"; grain(id); };
+dataset C0 = table "c0" { id: Text from "id"; pid: Text from "pid"; grain(id); };
+dataset C1 = table "c1" { id: Text from "id"; pid: Text from "pid"; grain(id); };
+dataset C2 = table "c2" { id: Text from "id"; pid: Text from "pid"; grain(id); };
+dataset C3 = table "c3" { id: Text from "id"; pid: Text from "pid"; grain(id); };
+dataset AD = unionset of D { member D0; member D1; member D2; member D3; };
+dataset AC = unionset of C { member C0; member C1; member C2; member C3; };
+impl D for D0 { id = id; }
+impl D for D1 { id = id; }
+impl D for D2 { id = id; }
+impl D for D3 { id = id; }
+impl C for C0 { id = id; }
+impl C for C1 { id = id; }
+impl C for C2 { id = id; }
+impl C for C3 { id = id; }
+relation R0: D0.id -> C0.pid roles(c0s, d0);
+relation R1: D1.id -> C1.pid roles(c1s, d1);
+relation R2: D2.id -> C2.pid roles(c2s, d2);
+relation MEM: via AD -> AC (R0) | (R1) | (R2) roles(cs, owner);
+`;
+
 function emitPublic(rt, src) {
   const resp = rt.request("compile", {
     source_name: "oracle.onto",
@@ -130,6 +158,23 @@ function runOracleChecks(wasmPath) {
   const pubE = emitPublic(rt, ORACLE_E_ONTO);
   if (!pubE.includes("@conditional(from: NET_DEV | PON_OLT) role items: ITEM*;") || pubE.includes("from: NET_DEV | PON_DEVICE")) {
     failures.push(`ORACLE_E(subset_partial_scope): expected '@conditional(from: NET_DEV | PON_OLT) role items: ITEM*;'`);
+  }
+
+  const pubF = emitPublic(rt, ORACLE_F_ONTO);
+  if (
+    !pubF.includes("@conditional(map: D0 -> C0 | D1 -> C1 | D2 -> C2) role cs: AC*;") ||
+    !pubF.includes("@conditional(map: C0 -> D0 | C1 -> D1 | C2 -> D2) role owner: AD?;")
+  ) {
+    failures.push(`ORACLE_F(branch_pairs_map): expected exact paired map: annotations`);
+  }
+  const rfResp = rt.request("compile", { source_name: "oracle.onto", target: "role_facts_json", source: ORACLE_F_ONTO });
+  const rfReply = rfResp.ok ?? rfResp;
+  const rfAll = rfReply?.role_facts ?? [];
+  const adCs = rfAll.find((d) => d.dataset === "AD")?.roles?.find((r) => r.name === "cs");
+  const pairLabel = (ep) => ep?.Arm ? ep.Arm.arm_name : (ep?.Dataset ?? String(ep));
+  const pairStrs = (adCs?.branch_pairs ?? []).map((p) => `${pairLabel(p.from)}->${pairLabel(p.to)}`);
+  if (pairStrs.length !== 3 || !pairStrs.includes("D0->C0") || !pairStrs.includes("D1->C1") || !pairStrs.includes("D2->C2") || pairStrs.includes("D0->C2")) {
+    failures.push(`ORACLE_F(role_facts_json): expected 3 exact pairs, got ${JSON.stringify(pairStrs)}`);
   }
 
   return failures;
@@ -213,6 +258,19 @@ const MUTANTS = [
       "                        cand >= 0 && (table::ds_is_or_sub(m, arm_ds, cand, md) || table::ds_is_or_sub(m, cand, arm_ds, md))\n" +
       "                    });",
     expectSubstr: "ORACLE_E(subset_partial_scope)",
+  },
+  {
+    name: "cartesian_branch_pairs",
+    file: "ontoc/src/public_view.telora",
+    target:
+      "    let a2 = if s_from != \"\" && s_to != \"\" && array::length(rd.branch_pairs) > 0 {\n" +
+      "        array::push(a1, `map: \\{format_branch_pairs(rd.branch_pairs)}`)\n" +
+      "    } else {",
+    replacement:
+      "    let a2 = if False && s_from != \"\" && s_to != \"\" && array::length(rd.branch_pairs) > 0 {\n" +
+      "        array::push(a1, `map: \\{format_branch_pairs(rd.branch_pairs)}`)\n" +
+      "    } else {",
+    expectSubstr: "ORACLE_F(branch_pairs_map)",
   },
 ];
 
