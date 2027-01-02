@@ -73,10 +73,29 @@ domain SiteState = Normal | OfflineSite {
 domain FlagState = Active | Standby {
   codec Text { Active = "1"; Standby = "0"; }
 }
+domain Health = Normal | Fault {
+  codec Text { Normal = "0"; Fault = "1"; }
+}
+codec HealthRev for Health : Text {
+  Normal = "1";
+  Fault = "0";
+}
+codec HealthSame for Health : Text {
+  Normal = "0";
+  Fault = "1";
+}
 
 enum_map RAW_TO_FAN_HEALTH from RawFanCode -> FanHealth {
   RawActive = Normal;
   RawPassive = Fault;
+}
+
+trait TFirst {
+  tag: AlertLevel;
+}
+
+trait TSecond {
+  tag: AlertLevel;
 }
 
 trait BaseNode {
@@ -89,6 +108,32 @@ trait WithFan {
   fan_health: FanHealth?;
   fan_tier: AlertLevel;
 }
+
+dataset CODEC_PAIR = table "tbl_codec_pair" {
+  @filter @dimension @orderable id: Text from "id";
+  @filter @dimension h_a: Health from "h_a";
+  @filter @dimension h_b: Health from "h_b" using HealthRev;
+  @filter @dimension h_c: Health from "h_c" using HealthSame;
+  @filter @dimension h_a_opt: Health? from "h_a_opt";
+  grain(id);
+};
+
+dataset TAG_NODE = table "tbl_tag_node" {
+  @filter @dimension @orderable id: Text from "id";
+  @filter @dimension flag: FlagState from "flag";
+  grain(id);
+};
+
+impl TFirst for TAG_NODE where flag == Active {
+  tag = Normal;
+}
+impl TSecond for TAG_NODE where flag == Active {
+  tag = Critical;
+}
+
+dataset TAG_ALL = unionset of TFirst {
+  member TAG_NODE;
+};
 
 dataset ROUTER = table "tbl_router" {
   @filter @dimension @orderable id: Text from "router_id";
@@ -152,6 +197,14 @@ function buildDb() {
       ('a2', 'r2', 'P2'),
       ('a3', 'r1', 'OK'),
       ('a4', 'r2', 'P1');
+    CREATE TABLE "tbl_codec_pair" ("id" TEXT, "h_a" TEXT, "h_b" TEXT, "h_c" TEXT, "h_a_opt" TEXT);
+    INSERT INTO "tbl_codec_pair" VALUES
+      ('c1', '0', '1', '0', NULL),
+      ('c2', '1', '0', '0', '0');
+    CREATE TABLE "tbl_tag_node" ("id" TEXT, "flag" TEXT);
+    INSERT INTO "tbl_tag_node" VALUES
+      ('t1', '1'),
+      ('t2', '0');
   `);
   return db;
 }
@@ -263,6 +316,38 @@ const CASES = [
     file: "tb14_wrong_namespace_prefix.dari",
     source: `data result = query! { from(mini_fleet::ALERT as a) |> filter(a.level == other::Critical) |> order_by(asc(a.id)) |> top(10) |> project({ id: a.id }); };`,
   },
+  {
+    file: "tb15a_rev_codec_eq_rejected.dari",
+    source: `data result = query! { from(mini_fleet::CODEC_PAIR as c) |> filter(c.h_a == c.h_b) |> order_by(asc(c.id)) |> top(10) |> project({ id: c.id }); };`,
+  },
+  {
+    file: "tb15b_rev_codec_is_eq_rejected.dari",
+    source: `data result = query! { from(mini_fleet::CODEC_PAIR as c) |> filter(is_eq(c.h_a, c.h_b)) |> order_by(asc(c.id)) |> top(10) |> project({ id: c.id }); };`,
+  },
+  {
+    file: "tb15c_rev_codec_case_when_cmp_rejected.dari",
+    source: `data result = query! { from(mini_fleet::CODEC_PAIR as c) |> filter(case_when(c.h_a == c.h_b, 1, 0) == 1) |> order_by(asc(c.id)) |> top(10) |> project({ id: c.id }); };`,
+  },
+  {
+    file: "tb15d_rev_codec_case_when_merge_rejected.dari",
+    source: `data result = query! { from(mini_fleet::CODEC_PAIR as c) |> order_by(asc(c.id)) |> top(10) |> project({ id: c.id, h: case_when(c.id == "c1", c.h_a, c.h_b) }); };`,
+  },
+  {
+    file: "tb15e_rev_codec_unwrap_or_rejected.dari",
+    source: `data result = query! { from(mini_fleet::CODEC_PAIR as c) |> order_by(asc(c.id)) |> top(10) |> project({ id: c.id, h: unwrap_or(c.h_a_opt, c.h_b) }); };`,
+  },
+  {
+    file: "tb15f_same_codec_eq_accepted.dari",
+    source: `data result = query! { from(mini_fleet::CODEC_PAIR as c) |> filter(c.h_a == c.h_c) |> order_by(asc(c.id)) |> top(10) |> project({ id: c.id }); };`,
+  },
+  {
+    file: "tb15g_same_codec_case_when_accepted.dari",
+    source: `data result = query! { from(mini_fleet::CODEC_PAIR as c) |> filter(case_when(c.h_a == c.h_c, 1, 0) == 1) |> order_by(asc(c.id)) |> top(10) |> project({ id: c.id }); };`,
+  },
+  {
+    file: "tb16_same_field_name_two_traits.dari",
+    source: `data result = query! { from(mini_fleet::TAG_ALL as n) |> narrow(mini_fleet::TSecond) |> filter(n.tag == Critical) |> order_by(asc(n.id)) |> top(10) |> project({ id: n.id }); };`,
+  },
 ];
 
 const db = buildDb();
@@ -356,6 +441,23 @@ ok("tb-13 is_eq bare term accepted and non-domain field with domain term rejecte
 
 ok("tb-14 wrong namespace prefix rejected", () => {
   expectRejected(resOrig.get("tb14_wrong_namespace_prefix.dari"), "tb-14", null);
+});
+
+ok("tb-15 same-domain reversed codec rejected across filter/is_eq/case_when/unwrap_or, equivalent accepted", () => {
+  expectRejected(resOrig.get("tb15a_rev_codec_eq_rejected.dari"), "tb-15a", "incompatible-codecs");
+  expectRejected(resOrig.get("tb15b_rev_codec_is_eq_rejected.dari"), "tb-15b", "incompatible-codecs");
+  expectRejected(resOrig.get("tb15c_rev_codec_case_when_cmp_rejected.dari"), "tb-15c", "incompatible-codecs");
+  expectRejected(resOrig.get("tb15d_rev_codec_case_when_merge_rejected.dari"), "tb-15d", null);
+  expectRejected(resOrig.get("tb15e_rev_codec_unwrap_or_rejected.dari"), "tb-15e", null);
+  const f = execPlan(db, resOrig.get("tb15f_same_codec_eq_accepted.dari"));
+  assert.deepEqual(idsOf(f.rows), ["c1"]);
+  const g = execPlan(db, resOrig.get("tb15g_same_codec_case_when_accepted.dari"));
+  assert.deepEqual(idsOf(g.rows), ["c1"]);
+});
+
+ok("tb-16 two traits with same field name `tag` keep distinct slot ownership", () => {
+  const { rows } = execPlan(db, resOrig.get("tb16_same_field_name_two_traits.dari"));
+  assert.deepEqual(idsOf(rows), ["t1"]);
 });
 
 console.log(`[daric-term-binding] ALL ${passed}/${passed} SCENARIOS PASSED!`);
